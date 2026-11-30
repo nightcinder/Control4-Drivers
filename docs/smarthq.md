@@ -1,6 +1,6 @@
 # SmartHQ Bridge (Control4 driver)
 
-Version 0.1.0. UNTESTED on real Composer or Director. Read-only: no control commands.
+Parent driver 0.3.8 (XML `<version>` 17). UNTESTED on real Composer or Director. Reads GE SmartHQ appliance state through the LAN HTTP bridge; the only write is the vent hood light.
 
 Reads appliance state from the LAN HTTP bridge running on liesa.
 
@@ -63,7 +63,7 @@ Lower cavity fields are present (`lower_current_temp_f`, `lower_target_temp_f`, 
 
 ## Build
 
-`python tools/build_c4z.py drivers/smarthq` writes `c4z/`. Not run in this version; see the commit notes.
+`python tools/build_c4z.py smarthq-bridge smarthq-appliance smarthq-hood-light` writes the three packages to `c4z/`.
 
 ## Version 0.2.0: hood light (UNTESTED)
 
@@ -82,7 +82,7 @@ Untested: the write has not been sent to the real hood. Confirm that the light t
 
 ## Version 0.3.0: parent and child drivers (UNTESTED in Composer)
 
-The single driver (`drivers/smarthq`, 0.2.x) stays in place. 0.3.0 splits it into three drivers. Nothing here has been run in Composer or Director.
+0.3.0 splits it into three drivers. The earlier single-driver folder is gone; use the git history if you need it. Nothing here has been run in Composer or Director.
 
 | Driver | Package | Role |
 |---|---|---|
