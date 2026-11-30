@@ -12,25 +12,24 @@ Versions are the XML `<version>` (what Composer compares), with the Lua `DRIVER_
 
 | Folder | Driver | Version | Package (`c4z/`) | Notes |
 |---|---|---|---|---|
-| `daylight-lighting-scheduler` | Daylight Lighting Scheduler | 5 (1.10.1) | `daylight_lighting_scheduler.c4z` | Sun-based light and curtain scheduling |
-| `lifx-lan` | LIFX LAN Light | 12 (1.1.1) | `lifx_lan.c4z` | Local UDP, no cloud |
-| `haiku-senseme-fan` | Haiku Fan (parent) | 401 | `Haiku_SenseME_Fan.c4z` | Fan only |
-| `haiku-senseme-light` | Haiku Fan Light (child) | 400 | `Haiku_SenseME_Light.c4z` | Optional, one per fan with a light kit |
-| `intellifire` | IntelliFire Fireplace | 211 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
-| `moen-smart-shower` | Moen Smart Shower, standalone (cloud) | 208 | `Moen_Smart_Shower_Standalone_driver_v200.c4z` | Depends on Moen's cloud service |
-| `moenshower` | Moen Smart Shower, web view (local bridge) | 306 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
-| `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 118 | `Yale_AssureLock2.c4z` | |
-| `switchbot-cloud` | SwitchBot Cloud (parent) | 8 (2.1.3) | `switchbot-cloud.c4z` | Token, API, polling, optional child auto-create |
+| `daylight-lighting-scheduler` | Daylight Lighting Scheduler | 87 (1.17.14) | `daylight_lighting_scheduler.c4z` | Sun-based light and curtain scheduling |
+| `lifx-lan` | LIFX LAN Light | 13 (1.1.2) | `lifx_lan.c4z` | Local UDP, no cloud |
+| `haiku-senseme-fan` | Haiku Fan (parent) | 405 | `Haiku_SenseME_Fan.c4z` | Fan only |
+| `haiku-senseme-light` | Haiku Fan Light (child) | 406 (405) | `Haiku_SenseME_Light.c4z` | Optional, one per fan with a light kit |
+| `intellifire` | IntelliFire Fireplace | 215 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
+| `moen-smart-shower` | Moen Smart Shower, standalone (cloud) | 209 | `Moen_Smart_Shower_Standalone_driver_v200.c4z` | Depends on Moen's cloud service |
+| `moenshower` | Moen Smart Shower, web view (local bridge) | 307 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
+| `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 119 | `Yale_AssureLock2.c4z` | |
+| `switchbot-cloud` | SwitchBot Cloud (parent) | 10 (2.1.4) | `switchbot-cloud.c4z` | Token, API, polling, optional child auto-create |
 | `switchbot-curtain` | SwitchBot Curtain (child) | 19 (2.1.4) | `switchbot-curtain.c4z` | One per window |
-| `roborock` | Roborock Vacuum | 10 (0.5.1) | `roborock.c4z` | Uses `tools/roborock-bridge`, untested |
-| `smarthq-bridge` | SmartHQ Hub (parent) | 10 (0.3.3) | `smarthq-bridge.c4z` | Uses `tools/smarthq-bridge`, untested |
-| `smarthq-appliance` | SmartHQ Appliance (child) | 2 (0.3.1) | `smarthq-appliance.c4z` | Oven, fridge, dishwasher and more, untested |
-| `smarthq-hood-light` | SmartHQ Hood Light (child) | 2 (0.3.1) | `smarthq-hood-light.c4z` | Light proxy, untested |
-| `smarthq` | SmartHQ Bridge (first single-driver version) | 4 (0.2.2) | `smarthq.c4z` | Replaced by the parent and child set above |
-| `jellyfin` | Media Server Now Playing (Jellyfin and Plex) | 5 (0.3.0) | `media_server.c4z` | Untested, Plex backend unverified |
-| `media-remote-bridge-untested` | Media Remote Bridge | 9 (0.4.4) | `MediaRemoteBridge.c4z` | For the phone and watch remote app, untested |
-| `unifi-controller` | UniFi PDU Controls (parent) | 16 (1.0.12) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
-| `unifi-outlet` | UniFi Outlet (child relay) | 3 (1.0.2) | `UniFi_Outlet.c4z` | One per outlet, untested |
+| `roborock` | Roborock Vacuum | 23 (0.7.2) | `roborock.c4z` | Uses `tools/roborock-bridge`, untested |
+| `smarthq-bridge` | SmartHQ Hub (parent) | 17 (0.3.8) | `smarthq-bridge.c4z` | Uses `tools/smarthq-bridge`, untested |
+| `smarthq-appliance` | SmartHQ Appliance (child) | 6 (0.3.4) | `smarthq-appliance.c4z` | Oven, fridge, dishwasher and more, untested |
+| `smarthq-hood-light` | SmartHQ Hood Light (child) | 7 (0.3.4) | `smarthq-hood-light.c4z` | Light proxy, untested |
+| `jellyfin` | Media Server Now Playing (Jellyfin and Plex) | 7 (0.3.2) | `jellyfin.c4z` | Untested, Plex backend unverified |
+| `media-remote-bridge-untested` | Media Remote Bridge | 11 (0.4.4) | `MediaRemoteBridge.c4z` | For the phone and watch remote app, untested |
+| `unifi-controller` | UniFi PDU Controls (parent) | 18 (1.0.13) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
+| `unifi-outlet` | UniFi Outlet (child relay) | 7 (1.0.4) | `UniFi_Outlet.c4z` | One per outlet, untested |
 
 ### Daylight Lighting Scheduler
 
@@ -104,11 +103,11 @@ A parent and child set that reads GE SmartHQ appliances through the LAN HTTP bri
 - **SmartHQ Appliance** (child) shows one appliance (oven, beverage center, dishwasher, refrigerator, washer or dryer) as read-only state, variables and events
 - **SmartHQ Hood Light** (child) is a `light_v2` proxy (off, dim, high) so the hood light can sit in a room for lighting automation
 
-Bind each child's **SmartHQ Bridge** connection to the parent in Connections. All untested on real Composer, and some dishwasher field names are unconfirmed. `smarthq/` is the first single-driver version, kept for reference. See `docs/smarthq.md`.
+Bind each child's **SmartHQ Bridge** connection to the parent in Connections. All untested on real Composer, and some dishwasher field names are unconfirmed. See `docs/smarthq.md`.
 
 ### Media Server Now Playing (Jellyfin and Plex)
 
-One driver for Jellyfin or Plex (or both, each on its own poll timer). It finds the active playback session, publishes now-playing data as driver variables and events, and sends transport commands back to the server. Untested on a real Director, and the Plex side is entirely unverified. See `docs/jellyfin.md`.
+One driver for Jellyfin or Plex (or both, each on its own poll timer). It finds the active playback session, publishes now-playing data as driver variables and events, and sends transport commands back to the server. Untested on a real Director, and the Plex side is entirely unverified. See `docs/jellyfin.md`. The package is `c4z/jellyfin.c4z`. `c4z/media_server.c4z` is the stale v5 package from the old name and is not the current build.
 
 ### Media Remote Bridge
 
