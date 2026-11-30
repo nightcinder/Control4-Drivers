@@ -1,0 +1,20 @@
+title = "Control4-Drivers betterleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "c4sim test fixture: Password = secret"
+paths = ['''^tools/c4sim/tests/unifi_test\.lua$''']
+regexTarget = "line"
+regexes = ['''Password\s*=\s*"secret"''']
+
+[[allowlists]]
+description = "Yale/August public app constant x-august-api-key"
+paths = ['''^drivers/yale-assure-lock-2/Yale_AssureLock2_driver\.lua$''']
+
+[[allowlists]]
+description = "Hard-coded DLS_TOKEN default, removed from HEAD in 4f36ed1; history only, token still worth rotating"
+paths = ['''^tools/dls-presence/dls_presence\.py$''']
+regexTarget = "line"
+regexes = ['''DLS_TOKEN''']
