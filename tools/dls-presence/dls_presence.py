@@ -43,7 +43,7 @@ import csv, json, math, os, re, smtplib, socket, sys, threading, time, urllib.pa
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.6.5"  # v1.6.5: rooms.json esp entry "nightPir": false drops that device's PIR as motion evidence inside the room night window (cats); v1.6.4: press EPP static apply buttons on connect (rooms.json applyStatic); v1.6.3: log what restores a stuck sensor at night; v1.6.2: tracking entity counts as motion; night stuck rule (rooms.json "night")
+VERSION = "1.6.6"  # v1.6.6: rooms.json esp entry "numbers" writes ESPHome number entities (e.g. mmWave ranges) on every connect; v1.6.5: rooms.json esp entry "nightPir": false drops that device's PIR as motion evidence inside the room night window (cats); v1.6.4: press EPP static apply buttons on connect (rooms.json applyStatic); v1.6.3: log what restores a stuck sensor at night; v1.6.2: tracking entity counts as motion; night stuck rule (rooms.json "night")
 # was 1.6.1:  # v1.6.1: UniFi with no client series is unknown (None), not away; _last_ok only on data
 PROM = os.environ.get("PROM_URL", "http://localhost:9090").rstrip("/")
 HOST = os.environ.get("EA1_HOST", "")
@@ -931,6 +931,8 @@ class EsphomeWatcher:
                 dev = self.devs.setdefault(host, {"key": d.get("key") or "", "objs": set()})
                 if d.get("applyStatic"):
                     dev["apply"] = True   # v1.6.4: press the EPP static apply buttons after every connect
+                if d.get("numbers"):
+                    dev.setdefault("numbers", {}).update(d["numbers"])   # v1.6.6: number entities set on every connect
                 dev["objs"].add(d["entity"])
                 if d.get("pir"):
                     dev["objs"].add(d["pir"])
@@ -983,6 +985,23 @@ class EsphomeWatcher:
                         self.log(f"esp {host}: pressed static apply buttons after connect")
 
                     asyncio.ensure_future(_press())
+                if dev.get("numbers"):   # v1.6.6: ranges/sensitivities that must survive a device reboot
+                    nums = {e.object_id: e.key for e in entities if type(e).__name__ == "NumberInfo"}
+                    applied, absent = [], []
+                    for oid, val in dev["numbers"].items():
+                        if oid in nums:
+                            try:
+                                cli.number_command(nums[oid], float(val))
+                                applied.append(f"{oid}={val}")
+                            except Exception as e:
+                                self.log(f"esp {host}: number {oid}={val} failed: {type(e).__name__}")
+                        else:
+                            absent.append(oid)
+                    if applied:
+                        self.log(f"esp {host}: numbers applied {', '.join(applied)}")
+                    if absent:
+                        have = sorted(e.object_id for e in entities if type(e).__name__ == "NumberInfo")
+                        self.log(f"esp {host}: no number {absent}; device has {have}")
                 missing = dev["objs"] - set(keys.values())
                 missing_reason = None
                 if missing:
