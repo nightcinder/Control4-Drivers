@@ -43,7 +43,7 @@ import csv, json, math, os, re, smtplib, socket, sys, threading, time, urllib.pa
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.6.2"  # v1.6.2: tracking entity counts as motion; night stuck rule (rooms.json "night")
+VERSION = "1.6.5"  # v1.6.5: rooms.json esp entry "nightPir": false drops that device's PIR as motion evidence inside the room night window (cats); v1.6.4: press EPP static apply buttons on connect (rooms.json applyStatic); v1.6.3: log what restores a stuck sensor at night; v1.6.2: tracking entity counts as motion; night stuck rule (rooms.json "night")
 # was 1.6.1:  # v1.6.1: UniFi with no client series is unknown (None), not away; _last_ok only on data
 PROM = os.environ.get("PROM_URL", "http://localhost:9090").rstrip("/")
 HOST = os.environ.get("EA1_HOST", "")
@@ -744,6 +744,7 @@ class RoomTracker:
     def evaluate(self, now, esp, pir, robot, docked):
         """esp, pir, robot: True/False/None. robot is None when the room does not use it. Returns a dict."""
         stuck_event = False
+        was_tripped, untrip = self.tripped, False
         if esp is True and self.last_esp is not True:
             self.on_since = now
         if esp is not True:
@@ -753,6 +754,7 @@ class RoomTracker:
         # other evidence (PIR rising edge, any robot edge in this room) restores a stuck sensor and resets the stuck timer
         if pir is True and self.last_pir is not True:
             self.evidence, self.tripped = now, False
+            untrip = was_tripped   # v1.6.3: a stuck sensor was restored by a motion/tracking rising edge
         elif pir is True and in_night(self.cfg, now):
             self.evidence = now   # v1.6.2: at night, ongoing motion/tracking keeps the stuck timer reset
         if robot is not None and self.last_robot is not None and robot != self.last_robot:
@@ -801,7 +803,7 @@ class RoomTracker:
             else:
                 out = (0, "clear")
         self.last_out = out
-        return {"state": out[0], "src": out[1], "stuck": stuck_event, "night": night}
+        return {"state": out[0], "src": out[1], "stuck": stuck_event, "night": night, "untrip": untrip}
 
 
 def robot_state_url(url):
@@ -917,13 +919,18 @@ class EsphomeWatcher:
         self.up = {}         # v1.6.0: host -> True while the native API connection is up
         self.room_devs = {}  # roomKey -> [(host, entity, pir)]
         self.room_tracks = {}  # v1.6.2: roomKey -> [(host, track entity)], combined with PIR as motion evidence
+        self.night_pir = set()  # v1.6.5: {(roomKey, host)} devices whose PIR is not motion evidence at night
         self.devs = {}       # host -> {"key": str, "objs": set}
         for key, devs in room_esp.items():
             self.room_devs[key] = []
             for d in devs:
                 host = d["host"]
                 self.room_devs[key].append((host, d["entity"], d.get("pir")))
+                if d.get("nightPir") is False:
+                    self.night_pir.add((key, host))   # v1.6.5: PIR-only cat trigger, ignore it inside the night window
                 dev = self.devs.setdefault(host, {"key": d.get("key") or "", "objs": set()})
+                if d.get("applyStatic"):
+                    dev["apply"] = True   # v1.6.4: press the EPP static apply buttons after every connect
                 dev["objs"].add(d["entity"])
                 if d.get("pir"):
                     dev["objs"].add(d["pir"])
@@ -964,6 +971,18 @@ class EsphomeWatcher:
                 entities, _services = await cli.list_entities_services()
                 keys = {e.key: e.object_id for e in entities
                         if type(e).__name__ == "BinarySensorInfo" and e.object_id in dev["objs"]}
+                if dev.get("apply"):   # v1.6.4: EPP static range/sensitivity reset to radar defaults after a reboot
+                    btns = {e.object_id: e.key for e in entities if type(e).__name__ == "ButtonInfo"}
+
+                    async def _press(cli=cli, btns=btns, host=host):
+                        await asyncio.sleep(15)
+                        for oid in ("apply_static_range_settings", "apply_static_sensitivity_settings"):
+                            if oid in btns:
+                                cli.button_command(btns[oid])
+                                await asyncio.sleep(2)
+                        self.log(f"esp {host}: pressed static apply buttons after connect")
+
+                    asyncio.ensure_future(_press())
                 missing = dev["objs"] - set(keys.values())
                 missing_reason = None
                 if missing:
@@ -1020,8 +1039,11 @@ class EsphomeWatcher:
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 60)
 
-    def readings(self):
-        """{roomKey: (esp, pir)}: any device True = True; all unknown = None; else False."""
+    def readings(self, night_keys=None):
+        """{roomKey: (esp, pir)}: any device True = True; all unknown = None; else False.
+        v1.6.5: night_keys (rooms inside their night window) loses the PIR of "nightPir": false devices as motion
+        evidence; their tracking_presence still counts. Default None keeps the daytime rule."""
+        night_keys = frozenset(night_keys or ())
         def combine(vals):
             if any(v is True for v in vals):
                 return True
@@ -1033,7 +1055,9 @@ class EsphomeWatcher:
         with self.lock:
             for key, devs in self.room_devs.items():
                 esp = combine([self.state.get((h, e)) for h, e, _p in devs])
-                pir_vals = [self.state.get((h, p)) for h, _e, p in devs if p]
+                gated = key in night_keys
+                pir_vals = [self.state.get((h, p)) for h, _e, p in devs
+                            if p and not (gated and (key, h) in self.night_pir)]
                 pir_vals += [self.state.get(t) for t in self.room_tracks.get(key, [])]   # v1.6.2
                 out[key] = (esp, combine(pir_vals))
         return out
@@ -1104,6 +1128,7 @@ class Poller:
         self.auth_since = None
         self.auth_alerted = False
         self._logged = set()
+        self._gate_logged = {}   # v1.6.5: roomKey -> True while the night PIR gate has been announced
 
     def set_presence(self, state):
         with self._presence_lock:
@@ -1131,7 +1156,19 @@ class Poller:
         return lines
 
     def _evaluate(self, now):
-        readings = self.esp.readings() if self.esp is not None else {}
+        readings = {}
+        if self.esp is not None:
+            night_keys = {k for k, tr in self.trackers.items() if in_night(tr.cfg, now)}   # v1.6.5
+            readings = self.esp.readings(night_keys)
+            for k in sorted(night_keys):
+                hosts = sorted(h for kk, h in self.esp.night_pir if kk == k)
+                if hosts and self._gate_logged.get(k) is not True:
+                    self.log(f"{k}: night window, PIR gate on for {', '.join(hosts)} "
+                             "(PIR is not motion evidence until the window ends)")
+                    self._gate_logged[k] = True
+            for k in list(self._gate_logged):
+                if k not in night_keys:
+                    self._gate_logged[k] = False
         cur = {}
         for key, tr in self.trackers.items():
             cfg = tr.cfg
@@ -1150,6 +1187,11 @@ class Poller:
                 self.notify("DLS presence: sensor stuck on",
                             f"{key}: occupancy sensor read 1 for {cfg.stuck_min:g} min with no PIR motion or other "
                             "activity. Treated as vacant until it reads 0 again or motion is seen.")
+            if r.get("untrip") and r.get("night") and self.esp is not None:   # v1.6.3: diagnostics only
+                with self.esp.lock:
+                    pirs = {f"{h}:{p}": self.esp.state.get((h, p)) for h, _e, p in self.esp.room_devs.get(key, []) if p}
+                    trks = {f"{t[0]}:{t[1]}": self.esp.state.get(t) for t in self.esp.room_tracks.get(key, [])}
+                self.log(f"{key}: night stuck sensor restored by motion edge; pir={pirs} tracking={trks}")
             cur[key] = (r["state"], r["src"])
         return cur
 
