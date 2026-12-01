@@ -25,11 +25,12 @@ class FakeClock:
 class FakeEsp:
     def __init__(self):
         self.r = {}
+        self.night_pir = set()   # v1.6.5: (roomKey, host) PIR-gated at night; empty in these doubles
 
     def set(self, key, esp, pir=None):
         self.r[key] = (esp, pir)
 
-    def readings(self):
+    def readings(self, night_keys=None):
         return dict(self.r)
 
 
@@ -413,6 +414,33 @@ class EspWatcherCases(unittest.TestCase):
         self.assertEqual(seen["init"], ("h", dp.ESPHOME_PORT, "", None))
         self.assertEqual(w.readings(), {"Kitchen": (True, None)})
         self.assertEqual(logs, [])
+
+
+class NightPirGateCases(unittest.TestCase):
+    """v1.6.5: a device with "nightPir": false loses its PIR as motion evidence inside the night window only."""
+
+    def _watcher(self):
+        return dp.EsphomeWatcher({"LivingRoom": [
+            {"host": "a", "key": "", "entity": "occupancy", "pir": "motion"},
+            {"host": "b", "key": "", "entity": "occupancy", "pir": "motion",
+             "track": "tracking_presence", "nightPir": False},
+        ]}, log=lambda *_: None)
+
+    def test_pir_gated_only_at_night(self):
+        w = self._watcher()
+        self.assertIn(("LivingRoom", "b"), w.night_pir)
+        w.state[("a", "motion")] = False
+        w.state[("b", "motion")] = True
+        self.assertEqual(w.readings()["LivingRoom"][1], True)              # daytime: PIR counts
+        self.assertEqual(w.readings({"LivingRoom"})["LivingRoom"][1], False)  # night: b's PIR dropped
+
+    def test_tracking_still_counts_at_night(self):
+        w = self._watcher()
+        w.state[("a", "motion")] = False
+        w.state[("b", "motion")] = True
+        w.state[("b", "tracking_presence")] = True
+        self.assertEqual(w.readings({"LivingRoom"})["LivingRoom"][1], True)
+        self.assertEqual(w.readings({"Other"})["LivingRoom"][1], True)     # other room at night: untouched
 
 
 class RobotCases(unittest.TestCase):
