@@ -1,531 +1,631 @@
-# DLS 2 — rewrite brief
+# DLS 2 — rewrite specification
 
-Status: brief for sign-off, 2026-12-02. Nothing here is built. Replaces
-`docs/dls-rearchitecture-review.md` as the plan; that document's diagnosis (its
-section 4) is accurate and still worth reading, but its cure keeps the old design.
+Status: version 2, 2026-12-02. Nothing is built. Version 1 of this document was
+audited by two independent reviewers (a design audit and a builder dry-run).
+They found it sound in its core model and not buildable as written: about ten
+pieces of hidden state, an undefined feedback path, an undefined transition
+table, missing curve maths and several contradictions. This version closes
+those. Version 1 is in git history (`7734a5f`).
 
-Basis for this brief: the 1.17.15 driver and its changelog, the live
-`dls_presence.py` 1.6.7 and `rooms.json` on liesa, the owner's recorded decisions,
-the 2026-11-26 presence lighting research, and a fresh pass over published
-lighting research (section 14). Items marked **UNVERIFIED** have not been tested
-on the hardware.
+Markers used below:
 
-## 1. Goal
+- **CHECK n** — a fact about the hardware that must be measured (section 15).
+- **OWNER n** — a choice only the owner can make (section 16). Each has a default so the build is not blocked.
 
-Nobody should be able to tell the lighting system exists. Not too bright, not
-too dark, no visible steps, no surprises. It has to work today with two sensor
-rooms and a handful of Lutron loads, and get simpler, not harder, as sensors and
-switches are added.
+## 1. Goal and acceptance rules
 
-What "seamless" means, as things a person can observe:
+Nobody should be able to tell the lighting system exists: never too bright,
+never too dark, no visible steps, no surprises. It must work today with two
+sensor rooms and grow as sensors and Lutron loads are added.
 
-| # | Rule | Target |
+| # | Rule | Testable definition |
 |---|---|---|
-| S1 | Walk into a dark room | lights begin to rise within 1 s of the sensor seeing you |
-| S2 | While someone is present | lights never turn off and never drop sharply |
-| S3 | Automatic changes while occupied | too slow to see (section 6) |
-| S4 | A touch (dimmer, keypad, app) | wins at once and stays until the room empties |
-| S5 | Same room, same conditions | same level, every day |
-| S6 | Restart of any component | no visible change |
-| S7 | Any automatic on or off | a fade, never a snap |
+| S1 | Walk into a dark room and the lights rise at once | First command leaves the brain within 300 ms of the sensor event; every light in the room is commanded within 1 s. |
+| S2 | Lights never go off or drop under a person | While a room's occupancy is "people", the brain sends no level 0 and no decrease larger than one drift step (section 7), except at a human's request. |
+| S3 | Automatic changes while occupied are too slow to see | Every command is tagged with a transition type; drift commands obey the drift row of section 7. |
+| S4 | A touch wins and stays | After a hand or scene is detected on a light, the brain sends that light nothing until the override's end condition (section 6). |
+| S5 | Same conditions, same level | `desired()` is deterministic in its listed inputs (section 4). Replaying a recorded day twice gives identical commands. |
+| S6 | Restarts are invisible | Restarting the brain or the driver at any point produces no command for 60 s, except fading a vacant room that is lit. |
+| S7 | Never a snap | No automatic command has a fade shorter than 1000 ms. |
 
-These seven rules are the acceptance test. The old 41 simulator suites are not.
+## 2. Why the old design cannot converge
 
-## 2. Decisions already made by the owner
-
-- The brain runs in Python on liesa. The EA-1 is not powerful and Composer
-  imports restart the driver mid-fade.
-- It must be functional now with few sensors and few Lutron loads, and grow.
-- Circadian lighting as far as the hardware allows: the Lutron ceiling loads are
-  fixed 4000 K; only the LIFX lamps can change colour temperature.
-- Smooth lighting. The Upstairs wake, which reaches its level in about 2 s, is
-  the example of what is wrong today.
-- The Rooms JSON is too painful to edit. Config has to be small.
-- Earlier decisions that still stand are listed in section 10.
-
-## 3. Why the current design cannot converge
-
-DLS is a scheduler with presence added later. It acts on **edges**: the on
-window opens, 23:30 arrives, a hold expires, enforcement re-sends an off. Every
-edge needs a latch (`wasInWindow`, `offEnforce`, `manualOn`, `offHold`,
-`overrideUntil` ...), every latch has to survive a reload, and every latch
+DLS acts on edges (window opens, 23:30 arrives, a hold expires, enforcement
+re-sends an off). Each edge needs a latch, each latch must survive a reload and
 competes with a hand on the switch. 56 releases in two weeks mostly added or
-repaired latches.
+repaired latches. DLS 2 computes a target from the present situation and moves
+toward it. It still has state; the difference is that every piece of state is
+named in one table (section 5) with a defined restart behaviour.
 
-DLS 2 has **no edges**. It keeps asking one question: given who is in the room,
-the time, and the daylight, what should this room look like right now? Then it
-moves the lights gently toward that answer.
-
-## 4. Architecture
+## 3. Architecture
 
 ```
 ESPHome sensors ─┐
 Roborock bridge ─┤
-UniFi / Life360 ─┼─>  dls-brain (Python, liesa)  ──TCP lines──>  dls-actuator (Lua, EA-1) ──> Lutron / LIFX
-arrival triggers ┘         ^   one config file                         │
-                           └──────── HTTP: level changes, scenes ──────┘
+UniFi / Life360 ─┼─>  dls-brain (Python, liesa)  <══ one TCP connection ══>  dls-actuator (Lua, EA-1) ──> Lutron / LIFX
+arrival triggers ┘         one YAML config, one state file
 ```
 
-**dls-brain** — the existing `dls-presence` service, grown. It already owns the
-sensors, house Home/Away, the night and cat rules, health and metrics. It gains
-the lighting decisions. One process, one config file, one log.
-
-**dls-actuator** — a new, small Control4 driver (target: a few hundred lines).
-It does three things and decides nothing:
-
-1. Executes "set light N to level L over T ms" and "set light N to K kelvin".
-2. Reports every light level change and every keypad scene press to the brain.
-3. Reports its own health.
-
-**Why a driver at all, not pyControl4 from Python:** as far as I know pyControl4
-gets its Director token through the Control4 cloud account, which adds a cloud
-dependency to every restart. **UNVERIFIED**; check before ruling it out for good.
-
-**Failure behaviour**
+- **dls-brain**: the existing `dls-presence` service, grown. It keeps sensors,
+  house Home/Away, night and cat rules, health and metrics, and gains the
+  lighting decisions.
+- **dls-actuator**: a new small Control4 driver. It executes level and colour
+  commands, reports light changes and keypad scenes, and decides nothing. It
+  holds no room config.
+- **One connection.** The brain opens one long-lived TCP connection to the
+  actuator (port 8732) and both sides send lines on it. Version 1 used a second
+  HTTP path back to the brain; that is dropped (the brain's port 8731 only
+  serves health and the arrival trigger). **CHECK 1**: a Control4 server socket
+  stays up for hours. Fallback if not: the brain polls `SNAP` every 2 s over
+  short connections, the mechanism the 8730 feed already uses.
 
 | Failure | Result |
 |---|---|
-| liesa or the brain is down | Automation pauses. Lights stay as they are. Dimmers, keypads and the app work normally. The actuator does nothing on its own. |
-| EA-1 or actuator is down | Brain keeps deciding, sends fail, alerts after 10 min (existing behaviour). |
-| A sensor drops | That room's occupancy goes unknown, holds its last state for 180 s, then falls back to the room's `assumed` rule (section 5.2) instead of going dark. |
-| Brain restarts | It reads current light levels from the actuator, reloads overrides from disk, recomputes. No commands unless something is actually wrong (rule S6). |
+| liesa or the brain is down | Automation pauses. Lights stay as they are; dimmers, keypads and the app work. The actuator does nothing on its own. Uptime Kuma and autoheal alert and restart as today. |
+| EA-1 or actuator is down | The brain keeps computing, cannot send, alerts after 10 min. |
+| A room's sensors all drop | Section 8.4. |
+| Either side restarts | Reconnect, snapshot, reconcile (section 9.3). No visible change (S6). |
 
-## 5. The core model
+## 4. The target: `desired(light, now)`
 
-### 5.1 One loop, one pure function
-
-Per room the brain holds three facts:
-
-- **occupancy**: who is there (nobody, people, robot) and since when;
-- **override**: lights a human has taken over (empty most of the time);
-- **last command** per light: what the brain last asked for and when the fade ends.
-
-Once a second it computes `desired(room, now)` for every light:
+Inputs, all of them: the clock, the config, the room's occupancy record, the
+room's daylight factor, the state file. Output: a level 0-100 (integer, rounded
+half up) and, for colour lamps, a colour temperature.
 
 ```
-desired = profile curve (time of day)          how bright this kind of room should be now
-          x daylight factor                    less electric light when daylight is doing the job
-          x source mix                         ceilings by day, lamps in the evening
-          gated by occupancy                   nobody there -> off (after the room's delay)
+level = curve(profile, now)            section 4.1
+      x daylight_factor(room, now)     section 4.2, 1.0 if the profile has no daylight
+      capped by light.max, then profile.max
+      0 if the room is vacant
 ```
 
-`desired` has no memory. Same inputs, same answer. That is what makes rule S5
-(consistency) and S6 (restart-proof) hold by construction. "23:30" is no longer
-an event; it is just a point where the curve keeps going down.
+All lights of a room get the same level before their own cap. Different levels
+per light exist only in scenes.
 
-Then for each light: if a human owns it, leave it. Otherwise move it toward
-`desired` under the smoothness rules (section 6).
+### 4.1 Curves
 
-### 5.2 Occupancy sources — how it works today and grows
+A profile's curve is a list of anchors `(time, level)`. Times use one grammar:
+`HH:MM`, `sunrise±N`, `sunset±N` (N in minutes), `wake±N`. Each day the anchors
+are resolved to clock times and sorted. Between two anchors the level is linear
+in time (`interp: linear`, the default) or holds the earlier anchor's value
+(`interp: step`). The last anchor wraps to the first across midnight.
 
-Each room names where its occupancy comes from. All three run the same code.
+- Time zone is the container's `TZ` (America/New_York). Config times are local
+  clock times; daylight-saving days simply have a shorter or longer gap.
+- Sun times come from the `astral` library (pinned) with the existing
+  `HOME_LAT` / `HOME_LON`. The old driver's cloud-cover lookup is dropped.
+- `wake` resolves to `wake.workday` on Monday to Friday and `wake.weekend`
+  otherwise (**OWNER 1**).
 
-| `source` | Meaning | Rooms today |
+Colour temperature has its own anchors, interpolated in mired (1e6 / kelvin),
+then clamped to the range the lamp itself reports.
+
+### 4.2 Daylight factor
+
+Applies only to profiles with `daylight: true`, and only between `sunrise-30`
+and `sunset+60`. Outside that window the factor is 1.0, so lamp or TV light at
+night can never dim the room.
+
+```
+estimate = median of valid lux samples over the last 5 minutes
+           - own_light(level)                      per-room table, linear between points
+factor   = clamp((bright - estimate) / (bright - dark), 0, 1)
+```
+
+- A sample is valid only when no light in the room is mid-fade and 5 s have
+  passed since the last fade ended (Lutron reports the target at once, so the
+  level is unknown during a fade).
+- With fewer than 3 valid samples, or lux unchanged for 30 minutes, fall back
+  to sun elevation: factor 1.0 below 0 degrees, 0 above 20 degrees, linear between.
+- **Hysteresis, so daylight cannot flick a light on and off:** a light that is
+  off turns on only when the factor has been at or above 0.25 for 3 minutes; a
+  light that is on turns off only when the factor has been 0 for 10 minutes.
+- Lux is read from the ESPHome sensor by name (the brain already receives it),
+  not from a Control4 variable. **CHECK 7**: ESPHome units equal the Control4
+  variable units the old thresholds were set in.
+- Starting thresholds for the Living Room (bar-cabinet EPP): `dark: 2`,
+  `bright: 12`, own-light table `[[0,0],[25,1.7],[50,5.1],[100,13.3]]` from the
+  2026-11-26 measurement. These are placeholders: shadow mode logs the estimate
+  for a full day and they are set from that. **CHECK 8**: repeat the table at
+  night, and see how much lamp and TV light reach that sensor.
+
+A dark room at dusk with someone in it does come on from off once. That cannot
+be made invisible; it is made slow and happens once (section 7, "on from off").
+
+## 5. State: every remembered thing, in one table
+
+Version 1 claimed the target function had no memory. That was wrong. This is
+the complete list. Anything a builder wants to remember that is not in this
+table is a design change and stops the build for review.
+
+Persisted items live in one file, `/data/dls-state.json`, written atomically
+(temp file, rename) whenever one changes.
+
+| State | Purpose | Persisted | After a brain restart |
+|---|---|---|---|
+| Override per light: level or off, kind (hand, scene), set time, room | S4 | yes | Re-checked: dropped if its end condition was met while down |
+| Occupancy per room: vacant / people / robot / wake, and since when | gating, off delay | yes | Sensor rooms re-read sensors within 30 s; until then the saved value is used and no command is sent to that room |
+| Vacancy snapshot per room: levels and overrides at the moment it emptied | grace restore | yes, 150 s life | Used if still within grace |
+| Walk-in level per room (profiles with `fixed_while_occupied`) | level stays put for the visit | yes | Kept while the visit lasts |
+| Robot dark latch per room | robot light decided once per visit | yes | Kept while the robot stays |
+| Arrival end time per room | arrival lighting | yes | Honoured until it passes |
+| House Home/Away and its debounce timers | assumed rooms, arrival | yes | Existing rules (Away after 5 min not-home; forced Home 15 min on an arrival trigger) |
+| Daylight on/off hysteresis flag per room | section 4.2 | yes | Kept |
+| Lux sample buffer per room | 5-minute median | no | Sun-elevation fallback until 3 valid samples exist |
+| Last 3 commands per light: target, sent time, fade end | telling ours from a hand | no | Rebuilt by the reconcile rule (section 9.3) |
+| Sensor-unknown timer per room | section 8.4 | no | Restarts from zero |
+| Light not-responding flag | alerting | no | Re-detected |
+
+Wake ramps, curve glides and stepped fades are pure functions of the clock and
+need no state: after a restart the brain computes where the ramp should be now.
+
+## 6. Overrides
+
+**Detection.** A light is taken over when its reported state is confirmed not
+to match anything the brain commanded (section 9.2), or when a scene event
+names its room. Tolerance: Lutron 1 point, LIFX 2 points.
+
+**Scope** is a profile property, `hand:`.
+
+- `hand: full` (living, bedroom, lamps). The touched light is frozen at the
+  hand's level, including off. The brain sends it nothing. Other lights in the
+  room stay automatic. A scene freezes every light the scene lists.
+- `hand: level` (utility). Presence owns on and off. A hand that changes
+  brightness sets the room's level for the rest of the visit. A hand-off while
+  the sensor still sees someone is turned back on after 2 s; a hand-off once
+  the sensor is clear ends the visit at once (**OWNER 3**).
+
+**End conditions.**
+
+| Room source | Level override | Off override (hand-off, Off scene) |
 |---|---|---|
-| `sensor` | A presence sensor says so. | Living Room, Laundry |
-| `assumed` | No sensor yet: treated as occupied while the house is Home and inside the room's hours. | Upstairs, Guest Bedroom, the LIFX lamps |
-| `manual` | The brain never turns it on. Once a person turns it on, the brain only shapes the level. | future bedrooms, if wanted |
+| `sensor` | when the room becomes vacant (after its off delay) | the same (**OWNER 2**) |
+| `assumed` | after `hold` (default 4 h) or at the end of the room's hours, whichever is first | at the end of the room's hours |
 
-Adding an FP300 to a room changes `assumed` to `sensor` and lists the device.
-Nothing else changes. A room with no Lutron loads lists only its lamps. This is
-how more sensors make the system simpler: each one deletes a guess.
+- A light turned on by hand in an `assumed` room outside its hours stays on
+  until turned off by hand. The brain never adopts it.
+- When a room with overrides becomes vacant its lights fade off like any other
+  and the overrides are cleared. This is the one case where the brain commands
+  an overridden light.
+- House goes Away: overrides in vacant rooms are cleared; occupied rooms keep theirs.
+- There are no day-part boundaries for overrides. (Version 1 had them; they
+  were a schedule edge by another name.)
 
-Occupants are typed. **People** get the profile's levels. The **robot** gets
-light only if the room is dark, at a modest level, never creates an override,
-and loses to people. Room occupancy outranks house Away (parents can be home
-while the phone is away). **Arrival** (house Home edge after dark) marks the
-arrival rooms occupied for one off-delay, so they light and then fade if nobody
-is seen.
+**Grace restore.** When a room empties the brain saves a snapshot and fades off
+over 30 s. If someone is seen during that fade or within 120 s after it, the
+snapshot is restored with a 1 s fade and its overrides are re-adopted. If the
+curve has moved more than 10 points since the snapshot, the current target is
+used instead of the saved automatic levels.
 
-### 5.3 One override, not eleven
+**Known false positives**, accepted: a LIFX bulb that loses power and returns
+at full brightness reads as a hand; so do voice commands and "All Lights Off".
+All of them are someone or something outside asking for a change, and holding
+to it until the room empties is the right response.
 
-Any light change the brain did not ask for is a human. That light is theirs:
+## 7. Transitions: one table, one sender
 
-- in a `sensor` room, until the room has been empty for its off delay;
-- in an `assumed` room, until the next day-part boundary (morning, day, evening,
-  night), or until turned off by hand if it was turned on outside the room's hours.
+Every command the brain sends has exactly one transition type. The type decides
+the fade. Nothing else in the code may choose a fade time.
 
-A keypad scene is the same thing applied to the whole room. "Off" is a scene:
-the room stays off until it empties and someone comes back, or until the next
-day-part. No 120-minute timers, no "until noon", no enforcement re-sends.
-
-When a held room empties, its lights fade off like any other and the override
-is cleared. Overrides are the only lighting state written to disk.
-
-### 5.4 Telling a hand from our own fade
-
-The brain knows every command it sent: target, start level, fade end. Feedback
-inside that envelope is ours. Anything else is a human. Because the brain only
-moves a light a point at a time while a room is occupied (section 6), the
-envelope is narrow and a hand on the dimmer stands out. This replaces the
-8-point band heuristics spread through the old driver with one function that
-can be tested against recorded feedback.
-
-**UNVERIFIED and must be measured first (section 12):** how Lutron reports level
-during a fade (target at once, or intermediate values). The old spec's V1 test
-was never recorded.
-
-## 6. Smoothness rules
-
-Enforced in one place, the function that sends commands. Nothing bypasses it.
-
-| Situation | Rule | Why |
+| Transition | When | Fade |
 |---|---|---|
-| Any automatic change | always a fade | S7 |
-| Walk-in | 1-2 s fade to the current target | Lutron's own dimmer fade-on options are 0.75-15 s |
-| Vacancy | fade out over 30 s; re-entry during the fade or within 120 s after restores the previous levels at once | Lutron delayed fade-to-off default is 30 s; grace restore already decided |
-| Drift while occupied (daylight, curve) | at most 1 level point per 30 s, each as a 30 s fade | old loop jumped 30 -> 100 in 2 s; studies of slow dimming found most people do not notice until the cut reaches roughly 30% |
-| Any fade longer than 60 s | the brain steps it: one small step, a fade of at most 60 s, repeat | a single long `RAMP_TO_LEVEL` reached a LIFX bulb as an instant off (2026-11-18); see wake below |
-| End of a window (wake, assumed hours) | fade out over minutes, never a drop | today the wake window ends with a 0 |
-| Dark room at night | walk-in level is the night level (5%), not the day level | owner decision |
+| walk-in | room goes vacant -> people and the target is above 0 | `fade_in` (2 s living, 1 s utility). Sent from the sensor event, not the 1 s tick, on the priority lane. Colour lamps get their colour command first. |
+| grace restore | section 6 | 1 s |
+| vacancy | off delay has run out | 30 s |
+| robot on / off | robot arrives in a dark room / robot gone 90 s | 2 s / 30 s |
+| arrival | house Home edge after dark | 3 s |
+| hours start | an `assumed` room's hours begin while Home | `start_fade` (default 10 min), stepped |
+| hours end | an `assumed` room's hours end | `end_fade` (lamps 30 min, bedroom 5 min), stepped |
+| Home / Away edge | an `assumed` room gains or loses its occupancy from the house state | 3 s on, 60 s off |
+| wake | section 8.3 | stepped, defined there |
+| on from off | room occupied, light at 0, target above 0 (dusk, daylight) | one step to the light's `min_on` over 30 s, then drift |
+| drift | room occupied, target moved | every 30 s: step = clamp(ceil(gap / 10), 1, 4) points, sent as a 30 s fade. Colour temperature moves with it, at most 50 K per step |
+| scene | keypad scene | 2 s for the lights the brain moves |
 
-Dimmers are not linear to the eye: Lutron's own note puts 10% measured light at
-about 32% perceived, and 1% at about 10%. So steps matter most at the bottom.
-Low-level fades use one-point steps.
+- **60 s limit.** No single command asks for a fade longer than 60 s (hard
+  limit on LIFX, proven safe on Lutron). Longer fades are sent as back-to-back
+  steps of at most 60 s each, sized so they join into one glide.
+- **Drift rate.** A 45-point gap closes in about 11 minutes, starting at 4
+  points per 30 s and slowing to 1. That is fast enough for dusk (version 1's
+  flat 1 point per 30 s would have trailed the falling daylight by 25 minutes)
+  and each step is a continuous 30 s glide.
+- **Low end.** One point is a large change near the bottom (1% to 2% doubles
+  the light). `min_on` is the lowest level at which a load actually lights.
+  **CHECK 4** measures it per Lutron load; until then it is 1.
+- **Dead band.** No command is sent for a gap under 1 point, or to a light
+  whose last command is still fading.
+- **Check before write.** Before sending to a light, the brain must hold a
+  report newer than its previous command's fade end that agrees with that
+  command. If it does not, it sends nothing and resolves the mismatch first
+  (section 9.2). This is what stops the brain fighting a hand after a lost event.
+- **Confirm.** After a command the report must match within 5 s. If not, the
+  command is sent once more; a second miss marks the light not-responding,
+  alerts once, and retries off commands every 5 minutes. A dropped "off" must
+  never leave a lamp on all night unnoticed.
 
-**Wake ramp (the Upstairs problem).** On 2026-12-02 at 06:15:57 DLS 1.17.14 sent
-light 337 one Lutron `Fade Dimmer`: 15% over 1800 s. The owner saw it at
-brightness in about 2 s. The log cannot confirm the level reached, but the
-single long fade is not trusted any more. DLS 2 ramps 0 -> 15% as fifteen
-one-point steps, one every 2 minutes, each a 60 s fade, ending at the wake time
-(06:45), then holds, then fades out over 5 minutes when the room's hours end or
-the house goes Away. Published dawn-simulation studies used 30-minute linear
-ramps, which matches the owner's preferred Lutron-style 30-minute fade.
+## 8. Occupancy
 
-## 7. Circadian lighting with fixed 4000 K ceilings
+One record per room: `vacant`, `people`, `robot` or `wake`, plus since when.
+`people` outranks `robot`; `robot` outranks `wake`.
 
-The published consensus (Brown et al. 2022) is: at least 250 melanopic lux at
-the eye by day, at most 10 from three hours before bed, at most 1 during sleep.
-The EPP cannot measure that (it reads lamp light about 8x low), so these are
-used as **ratios and direction**, not targets: bright days, a long glide down
-through the evening, near-dark nights.
+### 8.1 Sensor rooms
 
-Two levers, and only two, with this hardware:
+The existing tracker is kept unchanged: any sensor in the room seeing presence
+makes it occupied; the stuck rule (240 min by day, 10 min inside the sensor
+night window 23:00-07:00), the night PIR exclusion for the great-room EPPs and
+the sustained-motion restore all stay. The sensor night window is a sensor
+rule and is separate from the lighting curves.
 
-1. **Brightness curve.** Each profile has a level per day-part (day, evening,
-   wind-down, night) and the brain glides between them; there are no steps at
-   the boundaries. Wind-down runs 21:00 -> 23:30, matching a 3-hour pre-bed
-   window for a 06:45 wake.
-2. **Source mix.** Ceilings (4000 K) carry the day. Through the evening their
-   level glides down while the LIFX lamps come up warm; by wind-down the lamps
-   carry the room and the ceilings sit at or near their night level. The lamps
-   run 4000 K at midday, 2700 K by sunset, 2200 K through wind-down (each lamp
-   clamped to its own range).
+Vacant begins when the tracker reports clear. Lights fade off `off_delay`
+later (20 min living, 60 s utility). Any presence before that cancels it.
+Room occupancy outranks house Away.
 
-Dimming matters more than colour here. Published comparisons show colour
-temperature is a weak predictor of melanopic content between LED products, and
-the 2700 K and 4000 K ranges overlap. A 4000 K ceiling at 10% is a better
-evening light than a 2700 K lamp at 80%.
+mmWave occupancy, not PIR, triggers walk-in at all hours, so the night PIR
+exclusion does not slow S1.
 
-Starting profile levels are in section 9. They are starting points to tune by
-eye over the first week, not researched constants.
+### 8.2 Assumed rooms (no sensor yet)
 
-## 8. Daylight: follow lux without chasing it
+Occupied means: inside the room's `hours`, and either the house is Home or a
+room named in `with:` is occupied. `with:` exists because the Downstairs lamps
+share the great room: someone in the Living Room while the owner's phone is
+Away keeps the lamps on (**OWNER 4**).
 
-The owner's rule stands: rooms follow lux, not a modelled guess. What changes is
-how. The old driver ran a closed loop on a sensor that sees its own lamps, reads
-them about 8x low and reports in 0.5 lx steps. It needed a seed, a step cap, a
-saturation latch, a staleness freeze and a windup guard, and still hunted.
+Adding a sensor later changes `source: assumed` to `source: sensor`, adds the
+sensor name and removes `hours`. Nothing else.
 
-DLS 2 estimates **daylight** and looks the level up:
+When Away, an `away_lamp` holds one light at a set level until a set time,
+shifted each day by a repeatable amount within 15 minutes either way so the
+house does not switch off at the same minute nightly.
+
+### 8.3 Wake
+
+A `wake:` block makes a room occupied by `wake` from `wake - ramp` to
+`hold_until` on its listed days while the house is Home, regardless of the
+room's hours. Level during the ramp is `level x (elapsed / ramp)`, sent as one
+step per point, evenly spaced, each a fade of up to 60 s. For Upstairs that is
+15 steps 2 minutes apart, reaching 15% at 06:45. It holds to 07:45, then fades
+out over 5 minutes as five 60 s steps. A hand during the wake is an override
+until `hold_until`.
+
+### 8.4 Sensors lost
+
+If every sensor of a room is unknown for 180 s the room is **degraded**: the
+brain keeps the last known occupancy, sends that room no on or off, and alerts
+once. After 2 hours degraded the room is treated as vacant. When a sensor
+returns, normal rules resume. At start-up a room is not commanded until its
+sensors have reported or 30 s have passed.
+
+### 8.5 Arrival and the robot
+
+- **Arrival.** On the house Away -> Home edge with the sun below the horizon,
+  rooms with `arrival: true` are marked `people` for one off delay. Real
+  presence takes over if it appears; otherwise the room fades off. Away needs
+  5 continuous minutes of not-home, which limits flapping.
+- **Robot.** When the robot enters a vacant room, darkness is judged once
+  (`lux < robot.dark`) and latched for the visit: dark gets `robot.level`,
+  otherwise no light. This avoids the loop where the robot's own light makes
+  the room "not dark". If a person arrives the room goes to the people level by
+  walk-in. If the person leaves and the robot stays, the room drops to the
+  robot level over 30 s when the sun is below 6 degrees, else off. Robot light
+  never creates an override. The robot may light a room while the house is Away.
+
+## 9. The link between brain and actuator
+
+### 9.1 Protocol (version 1)
+
+One TCP connection, brain is the client, actuator listens on 8732. Lines end
+with `\n`, at most 200 characters. The first line must authenticate; anything
+else before it closes the connection.
+
+Brain to actuator:
 
 ```
-daylight_estimate = sensor_lux - what our own lights add at their current level
-daylight_factor   = 1 when daylight_estimate is low, 0 when it is high, linear between
+AUTH <token> 1                     -> OK <driverVersion> <bootId>   | ERR AUTH
+WATCH <id,id,...>                  -> OK, then one L line per light  (replaces the watched set)
+SET <seq> <id> <level> <ms> [P]    -> OK <seq> when sent to the device | ERR <seq> RANGE|LIGHT|BUSY
+CCT <seq> <id> <kelvin> <ms>       -> OK <seq>                         | ERR <seq> RANGE|LIGHT|BUSY
+SNAP                               -> one L line per watched light, then END
+PING                               -> PONG <on|off>                  (the Automation switch)
 ```
 
-- "What our own lights add" is a per-room table measured once at night. One
-  already exists for the Living Room (bar-cabinet EPP, device 603, 2026-11-26):
-  lights at 0 / 25 / 50 / 100% read 1.8 / 3.5 / 6.9 / 15.1 with 1.8 of daylight,
-  so the lights add about 0 / 1.7 / 5.1 / 13.3 sensor units.
-- The estimate is a 5-minute median, with a dead band, feeding the 1-point-per-
-  30-s drift rule. A cloud passing does nothing visible.
-- Use the bar-cabinet EPP for the great room. On 2026-12-02 the TV EPP read 2.26
-  where the bar EPP read 20.1 in the same room.
-- If lux is stale or missing, fall back to sun elevation and cloud cover (the
-  existing model, ported to Python).
-- Small rooms (`utility` profile) do not adjust while occupied: fixed walk-in
-  level, lux only decides whether the robot needs light. Owner decision.
+Actuator to brain, at any time:
 
-**UNVERIFIED:** the low/high thresholds need one calibration day, and the table
-needs repeating at night with no daylight. This is the largest tuning risk in
-the design.
+```
+L <n> <id> <level> <target|-> <kelvin|-> <rampLeftMs|->    a watched light changed
+S <n> <room> <scene>                                         a keypad scene was pressed
+A <on|off>                                                   the Automation switch changed
+```
 
-## 9. Config: one small file
+- `<n>` counts up from 1 for each actuator boot. A gap tells the brain it
+  missed something; it sends `SNAP`.
+- `level` 0-100 and `ms` 0-60000, otherwise `ERR RANGE`. A light not in the
+  watched set gives `ERR LIGHT`.
+- The actuator queues device commands. A newer `SET` for the same light
+  replaces a queued one. `P` puts a command ahead of the queue (walk-in).
+  Spacing between device commands starts at 100 ms; **CHECK 2** finds what the
+  controller tolerates (the old driver used 250 ms without a recorded reason).
+- For LIFX, `target`, `kelvin` and `rampLeftMs` come from proxy variables 1110,
+  1202 and 1121. For Lutron they are `-`.
+- Token: actuator property "Brain Token"; the brain reads `DLS2_TOKEN` from the
+  1Password Environment "Portainer".
+- The brain sends `PING` every 10 s and `SNAP` every 60 s. No `PONG` in 5 s
+  means reconnect with backoff 1, 2, 5, 10, 30 s.
 
-One YAML file in git, read by the brain, validated at load (unknown light id,
-unknown sensor, unknown profile -> that room is refused and the reason logged;
-the others still run). The actuator has no room config at all. This replaces
-both the Rooms JSON and `rooms.json`, and removes the hand-sync between them.
+### 9.2 Ours or a hand
 
-Tuning lives in **profiles**; rooms are a few lines each.
+For each `L` line the brain looks at that light's last 3 commands.
+
+- **Lutron** reports the target once, at once. A level equal to a recent
+  command's target is ours. Anything else is a hand.
+- **LIFX** reports its own target. A target equal to a recent command's target
+  is ours, whatever the level is doing mid-ramp. Anything else is a hand.
+  **CHECK 3** confirms what a hand in the LIFX app looks like in these variables.
+- Level lines that arrive within 5 s of an `S` line for the same room belong to
+  the scene (a Lutron keypad scene moves its own loads).
+- A mismatch is acted on only when a second report (the next `L` or `SNAP`)
+  still shows it. One stray line cannot create an override.
+
+### 9.3 Reconcile after a restart or reconnect
+
+The brain takes a `SNAP` and, for each light with no saved override:
+
+| Reported level against target | Room occupied | Room vacant |
+|---|---|---|
+| within tolerance | adopt, send nothing | adopt, send nothing |
+| differs | treat as a hand: override, send nothing | fade to target (normally off) |
+
+A mismatch in an occupied room is never "corrected". The cost of guessing wrong
+is fighting a person, so the brain leaves it alone.
+
+### 9.4 The Automation switch
+
+The actuator has a property and two commands, Automation On and Off, usable
+from Composer programming and Navigator. Off: the brain keeps computing and
+sends nothing. This replaces DLS's Enabled and Presence Lighting switches. Each
+room also has `enabled:` in the config.
+
+## 10. Config
+
+One YAML file in git, mounted read-only into the brain, validated at load. A
+room with an unknown light, sensor, profile or key is refused with the reason
+logged and alerted; the other rooms run. Unknown keys are errors. Durations
+are written `90s`, `20m`, `4h`. Connection settings (actuator host, port,
+token, people, Life360) stay in the environment as today.
 
 ```yaml
-day_parts: { morning: "wake", day: "sunrise+150", evening: "sunset-60", winddown: "21:00", night: "23:30" }
-wake: "06:45"            # workdays
+wake: { workday: "06:45", weekend: "08:00" }          # OWNER 1
 
 profiles:
-  living:  { levels: {morning: 30, day: 70, evening: 45, winddown: 20, night: 5}, daylight: true,  off_delay: 20m, fade_in: 2s }
-  utility: { levels: {morning: 80, day: 80, evening: 80, winddown: 20, night: 20}, daylight: false, off_delay: 60s, fade_in: 1s, fixed_while_occupied: true }
-  bedroom: { levels: {morning: 15, day: 40, evening: 30, winddown: 15, night: 0}, daylight: true,  max: 40 }
-  lamps:   { levels: {morning: 0,  day: 0,  evening: 50, winddown: 35, night: 0}, cct: {day: 4000, evening: 2700, winddown: 2200} }
+  living:
+    hand: full
+    daylight: true
+    off_delay: 20m
+    fade_in: 2s
+    curve: [["00:00", 5], ["wake-30", 5], ["wake", 30], ["sunrise+120", 70],
+            ["sunset", 70], ["sunset+60", 45], ["21:00", 45], ["23:30", 20]]
+  utility:
+    hand: level
+    off_delay: 60s
+    fade_in: 1s
+    fixed_while_occupied: true
+    interp: step
+    curve: [["06:30", 80], ["21:00", 20]]
+  bedroom:
+    hand: full
+    start_fade: 10m
+    end_fade: 5m
+    curve: [["sunset-60", 40], ["21:00", 25], ["22:30", 10]]
+  lamps:
+    hand: full
+    start_fade: 10m
+    end_fade: 30m
+    curve: [["sunset-60", 50], ["21:00", 50], ["23:30", 35]]
+    cct:   [["12:00", 4000], ["sunset", 2700], ["21:00", 2200]]
 
 rooms:
   living_room:
     profile: living
     source: sensor
     sensors: [tv_epp, bar_epp]
-    lux: bar_epp
+    daylight: { lux: bar_epp, dark: 2, bright: 12, own_light: [[0,0],[25,1.7],[50,5.1],[100,13.3]] }
     lights: [331, 333, 335]
     arrival: true
+    dls_key: LivingRoom                 # name the old driver and Composer use
+    scenes:
+      Max:     { 331: 100, 333: 100, 335: 100 }
+      Evening: { 331: 50, 333: 50, 335: 50 }
+      Dinner:  { 331: 50, 333: 75, 335: 50 }
+      "Off":   { 331: 0, 333: 0, 335: 0 }
   laundry:
     profile: utility
     source: sensor
     sensors: [laundry_ep1]
-    robot: Laundry
+    robot: { name: Laundry, lux: laundry_ep1, dark: 18, level: 35 }
     lights: [568]
+    dls_key: Laundry
   downstairs_lamps:
     profile: lamps
-    source: assumed                # owner decision: lamps are not presence-based
-    lights: [480, 478, 476]
-    away_lamp: { light: 480, level: 30, until: "22:30" }
+    source: assumed
+    hours: "sunset-60..23:30"
+    with: [living_room]                 # OWNER 4
+    lights: [{ id: 480, enabled: false }, 478, 476]     # 480 is the broken Living Room lamp; confirm the id
+    away_lamp: { light: 478, level: 30, until: "22:30" }
+    dls_key: Downstairs
   upstairs:
     profile: bedroom
     source: assumed
     hours: "sunset-60..22:30"
     lights: [{ id: 337, max: 30 }]
     wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45" }
+    dls_key: Upstairs
   guest_bedroom:
-    profile: bedroom
-    source: assumed                # open question 3: should this be manual?
+    profile: lamps
+    source: assumed
     hours: "sunset-60..22:30"
-    lights: [482]
+    lights: [{ id: 482, max: 40 }]
+    dls_key: Guest Bedroom
 
 sensors:
-  tv_epp:      { host: 172.21.1.73,  night_pir: false, static_range_m: 4.0 }
-  bar_epp:     { host: 172.21.1.119, night_pir: false, static_range_m: 4.0, lux_device: 603 }
+  tv_epp:      { host: 172.21.1.73,  entity: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, static_range_m: 4.0 }
+  bar_epp:     { host: 172.21.1.119, entity: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, static_range_m: 4.0 }
   laundry_ep1: { host: 172.21.1.105, entity: mmwave, pir: pir }
+sensor_night: { from: "23:00", to: "07:00", stuck: 10m }
 ```
 
-That is the whole house today: 5 rooms, about 45 lines, against 55 possible keys
-per room now. The existing editor page can be cut down to match, but the file is
-meant to be readable without it. Levels above are starting points.
+- Levels are percent. Values in `curve`, `daylight` and `scenes` are starting
+  points to tune by eye; the Living Room evening values (45, then 20 by 23:30,
+  5 by midnight) are the owner's 2026-12-02 answer.
+- The Living Room scenes above are placeholders. The old config defines scenes
+  only for the lamps; **CHECK 6** reads the Composer programming to see what the
+  four keypad buttons actually do before scenes are written.
+- `static_range_m` sets both the sensor's maximum and trigger range and is
+  written to the sensor on connect, as today.
+- Dropped from the old config with no replacement: per-light window facing and
+  gain, `on_daylight`, room `type`, `follow`, the morning block, lux targets by
+  time, `nightAfterDark`. Their jobs are done by the curve and the daylight factor.
+- Not built in this version: `source: manual`. No room uses it.
 
-## 10. Owner decisions carried over
+## 11. The actuator driver: platform facts to keep
 
-Each is already recorded; DLS 2 keeps them as rules, not as code paths.
+Each cost a night to learn. Line numbers are in
+`Daylight_Lighting_Scheduler_driver.lua` 1.17.15 (4,084 lines).
 
-- Room occupancy outranks house Away. A room that empties while Away turns off normally.
-- Living Room: 20-minute vacancy delay; 30 s fade out; 120 s grace restore; night walk-in about 5%.
-- At 23:30 an occupied room glides down slowly; it is never switched off under someone.
-- Night is presence-only: off a short time after the room empties.
-- Small rooms: off about 1 minute after vacancy; fixed walk-in level (about 80% day, 20% evening); a hand changes brightness only, presence owns on/off.
-- The LIFX lamps are not presence-based.
-- A manual or scene level holds until the room empties. A lamp turned on by hand after the room's hours stays on until turned off by hand.
-- "Off" must not hold for a long fixed time; it ends on occupancy and time.
-- The robot may light the laundry while Away; robot light never counts as a hand and never outranks people.
-- Arrival lighting on the Home edge after dark, no minimum Away time, level by time of day.
-- Dim-to-warn is dropped (mmWave does not false-vacate).
-- Cats roam the great room at night: PIR is ignored at night on the great-room EPPs, a 10-minute stuck rule applies, and only sustained motion restores.
-- Wake: gentle 30-minute fade, 15% end level. Upstairs capped at 40% (light 337 at 30%).
-- Downstairs finished fading by midnight (23:30 start of night).
-- Mornings: low light on a dark morning when someone is present.
-- Keypad scenes Max / Dinner / Evening / Off (buttons 1007 / 999 / 1003 / 995) keep working.
-- Local control preferred; no Home Assistant; no paid drivers.
-
-Keypad scenes get a small `scenes:` block per room (levels per light), omitted
-above for length. Composer programming keeps calling one driver command
-(`ApplyScene ROOM SCENE`); the actuator forwards it and the brain applies it as
-a whole-room override.
-
-## 11. The actuator driver
-
-New driver, new port (8732), so DLS 1.17.15 keeps running on 8730 for rooms not
-yet moved. It holds no room config; the brain tells it which lights to watch.
-
-**Brain -> actuator** (TCP lines, token last, one reply per line; the same
-mechanism as today's 8730 feed):
-
-```
-WATCH <id,id,...> <token>            lights to report on            -> OK
-LEVEL <lightId> <0-100> <ms> <token> fade to level                  -> OK | ERR ...
-CCT   <lightId> <kelvin> <ms> <token> colour temperature (LIFX)     -> OK | ERR ...
-GET   <lightId> <token>              current level                  -> OK <level>
-PING  <token>                        health                         -> OK <driverVersion>
-```
-
-**Actuator -> brain** (HTTP POST to the brain's existing port 8731, the same
-`C4:urlPost` path the Loki log already uses):
-
-```
-{"t":"level","id":331,"v":40}
-{"t":"scene","room":"living_room","scene":"Evening"}
-```
-
-**UNVERIFIED:** the delay of `urlPost` for level events. If it is slow, switch to
-one long-lived TCP connection with the actuator pushing lines.
-
-**Platform facts the actuator must keep** (each cost a night to learn; line
-numbers are in `Daylight_Lighting_Scheduler_driver.lua` 1.17.15, 4,084 lines):
-
-- Level: `C4:SendToDevice(id, "RAMP_TO_LEVEL", { LEVEL = n, TIME = ms })` for both Lutron and LIFX proxies (L1101). Integer level, milliseconds.
-- Colour: `C4:SendToDevice(id, "SET_COLOR_TARGET", { LIGHT_COLOR_TARGET_X, LIGHT_COLOR_TARGET_Y, LIGHT_COLOR_TARGET_MODE, LIGHT_COLOR_TARGET_RATE })` (L1150). The driver's own header calls these parameter names unverified against hardware. Kelvin to xy conversion is at L842.
-- Feedback: light level is variable 1001 on the proxy; `C4:RegisterVariableListener(id, 1001)`, `OnWatchedVariableChanged(idDevice, idVariable, strValue)` (L216, L3216). Unregister listeners for lights no longer watched.
-- Send queue: one device command per 250 ms (L1085).
-- A fade of minutes in one command is not honoured; keep each fade at 60 s or less.
-- Every `C4:UpdateProperty` in `pcall`. `C4:UpdatePropertyList` raises on this firmware; do not use dynamic lists.
-- `OnDriverLateInit` must catch a load failure and still start the listener and timers (the 2026-11-17 import left the driver loaded but dead, lights on all night).
-- `C4:JsonEncode` writes Lua arrays as objects; build JSON by hand.
-- A 2xx from `urlPost` is success even when the error string has text.
+- Level: `C4:SendToDevice(id, "RAMP_TO_LEVEL", { LEVEL = n, TIME = ms })` for Lutron and LIFX proxies (L1101). Off is level 0.
+- Colour: `C4:SendToDevice(id, "SET_COLOR_TARGET", { LIGHT_COLOR_TARGET_X, LIGHT_COLOR_TARGET_Y, LIGHT_COLOR_TARGET_MODE = 1, LIGHT_COLOR_TARGET_RATE = ms })`; kelvin to xy at L842. Confirmed on lamp 482 (section 15).
+- Feedback: variable 1001 on the proxy via `C4:RegisterVariableListener`; `OnWatchedVariableChanged(idDevice, idVariable, strValue)` (L216, L3216). For LIFX also 1110, 1121, 1202. Unregister listeners for lights dropped from `WATCH`.
+- Every `C4:UpdateProperty` in `pcall`. Do not use `C4:UpdatePropertyList`; it raises on this firmware.
+- `OnDriverLateInit` must catch a load failure and still start the server and timers.
+- `C4:JsonEncode` writes Lua arrays as objects; the protocol is plain text for that reason.
 - `OnDriverInit` adds variables once per load; `OnDriverDestroyed` cancels timers and destroys the server.
 - Timers: `C4:SetTimer(ms, fn, repeating)`, callbacks in `pcall`.
-- Composer rules in `docs/composer-update-notes.md` (file name, version bump, no XML declaration) and the repo pre-flight (`tools/check_c4z.py`, `build_c4z.py`) apply.
-- Keep the outside-check surface the watch list relies on: `HEARTBEAT`, `LAST_ERROR`, the Loki version beacon. `LAST_ON_EDGE`, `LAST_OFF_EDGE` and `OFF_RAMP_DONE` describe edges that no longer exist; the checks that read them move to the brain's log.
+- Packaging: `docs/composer-update-notes.md`, `tools/check_c4z.py`, `tools/build_c4z.py`. Command descriptions use NAME and PARAMn once each.
+- Keep `HEARTBEAT`, `LAST_ERROR` and the Loki version beacon. `LAST_ON_EDGE`, `LAST_OFF_EDGE` and `OFF_RAMP_DONE` describe edges that no longer exist; the watch-list checks that read them move to the brain's log.
+- **CHECK 6** also decides whether the Room Occupied / Room Vacant / Lighting Held events are kept: only if Composer programming uses them.
 
-## 12. Measure before building
+## 12. Circadian lighting with fixed 4000 K ceilings
 
-Four short hardware checks. Their answers change the design, so they come first.
+The published consensus (Brown et al. 2022): at least 250 melanopic lux at the
+eye by day, at most 10 from three hours before bed, at most 1 in sleep. The
+sensors cannot measure that, so these set direction, not targets: bright days,
+a long glide down through the evening, near-dark nights.
 
-1. **Lutron feedback shape.** Send a 30 s fade to light 331 and log every 1001 value with timestamps. Decides the "ours or a hand" envelope (5.4).
-2. **Lutron long fade.** Does a 60 s `RAMP_TO_LEVEL` glide on a LEAP dimmer? Does a 120 s one? Decides the step length (section 6).
-3. **Colour command.** Confirm `SET_COLOR_TARGET` moves a LIFX lamp to a requested kelvin, since the old header flags it as unverified.
-4. **Event delay.** Time from a hand on a dimmer to the brain receiving the event (section 11).
-
-Plus one evening task: repeat the lamp-contribution table at night for the
-Living Room (section 8).
+- **Brightness** does most of the work. Published comparisons show colour
+  temperature is a weak predictor of melanopic content between LED products. A
+  4000 K ceiling at 10% is a better evening light than a 2700 K lamp at 80%.
+- **Lamps** shift 4000 K at midday to 2700 K by sunset to the warmest each
+  lamp allows by 21:00 (lamp 482 stops at 2500 K).
+- **The Living Room** has no working lamp, so its ceilings stay the evening
+  light and dim on their curve. When a lamp is added there the ceiling curve
+  can drop faster.
 
 ## 13. Build order and cutover
 
-0. **Housekeeping.** The live `dls_presence.py` (1,575 lines) is ahead of the repo copy (1,417 lines) though both say 1.6.7. Commit the live file first. Pin the Python dependencies; the container installs unpinned packages at every start.
-1. The four checks in section 12.
-2. Actuator driver, with a small c4sim suite for its protocol and load safety.
-3. Brain: split the single file into sources, occupancy (kept as is, it works), model (`desired`, pure), sender (smoothness rules), Control4 link, config. Port sun and cloud.
-4. **Shadow mode.** The brain computes and logs decisions for every room while DLS still drives the lights. Compare for at least one evening and night.
-5. Move rooms one at a time, removing each from the DLS Rooms JSON in the same step: Laundry first (simplest), then Upstairs (wake), the lamps, the Living Room last.
-6. Curtains stay in DLS 1.17.15 until every light has moved. They share only the sun model, so they become a separate small module later. Then DLS is retired.
+0. **Housekeeping.** Commit the live `dls_presence.py` (1,575 lines; the repo copy is 1,417 though both say 1.6.7). Pin the Python dependencies in an image instead of installing at every start.
+1. Remaining checks in section 15.
+2. Actuator driver with a c4sim suite for the protocol, queue and load safety.
+3. Brain. Split the single file into: sources, occupancy (existing tracker, unchanged logic), model (`desired`), sender (section 7), link (section 9), state, config. The YAML replaces the presence `rooms.json` at this step.
+4. **The old feed stays alive.** DLS still needs occupancy and Home/Away on port 8730 for every room it owns. Each room has an owner, `dls` or `brain`; the brain keeps sending `OCC` (using `dls_key`) for DLS-owned rooms and `PRESENCE` until DLS is retired.
+5. **Shadow mode**, all rooms owned by DLS. The brain connects, watches every light, computes, and sends no `SET`. Overrides are kept in memory only and never saved, because in shadow every DLS command looks like a hand. It logs, per decision: room, occupancy, target, actual level, the command it would have sent and its transition type. Pass criteria over at least one evening, night and morning: no would-be command breaks S2, S3 or S7; every difference from what DLS did is listed and explained; the daylight estimate is recorded for threshold setting.
+6. **Cutover, one room at a time**: Laundry, Upstairs, lamps, Living Room. For each room, in this order:
+   1. Room `enabled: false` in the YAML.
+   2. Remove the room's lights from the DLS Rooms JSON (and its wake block for Upstairs).
+   3. Read DLS Status and its Loki line to confirm the new room list loaded. DLS keeps the old rooms on a bad edit, which would leave the light in both systems.
+   4. Rebind that room's keypad scene programming from DLS to the actuator (a Composer programming change; owner approves).
+   5. Set the room's owner to `brain` and `enabled: true`.
+   6. Watch for 10 minutes.
+7. **Curtains.** Curtains 493 and 499 live inside the Downstairs room entry of the DLS Rooms JSON. When the lamps move, that entry keeps its curtains and loses its lights. **CHECK 5**: DLS accepts a room with curtains and no lights. If it does not, DLS gets a one-line 1.17.16 to allow it. Curtains become a separate small brain module after every light has moved; then DLS is retired.
 
-Rollback is per room: set `enabled: false` on the room in the YAML and put it
-back in the Rooms JSON.
+Rollback is per room: owner back to `dls`, lights back in the Rooms JSON,
+scene programming back, and that room's entries removed from the state file.
 
-The code can be written in a day. Whether it meets rules S1-S7 can only be seen
-over real evenings and nights, which is what the shadow step and the room-by-
-room order are for.
+The code can be written in a day. Whether it meets S1-S7 shows only over real
+evenings, nights and mornings.
 
-**Tests.** Table-driven tests on `desired()`: one per rule S1-S7 and one per
-line of section 10. A replay harness feeds recorded sensor events
-(`/data/presence-events.csv`) and light feedback from Loki through the model.
-The 26 existing presence tests stay. The 41 DLS simulator suites are retired
-with DLS, not ported: they test latches that no longer exist.
+## 14. Tests
 
-## 14. Research used
+- Table-driven tests on `desired()`: curves at anchors and between, weekend and workday, midsummer when sunset passes 21:00, daylight factor and both hysteresis rules.
+- One test per row of the state table (section 5): set it, restart, check the stated behaviour.
+- One test per row of the transition table (section 7), including the 60 s split and command replacement.
+- Property tests over random event traces for S2, S3, S4 and S7 as defined in section 1.
+- Restart test for S6: kill the brain at random points in a trace.
+- Reconcile tests for every cell of 9.3 and for lost, duplicated and reordered `L` lines.
+- A replay harness: recorded sensor events (`/data/presence-events.csv`) plus light feedback from Loki, run twice for S5.
+- The 26 existing presence tests stay. The 41 DLS simulator suites retire with DLS; the incidents they encode were replayed through this design in the audit, and each one that could still happen has a rule here (confirm and retry, check before write, degraded sensors, robot latch, hand scope, grace across a curve change).
 
-- Brown et al. 2022, PLoS Biology, daytime / evening / night light recommendations: https://pmc.ncbi.nlm.nih.gov/articles/PMC8929548
+## 15. Hardware checks
+
+**Done 2026-12-02** (Upstairs 337, Table Lamp 482, Laundry 568; all restored):
+
+- Lutron reports one level event per command, carrying the target, in the same second. No intermediate values.
+- A 60 s `RAMP_TO_LEVEL` glides on Lutron: Laundry 0 -> 80 over 60 s, lux rose steadily from 1.4 to about 38 with no jump. Longer single ramps are untested and not used. The wake failure of that morning used the separate LEAP `Fade Dimmer` command.
+- LIFX proxies advertise a 60000 ms ceiling for brightness and colour fades. That is why a 30-minute ramp reached a bulb as an instant change on 2026-11-18.
+- LIFX exposes target brightness (1110), ramp time left (1121), current and target colour temperature (1202, 1212) and its range (1300; lamp 482 is 2500-9000 K).
+- `SET_COLOR_TARGET` works: lamp 482 moved from 3010 K to a reported 2710 K.
+
+**Still to do:**
+
+| # | Check | Decides |
+|---|---|---|
+| 1 | A TCP connection to a Control4 server socket stays up for hours | one connection, or polling |
+| 2 | Shortest safe gap between device commands | S1 for rooms with several lights |
+| 3 | What variables 1001 and 1110 do when a LIFX lamp is changed in its own app, and during our ramp | LIFX hand detection |
+| 4 | Lowest level at which each Lutron load lights (`min_on`); the laundry lux sensor can measure 568 | wake and dusk first step |
+| 5 | DLS accepts a room with curtains and no lights | lamp cutover |
+| 6 | Read Composer programming: what the four keypad buttons run, and whether anything uses DLS events | scenes, events |
+| 7 | ESPHome lux units against the Control4 variable units | thresholds |
+| 8 | Night own-light table for the Living Room; lamp and TV light reaching the bar EPP | daylight factor |
+
+Checks 5, 6 and 7 are reads. 1 to 4 need the actuator or send commands.
+
+## 16. Owner decisions needed
+
+Each has a default; the build proceeds on the default unless changed.
+
+1. **Weekend mornings.** What time should the morning light start on days off? Default 08:00.
+2. **Lights turned off by hand while you stay in the room.** Default: they stay off until you leave. (The old driver brought them back at dusk; the owner was unsure about that.)
+3. **Laundry switch.** Today, switching the laundry light off while standing in it turns it back on, because presence owns on and off there. Default: keep.
+4. **Lamps while Away.** If the phone reads Away but someone is in the Living Room, the Downstairs lamps behave as if Home. Default: yes.
+
+## 17. Owner decisions already recorded, kept as rules
+
+- Room occupancy outranks house Away. A room that empties while Away turns off normally.
+- Living Room: 20-minute vacancy delay, 30 s fade, 120 s grace restore, night walk-in about 5%.
+- At 23:30 an occupied room glides down; it is never switched off under someone. Downstairs is finished fading by midnight.
+- Night is presence-only.
+- Small rooms: off about 1 minute after vacancy; fixed walk-in level, 80% by day and 20% after 21:00; a hand changes brightness only.
+- The LIFX lamps are not presence-based.
+- A manual or scene level holds until the room empties. A lamp turned on by hand after the room's hours stays on until turned off by hand.
+- "Off" does not hold for a long fixed time.
+- The robot may light the laundry while Away; robot light is never a hand and never outranks people.
+- Arrival lighting after dark, no minimum Away time.
+- Dim-to-warn stays dropped.
+- Cats roam the great room at night: PIR ignored at night on those sensors, 10-minute stuck rule, sustained motion to restore.
+- Wake: 15% by the 06:45 alarm, gentle 30-minute rise, off about 07:45. Upstairs capped at 40% (light 337 at 30%).
+- Guest bedroom lamp on in the evening.
+- Keypad scenes Max / Dinner / Evening / Off (buttons 1007 / 999 / 1003 / 995) keep working.
+- Local control preferred; no Home Assistant; no paid drivers.
+
+## 18. Risks that remain
+
+1. **The night stuck rule is software dropping a person.** mmWave itself is unlikely to miss someone in range. The rule that treats 10 minutes without motion as a stuck target cannot tell a cat-shaped ghost from a person sitting still. More sensors help: two sensors agreeing is better evidence than a timer.
+2. **Unsensed space.** The kitchen and dining area have no sensor. Twenty minutes there reads as an empty Living Room.
+3. **Daylight thresholds** are placeholders until a day of shadow data exists. Wrong values give a level that is smoothly and consistently wrong.
+4. **liesa is a single point.** If the brain dies with lights on, nothing turns them off until it is back.
+5. **Low-end behaviour** is unmeasured (check 4).
+6. **`assumed` rooms are guesses** by definition. Each sensor added removes one.
+7. **Not every line of the old driver was read.** The audit replayed the changelog's incidents; a guard added for an unrecorded reason could still be lost.
+8. **This document has not met hardware.** Expect a tuning week. A fix that changes a number in a profile is the design working. A fix that needs a new remembered flag is a design change: it goes into the state table first, or it does not go in.
+
+## 19. Research used
+
+- Brown et al. 2022, PLoS Biology: https://pmc.ncbi.nlm.nih.gov/articles/PMC8929548
 - Colour temperature as a weak predictor of melanopic content: https://pmc.ncbi.nlm.nih.gov/articles/PMC9684473
 - US DOE, blue-light characteristics by LED colour temperature: https://www.energy.gov/eere/ssl/articles/selected-blue-light-characteristics-various-outdoor-lighting-sources-equivalent
 - Lutron measured vs perceived light (secondary copy): https://manuals.plus/m/e3c584d72401948f27d455e9e75ddb46feb491caaa88e9305c3e0c12ec369e28
 - Lutron dimmer fade options: https://assets.lutron.com/a/documents/048847_eng.pdf
-- Slow dimming going unnoticed to about 30% (secondary summary of Newsham's work): https://www.facilitiesnet.com/facilitiesmanagement/article/Research-Finds-Occupants-Dont-Perceive-Changes-in-Lighting-Quality-as-Lights-Dim--3399
+- Slow dimming going unnoticed to about 30% (secondary summary; it concerns dimming, not raising): https://www.facilitiesnet.com/facilitiesmanagement/article/Research-Finds-Occupants-Dont-Perceive-Changes-in-Lighting-Quality-as-Lights-Dim--3399
 - Dawn simulation, 30-minute ramps: https://pubmed.ncbi.nlm.nih.gov/23841684/
-- Open- vs closed-loop daylight sensing: https://www.lrc.rpi.edu/programs/nlpip/tutorials/photosensors/feed.asp
-- Everything Smart mmWave off-delay guidance: https://docs.everythingsmart.io/s/products/doc/110421f8-4b5f-4f2a-ae08-652003eb1597
-- Presence lighting research 2026-11-26 (Notion, 24 sources) and the lux diagnosis of 2026-12-02 (shared memory).
+- Open- and closed-loop daylight sensing: https://www.lrc.rpi.edu/programs/nlpip/tutorials/photosensors/feed.asp
+- Presence lighting research 2026-11-26 (Notion) and the lux diagnosis of 2026-12-02 (shared memory).
 
-Several of these were read as summaries, not full papers. The numbers set
-defaults; none of them is load-bearing for correctness.
-
-## 15. Owner answers (2026-12-02)
-
-1. **Evening ceilings.** Dimming through the evening is expected. The Living Room
-   lamp is broken and is the only lamp in that room, so the lamps cannot carry it:
-   the Living Room ceilings stay the main evening light and glide down on their
-   own curve (start: 45% at evening, 20% by the end of wind-down, 5% night). Tune
-   by eye in the first week. The broken lamp is listed as `enabled: false` so it
-   is never commanded or reported offline.
-2. **Wake.** 15% reached by the alarm (06:45). Off around 07:30 to 08:00: hold
-   to 07:45, then a 5-minute fade out. This replaces the 07:15 figure in section 6.
-3. **Guest bedroom lamp.** Stays `assumed` (on in the evening) for now; it adds a
-   lived-in look.
-
-No further research is needed before building. What remains unknown is hardware
-behaviour, which the four checks in section 12 answer.
-
-## 16. Hardware check results (2026-12-02, Upstairs 337 and Table Lamp 482)
-
-Run through openComposer; levels and colour were put back and the DLS hold on
-Upstairs was released afterwards.
-
-1. **Lutron feedback shape: answered.** A `RAMP_TO_LEVEL` to 337 (30 -> 10 over
-   30 s, then 10 -> 30 over 60 s) produced exactly one level event each, carrying
-   the **target** value, in the same second the command was sent (DLS remote log:
-   "manual change Upstairs 337 level 10 last 30" at the send time). There are no
-   intermediate values. Consequence for 5.4: on Lutron, "ours or a hand" is a
-   simple compare of the reported value with the last commanded target; no
-   envelope or band is needed.
-2. **Lutron 60 s fade: confirmed, it glides.** Laundry 568 was sent
-   `RAMP_TO_LEVEL` 0 -> 80 over 60 s at 17:48:51 and the laundry EP1 lux was
-   sampled every 2 s. Lux rose steadily: 1.4 at 17:49:00, 4.8 at :08, 9.2 at
-   :20, peaking near 38 at 17:49:54, one minute after the command. No jump at
-   the start. (Readings wobble between about 17 and 38 in the upper half; the
-   EP1's calibration curve is known to be non-monotonic there.) DLS then faded
-   the vacant room off as designed. So a 60 s `RAMP_TO_LEVEL` is safe on Lutron.
-   Longer single ramps are untested; the wake failure of 2026-12-02 used the
-   separate LEAP `Fade Dimmer` command, which stays untrusted.
-3. **LIFX limits: found.** The LIFX proxy advertises `brightness_rate_max` 60000
-   ms and `color_rate_max` 60000 ms. That is the reason a 30-minute ramp reached
-   a bulb as an instant change (2026-11-18): 60 s is the driver's ceiling, so the
-   60 s step rule is a hard limit for LIFX, not a guess.
-4. **LIFX target variables: found.** LIFX lights expose target brightness
-   (variable 1110) and remaining ramp time (1121, updated each second). The
-   actuator can report these, so a hand is told from a fade directly.
-5. **Colour command: confirmed.** `SET_COLOR_TARGET` with x 0.4599, y 0.4106,
-   mode 1, rate 5000 moved lamp 482 from 3010 K to a reported 2710 K. Current
-   CCT is variable 1202, target 1212. Lamp 482 advertises 2500-9000 K, so the
-   2200 K wind-down value in section 7 clamps to 2500 K on this lamp; read each
-   lamp's range from variable 1300 instead of configuring it.
-6. **Event delay: partly answered.** The level event reached a driver on the
-   EA-1 within the same second as the command. The driver-to-brain hop is still
-   to be timed once the actuator exists.
-
-## 17. Known risks and edge cases in this design
-
-The design removes one class of bug (latches, schedule edges, reload state, two
-configs). It does not remove these. Each needs a decision or a test, and some
-will only show up by living with it.
-
-1. **Sensors decide rule S2, not the architecture.** A still person can be
-   dropped; a cat or a stuck static target can hold a room. The 10-minute night
-   stuck rule can switch lights off on a person sitting still at night.
-2. **Unsensed space.** The great-room sensors do not cover the kitchen or
-   dining area. Someone there for more than 20 minutes reads as an empty
-   Living Room, and its lights fade off.
-3. **"Not ours, so a human" has false positives.** A LIFX bulb that loses power
-   and returns at full brightness, a Lutron timeclock or scene, Composer
-   programming, "All Lights Off", a voice command, and DLS itself during the
-   migration all look like a hand and create an override.
-4. **Rooms without a sensor still need a time rule.** In `assumed` rooms an
-   override ends at the next day-part boundary. A level set at 20:55 can be
-   taken back at 21:00. This is the old kind of edge and stays until the room
-   gets a sensor; a minimum hold time softens it.
-5. **A scene is lost when the room empties.** Set Dinner, leave for 25 minutes,
-   come back to the automatic level. May or may not be wanted.
-6. **Daylight estimate is the weakest part.** The sensor is coarse and the EP1
-   curve wobbled during the 2026-12-02 test. Wrong thresholds give a level that
-   is smoothly, consistently wrong. Lights coming on from fully off at dusk in
-   an occupied room are visible however slow the fade.
-7. **liesa is a single point.** If the brain dies while lights are on, nothing
-   turns them off. A dead-man rule in the actuator would fix that and add an
-   edge of its own. The container also installs packages at start, so a restart
-   with no network does not come back.
-8. **Low-end levels are untested.** A 5% night level or a 1% wake step may be
-   below a Lutron load's low-end trim (no light, or flicker).
-9. **House Home/Away errors** (phone on Android Auto, Life360 stale) switch
-   `assumed` rooms on or off wrongly.
-10. **Wake, arrival and the robot are still special inputs.** Fewer than the
-    eleven owners today, but each is a place for a bug.
-11. **Not everything in the old driver was read.** The extraction covered the
-    platform facts and the changelog. A guard that exists for a reason nobody
-    wrote down could be lost.
-
-Expect a tuning week. The test of the design is what kind of fix each problem
-needs: changing a number in a profile is the design working; adding a new flag
-that has to survive a restart is the old problem coming back.
+Several were read as summaries. They set defaults; none is load-bearing.
