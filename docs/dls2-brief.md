@@ -294,7 +294,7 @@ rooms:
     source: assumed
     hours: "sunset-60..22:30"
     lights: [{ id: 337, max: 30 }]
-    wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:15" }
+    wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45" }
   guest_bedroom:
     profile: bedroom
     source: assumed                # open question 3: should this be manual?
@@ -433,8 +433,18 @@ with DLS, not ported: they test latches that no longer exist.
 Several of these were read as summaries, not full papers. The numbers set
 defaults; none of them is load-bearing for correctness.
 
-## 15. Open questions for the owner
+## 15. Owner answers (2026-12-02)
 
-1. Evening ceilings: is it right that the Living Room ceilings glide to about 20% through wind-down and the lamps carry the room?
-2. Wake: hold 15% from 06:45 to 07:15, then a 5-minute fade out. Right?
-3. Guest bedroom lamp: on every evening as now (`assumed`), or only when someone turns it on (`manual`)?
+1. **Evening ceilings.** Dimming through the evening is expected. The Living Room
+   lamp is broken and is the only lamp in that room, so the lamps cannot carry it:
+   the Living Room ceilings stay the main evening light and glide down on their
+   own curve (start: 45% at evening, 20% by the end of wind-down, 5% night). Tune
+   by eye in the first week. The broken lamp is listed as `enabled: false` so it
+   is never commanded or reported offline.
+2. **Wake.** 15% reached by the alarm (06:45). Off around 07:30 to 08:00: hold
+   to 07:45, then a 5-minute fade out. This replaces the 07:15 figure in section 6.
+3. **Guest bedroom lamp.** Stays `assumed` (on in the evening) for now; it adds a
+   lived-in look.
+
+No further research is needed before building. What remains unknown is hardware
+behaviour, which the four checks in section 12 answer.
