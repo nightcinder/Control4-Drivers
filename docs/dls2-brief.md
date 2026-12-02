@@ -448,3 +448,35 @@ defaults; none of them is load-bearing for correctness.
 
 No further research is needed before building. What remains unknown is hardware
 behaviour, which the four checks in section 12 answer.
+
+## 16. Hardware check results (2026-12-02, Upstairs 337 and Table Lamp 482)
+
+Run through openComposer; levels and colour were put back and the DLS hold on
+Upstairs was released afterwards.
+
+1. **Lutron feedback shape: answered.** A `RAMP_TO_LEVEL` to 337 (30 -> 10 over
+   30 s, then 10 -> 30 over 60 s) produced exactly one level event each, carrying
+   the **target** value, in the same second the command was sent (DLS remote log:
+   "manual change Upstairs 337 level 10 last 30" at the send time). There are no
+   intermediate values. Consequence for 5.4: on Lutron, "ours or a hand" is a
+   simple compare of the reported value with the last commanded target; no
+   envelope or band is needed.
+2. **Lutron long fade: still open.** Because the level reports the target at
+   once, the log cannot show whether the dimmer physically glides. The light
+   proxy advertises `brightness_rate_max` 8.64e+07 ms (24 h). Someone has to
+   watch one 60 s fade. Until then, keep each step's fade at 60 s or less.
+3. **LIFX limits: found.** The LIFX proxy advertises `brightness_rate_max` 60000
+   ms and `color_rate_max` 60000 ms. That is the reason a 30-minute ramp reached
+   a bulb as an instant change (2026-11-18): 60 s is the driver's ceiling, so the
+   60 s step rule is a hard limit for LIFX, not a guess.
+4. **LIFX target variables: found.** LIFX lights expose target brightness
+   (variable 1110) and remaining ramp time (1121, updated each second). The
+   actuator can report these, so a hand is told from a fade directly.
+5. **Colour command: confirmed.** `SET_COLOR_TARGET` with x 0.4599, y 0.4106,
+   mode 1, rate 5000 moved lamp 482 from 3010 K to a reported 2710 K. Current
+   CCT is variable 1202, target 1212. Lamp 482 advertises 2500-9000 K, so the
+   2200 K wind-down value in section 7 clamps to 2500 K on this lamp; read each
+   lamp's range from variable 1300 instead of configuring it.
+6. **Event delay: partly answered.** The level event reached a driver on the
+   EA-1 within the same second as the command. The driver-to-brain hop is still
+   to be timed once the actuator exists.
