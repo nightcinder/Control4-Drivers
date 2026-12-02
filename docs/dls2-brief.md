@@ -461,10 +461,15 @@ Upstairs was released afterwards.
    intermediate values. Consequence for 5.4: on Lutron, "ours or a hand" is a
    simple compare of the reported value with the last commanded target; no
    envelope or band is needed.
-2. **Lutron long fade: still open.** Because the level reports the target at
-   once, the log cannot show whether the dimmer physically glides. The light
-   proxy advertises `brightness_rate_max` 8.64e+07 ms (24 h). Someone has to
-   watch one 60 s fade. Until then, keep each step's fade at 60 s or less.
+2. **Lutron 60 s fade: confirmed, it glides.** Laundry 568 was sent
+   `RAMP_TO_LEVEL` 0 -> 80 over 60 s at 17:48:51 and the laundry EP1 lux was
+   sampled every 2 s. Lux rose steadily: 1.4 at 17:49:00, 4.8 at :08, 9.2 at
+   :20, peaking near 38 at 17:49:54, one minute after the command. No jump at
+   the start. (Readings wobble between about 17 and 38 in the upper half; the
+   EP1's calibration curve is known to be non-monotonic there.) DLS then faded
+   the vacant room off as designed. So a 60 s `RAMP_TO_LEVEL` is safe on Lutron.
+   Longer single ramps are untested; the wake failure of 2026-12-02 used the
+   separate LEAP `Fade Dimmer` command, which stays untrusted.
 3. **LIFX limits: found.** The LIFX proxy advertises `brightness_rate_max` 60000
    ms and `color_rate_max` 60000 ms. That is the reason a 30-minute ramp reached
    a bulb as an instant change (2026-11-18): 60 s is the driver's ceiling, so the
