@@ -294,8 +294,35 @@ t.test("SwitchBot Curtain handles SB_CONFIGURE without breaking manual children"
   t.eq(#sim.errors, 0, "no Lua errors")
 end)
 
-local function count_posts(pattern)
-  local n = 0
+t.test("SwitchBot Curtain accepts SET_POSITION with POSITION, the form the DLS automation sends", function()
+  local ok = sim.load_driver(CHILD_LUA, {
+    xml = CHILD_XML,
+    deviceId = 201,
+    properties = { Device = "Den West [SB-DEN-WEST]" },
+    before = function(s)
+      s.bind(201, 1, 10)
+    end,
+  })
+  t.ok(ok, "child load: " .. tostring(sim.errors[1]))
+
+  -- 2.1.5: the DLS curtain automation sends {POSITION=n}; before this the level read nil and became 0.
+  sim.exec("SET_POSITION", { POSITION = 25 })
+  sim.advance(1000)
+  local cmd = sim.last_sent("SB_COMMAND")
+  t.ok(cmd ~= nil, "SB_COMMAND sent")
+  t.eq(cmd.params.COMMAND, "setPosition", "setPosition")
+  t.eq(cmd.params.PARAMETER, "0,ff,25", "POSITION 25 read as level 25")
+  t.ok((sim._store["Last Command Result"] or ""):find("setPosition") ~= nil,
+    "Last Command Result records the send")
+
+  -- The same command by proxy also works, whichever handler the Director picks.
+  sim.call("ReceivedFromProxy", 5001, "SET_POSITION", { POSITION = 60 })
+  sim.advance(1000)
+  t.eq(sim.last_sent("SB_COMMAND").params.PARAMETER, "0,ff,60", "proxy SET_POSITION carries the position")
+  t.eq(#sim.errors, 0, "no Lua errors")
+end)
+
+local function count_posts(pattern)  local n = 0
   for _, r in ipairs(sim.http) do
     if r.method == "POST" and r.url:find(pattern) then n = n + 1 end
   end
