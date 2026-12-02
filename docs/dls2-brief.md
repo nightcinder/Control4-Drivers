@@ -1,4 +1,4 @@
-# DLS 2 — rewrite specification
+﻿# DLS 2 — rewrite specification
 
 Status: version 2, 2026-12-02. Nothing is built. Version 1 of this document was
 audited by two independent reviewers (a design audit and a builder dry-run).
@@ -466,9 +466,9 @@ rooms:
     dls_key: Guest Bedroom
 
 sensors:
-  tv_epp:      { host: 172.21.1.73,  entity: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, static_range_m: 4.0 }
-  bar_epp:     { host: 172.21.1.119, entity: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, static_range_m: 4.0 }
-  laundry_ep1: { host: 172.21.1.105, entity: mmwave, pir: pir }
+  tv_epp:      { host: <tv_epp_ip>,  entity: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, static_range_m: 4.0 }
+  bar_epp:     { host: <bar_epp_ip>, entity: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, static_range_m: 4.0 }
+  laundry_ep1: { host: <laundry_ep1_ip>, entity: mmwave, pir: pir }
 sensor_night: { from: "23:00", to: "07:00", stuck: 10m }
 ```
 
