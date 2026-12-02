@@ -1,6 +1,16 @@
 --[[
   Daylight Lighting Scheduler (DLS)
-  DRIVER_VERSION: 1.17.14
+  DRIVER_VERSION: 1.17.15
+
+  1.17.15 (2026-12-02): robot light handling in presence rooms.
+    - Robot-originated light changes (while robot presence is active, or robot off during robotOffDelaySec) never
+      create manual holds (overrideUntil, offHold, PR_HOLD) and are never logged as manual changes.
+    - People presence wins: when people (esp) are active in the room, a robot level change is discarded and the
+      presence level is restored. When a person joins a robot-only room, it promotes to the presence level.
+    - Optional per-room presence.robotLight ({ dev, var, target, level } or true; defaults: dev/var from room.lux,
+      target 18 sensor units [EP1 602/1015 ~41 real lux], level 35% bounded by max_level). When reported illuminance
+      is already >= target, the room is not lit at all (and a robot turn-on is suppressed); otherwise lifted to the
+      modest level bounded by max_level. Rooms without presence.robotLight behave as before.
 
   1.17.14 (2026-11-27): wake ramp started once per window. Lutron lights get one Fade Dimmer (the LEAP dimmer
     driver command, run by the processor) for the whole ramp; LIFX lights glide in 30 s steps. Lights may set
@@ -335,7 +345,7 @@
   and override detection on ramp feedback. Turn Debug on for the first run.
 ]]
 
-DRIVER_VERSION = "1.17.14"
+DRIVER_VERSION = "1.17.15"
 LIGHT_LEVEL_VAR = 1001            -- light proxy LIGHT_LEVEL variable id
 PR_VACANT_HOLD_SEC = 7 * 86400    -- 1.17.10: "until vacant" manual hold in follow presence rooms (vacancy clears it)
 OFF_HOLD_CAP_SEC = 36 * 3600      -- 1.17.10: safety cap on an Off-scene hold (it normally ends at a window start)
@@ -1272,6 +1282,51 @@ end
 
 local OWN_BAND = 8                -- section 7: own-ramp range and manual threshold, in level points
 local PRES_SOURCES = { esp = true, robot = true }
+ROBOT_LUX_TARGET_DEFAULT = 18     -- 1.17.15: sensor-unit target (EP1 602/1015: ~41 real lux)
+ROBOT_LIGHT_LEVEL_DEFAULT = 35    -- 1.17.15: modest dimmer level (~1/3) when dark, bounded by max_level
+local prRobot = {}                -- 1.17.15: robot-presence helpers (grouped to stay under Lua 5.1 local cap)
+function prRobot.has(src, want)
+  if type(src) ~= "string" then return false end
+  for name in src:gmatch("[^,]+") do
+    if name == want then return true end
+  end
+  return false
+end
+function prRobot.hasPeople(src)
+  if type(src) ~= "string" then return false end
+  for name in src:gmatch("[^,]+") do
+    if PRES_SOURCES[name] and name ~= "robot" then return true end
+  end
+  return false
+end
+function prRobot.only(pr)
+  return pr ~= nil and pr.robotActive == true and not pr.peopleActive
+end
+function prRobot.level(room, light, keepLit)
+  local rl = room.pr and room.pr.robotLight
+  if not rl then return nil end
+  local lux
+  if rl.dev then
+    lux = tonumber(C4:GetDeviceVariable(rl.dev, rl.var))
+    if not keepLit and lux ~= nil and lux >= rl.target then
+      return 0, lux, rl.target
+    end
+  end
+  local maxLv = room.max_level or 100
+  if light and light.max_level then maxLv = math.min(maxLv, light.max_level) end
+  return clamp(rl.level, 0, maxLv), lux, rl.target
+end
+function prRobot.isChange(room, v)
+  local pr = room.pr
+  if not pr or not pr.allow["robot"] then return false end
+  if pr.robotActive then return true end
+  -- Robot just left (OCC 0 dock/clear) while robotOffDelaySec is running: a robot OFF (v == 0) is not manual.
+  if v == 0 and not pr.occIn and pr.lastOnSrc == "robot"
+     and (pr.state == PR_OCCUPIED or pr.state == PR_FADING) then
+    return true
+  end
+  return false
+end
 local presenceByKey = {}          -- lower-case roomKey -> room (rooms with a valid presence object)
 local presenceWarn = ""           -- Rooms JSON warnings for presence, shown in Status
 local gateOpen, gateUntil = false, 0  -- T14: no ramps until the first snapshot, or 180 s after start / Rooms JSON change
@@ -1408,9 +1463,11 @@ local function releasePresenceRooms()
     if pr then
       local held = (pr.state == PR_HOLD)          -- 1.16.4: a per-light hold must not block the room release
       pr.fadeAt, pr.offAt, pr.graceUntil = nil, nil, nil   -- 1.17.9: grace too
+      pr.robotLit, pr.robotOff = nil, nil                  -- 1.17.15: robot light state
       for _, l in ipairs(room.lights or {}) do l.preFade = nil; l.pending = nil end
       if not held and pr.state ~= PR_VACANT then
         pr.state, pr.occIn = PR_VACANT, false   -- rawOcc is kept: switch-On recomputes from it, no new edge needed
+        pr.robotActive, pr.peopleActive, pr.activeSrc = false, false, ""
         room.released = true
         released[#released + 1] = room
       end
@@ -1449,13 +1506,43 @@ end
 -- 1.17.5: fromSchedule = true when Update drives a room that was already OCCUPIED. A turn-on from all-off there
 -- is a dusk trigger, on window opening or hold release, so it ramps over Ramp Time (sec). Walk-ins (occupancy
 -- edges), the gate-open reconcile and manual-off restores keep the fast fadeInSec.
-local function presenceDrive(room, now, inWindow, fromSchedule)
+local function presenceDrive(room, now, inWindow, fromSchedule, fastFade)
   if Properties["Presence Lighting"] ~= "On" then return end   -- 1.16.4: switch Off = schedule owns the room
   local pr = room.pr
   local lat, lon = latlon()
   if not (lat and lon and gateOpen and pr.follow and pr.state == PR_OCCUPIED and Properties["Enabled"] == "On") then return end
   if room.overrideUntil and now < room.overrideUntil then return end   -- scene hold blocks presence ramps
   if offFadeRunning(room) then return end   -- 1.17.3: the off-edge glide to nightLevel owns the lights
+  if prRobot.only(pr) and pr.robotLight then
+    -- 1.17.15: robot-only occupancy with per-room robotLight config: skip if already bright, else modest level
+    if pr.robotOff then return end
+    local fadeMs = math.floor(pr.fadeInSec * 1000 + 0.5)
+    local allOff = not anyOn(room)
+    if (fromSchedule or not allOff) and not fastFade then
+      fadeMs = (tonumber(Properties["Ramp Time (sec)"]) or 90) * 1000
+    end
+    local rlLv, rlux, rtgt = prRobot.level(room, nil, pr.robotLit == true)
+    if rlLv <= 0 then
+      if not pr.robotLit then
+        dbg("robot light skipped, already bright", room.name,
+          "lux " .. tostring(rlux), "target " .. tostring(rtgt))
+      end
+      return
+    end
+    pr.robotLit = true
+    for _, l in ipairs(room.lights) do
+      if not l.overrideUntil and not l.offHold and not (fromSchedule and isLightOn(l)) then
+        local lv = prRobot.level(room, l, true)
+        local maxLv = room.max_level or 100
+        if l.max_level then maxLv = math.min(maxLv, l.max_level) end
+        local v = math.min(clamp(lv * l.scale, 0, 100), maxLv)
+        if v >= 1 then
+          if l.lastLevel == nil or math.abs(v - l.lastLevel) >= 2 then sendLevel(l, v, fadeMs) end
+        end
+      end
+    end
+    return
+  end
   if inWindow == nil then inWindow = prInWindow(room, now, lat, lon) end
   local lvl, cct
   local fixed = pr.levels ~= nil                                   -- 1.17.2: fixed walk-in levels, no lux loop
@@ -1470,10 +1557,10 @@ local function presenceDrive(room, now, inWindow, fromSchedule)
   else lvl = pr.nightLevel end
   if allOff then room.luxLatch = nil end                           -- 1.17.7: all-off ends the saturation latch
   local fadeMs = math.floor(pr.fadeInSec * 1000 + 0.5)
-  if fromSchedule or not allOff then
+  if (fromSchedule or not allOff) and not fastFade then
     -- 1.17.5: dusk / window-open turn-on; 1.17.7: every schedule pass (hold expiry, lux correction) and any
     -- drive of a room whose lights are already on (e.g. Away->Home) uses Ramp Time too. fadeInSec is only for
-    -- turning a dark room on at an occupancy edge.
+    -- turning a dark room on at an occupancy edge (or people joining a robot-only room).
     fadeMs = (tonumber(Properties["Ramp Time (sec)"]) or 90) * 1000
   end
   for _, l in ipairs(room.lights) do
@@ -1515,6 +1602,7 @@ local function prStartFade(room, now)
   room.holdKind, room.offHoldOut = nil, nil                         -- 1.17.11: the hold kind goes with the hold
   for _, l in ipairs(room.lights) do l.overrideUntil, l.offHold, l.manualOn = nil, nil, nil end   -- 1.17.11: manualOn
   pr.offAt, pr.graceUntil = nil, nil
+  pr.robotLit, pr.robotOff = nil, nil                               -- 1.17.15: reset robot light state on fade
   local lat, lon = latlon()
   pr.fadeWin = nil
   if lat and lon then pr.fadeWin = prInWindow(room, now, lat, lon) end
@@ -1582,11 +1670,18 @@ end
 local function prSetOcc(room, now, newOcc, src, immediate)
   local pr = room.pr
   local was = pr.occIn
+  local wasPeople = pr.peopleActive == true
+  local wasRobot = pr.robotActive == true
   local needUpdate = false
   pr.occIn = newOcc
+  pr.activeSrc = newOcc and src or ""
+  pr.robotActive = newOcc and prRobot.has(src, "robot") or false
+  pr.peopleActive = newOcc and prRobot.hasPeople(src) or false
   if newOcc then
     pr.lastOnSrc = src
     pr.offAt = nil                                                  -- T4
+    if pr.peopleActive then pr.robotOff = nil end
+    if pr.robotActive and not wasRobot then pr.robotOff = nil end
     if not was then
       local inGrace = pr.state == PR_VACANT and pr.graceUntil and now < pr.graceUntil
         and Properties["Presence Lighting"] == "On" and Properties["Enabled"] == "On" and not presenceAway
@@ -1595,7 +1690,8 @@ local function prSetOcc(room, now, newOcc, src, immediate)
         pr.state = PR_OCCUPIED                                      -- 1.17.9: back within the grace after the off
         fire("Room Occupied", room.name)
         prEvalWindowNow(room, now)                                  -- 1.17.11: D17
-        if not prRestore(room, now, "grace") then
+        local skipRestore = prRobot.only(pr) and pr.robotLight ~= nil
+        if skipRestore or not prRestore(room, now, "grace") then
           if pr.follow then presenceDrive(room, now)                -- 1.17.10: current target, not pre-fade
           elseif gateOpen then needUpdate = true end
         end
@@ -1618,7 +1714,8 @@ local function prSetOcc(room, now, newOcc, src, immediate)
         end
       elseif pr.state == PR_FADING then
         pr.state = PR_OCCUPIED                                      -- T6
-        if prRestore(room, now, "fade") then
+        local skipRestore = prRobot.only(pr) and pr.robotLight ~= nil
+        if not skipRestore and prRestore(room, now, "fade") then
           -- 1.17.11: re-entry during the fade-out puts the pre-fade levels back at once, like the grace
         elseif pr.follow then
           presenceDrive(room, now)
@@ -1629,6 +1726,15 @@ local function prSetOcc(room, now, newOcc, src, immediate)
             end
           end
         end
+      end
+    elseif pr.peopleActive and not wasPeople and pr.state == PR_OCCUPIED then
+      -- 1.17.15: person joined a robot-only room: promote from robot level (or dark) to presence level
+      pr.robotLit = nil
+      if pr.follow then
+        prEvalWindowNow(room, now)
+        presenceDrive(room, now, nil, false, true)
+      elseif gateOpen and Properties["Presence Lighting"] == "On" then
+        needUpdate = true
       end
     end
   elseif immediate and (pr.state == PR_OCCUPIED or pr.state == PR_HOLD) then
@@ -1693,6 +1799,7 @@ local function prReconcile(now)
         else
           local wasVacant = (pr.state == PR_VACANT)
           pr.state = PR_VACANT
+          pr.robotLit, pr.robotOff = nil, nil                       -- 1.17.15
           if not wasVacant then fire("Room Vacant", room.name) end
           -- 1.16.5: a release must not destroy a per-light hold one switch-cycle later
           if not room.released then
@@ -1720,8 +1827,66 @@ local function prReconcile(now)
   if needUpdate then safeUpdate() end
 end
 
+-- 1.17.15: robot-originated level change in a presence room (no hold, no manual log).
+function prRobot.onChange(room, light, v, now)
+  local pr = room.pr
+  local fadeMs = math.floor(pr.fadeInSec * 1000 + 0.5)
+  if pr.peopleActive then
+    -- People presence owns the room: discard the robot's level and restore the presence level.
+    local prev = light.lastLevel
+    if prev == nil then prev = light.initLevel or 0 end
+    if math.abs(v - prev) >= 1 then sendLevel(light, prev, fadeMs) end
+    dbg("robot change discarded, people present", room.name, tostring(light.id),
+      "req " .. tostring(v), "restore " .. tostring(math.floor(prev + 0.5)))
+    return
+  end
+  if v == 0 then
+    light.lastLevel = 0
+    pr.robotLit = nil
+    if pr.robotActive then
+      pr.robotOff = true
+      dbg("robot light off", room.name, tostring(light.id))
+    else
+      pr.robotOff = nil
+      if not anyOn(room) and pr.state ~= PR_VACANT then
+        pr.state, pr.offAt, pr.fadeAt = PR_VACANT, nil, nil
+        fire("Room Vacant", room.name)
+      end
+      dbg("robot light off, room vacant", room.name, tostring(light.id))
+      prSave()
+    end
+    return
+  end
+  if pr.robotLight then
+    local want, rlux, rtgt = prRobot.level(room, light, pr.robotLit == true)
+    if want <= 0 then
+      sendLevel(light, 0, fadeMs)
+      dbg("robot light suppressed, already bright", room.name, tostring(light.id),
+        "req " .. tostring(v), "lux " .. tostring(rlux), "target " .. tostring(rtgt))
+      return
+    end
+    pr.robotLit = true
+    pr.robotOff = nil
+    local maxLv = room.max_level or 100
+    if light.max_level then maxLv = math.min(maxLv, light.max_level) end
+    local targetLvl = math.min(clamp(want * light.scale, 0, 100), maxLv)
+    if math.abs(v - targetLvl) >= 2 or v > maxLv then
+      sendLevel(light, targetLvl, fadeMs)
+    else
+      light.lastLevel = v
+    end
+    dbg("robot light level", room.name, tostring(light.id),
+      "req " .. tostring(v), "set " .. tostring(math.floor(targetLvl + 0.5)),
+      "lux " .. tostring(rlux), "target " .. tostring(rtgt))
+    return
+  end
+  light.lastLevel = v
+  dbg("robot light level", room.name, tostring(light.id), tostring(v))
+end
+
 -- Manual change on a presence room (section 7 rule 4 onwards). v = new level.
 local function prManual(room, light, v, now)
+  if prRobot.isChange(room, v) then return prRobot.onChange(room, light, v, now) end
   local pr = room.pr
   local base = light.lastLevel or 0
   if pr.levelOnly and pr.follow then
@@ -1936,10 +2101,41 @@ local function parsePresence(r, room, warns)
       else warn("arrival.lateAfter") end
     end
   elseif a ~= false then warn("arrival") end
+  -- 1.17.15: per-room robot light config: "robotLight": true | false | {"dev":602,"var":1015,"target":18,"level":35}.
+  -- Omitted / false: rooms behave exactly as before on robot occupancy.
+  local robotLight
+  local rl = p.robotLight
+  if rl == true then rl = {} end
+  if type(rl) == "table" then
+    local rdev = rl.dev ~= nil and tonumber(rl.dev) or (room.lux and room.lux.dev) or nil
+    if rl.dev ~= nil and (not rdev or rdev <= 0 or rdev ~= math.floor(rdev)) then
+      warn("robotLight.dev")
+      rdev = room.lux and room.lux.dev or nil
+    end
+    local inheritVar = (rl.dev == nil or (room.lux and rdev == room.lux.dev)) and (room.lux and room.lux.var) or 1000
+    local rvar = rl.var ~= nil and tonumber(rl.var) or inheritVar
+    if rl.var ~= nil and (not rvar or rvar <= 0 or rvar ~= math.floor(rvar)) then
+      warn("robotLight.var")
+      rvar = inheritVar
+    end
+    local rtgt = ROBOT_LUX_TARGET_DEFAULT
+    if rl.target ~= nil then
+      local v = tonumber(rl.target)
+      if v and v > 0 then rtgt = v else warn("robotLight.target") end
+    end
+    local rlvl = ROBOT_LIGHT_LEVEL_DEFAULT
+    if rl.level ~= nil then
+      local v = tonumber(rl.level)
+      if v and v >= 1 and v <= 100 then rlvl = v else warn("robotLight.level") end
+    end
+    robotLight = { dev = rdev, var = rvar, target = rtgt, level = rlvl }
+  elseif rl ~= nil and rl ~= false then
+    warn("robotLight")
+  end
   local offDelay = num("offDelaySec", 180, 10, 3600, true)
   return {
     key = room.key, follow = follow, allow = allow, levelOnly = levelOnly, levels = levels,
-    nightAfterDark = nightAfterDark, arrival = arrival,
+    nightAfterDark = nightAfterDark, arrival = arrival, robotLight = robotLight,
     jsonFollow = follow, jsonOffDelaySec = offDelay,   -- 1.17.11: Rooms JSON values, for the Composer override check
     -- 1.17.9: a grace after the vacancy off fade that restores the old levels (1.17.10: dim-to-warn removed,
     -- warnLevelPct / warnSec are ignored)
@@ -1950,6 +2146,7 @@ local function parsePresence(r, room, warns)
     fadeOutSec = num("fadeOutSec", 30, 0, 300, false),
     nightLevel = num("nightLevel", tonumber(Properties["Night Level (%)"]) or 20, 0, 100, true),
     state = PR_VACANT, occIn = false, rawOcc = false, rawSrc = "unknown", lastOnSrc = "",
+    activeSrc = "", robotActive = false, peopleActive = false,
   }
 end
 
@@ -3073,6 +3270,9 @@ function OnWatchedVariableChanged(idDevice, idVariable, strValue)
     light.initLevel = v
   end
   light.pending = nil                              -- 1.16.3: a manual change explains the mismatch
+  if room.pr and prRobot.isChange(room, v) then    -- 1.17.15: robot change is not manual (no hold, no manual log)
+    return prRobot.onChange(room, light, v, now)
+  end
   -- 1.16.22: leave a trace of every change taken as manual (the Den Lamp hold of 2026-11-24 had no known source)
   prop("Last Manual Change", string.format("%s %s: %d%% (DLS last %s) %s", room.name, tostring(light.id), v,
     light.lastLevel and tostring(math.floor(light.lastLevel + 0.5)) or "none", os.date("%m-%d %H:%M:%S", now)))
