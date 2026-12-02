@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -26,12 +27,23 @@ class FakeEsp:
     def __init__(self):
         self.r = {}
         self.night_pir = set()   # v1.6.5: (roomKey, host) PIR-gated at night; empty in these doubles
+        self.resets = []         # v1.6.7: room keys asked to re-write their static ranges
+        # the same attributes Poller reads for the "restored by motion edge" log line
+        self.lock = threading.Lock()
+        self.state = {}
+        self.room_devs = {}
+        self.room_tracks = {}
 
     def set(self, key, esp, pir=None):
         self.r[key] = (esp, pir)
 
     def readings(self, night_keys=None):
         return dict(self.r)
+
+    def request_static_reset(self, key):
+        """v1.6.7: the poller asks for this on a night trip; the real watcher returns the hosts it queued."""
+        self.resets.append(key)
+        return [f"esp-{key}"]
 
 
 class FakeRobot:
