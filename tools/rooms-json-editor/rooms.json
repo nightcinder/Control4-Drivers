@@ -252,6 +252,12 @@
         "robot",
         "esp"
       ],
+      "robotLight": {
+        "dev": 602,
+        "var": 1015,
+        "target": 18,
+        "level": 35
+      },
       "levels": [
         {
           "at": "06:30",
