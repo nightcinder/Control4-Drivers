@@ -1,4 +1,4 @@
-# DLS re-architecture review — brief for Fable
+﻿# DLS re-architecture review — brief for Fable
 
 Status: review brief, 2026-12-02. Subject: `drivers/daylight-lighting-scheduler` at
 `DRIVER_VERSION 1.17.15` (commit e694c5d). Not a design document; it is the fact
@@ -328,7 +328,7 @@ Measurable, over 14 consecutive days after cutover:
 - Driver: `drivers/daylight-lighting-scheduler/Daylight_Lighting_Scheduler_driver.lua`,
   `.xml`; changelog is lines 1–330.
 - Simulator and suites: `tools/c4sim/`, `tools/c4sim/tests/`.
-- Presence poller: `/home/liesa/automation-pollers/dls-presence/dls_presence.py`,
+- Presence poller: `<pollers-dir>/automation-pollers/dls-presence/dls_presence.py`,
   `rooms.json`; interface doc `docs/room-presence-dls-interface.md`.
 - Presence-off hand-back: `docs/presence-lighting-off.md`.
 - Lux diagnosis behind §4.2: memory entry "Everything Presence lux, diagnosed
