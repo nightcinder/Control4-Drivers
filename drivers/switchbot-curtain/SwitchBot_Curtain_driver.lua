@@ -1,6 +1,11 @@
 --[[
   SwitchBot Curtain (child) driver for Control4 (OS 3.4.x)
-  Version: 2.1.4
+  Version: 2.1.5
+  Changelog 2.1.5: accept SET_POSITION with POSITION (the DLS curtain automation sends {POSITION=n}), not
+    only LEVEL, so the schedule can drive the curtain; remote log to a Loki push URL like the DLS driver;
+    "Last Command Result" property shows whether the parent took the last command, so a silent cloud
+    failure is visible in Composer. Found 2026-12-01: DLS sent SET_POSITION and the level read nil -> 0,
+    while the Director log (the only trace) is not forwarded anywhere.
   Changelog 2.1.4: accept SB_CONFIGURE from parent for auto-created child drivers
   Changelog 2.1.2: descriptions show device name and parameter values in Composer programming
   One instance = one window: a SwitchBot Curtain/Blind (Device), optionally a second unpaired motor
@@ -13,7 +18,7 @@
                  SB_DEVICES {LIST}, SB_CONFIGURE {DEVICE, LIST}
 ]]
 
-local DRIVER_VERSION = "2.1.4"
+local DRIVER_VERSION = "2.1.5"
 local PROXY_BINDING = 5001
 local CLOUD_BINDING = 1
 local COMMAND_DEBOUNCE_MS = 800   -- rapid button presses collapse into the last one
@@ -32,6 +37,7 @@ local state = {
   targetLevel = nil,   -- level the last command is heading to
   proxySetup = false,  -- SET_CAN_STOP / SET_HAS_LEVEL sent to the proxy
   holdUntil = 0,       -- os.time() until which a non-matching idle status is treated as stale
+  remoteTimer = nil,   -- self-rearming flush of the remote log (2.1.5)
   dev = {},            -- latest status per device ID
 }
 local startTimers = {}
@@ -47,9 +53,112 @@ local function setProp(name, value)
   pcall(function() C4:UpdateProperty(name, v) end)
 end
 
+-- ============================================================================
+-- Remote log (2.1.5)
+-- ============================================================================
+-- Same scheme as the DLS driver: lines are buffered and posted to a Loki push endpoint (an Alloy
+-- loki.source.api receiver) every 15 s, so the Director log can be read over the network. The SwitchBot
+-- driver used to log only to the Director, so a command that failed silently left no trace anywhere.
+local REMOTE_LOG_MAX = 500
+local REMOTE_LOG_RETRIES = 3
+local remoteBuf, remoteSec, remoteSeq = {}, 0, 0
+local remoteBusy, remoteInflight, remoteInflightId, remotePostId = false, nil, 0, 0
+local remoteFailWhy = nil
+
+local function remoteLogUrl()
+  local ok, url = pcall(function() return Properties["Remote Log URL"] end)
+  if not ok or type(url) ~= "string" then return "" end
+  return (url:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function remoteLog(line)
+  if remoteLogUrl() == "" then return end
+  local t = os.time()
+  if t == remoteSec then remoteSeq = remoteSeq + 1 else remoteSec, remoteSeq = t, 0 end
+  if #remoteBuf >= REMOTE_LOG_MAX then table.remove(remoteBuf, 1) end
+  remoteBuf[#remoteBuf + 1] = { string.format("%d%09d", t, remoteSeq * 1000), line }
+end
+
+local function remoteRequeue(batch)
+  local merged = {}
+  for _, v in ipairs(batch) do
+    v[3] = (v[3] or 0) + 1
+    if v[3] <= REMOTE_LOG_RETRIES then merged[#merged + 1] = v end
+  end
+  for _, v in ipairs(remoteBuf) do merged[#merged + 1] = v end
+  while #merged > REMOTE_LOG_MAX do table.remove(merged, 1) end
+  remoteBuf = merged
+end
+
+local function flushRemoteLog()
+  local url = remoteLogUrl()
+  if url == "" then remoteBuf = {} remoteInflight = nil return end
+  if remoteBusy and os.time() - remoteBusy < 60 then return end    -- a lost callback frees the slot after 60 s
+  if remoteBusy and remoteInflight then
+    remoteRequeue(remoteInflight)
+    remoteInflight, remoteBusy, remoteInflightId = nil, false, 0
+  end
+  if #remoteBuf == 0 then return end
+  local batch = remoteBuf
+  remoteBuf = {}
+  -- JSON built by hand: C4:JsonEncode writes Lua arrays as objects, which Loki rejects with 400.
+  local function jstr(s)
+    s = tostring(s):gsub('[%c"\\]', function(c)
+      if c == '"' then return '\\"' elseif c == "\\" then return "\\\\"
+      elseif c == "\n" then return "\\n" elseif c == "\r" then return "\\r" elseif c == "\t" then return "\\t"
+      else return string.format("\\u%04x", c:byte()) end
+    end)
+    return '"' .. s .. '"'
+  end
+  local vals = {}
+  for i, v in ipairs(batch) do vals[i] = "[" .. jstr(v[1]) .. "," .. jstr(v[2]) .. "]" end
+  local body = '{"streams":[{"stream":{"job":"control4","driver":"switchbot","version":' .. jstr(DRIVER_VERSION)
+    .. '},"values":[' .. table.concat(vals, ",") .. ']}]}'
+  remoteBusy = os.time()
+  remotePostId = remotePostId + 1
+  local myId = remotePostId
+  remoteInflight, remoteInflightId = batch, myId
+  local ok, perr = pcall(function()
+    C4:urlPost(url, body, { ["Content-Type"] = "application/json" }, false,
+      function(_, _, responseCode, _, strError)
+        if remoteInflightId ~= myId then return end
+        remoteBusy, remoteInflight, remoteInflightId = false, nil, 0
+        local code = tonumber(responseCode) or 0
+        if code < 200 or code >= 300 then
+          if not (strError and strError ~= "") and code >= 400 and code < 500 and code ~= 429 then
+            print("[SwitchBot Curtain] remote log post rejected " .. tostring(code))
+          else
+            remoteRequeue(batch)
+            local why = tostring(strError) .. " " .. tostring(responseCode)
+            if why ~= remoteFailWhy then
+              remoteFailWhy = why
+              remoteLog("remote log post failed " .. why)
+            end
+          end
+        else
+          remoteFailWhy = nil
+        end
+      end)
+  end)
+  if not ok then
+    remoteBusy, remoteInflight, remoteInflightId = false, nil, 0
+    remoteRequeue(batch)
+    local why = "urlPost error " .. tostring(perr)
+    if why ~= remoteFailWhy then remoteFailWhy = why remoteLog("remote log post failed " .. why) end
+  end
+end
+
+local function dbg(...)
+  local n, parts = select("#", ...), {}
+  for i = 1, n do parts[i] = tostring((select(i, ...))) end
+  local line = table.concat(parts, " ")
+  pcall(function() print("[SwitchBot Curtain] " .. line) end)
+  remoteLog(line)
+end
+
 local function setStatus(text)
   setProp("Status", text)
-  pcall(function() print("[SwitchBot Curtain] " .. text) end)
+  dbg(text)
 end
 
 local function stamp()
@@ -143,7 +252,7 @@ end
 -- Names and argument shapes (SET_CAN_STOP, SET_HAS_LEVEL, STOPPED with LEVEL, sent with "NOTIFY", true) come
 -- from the open-source Control4-HA-Blinds driver, which works with this proxy.
 local function sendNotify(name, params)
-  print("SwitchBot " .. stamp() .. ": SendToProxy " .. name .. " " .. paramsText(params))
+  dbg("SendToProxy " .. name .. " " .. paramsText(params))
   pcall(function() C4:SendToProxy(PROXY_BINDING, name, params, "NOTIFY", true) end)
 end
 
@@ -192,7 +301,7 @@ local function handleStatus(body)
     if waiting and state.followCount < MAX_FOLLOWUPS then
       -- Mid-move or stale cloud status: do not overwrite the expected level; check again soon.
       state.followCount = state.followCount + 1
-      print("SwitchBot " .. stamp() .. ": status level=" .. tostring(level) .. " moving="
+      dbg("status level=" .. tostring(level) .. " moving="
         .. tostring(moving) .. " target=" .. tostring(target) .. ", checking again")
       scheduleFollowUp(FOLLOWUP_MS)
     else
@@ -251,7 +360,15 @@ local function sendCommand(command, parameter)
     return
   end
   if sendToParent("SB_COMMAND", { IDS = table.concat(ids, ","), COMMAND = command, PARAMETER = parameter or "default" }) then
+    -- 2.1.5: the parent sends SB_PARENT_STATUS only when its text changes, so a success on a healthy
+    -- system is silent. Keep the send in a property, and let the reply overwrite it when one arrives.
+    setProp("Last Command Result", string.format("%s %s sent at %s", tostring(command),
+      tostring(parameter or "default"), stamp()))
+    dbg("command", tostring(command), tostring(parameter or "default"), "ids=" .. table.concat(ids, ","))
     scheduleFollowUp(FOLLOWUP_FIRST_MS)
+  else
+    setProp("Last Command Result", "not sent at " .. stamp() .. ": no parent (bind SwitchBot Cloud)")
+    dbg("command not sent: no parent binding")
   end
 end
 
@@ -292,6 +409,13 @@ local function queueCommand(command, parameter, targetLevel)
   end
 end
 
+local function levelParam(t)
+  -- 2.1.5: the DLS curtain automation sends SET_POSITION with {POSITION=n}. Before this the driver read
+  -- LEVEL only, so the value was nil, setLevel turned nil into 0, and every scheduled move became a close
+  -- (or, when the command never reached the handler, nothing at all).
+  return t.POSITION or t.Position or t.position or t.LEVEL or t.Level or t.level
+end
+
 local function setLevel(level)
   level = clamp(math.floor(tonumber(level) or 0), 0, 100)
   local pos = levelToPosition(level)
@@ -319,15 +443,31 @@ local function startTimer(ms, fn)
   if ok then startTimers[#startTimers + 1] = timer end
 end
 
+-- 2.1.5: one self-rearming timer for the remote log, kept out of startTimers so the list cannot grow.
+local scheduleRemoteFlush
+scheduleRemoteFlush = function()
+  local ok, timer = pcall(function()
+    return C4:SetTimer(15000, function()
+      state.remoteTimer = nil
+      flushRemoteLog()
+      scheduleRemoteFlush()
+    end)
+  end)
+  if ok then state.remoteTimer = timer end
+end
+
 function OnDriverLateInit()
   state.proxySetup = false
   sendProxySetup()
   startTimer(5000, function() sendProxySetup() end)
   -- Give the parent a moment to start, then tell it which devices to poll.
   startTimer(3000, function() register() end)
+  scheduleRemoteFlush()
+  dbg("driver " .. DRIVER_VERSION .. " loaded, remote log " .. (remoteLogUrl() ~= "" and "on" or "off"))
 end
 
 function OnDriverDestroyed()
+  if state.remoteTimer then pcall(function() state.remoteTimer:Cancel() end); state.remoteTimer = nil end
   if state.followTimer then pcall(function() state.followTimer:Cancel() end); state.followTimer = nil end
   if state.cmdTimer then pcall(function() state.cmdTimer:Cancel() end); state.cmdTimer = nil end
   for _, timer in ipairs(startTimers) do pcall(function() timer:Cancel() end) end
@@ -356,7 +496,7 @@ function ExecuteCommand(strCommand, tParams)
   if strCommand == "LUA_ACTION" then
     strCommand = tParams.ACTION
     if strCommand == nil then
-      print("SwitchBot: LUA_ACTION with no ACTION parameter, ignoring")
+      dbg("LUA_ACTION with no ACTION parameter, ignoring")
       return
     end
   end
@@ -364,7 +504,9 @@ function ExecuteCommand(strCommand, tParams)
     onStatus(tParams)
     return
   elseif strCommand == "SB_PARENT_STATUS" then
-    setStatus(tostring(tParams.TEXT or ""))
+    local text = tostring(tParams.TEXT or "")
+    setStatus(text)
+    setProp("Last Command Result", "cloud: " .. text .. " at " .. stamp())
     return
   elseif strCommand == "SB_DEVICES" then
     local list = tostring(tParams.LIST or "None")
@@ -388,7 +530,7 @@ function ExecuteCommand(strCommand, tParams)
     register()
     return
   end
-  print("SwitchBot " .. stamp() .. ": ExecuteCommand " .. tostring(strCommand))
+  dbg("ExecuteCommand " .. tostring(strCommand) .. " " .. paramsText(tParams))
   if strCommand == "ACTION_OPEN" then strCommand = "Open"
   elseif strCommand == "ACTION_CLOSE" then strCommand = "Close"
   elseif strCommand == "ACTION_REFRESH" then
@@ -402,15 +544,15 @@ function ExecuteCommand(strCommand, tParams)
   elseif strCommand == "Stop" or strCommand == "STOP" then
     queueCommand("pause", "default", nil)
   elseif strCommand == "Set Position" or strCommand == "SET_POSITION" then
-    setLevel(tParams.LEVEL or tParams.Level or tParams.level)
+    setLevel(levelParam(tParams))
   end
 end
 
 -- Proxy (shade) commands from Composer, UI and programming.
 function ReceivedFromProxy(idBinding, strCommand, tParams)
   tParams = tParams or {}
-  print("SwitchBot " .. stamp() .. ": ReceivedFromProxy binding=" .. tostring(idBinding)
-    .. " command=" .. tostring(strCommand) .. " params=" .. paramsText(tParams))
+  dbg("ReceivedFromProxy binding=" .. tostring(idBinding) .. " command=" .. tostring(strCommand)
+    .. " params=" .. paramsText(tParams))
   -- Confirmed from a live log (2026-11-04): the Navigator open/close buttons send UP and DOWN.
   -- UP = open and DOWN = close is the assumed mapping (confirm by watching the curtain).
   if strCommand == "OPEN" or strCommand == "UP" then
@@ -437,5 +579,11 @@ function ReceivedFromProxy(idBinding, strCommand, tParams)
     end
   elseif strCommand == "SET_LEVEL" then
     setLevel(tParams.LEVEL)
+  elseif strCommand == "SET_POSITION" or strCommand == "Set Position" then
+    -- 2.1.5: a driver (DLS) or programming can send the position by device id; accept it here too, so the
+    -- command works whichever handler the Director picks.
+    setLevel(levelParam(tParams))
+    setProp("Last Command Result", string.format("SET_POSITION %s received at %s",
+      tostring(levelParam(tParams)), stamp()))
   end
 end
