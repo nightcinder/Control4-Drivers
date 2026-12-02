@@ -485,3 +485,47 @@ Upstairs was released afterwards.
 6. **Event delay: partly answered.** The level event reached a driver on the
    EA-1 within the same second as the command. The driver-to-brain hop is still
    to be timed once the actuator exists.
+
+## 17. Known risks and edge cases in this design
+
+The design removes one class of bug (latches, schedule edges, reload state, two
+configs). It does not remove these. Each needs a decision or a test, and some
+will only show up by living with it.
+
+1. **Sensors decide rule S2, not the architecture.** A still person can be
+   dropped; a cat or a stuck static target can hold a room. The 10-minute night
+   stuck rule can switch lights off on a person sitting still at night.
+2. **Unsensed space.** The great-room sensors do not cover the kitchen or
+   dining area. Someone there for more than 20 minutes reads as an empty
+   Living Room, and its lights fade off.
+3. **"Not ours, so a human" has false positives.** A LIFX bulb that loses power
+   and returns at full brightness, a Lutron timeclock or scene, Composer
+   programming, "All Lights Off", a voice command, and DLS itself during the
+   migration all look like a hand and create an override.
+4. **Rooms without a sensor still need a time rule.** In `assumed` rooms an
+   override ends at the next day-part boundary. A level set at 20:55 can be
+   taken back at 21:00. This is the old kind of edge and stays until the room
+   gets a sensor; a minimum hold time softens it.
+5. **A scene is lost when the room empties.** Set Dinner, leave for 25 minutes,
+   come back to the automatic level. May or may not be wanted.
+6. **Daylight estimate is the weakest part.** The sensor is coarse and the EP1
+   curve wobbled during the 2026-12-02 test. Wrong thresholds give a level that
+   is smoothly, consistently wrong. Lights coming on from fully off at dusk in
+   an occupied room are visible however slow the fade.
+7. **liesa is a single point.** If the brain dies while lights are on, nothing
+   turns them off. A dead-man rule in the actuator would fix that and add an
+   edge of its own. The container also installs packages at start, so a restart
+   with no network does not come back.
+8. **Low-end levels are untested.** A 5% night level or a 1% wake step may be
+   below a Lutron load's low-end trim (no light, or flicker).
+9. **House Home/Away errors** (phone on Android Auto, Life360 stale) switch
+   `assumed` rooms on or off wrongly.
+10. **Wake, arrival and the robot are still special inputs.** Fewer than the
+    eleven owners today, but each is a place for a bug.
+11. **Not everything in the old driver was read.** The extraction covered the
+    platform facts and the changelog. A guard that exists for a reason nobody
+    wrote down could be lost.
+
+Expect a tuning week. The test of the design is what kind of fix each problem
+needs: changing a number in a profile is the design working; adding a new flag
+that has to survive a restart is the old problem coming back.
