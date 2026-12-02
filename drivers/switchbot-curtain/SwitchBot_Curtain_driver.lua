@@ -1,6 +1,11 @@
 --[[
   SwitchBot Curtain (child) driver for Control4 (OS 3.4.x)
-  Version: 2.1.5
+  Version: 2.1.6
+  Changelog 2.1.6: open and close go through setPosition (the SwitchBot command the Control4 blind proxy itself
+    uses), not turnOn/turnOff. Evidence 2026-12-01 22:44: a single UP to the Lounge proxy sent setPosition
+    0,ff,0 and the curtain moved 90 -> 0, and DOWN sent setPosition and moved it back, while the DLS OPEN at
+    07:36 (turnOn) and CLOSE at 17:09 (turnOff) were accepted by the cloud with statusCode 100 and moved
+    nothing. turnOn/turnOff stay unused except pause; setLevel also applies Invert Level.
   Changelog 2.1.5: accept SET_POSITION with POSITION (the DLS curtain automation sends {POSITION=n}), not
     only LEVEL, so the schedule can drive the curtain; remote log to a Loki push URL like the DLS driver;
     "Last Command Result" property shows whether the parent took the last command, so a silent cloud
@@ -18,7 +23,7 @@
                  SB_DEVICES {LIST}, SB_CONFIGURE {DEVICE, LIST}
 ]]
 
-local DRIVER_VERSION = "2.1.5"
+local DRIVER_VERSION = "2.1.6"
 local PROXY_BINDING = 5001
 local CLOUD_BINDING = 1
 local COMMAND_DEBOUNCE_MS = 800   -- rapid button presses collapse into the last one
@@ -538,9 +543,9 @@ function ExecuteCommand(strCommand, tParams)
     return
   end
   if strCommand == "Open" or strCommand == "OPEN" then
-    queueCommand("turnOn", "default", 100)
+    setLevel(100)
   elseif strCommand == "Close" or strCommand == "CLOSE" then
-    queueCommand("turnOff", "default", 0)
+    setLevel(0)
   elseif strCommand == "Stop" or strCommand == "STOP" then
     queueCommand("pause", "default", nil)
   elseif strCommand == "Set Position" or strCommand == "SET_POSITION" then
@@ -556,26 +561,26 @@ function ReceivedFromProxy(idBinding, strCommand, tParams)
   -- Confirmed from a live log (2026-11-04): the Navigator open/close buttons send UP and DOWN.
   -- UP = open and DOWN = close is the assumed mapping (confirm by watching the curtain).
   if strCommand == "OPEN" or strCommand == "UP" then
-    queueCommand("turnOn", "default", 100)
+    setLevel(100)
   elseif strCommand == "CLOSE" or strCommand == "DOWN" then
-    queueCommand("turnOff", "default", 0)
+    setLevel(0)
   elseif strCommand == "STOP" then
     queueCommand("pause", "default", nil)
   elseif strCommand == "SET_LEVEL_TARGET" then
     -- Blind proxy: LEVEL_TARGET carries 0-100, or an open/closed marker (unverified names).
     local t = tParams.LEVEL_TARGET
     if t == "LEVEL_TARGET_OPEN" then
-      queueCommand("turnOn", "default", 100)
+      setLevel(100)
     elseif t == "LEVEL_TARGET_CLOSED" then
-      queueCommand("turnOff", "default", 0)
+      setLevel(0)
     else
       setLevel(t)
     end
   elseif strCommand == "TOGGLE" then
     if (state.lastLevel or 0) > 0 then
-      queueCommand("turnOff", "default", 0)
+      setLevel(0)
     else
-      queueCommand("turnOn", "default", 100)
+      setLevel(100)
     end
   elseif strCommand == "SET_LEVEL" then
     setLevel(tParams.LEVEL)
