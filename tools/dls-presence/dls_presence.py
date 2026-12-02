@@ -43,7 +43,7 @@ import csv, json, math, os, re, smtplib, socket, sys, threading, time, urllib.pa
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.6.6"  # v1.6.6: rooms.json esp entry "numbers" writes ESPHome number entities (e.g. mmWave ranges) on every connect; v1.6.5: rooms.json esp entry "nightPir": false drops that device's PIR as motion evidence inside the room night window (cats); v1.6.4: press EPP static apply buttons on connect (rooms.json applyStatic); v1.6.3: log what restores a stuck sensor at night; v1.6.2: tracking entity counts as motion; night stuck rule (rooms.json "night")
+VERSION = "1.6.7"  # v1.6.7: night rule re-writes the EPP static ranges and presses the static apply buttons to clear a latched static_presence; a night-rule trip is restored only by sustained motion (rooms.json "restoreHoldSec", default 60 s, 0 disables); v1.6.6: rooms.json esp entry "numbers" writes ESPHome number entities (e.g. mmWave ranges) on every connect; v1.6.5: rooms.json esp entry "nightPir": false drops that device's PIR as motion evidence inside the room night window (cats); v1.6.4: press EPP static apply buttons on connect (rooms.json applyStatic); v1.6.3: log what restores a stuck sensor at night; v1.6.2: tracking entity counts as motion; night stuck rule (rooms.json "night")
 # was 1.6.1:  # v1.6.1: UniFi with no client series is unknown (None), not away; _last_ok only on data
 PROM = os.environ.get("PROM_URL", "http://localhost:9090").rstrip("/")
 HOST = os.environ.get("EA1_HOST", "")
@@ -74,6 +74,7 @@ ROOMS_FILE = os.environ.get("ROOMS_FILE", "/etc/dls-presence.rooms.json")
 OCC_REPEAT_SEC = float(os.environ.get("OCC_REPEAT_SEC", "60"))
 STUCK_ON_MIN = float(os.environ.get("STUCK_ON_MIN", "240"))
 SRC_UNKNOWN_SEC = float(os.environ.get("SRC_UNKNOWN_SEC", "180"))
+RESTORE_HOLD_SEC = 60.0  # v1.6.7: sustained motion needed to restore a night-rule trip; rooms.json "restoreHoldSec"
 ESPHOME_PORT = int(os.environ.get("ESPHOME_PORT", "6053"))
 ROBOT_URL = os.environ.get("ROBOT_URL", "").strip()
 ROBOT_POLL = float(os.environ.get("ROBOT_POLL_SEC", "15"))
@@ -617,12 +618,15 @@ def ea1_batch(lines):
 
 # ---------------------------------------------------------------- per-room config
 class RoomCfg:
-    def __init__(self, key, sources, stuck_min, esp, robot, night=None):
+    def __init__(self, key, sources, stuck_min, esp, robot, night=None, restore_hold=RESTORE_HOLD_SEC):
         self.key = key
         # v1.6.2: optional night rule (from_min, to_min, stuck_min): inside the window an occupancy sensor that
         # reads 1 with no motion (PIR or tracking) for stuck_min counts as vacant. Static mmWave alone held the
         # Living Room "occupied" all night on 2026-11-26/27 with nobody there.
         self.night = night
+        # v1.6.7: after the night rule forced 0, a night trip only restores after restore_hold seconds of
+        # continuous motion evidence; a single transient tracking/PIR edge no longer restores it. 0 disables.
+        self.restore_hold = float(restore_hold)
         self.sources = list(sources)       # priority order, allow-list
         self.stuck_min = float(stuck_min)  # 0 = never time out
         self.esp = list(esp)               # [{"host", "key", "entity", "pir"}]
@@ -722,7 +726,12 @@ def load_rooms(path, log=print):
                 night = (fm, tm, ns)
             except Exception as e:
                 log(f"rooms: {key}.night invalid ({e}), ignored")
-        out[key] = RoomCfg(key, src, stuck, esp, robot, night)
+        # v1.6.7: sustained-motion hold for restoring a night-rule trip; 0 disables it.
+        hold = c.get("restoreHoldSec", RESTORE_HOLD_SEC)
+        if not isinstance(hold, (int, float)) or isinstance(hold, bool) or hold < 0:
+            log(f"rooms: {key}.restoreHoldSec invalid, using default")
+            hold = RESTORE_HOLD_SEC
+        out[key] = RoomCfg(key, src, stuck, esp, robot, night, hold)
     return out
 
 
@@ -735,6 +744,8 @@ class RoomTracker:
         self.on_since = None
         self.evidence = None
         self.tripped = False
+        self.tripped_night = False   # v1.6.7: the trip came from the night rule, so the restore hold applies
+        self.restore_since = None    # v1.6.7: first moment of the current run of motion evidence while tripped
         self.last_esp = None
         self.last_pir = None
         self.last_robot = None
@@ -745,17 +756,31 @@ class RoomTracker:
         """esp, pir, robot: True/False/None. robot is None when the room does not use it. Returns a dict."""
         stuck_event = False
         was_tripped, untrip = self.tripped, False
+        night = in_night(self.cfg, now)   # v1.6.7: needed before the evidence block
+        hold = self.cfg.restore_hold
         if esp is True and self.last_esp is not True:
             self.on_since = now
         if esp is not True:
             self.on_since = None
         if esp is False:
-            self.tripped = False
+            self.tripped = self.tripped_night = False
+            self.restore_since = None
+        # v1.6.7: after the night rule forced 0, only sustained motion restores the room. One transient tracking
+        # or PIR edge used to unlatch the night trip; the Bar EPP throws those edges in an empty room.
+        if self.tripped and self.tripped_night and hold > 0:
+            if pir is True:
+                if self.restore_since is None:
+                    self.restore_since = now
+                if now - self.restore_since >= hold:
+                    self.tripped, self.tripped_night, self.restore_since = False, False, None
+                    self.evidence, untrip = now, was_tripped
+            else:
+                self.restore_since = None
         # other evidence (PIR rising edge, any robot edge in this room) restores a stuck sensor and resets the stuck timer
-        if pir is True and self.last_pir is not True:
+        elif pir is True and self.last_pir is not True:
             self.evidence, self.tripped = now, False
             untrip = was_tripped   # v1.6.3: a stuck sensor was restored by a motion/tracking rising edge
-        elif pir is True and in_night(self.cfg, now):
+        elif pir is True and night:
             self.evidence = now   # v1.6.2: at night, ongoing motion/tracking keeps the stuck timer reset
         if robot is not None and self.last_robot is not None and robot != self.last_robot:
             self.evidence, self.tripped = now, False
@@ -765,12 +790,13 @@ class RoomTracker:
         if robot is not None:
             self.last_robot = robot
 
-        night = in_night(self.cfg, now)
         limit = self.cfg.night[2] if night else self.cfg.stuck_min   # v1.6.2
         if limit > 0 and esp is True and not self.tripped and self.on_since is not None:
             base = max(self.on_since, self.evidence or 0.0)
             if now - base >= limit * 60:
                 self.tripped = True
+                self.tripped_night = night   # v1.6.7: only this kind of trip needs the sustained restore
+                self.restore_since = None
                 stuck_event = True
         esp_eff = None if self.tripped else esp
         rob_eff = robot if "robot" in self.cfg.sources else None
@@ -920,6 +946,8 @@ class EsphomeWatcher:
         self.room_devs = {}  # roomKey -> [(host, entity, pir)]
         self.room_tracks = {}  # v1.6.2: roomKey -> [(host, track entity)], combined with PIR as motion evidence
         self.night_pir = set()  # v1.6.5: {(roomKey, host)} devices whose PIR is not motion evidence at night
+        self.room_static = {}  # v1.6.7: roomKey -> [host] devices with applyStatic, for the night static reset
+        self.static_pending = set()  # v1.6.7: hosts asked to re-write their static numbers and press apply
         self.devs = {}       # host -> {"key": str, "objs": set}
         for key, devs in room_esp.items():
             self.room_devs[key] = []
@@ -931,6 +959,7 @@ class EsphomeWatcher:
                 dev = self.devs.setdefault(host, {"key": d.get("key") or "", "objs": set()})
                 if d.get("applyStatic"):
                     dev["apply"] = True   # v1.6.4: press the EPP static apply buttons after every connect
+                    self.room_static.setdefault(key, []).append(host)   # v1.6.7
                 if d.get("numbers"):
                     dev.setdefault("numbers", {}).update(d["numbers"])   # v1.6.6: number entities set on every connect
                 dev["objs"].add(d["entity"])
@@ -955,6 +984,50 @@ class EsphomeWatcher:
                     self.lux[(h, oid)] = None
             self.up[host] = False
 
+    def request_static_reset(self, key):
+        """v1.6.7: re-write a room's static ranges and press its static apply buttons. Used when the night rule
+        trips on a latched static_presence (the EPP static target holds 1 in an empty room). Returns the hosts."""
+        hosts = list(dict.fromkeys(self.room_static.get(key, ())))
+        if hosts:
+            with self.lock:
+                self.static_pending.update(hosts)
+        return hosts
+
+    def _take_static_reset(self, host):
+        with self.lock:
+            if host in self.static_pending:
+                self.static_pending.discard(host)
+                return True
+        return False
+
+    def _write_numbers(self, host, cli, nums):
+        """v1.6.6: nums is {object_id: (key, value)}; bad values are logged and skipped."""
+        written = []
+        for oid, (nkey, val) in (nums or {}).items():
+            try:
+                cli.number_command(nkey, float(val))
+                written.append(f"{oid}={val}")
+            except Exception as e:
+                self.log(f"esp {host}: number {oid}={val} failed: {type(e).__name__}")
+        if written:
+            self.log(f"esp {host}: numbers applied {', '.join(written)}")
+        return written
+
+    async def _press_static(self, host, cli, btns, delay=0.0, why="after connect"):
+        """v1.6.4/v1.6.7: press both EPP static apply buttons, shared by connect and the night reset."""
+        import asyncio   # v1.6.7: the module imports asyncio lazily; this method used it unimported
+        if delay:
+            await asyncio.sleep(delay)
+        pressed = []
+        for oid in ("apply_static_range_settings", "apply_static_sensitivity_settings"):
+            if oid in (btns or {}):
+                cli.button_command(btns[oid])
+                pressed.append(oid)
+                await asyncio.sleep(2)
+        if pressed:
+            self.log(f"esp {host}: pressed static apply buttons {why}")
+        return pressed
+
     async def _device_loop(self, host, dev):
         import asyncio
         try:
@@ -973,35 +1046,22 @@ class EsphomeWatcher:
                 entities, _services = await cli.list_entities_services()
                 keys = {e.key: e.object_id for e in entities
                         if type(e).__name__ == "BinarySensorInfo" and e.object_id in dev["objs"]}
-                if dev.get("apply"):   # v1.6.4: EPP static range/sensitivity reset to radar defaults after a reboot
+                btns, nums = {}, {}
+                if dev.get("apply") or dev.get("numbers"):
                     btns = {e.object_id: e.key for e in entities if type(e).__name__ == "ButtonInfo"}
-
-                    async def _press(cli=cli, btns=btns, host=host):
-                        await asyncio.sleep(15)
-                        for oid in ("apply_static_range_settings", "apply_static_sensitivity_settings"):
-                            if oid in btns:
-                                cli.button_command(btns[oid])
-                                await asyncio.sleep(2)
-                        self.log(f"esp {host}: pressed static apply buttons after connect")
-
-                    asyncio.ensure_future(_press())
-                if dev.get("numbers"):   # v1.6.6: ranges/sensitivities that must survive a device reboot
-                    nums = {e.object_id: e.key for e in entities if type(e).__name__ == "NumberInfo"}
-                    applied, absent = [], []
-                    for oid, val in dev["numbers"].items():
-                        if oid in nums:
-                            try:
-                                cli.number_command(nums[oid], float(val))
-                                applied.append(f"{oid}={val}")
-                            except Exception as e:
-                                self.log(f"esp {host}: number {oid}={val} failed: {type(e).__name__}")
+                    nummap = {e.object_id: e.key for e in entities if type(e).__name__ == "NumberInfo"}
+                    absent = []
+                    for oid, val in dev.get("numbers", {}).items():
+                        if oid in nummap:
+                            nums[oid] = (nummap[oid], val)
                         else:
                             absent.append(oid)
-                    if applied:
-                        self.log(f"esp {host}: numbers applied {', '.join(applied)}")
+                    self._write_numbers(host, cli, nums)   # v1.6.6: ranges that must survive a device reboot
                     if absent:
                         have = sorted(e.object_id for e in entities if type(e).__name__ == "NumberInfo")
                         self.log(f"esp {host}: no number {absent}; device has {have}")
+                if dev.get("apply"):   # v1.6.4: EPP static range/sensitivity reset to radar defaults after a reboot
+                    asyncio.ensure_future(self._press_static(host, cli, btns, 15))
                 missing = dev["objs"] - set(keys.values())
                 missing_reason = None
                 if missing:
@@ -1041,6 +1101,12 @@ class EsphomeWatcher:
                 delay = 5
                 while cli.is_connected:
                     set_health(f"esp:{host}", not missing, 60, reason=missing_reason)
+                    if dev.get("apply") and self._take_static_reset(host):   # v1.6.7: night rule hit a latched static target
+                        try:
+                            self._write_numbers(host, cli, nums)
+                            await self._press_static(host, cli, btns, 0, "to clear a latched static target")
+                        except Exception as e:
+                            self.log(f"esp {host}: static reset failed: {type(e).__name__}")
                     await asyncio.sleep(1)
                 raise ConnectionError("disconnected")
             except Exception as e:
@@ -1201,6 +1267,11 @@ class Poller:
             r = tr.evaluate(now, esp, pir, rob, docked)
             if r["stuck"] and r.get("night"):   # v1.6.2: expected at night, log only (no alert)
                 self.log(f"{key}: night rule, esp read 1 for {cfg.night[2]:g} min with no motion; sending 0 stuck")
+                if self.esp is not None:   # v1.6.7: clear a latched EPP static target
+                    hosts = self.esp.request_static_reset(key)
+                    if hosts:
+                        self.log(f"{key}: re-writing static ranges and pressing static apply on "
+                                 f"{', '.join(sorted(hosts))} to clear the latched static target")
             elif r["stuck"]:
                 self.log(f"{key}: esp read 1 for {cfg.stuck_min:g} min with no motion; sending 0 stuck")
                 self.notify("DLS presence: sensor stuck on",
