@@ -577,15 +577,12 @@ evenings, nights and mornings.
 
 Checks 5, 6 and 7 are reads. 1 to 4 need the actuator or send commands.
 
-## 16. Owner decisions needed
+## 16. Owner decisions (answered 2026-12-02)
 
-Each has a default; the build proceeds on the default unless changed.
-
-1. **Weekend mornings.** What time should the morning light start on days off? Default 08:00.
-2. **Lights turned off by hand while you stay in the room.** Default: they stay off until you leave. (The old driver brought them back at dusk; the owner was unsure about that.)
-3. **Laundry switch.** Today, switching the laundry light off while standing in it turns it back on, because presence owns on and off there. Default: keep.
-4. **Lamps while Away.** If the phone reads Away but someone is in the Living Room, the Downstairs lamps behave as if Home. Default: yes.
-
+1. **Weekend mornings** start at 08:00.
+2. **Lights turned off by hand while you stay in the room** stay off until you leave. They do not come back at dusk.
+3. **Laundry switch.** Presence owns on and off: switching the light off while standing in the room turns it back on.
+4. **Lamps while Away.** Presence wins: if the phone reads Away but someone is in the Living Room, the Downstairs lamps behave as if Home.
 ## 17. Owner decisions already recorded, kept as rules
 
 - Room occupancy outranks house Away. A room that empties while Away turns off normally.
