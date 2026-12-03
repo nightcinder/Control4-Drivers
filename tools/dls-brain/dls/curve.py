@@ -230,9 +230,18 @@ def evaluate_curve(
     explicit_wrap = anchors[0][0].strip() == "00:00"
 
     if now < resolved[0].time:
-        # Before first anchor today: if not 00:00 start, hold last anchor value.
+        previous = resolve_curve_anchors(
+            anchors, d - timedelta(days=1), wake_workday, wake_weekend,
+            location=location, sun_cache=sun_cache,
+        )
+        for a0, a1 in zip(previous, previous[1:]):
+            if a0.time <= now < a1.time:
+                if interp == "step":
+                    return a0.value
+                frac = (now - a0.time) / (a1.time - a0.time)
+                return _interp_value(a0.value, a1.value, frac, is_cct=is_cct)
         if not explicit_wrap:
-            return resolved[-1].value
+            return previous[-1].value
         return resolved[0].value
 
     for i in range(len(resolved) - 1):

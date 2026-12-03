@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from dls.config import HouseConfig, RoomConfig
-from dls.curve import resolve_time_expr, round_half_up, sun_elevation
+from dls.curve import resolve_time_expr, sun_elevation
 from dls.model import desired
 from dls.override import (
     clear_room_overrides,
@@ -15,11 +15,10 @@ from dls.override import (
     is_in_hours,
     take_vacancy_snapshot,
 )
-from dls.state import PersistedState, RoomPersistedState
+from dls.state import PersistedState
 
 AWAY_DEBOUNCE = timedelta(minutes=5)
 DAY_STUCK_MIN = 240.0
-RESTORE_HOLD_SEC = 60.0
 UNKNOWN_DEGRADED_SEC = 180.0
 DEGRADED_VACANT_AFTER = timedelta(hours=2)
 ROBOT_GONE_DELAY = timedelta(seconds=90)
@@ -35,17 +34,9 @@ class SensorReading:
 
 @dataclass
 class RoomSensorEval:
-    """In-memory edge-tracking for one sensor room (reconstructible from state/sensors)."""
+    """Sensor evidence that is re-read after a restart."""
 
-    on_since: datetime | None = None
-    evidence: datetime | None = None
-    tripped: bool = False
-    tripped_night: bool = False
-    restore_since: datetime | None = None
-    last_esp: bool | None = None
-    last_motion: bool | None = None
     unknown_since: datetime | None = None
-    last_robot: bool = False
 
 
 @dataclass
@@ -67,19 +58,7 @@ class OccupancyManager:
             sid: SensorReading() for sid in config.sensors
         }
         self.phone_states: dict[str, bool] = {}
-        self.robot_in_room: dict[str, bool] = {rid: False for rid in config.rooms}
-        self.evals: dict[str, RoomSensorEval] = {}
-        self._last_clock: datetime | None = None
-        for rid, room in config.rooms.items():
-            rs = self.state.rooms.setdefault(rid, RoomPersistedState())
-            ev = RoomSensorEval()
-            if rs.occupancy == "uncertain":
-                ev.tripped = True
-                ev.tripped_night = True
-            elif rs.occupancy == "people":
-                ev.on_since = rs.since
-                ev.evidence = rs.last_people_time or rs.since
-            self.evals[rid] = ev
+        self.evals = {rid: RoomSensorEval() for rid in state.rooms}
 
     def in_sensor_night(self, now: datetime) -> bool:
         sn = self.config.sensor_night
@@ -170,20 +149,13 @@ class OccupancyManager:
         old_eff = self.effectively_home()
         events: list[OccupancyEvent] = []
 
-        # 04:00 resets presence latch (spec 8.2)
-        if self._last_clock is not None:
-            prev_local = (
-                self._last_clock.astimezone(loc.tz)
-                if self._last_clock.tzinfo
-                else self._last_clock.replace(tzinfo=loc.tz)
-            )
-            reset_today = datetime.combine(
-                local_now.date(), datetime.min.time().replace(hour=4), tzinfo=loc.tz
-            )
-            if prev_local < reset_today <= local_now:
-                house.presence_latch = False
-                house.phone_came_home_while_latched = False
-        self._last_clock = now
+        reset = local_now.replace(hour=4, minute=0, second=0, microsecond=0)
+        if local_now < reset:
+            reset -= timedelta(days=1)
+        if house.presence_latch_at is not None and house.presence_latch_at < reset:
+            house.presence_latch = False
+            house.presence_latch_at = None
+            house.phone_came_home_while_latched = False
 
         any_home = self.any_phone_home() or arrival_trigger
         if any_home:
@@ -200,14 +172,16 @@ class OccupancyManager:
                     house.away_since = None
                     if house.presence_latch and house.phone_came_home_while_latched:
                         house.presence_latch = False
+                        house.presence_latch_at = None
                         house.phone_came_home_while_latched = False
 
         # Presence latch: set if any home_if_occupied room is people while no phone Home
-        if not self.any_phone_home():
+        if not house.presence_latch and not self.any_phone_home():
             for rid in self.config.home_if_occupied:
                 rs = self.state.rooms.get(rid)
-                if rs is not None and rs.occupancy == "people":
+                if rs is not None and rs.occupancy == "people" and rs.arrival_end_time is None:
                     house.presence_latch = True
+                    house.presence_latch_at = now
                     house.phone_came_home_while_latched = False
                     break
 
@@ -217,22 +191,21 @@ class OccupancyManager:
         # House goes Away: clear overrides in vacant sensor rooms (spec 6)
         if home_exited or (old_eff and not self.effectively_home()):
             for rid, room in self.config.rooms.items():
-                rs = self.state.rooms[rid]
-                if room.source == "sensor" and rs.occupancy == "vacant":
+                rs = self.state.rooms.get(rid)
+                if rs is not None and room.source == "sensor" and rs.occupancy == "vacant":
                     clear_room_overrides(room, self.state)
 
         # Arrival lighting (spec 8.5): Home edge after dark, arrival: true, not occupied
         if home_entered and sun_elevation(local_now, location=loc) < 0.0:
             for rid, room in self.config.rooms.items():
-                if not room.enabled or not room.arrival or room.source != "sensor":
+                if not room.enabled or room.owner != "brain" or not room.arrival or room.source != "sensor":
                     continue
                 rs = self.state.rooms[rid]
-                if rs.occupancy == "vacant":
-                    profile = self.config.profiles[room.profile]
+                if rs.occupancy == "vacant" and not rs.degraded:
                     rs.occupancy = "people"
                     rs.since = now
                     rs.last_people_time = now
-                    rs.arrival_end_time = now + profile.off_delay
+                    rs.arrival_end_time = now + effective_off_delay(room, now, self.config, self.state)
                     events.append(
                         OccupancyEvent(
                             room_id=rid,
@@ -258,6 +231,8 @@ class OccupancyManager:
         esp, motion = self.room_sensor_signals(room, now)
         night = self.in_sensor_night(now)
         events: list[OccupancyEvent] = []
+        if awaiting_reread:
+            return events
 
         # Degraded handling (spec 8.4)
         if esp is None:
@@ -267,13 +242,16 @@ class OccupancyManager:
                 rs.degraded = True
                 rs.degraded_since = now
             if rs.degraded and rs.degraded_since is not None:
-                if (now - rs.degraded_since) >= DEGRADED_VACANT_AFTER and rs.occupancy != "vacant":
+                if (now - rs.degraded_since) >= DEGRADED_VACANT_AFTER and (
+                    rs.occupancy != "vacant" or rs.since is None or rs.since < rs.degraded_since
+                ):
                     old = rs.occupancy
                     take_vacancy_snapshot(room, now, current_levels, self.config, self.state)
                     clear_room_overrides(room, self.state)
                     rs.occupancy = "vacant"
                     rs.since = now
                     rs.walk_in_level = None
+                    rs.arrival_end_time = None
                     events.append(
                         OccupancyEvent(room.id, old, "vacant", "degraded_timeout")
                     )
@@ -284,46 +262,14 @@ class OccupancyManager:
                 rs.degraded = False
                 rs.degraded_since = None
 
-        if awaiting_reread:
-            # Wait for sensors to re-read within 30 s after restart (spec 5)
-            ev.last_esp = esp
-            ev.last_motion = motion
-            return events
-
-        # Track on_since and motion evidence
-        if esp is True and ev.last_esp is not True:
-            ev.on_since = now
-        if esp is not True:
-            ev.on_since = None
-        if esp is False:
-            ev.tripped = False
-            ev.tripped_night = False
-            ev.restore_since = None
-
-        untrip = False
-        if ev.tripped and ev.tripped_night:
-            if motion is True:
-                if ev.restore_since is None:
-                    ev.restore_since = now
-                if (now - ev.restore_since).total_seconds() >= RESTORE_HOLD_SEC:
-                    ev.tripped = False
-                    ev.tripped_night = False
-                    ev.restore_since = None
-                    ev.evidence = now
-                    untrip = True
-            else:
-                ev.restore_since = None
-        elif motion is True and ev.last_motion is not True:
-            ev.evidence = now
-            if ev.tripped:
-                ev.tripped = False
-                untrip = True
-        elif motion is True and night:
-            ev.evidence = now
-
-        ev.last_esp = esp
-        if motion is not None:
-            ev.last_motion = motion
+        # A live motion signal suspends the timer. With no running timer
+        # saved, a clear motion input on reconnect starts a fresh countdown.
+        untrip = motion is True and rs.stuck_tripped
+        if esp is False or motion is True:
+            rs.stuck_tripped = False
+            rs.motion_evidence_at = None
+        elif rs.motion_evidence_at is None:
+            rs.motion_evidence_at = now
 
         # Stuck check -> uncertain (spec 8.1)
         limit_min = (
@@ -331,16 +277,14 @@ class OccupancyManager:
             if (night and self.config.sensor_night is not None)
             else DAY_STUCK_MIN
         )
-        if limit_min > 0 and esp is True and not ev.tripped and ev.on_since is not None:
-            base = ev.on_since
-            if ev.evidence is not None and ev.evidence > base:
-                base = ev.evidence
-            if (now - base).total_seconds() >= limit_min * 60.0:
-                ev.tripped = True
-                ev.tripped_night = night
-                ev.restore_since = None
+        if (
+            esp is True and motion is not True and not rs.stuck_tripped
+            and rs.motion_evidence_at is not None and limit_min > 0
+            and (now - rs.motion_evidence_at).total_seconds() >= limit_min * 60.0
+        ):
+            rs.stuck_tripped = True
 
-        robot_present = bool(room.robot is not None and self.robot_in_room.get(room.id, False))
+        robot_present = room.robot is not None and rs.robot_present
         old_occ = rs.occupancy
 
         # Arrival hold expiration
@@ -362,15 +306,16 @@ class OccupancyManager:
                 return events
 
         # State transitions
-        if esp is True and not ev.tripped:
+        if esp is True and not rs.stuck_tripped:
             # Active presence
             rs.arrival_end_time = None
             rs.robot_gone_time = None
             if old_occ != "people":
                 rs.occupancy = "people"
                 rs.since = now
+                rs.clearing_delay = None
                 rs.last_people_time = now
-                if old_occ in ("vacant", "robot") and profile.fixed_while_occupied:
+                if old_occ in ("vacant", "robot") and profile.fixed_while_occupied and room.enabled_lights:
                     raw = desired(
                         room.enabled_lights[0],
                         now,
@@ -385,15 +330,16 @@ class OccupancyManager:
                     rs.last_people_time = now
             return events
 
-        if esp is True and ev.tripped:
+        if esp is True and rs.stuck_tripped:
             # Stuck -> uncertain (spec 8.1)
-            if old_occ != "uncertain":
+            if old_occ in ("people", "clearing"):
                 rs.occupancy = "uncertain"
                 rs.since = now
                 events.append(OccupancyEvent(room.id, old_occ, "uncertain", "stuck"))
-            else:
+            elif old_occ == "uncertain":
                 if rs.since is not None and (now - rs.since) >= profile.uncertain_off:
                     if robot_present:
+                        clear_room_overrides(room, self.state)
                         rs.occupancy = "robot"
                         rs.since = now
                         rs.robot_dark_latch = True
@@ -418,12 +364,16 @@ class OccupancyManager:
                 rs.last_people_time = now
             rs.occupancy = "clearing"
             rs.since = now
+            rs.clearing_delay = effective_off_delay(room, now, self.config, self.state)
             events.append(OccupancyEvent(room.id, old_occ, "clearing", "sensors_clear"))
             return events
 
         if old_occ == "clearing":
-            delay = effective_off_delay(room, now, self.config, self.state)
+            delay = rs.clearing_delay
+            if delay is None:
+                delay = effective_off_delay(room, now, self.config, self.state)
             if rs.since is not None and (now - rs.since) >= delay:
+                rs.clearing_delay = None
                 if robot_present:
                     clear_room_overrides(room, self.state)
                     rs.occupancy = "robot"
@@ -493,8 +443,7 @@ class OccupancyManager:
         if old_occ == "wake" and target_occ == "vacant":
             if wake_active and not eff_home:
                 # Away cut wake short: start 5-minute wake early-end fade
-                first_lt = room.enabled_lights[0]
-                curr = current_levels.get(first_lt.id, 0)
+                curr = max((current_levels.get(lt.id, 0) for lt in room.enabled_lights), default=0)
                 if curr > 0:
                     rs.wake_early_end_start = now
                     rs.wake_early_end_level = curr

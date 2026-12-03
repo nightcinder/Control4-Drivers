@@ -83,6 +83,8 @@ def desired_cct(
     light: LightConfig,
     now: datetime,
     config: HouseConfig,
+    *,
+    kelvin_range: tuple[int, int] | None = None,
 ) -> int | None:
     """Compute desired colour temperature in kelvin for colour lamps (spec 4.1)."""
     room = config.rooms[light.room_id]
@@ -99,8 +101,9 @@ def desired_cct(
         location=config.location,
     )
     k = round_half_up(raw_k)
-    if light.cct_range is not None:
-        lo, hi = light.cct_range
+    bounds = kelvin_range if kelvin_range is not None else light.cct_range
+    if bounds is not None:
+        lo, hi = bounds
         k = max(lo, min(hi, k))
     return k
 
