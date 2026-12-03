@@ -32,10 +32,33 @@ def matches_target(report: LightReport, target: int) -> bool:
     return value is not None and abs(value - target) <= tolerance
 
 
+def matches_kelvin(report: LightReport, kelvin: int) -> bool:
+    return report.kelvin is not None and abs(report.kelvin - kelvin) <= 50
+
+
+def within_periodic_fade(report: LightReport, state: PersistedState) -> bool:
+    last = state.last_level_cmds.get(report.light_id)
+    return (
+        not report.is_lifx and report.level is not None and last is not None
+        and last.sent_time <= report.reported_at < last.fade_end
+        and min(last.start_level, last.target) - LUTRON_TOL <= report.level
+        <= max(last.start_level, last.target) + LUTRON_TOL
+        and not matches_target(report, last.target)
+    )
+
+
+def active_scene(light: LightConfig, now: datetime, volatile: VolatileState) -> tuple[str, datetime] | None:
+    scene = volatile.scene_windows.get(light.room_id)
+    if scene is not None and now - scene[1] <= timedelta(seconds=SCENE_WINDOW_SEC):
+        return scene
+    return None
+
+
 def cancel_pending(light_id: int, volatile: VolatileState) -> None:
     volatile.pending_confirms.pop(light_id, None)
     volatile.pending_colour_confirms.pop(light_id, None)
     volatile.pending_lifx_second.pop(light_id, None)
+    volatile.off_retries.pop(light_id, None)
 
 
 def handle_scene_event(
@@ -123,41 +146,26 @@ def handle_light_report(
     if previous is not None and report.reported_at < previous.reported_at:
         return
     last = state.last_level_cmds.get(lid)
-    if (
-        periodic and not config.shadow and not report.is_lifx and report.level is not None and last is not None
-        and last.sent_time <= report.reported_at < last.fade_end
-        and min(last.start_level, last.target) - LUTRON_TOL <= report.level
-        <= max(last.start_level, last.target) + LUTRON_TOL
-        and not matches_target(report, last.target)
-    ):
+    if periodic and not config.shadow and within_periodic_fade(report, state):
         return
     volatile.latest_reports[lid] = report
     level = reported_target(report)
-    if level is None or lid in volatile.pending_reconcile:
+    if level is None:
         return
-    if config.shadow and previous is not None and reported_target(previous) == level and previous.kelvin == report.kelvin:
-        if lid not in volatile.pending_lifx_second:
-            return
-
-    level_pending = volatile.pending_confirms.get(lid)
     colour_pending = volatile.pending_colour_confirms.get(lid)
-    if level_pending is not None and matches_target(report, level_pending.target):
-        volatile.pending_confirms.pop(lid, None)
-        volatile.not_responding.discard(lid)
-    if (
-        colour_pending is not None and report.kelvin is not None
-        and abs(report.kelvin - colour_pending.target) <= 50
-    ):
-        volatile.pending_colour_confirms.pop(lid, None)
-        volatile.not_responding.discard(lid)
+    confirm_report(report, volatile)
+    if lid in volatile.pending_reconcile:
+        return
 
-    room = config.rooms[light.room_id]
-    scene = volatile.scene_windows.get(room.id)
-    if scene is not None and now - scene[1] <= timedelta(seconds=5):
+    scene = active_scene(light, now, volatile)
+    if scene is not None:
         last = state.last_level_cmds.get(lid)
         if last is None or not matches_target(report, last.target):
             cancel_pending(lid, volatile)
             record_override(light, level, "scene", scene[1], config, state)
+        return
+
+    if config.shadow:
         return
 
     colour_changed = previous is not None and previous.kelvin != report.kelvin
@@ -178,7 +186,7 @@ def handle_light_report(
             )
         state.colour_holds[lid] = ColourHold(report.kelvin, now, next_wake)
 
-    if not config.shadow and last is not None and matches_target(report, last.target):
+    if last is not None and matches_target(report, last.target):
         volatile.pending_lifx_second.pop(lid, None)
         return
 
@@ -201,6 +209,23 @@ def handle_light_report(
             return
         previous_level = prior
     apply_hand_change(light, level, now, config, state, volatile, previous_level)
+
+
+def confirm_report(report: LightReport, volatile: VolatileState) -> None:
+    lid = report.light_id
+    for is_cct, pending, matches in (
+        (False, volatile.pending_confirms, matches_target),
+        (True, volatile.pending_colour_confirms, matches_kelvin),
+    ):
+        command = volatile.latest_commands.get((lid, is_cct))
+        if (
+            command is not None and not command.confirmed
+            and report.reported_at >= command.sent_time and matches(report, command.target)
+        ):
+            command.confirmed = True
+            pending.pop(lid, None)
+            volatile.not_responding.discard(lid)
+            volatile.refused_lights.pop(lid, None)
 
 
 def adopt_lifx_timeouts(
@@ -310,6 +335,7 @@ def queue_snapshot(
     for report in reports:
         lid = report.light_id
         if lid in watched:
+            confirm_report(report, volatile)
             cancel_pending(lid, volatile)
             volatile.latest_reports[lid] = report
             volatile.pending_reconcile.add(lid)
@@ -331,6 +357,9 @@ def reconcile_light(
     report = volatile.latest_reports[lid]
     level = reported_target(report)
     if level is None:
+        return False
+    if config.shadow:
+        volatile.pending_reconcile.discard(lid)
         return False
     if lid in state.overrides:
         volatile.pending_reconcile.discard(lid)

@@ -7,6 +7,7 @@ from datetime import time, timedelta
 import logging
 from pathlib import Path
 import re
+from unicodedata import category
 from typing import Any
 
 import yaml
@@ -88,7 +89,7 @@ _DAYLIGHT_KEYS = {"lux", "dark", "bright", "own_light"}
 _ROBOT_KEYS = {"name", "lux", "dark", "level", "own_light"}
 _AWAY_LAMP_KEYS = {"light", "level", "until"}
 _WAKE_ROOM_KEYS = {"days", "ramp", "level", "hold_until"}
-_SENSOR_KEYS = {"host", "presence", "entity", "pir", "track", "night_pir", "evidence", "static_trust"}
+_SENSOR_KEYS = {"host", "presence", "pir", "track", "night_pir", "evidence", "static_trust"}
 _SENSOR_NIGHT_KEYS = {"from", "to", "stuck"}
 _ON_EVIDENCE_KEYS = {"agree_window", "night_gate"}
 _OUTDOOR_LUX_KEYS = {"sensor", "dark", "bright"}
@@ -386,13 +387,15 @@ def _parse_profile(
     )
 
 
+def _scene_token(value: str) -> bool:
+    return bool(value) and not any(ch.isspace() or category(ch) == "Cc" for ch in value)
+
+
 def _parse_sensor(name: str, raw: dict[str, Any]) -> SensorConfig:
     if not isinstance(raw, dict):
         raise ConfigError(f"Sensor {name} must be a mapping")
     _check_keys(raw, _SENSOR_KEYS, f"sensor {name}")
-    if "presence" in raw and "entity" in raw:
-        raise ConfigError(f"Sensor {name}: specify presence only once")
-    presence = raw.get("presence", raw.get("entity"))  # v5 configs named this entity
+    presence = raw.get("presence")
     if "host" not in raw or not isinstance(presence, str) or not presence:
         raise ConfigError(f"Sensor {name} missing host or presence")
     np = raw.get("night_pir")
@@ -669,9 +672,13 @@ def load_config_dict(
     wake_workday = parse_hhmm(str(wake_raw["workday"]))
     wake_weekend = parse_hhmm(str(wake_raw["weekend"]))
 
+    alerts: list[str] = []
     sensors: dict[str, SensorConfig] = {}
     for sid, sraw in (data.get("sensors") or {}).items():
-        sensors[str(sid)] = _parse_sensor(str(sid), sraw)
+        try:
+            sensors[str(sid)] = _parse_sensor(str(sid), sraw)
+        except ConfigError as exc:
+            alerts.append(f"Refused sensor {sid}: {exc}")
 
     profiles: dict[str, ProfileConfig] = {}
     profile_errors: dict[str, str] = {}
@@ -685,7 +692,6 @@ def load_config_dict(
 
     rooms: dict[str, RoomConfig] = {}
     room_errors: dict[str, str] = {}
-    alerts: list[str] = []
     seen_lights: dict[int, str] = {}
     refused_lights: set[int] = set()
 
@@ -694,10 +700,6 @@ def load_config_dict(
         try:
             if isinstance(rraw, dict) and str(rraw.get("profile")) in profile_errors:
                 profile = str(rraw["profile"])
-                for item in rraw.get("lights") or []:
-                    light_id = item.get("id") if isinstance(item, dict) else item
-                    if isinstance(light_id, int):
-                        refused_lights.add(light_id)
                 raise ConfigError(f"Profile {profile}: {profile_errors[profile]}")
             room = _parse_room(rid_str, rraw, profiles, sensors)
             for lt in room.lights:
@@ -709,6 +711,11 @@ def load_config_dict(
                 seen_lights[lt.id] = rid_str
             rooms[rid_str] = room
         except ConfigError as exc:
+            if isinstance(rraw, dict) and isinstance(rraw.get("lights"), list):
+                for item in rraw["lights"]:
+                    light_id = item.get("id") if isinstance(item, dict) else item
+                    if type(light_id) is int:
+                        refused_lights.add(light_id)
             msg = f"Refused room {rid_str}: {exc}"
             logger.error(msg)
             room_errors[rid_str] = str(exc)
@@ -721,6 +728,9 @@ def load_config_dict(
     all_light_ids = set(seen_lights.keys())
     scenes: dict[str, dict[str, SceneConfig]] = {}
     for room_key, sgroup in (data.get("scenes") or {}).items():
+        if not _scene_token(str(room_key)):
+            alerts.append(f"Refused scene group {room_key!r}: ROOM must be a single token")
+            continue
         if not isinstance(sgroup, dict) or "rooms" not in sgroup:
             raise ConfigError(f"Scene group {room_key} must define 'rooms'")
         srooms = [str(r) for r in sgroup["rooms"]]
@@ -730,6 +740,9 @@ def load_config_dict(
         scenes[str(room_key)] = {}
         for sname, smap in sgroup.items():
             if sname == "rooms":
+                continue
+            if not _scene_token(str(sname)):
+                alerts.append(f"Refused scene {room_key}.{sname!r}: SCENE must be a single token")
                 continue
             if not isinstance(smap, dict):
                 raise ConfigError(f"Scene {room_key}.{sname} must be a mapping")
