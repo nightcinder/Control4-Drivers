@@ -151,7 +151,7 @@ def test_existing_esp_connection_feeds_tracker_and_adapter():
     class Client:
         is_connected = False
 
-        def __init__(self, host, port, password, noise_psk):
+        def __init__(self, host, port, password, noise_psk, timezone=None):
             clients.append(host)
 
         async def connect(self, login):
