@@ -782,18 +782,81 @@ sensor name and removes `hours`. Nothing else.
 
 ### 8.3 Wake
 
-A `wake:` block makes a room occupied by `wake` from `wake - ramp` to
-`hold_until` on its listed days while effectively Home, regardless of the
-room's hours. Level during the ramp is `level x (elapsed / ramp)`. For
-Upstairs that is 15 one-point steps, one every 2 minutes, each a 60 s fade.
-Each step's fade ends on its 2-minute mark, so the last one ends at 06:45 and
-the light reaches 15% at the wake time, not a minute before. It is fifteen
-small steps, not one continuous glide. It holds to 07:45, then fades out as
-five 60 s steps of 3 points. A hand during the wake is an override until
-`hold_until`. If the house goes Away and the wake ends early, an override
-made during the wake still ends at `hold_until`, and the light then fades off
-as a vacancy transition; the early end does not cancel that. After a restart
-the brain continues from the level the clock says, by the reconcile rule.
+A `wake:` block starts a wake session at `wake - ramp` on its listed days while
+effectively Home, regardless of the room's hours, making the room occupied by
+`wake` whenever no higher-ranking occupancy state (`people`, `clearing`,
+`uncertain`, `robot`; section 8) is active. Level during the ramp is
+`level x (elapsed / ramp)`. For Upstairs that is 15 one-point steps, one every
+2 minutes, each a 60 s fade. Each step's fade ends on its 2-minute mark, so the
+last one ends at 06:45 and the light reaches 15% at the wake time, not a minute
+before. It is fifteen small steps, not one continuous glide. From `wake` onward,
+while the room's occupancy is `wake`, `desired()` is `wake.level` (15%).
+
+**(v8) Quiet-end rule (sensor rooms).** In a `source: sensor` room with a
+`wake:` block, the wake light no longer turns off at a fixed `hold_until` time
+(`hold_until` is ignored for ending the wake). Instead, the wake ends 15 minutes
+after the room goes **quiet**:
+
+- **Definition of quiet.** Using the existing occupancy states of section 8 (no
+  new sensors), the room is **quiet** when its sensor occupancy is `vacant` —
+  that is, none of `people`, `clearing`, `uncertain` (or `robot`) is active, so
+  the room's occupancy state is `wake` alone. Neither `clearing` (during
+  `off_delay`) nor `uncertain` (during `uncertain_off`) is quiet; S2 continues
+  to protect those states.
+- **When the 15-minute wait runs.** The 15-minute quiet countdown runs only from
+  `wake` (the end of the ramp, e.g. 06:45) onward, never during the ramp. If the
+  room is already quiet at `wake`, the 15-minute wait starts at `wake`. If the
+  room is occupied (`people`, `clearing`, `uncertain`) at `wake`, the wait
+  starts when the room first becomes quiet.
+- **Quiet, then `people` again before 15 minutes.** Any return to `people`
+  (or `clearing`/`uncertain`) before the 15 minutes elapse cancels the
+  countdown. When the room later becomes quiet again, a fresh 15-minute
+  countdown starts from zero.
+- **Room never becoming quiet.** There is no fixed clock ceiling. If the room
+  never becomes quiet (someone stays in the room continuously), the wake does
+  not force the light off; the room stays occupied under S2, and if a sensor
+  latches with no motion, section 8.1's `stuck` and `uncertain_off` rules
+  eventually return sensor occupancy to `vacant` (quiet), which then starts the
+  15-minute wait. A wake session still active when the next listed wake day's
+  `wake - ramp` begins is replaced by the new session.
+- **How the off is faded.** When 15 continuous minutes of quiet elapse, the wake
+  session ends for the day and the light fades out using the existing 5-minute
+  stepped wake fade-out (from its current level to 0 over 5 minutes by section
+  7's 60 s stepped-fade rule; from 15%, five 60 s steps of 3 points, ending
+  exactly 5 minutes after the quiet wait expires). Once the fade-out begins, the
+  day's wake session is over and will not start again that day: a person
+  entering during the fade-out cancels the remaining steps (section 7) and
+  starts ordinary `people` occupancy, not a new wake wait.
+- **Away during the wait.** If the house goes Away (after the 5-minute Away
+  debounce, 8.5) while the room is in `wake` — during the ramp or during the
+  15-minute quiet wait — the wake ends early with the existing 5-minute stepped
+  early-end fade (section 7), ending the day's wake session. Room occupancy
+  (`people`, `clearing`, `uncertain`) still outranks house Away (8.1): if the
+  house goes Away while someone is in the room, the light stays on while they
+  are there, and because the house is no longer effectively Home, no 15-minute
+  wake wait runs once they leave.
+- **Hand override during wake (sensor room).** Follows section 6's sensor-room
+  rule: a hand override holds (S4) until the room becomes `vacant` (when the
+  15-minute quiet wait expires or Away ends `wake`), at which point the override
+  clears and the light fades off.
+- **Restarts during the 15-minute wait (S6).** The wake session's state —
+  whether today's wake is active/ended, the quiet-wait start time (if running),
+  and the quiet-end fade start time and level (if fading) — is persisted in the
+  state file alongside wake early-end (section 5). After a restart, the brain
+  waits for the sensor re-read (9.3), reconciles without sending a command of
+  its own (S6), and resumes the 15-minute wait from the saved quiet start time
+  (never restarting it from zero). If the brain was down across the end of the
+  15-minute wait and the re-read confirms the room is still quiet, the 5-minute
+  fade-out runs on its planned schedule with recomputed step fades (section 7,
+  S6).
+
+**Assumed rooms (no sensor).** In a `source: assumed` room (which has no
+occupancy sensor), the previous fixed-end rule still applies: the wake holds to
+`hold_until` (07:45), then fades out as five 60 s steps of 3 points; a hand
+during the wake is an override until `hold_until`, and if Away ends the wake
+early, that override still ends at `hold_until` and fades off as a vacancy
+transition. After a restart the brain continues from the level the clock says,
+by the reconcile rule.
 
 ### 8.4 Sensors lost
 
