@@ -31,3 +31,14 @@ def _link_sends_a_on_after_auth():
     the brain must see exactly what the wire carries.
     """
     yield
+
+
+@pytest.fixture(autouse=True)
+def _live_mode_allowed(monkeypatch):
+    """Adjudication 1: the DLS2_SHADOW_ONLY guard (review M1) is intended and defaults on.
+
+    The judge's live-mode tests opt out with DLS2_SHADOW_ONLY=0. The guard's own
+    tests (test_rt_guard.py) delete or set the variable themselves.
+    """
+    monkeypatch.setenv("DLS2_SHADOW_ONLY", "0")
+    yield

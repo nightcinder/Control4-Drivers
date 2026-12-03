@@ -246,10 +246,13 @@ def test_rt03_backoff_sequence_and_refused_auth(cfg):
             for i, exp in enumerate(expected):
                 gap = srv.connect_times[i + 1] - (srv.conns[i].closed_at or srv.connect_times[i])
                 assert exp * 0.9 - 0.02 <= gap <= exp + 0.35, f"reconnect {i + 1}: waited {gap:.3f} s, want {exp}"
+            # Adjudication 1: a session refused at AUTH never reaches reconcile; the brain heard
+            # nothing from it, so LinkDownEvent for it is optional. It must never hear A on.
             ended = sum(1 for c in srv.conns if c.closed)
             downs = len(of(events, LinkDownEvent))
-            assert downs in (ended, ended - 1), f"{downs} LinkDownEvent for {ended} ended sessions"
-            assert downs >= 6
+            assert downs <= ended, f"{downs} LinkDownEvent for {ended} ended sessions"
+            assert not of(events, AutomationEvent) and not of(events, SnapEvent), \
+                "a refused session must deliver no Automation state and no SNAP"
         finally:
             await stop_pair(srv, link, task)
 
@@ -309,16 +312,82 @@ def test_rt03_session_end_gives_one_link_down(cfg, fault):
                 assert first.closed_at - t0 <= 0.2 + 0.15 + 1.0, "no PONG must end the session"
             if fault == "silent":
                 assert first.closed_at - t0 <= 0.5 + 0.5, "no AUTH answer in auth_timeout_s must end the session"
-            assert await wait_until(lambda: len(of(events, LinkDownEvent)) >= 1, 1.0), f"{fault}: no LinkDownEvent"
-            await asyncio.sleep(0.15)   # before the 0.3 s backoff ends: still exactly one
-            assert len(of(events, LinkDownEvent)) == 1, f"{fault}: {kinds_of(events)}"
-            if fault == "close_mid_snap":
-                assert not of(events, SnapEvent), "a SNAP cut by the socket close must not be delivered"
+            if fault in PRE_RECONCILE:
+                # Adjudication 1 (spec v7 M4 read for its effect): a session that ends before its
+                # reconcile SNAP may skip LinkDownEvent, but only if the brain heard nothing that
+                # could open a send path: no Automation state, no SNAP, no Ack from that session.
+                await asyncio.sleep(0.15)
+                assert len(of(events, LinkDownEvent)) <= 1, f"{fault}: {kinds_of(events)}"
+                bad = [e for e in events if isinstance(e, (AutomationEvent, SnapEvent, AckEvent))]
+                assert not bad, f"{fault}: a session that never reconciled delivered {kinds_of(bad)}"
+            else:
+                assert await wait_until(lambda: len(of(events, LinkDownEvent)) >= 1, 1.0), \
+                    f"{fault}: no LinkDownEvent"
+                await asyncio.sleep(0.15)   # before the 0.3 s backoff ends: still exactly one
+                assert len(of(events, LinkDownEvent)) == 1, f"{fault}: {kinds_of(events)}"
             assert await wait_until(lambda: len(srv.conns) >= 2, 2.0), f"{fault}: no reconnect"
         finally:
             await stop_pair(srv, link, task)
 
     run(body())
+
+
+PRE_RECONCILE = ("watch_err", "silent", "close_mid_snap")
+
+
+def test_rt03_brain_never_left_on_across_a_session_end(cfg):
+    """Adjudication 1, the M4 safety rule: whatever the link chooses about LinkDownEvent for a session
+    that never reconciled, the Automation state the brain holds (AutomationEvent on/off, LinkDownEvent
+    = off) must be off before every new connection, after sessions that died mid-SNAP, at WATCH or
+    at AUTH."""
+    async def body():
+        clock = OffsetClock()
+        srv = FakeActuatorServer(cfg, token=TOKEN, clock=clock)
+        port = await srv.start()
+        events = StampedList()
+        link = make_link(port, events, watch_ids=cfg.watched_light_ids, backoff_s=(0.3, 0.3), snap_s=30.0)
+        task = asyncio.ensure_future(link.run())
+        try:
+            assert await wait_until(lambda: ends(srv) >= 1, 4)
+            for fault in ("close_mid_snap", "watch_err", "silent"):
+                ends_before = ends(srv)
+                assert await wait_until(lambda: srv.brain is not None and ends(srv) >= ends_before, 6)
+                srv.chaos.close_mid_snap = 1 if fault == "close_mid_snap" else 0
+                srv.chaos.watch_err = fault == "watch_err"
+                srv.chaos.silent = fault == "silent"
+                n = len(srv.conns)
+                srv.drop_brain()                      # end a reconciled session ...
+                assert await wait_until(lambda: len(srv.conns) > n and srv.conns[n].closed, 5), fault
+                srv.chaos = Chaos()                   # ... the next one died before reconcile
+                e0 = ends(srv)
+                assert await wait_until(lambda: srv.brain is not None and ends(srv) > e0, 6), \
+                    f"{fault}: no reconciled session after the fault"
+            for c in srv.conns[1:]:
+                on = False
+                for ts, ev in events.stamped:
+                    if ts >= c.opened:
+                        break
+                    if isinstance(ev, AutomationEvent):
+                        on = ev.enabled
+                    elif isinstance(ev, LinkDownEvent):
+                        on = False
+                assert not on, f"brain still held Automation on when connection {c.cid} opened"
+        finally:
+            await stop_pair(srv, link, task)
+
+    run(body())
+
+
+class StampedList(list):
+    """A list whose append records the monotonic time, so tests can cut the event stream by time."""
+
+    def __init__(self):
+        super().__init__()
+        self.stamped: list = []
+
+    def append(self, ev):  # noqa: D401
+        self.stamped.append((time.monotonic(), ev))
+        super().append(ev)
 
 
 def kinds_of(events):

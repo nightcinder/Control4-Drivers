@@ -153,3 +153,17 @@ One JSON object per line: `{"ts": "<ISO 8601 with UTC offset>", "stream":
 "<stream label>", "mode": "shadow"|"live", "line": "<logfmt line>"}`. The
 judge parses `line` as logfmt (`key=value`, values without spaces, or
 double-quoted).
+
+## Adjudication 1 changes (builder round 3, 03f2568)
+
+- `DLS2_SHADOW_ONLY` (unset or `1`): `start_dls2()` returns `None` for a config without
+  `shadow: true`; `0` permits live. The judge's conftest sets `0` for every test;
+  `test_rt_guard.py` checks the default.
+- Lux threshold: 1 lx from the last sent value (was 0.1 lx).
+- `LinkDownEvent`: exactly one per session that reached its reconcile SNAP. A session that ended
+  before it may send none, provided it delivered no `AutomationEvent`, `SnapEvent` or `AckEvent`
+  (the brain's Automation state must be off before every new connection).
+- `dls_presence._dls2`: the running runtime or `None`; `POST /arrival` submits
+  `ArrivalTriggerEvent` only while it is set.
+- Mailrise: a clearing message may wait for the 10-minute per-alert cooldown; `Runtime.alerts`
+  and the Kuma `up` push still change at once.

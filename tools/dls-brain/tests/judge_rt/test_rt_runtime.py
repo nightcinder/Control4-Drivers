@@ -422,8 +422,11 @@ def test_rt11_alert_edges_reach_kuma_and_notify_once(tmp_path):
             extra.clear()
             assert await wait_until(lambda: any(t >= t_off and _query(u)["status"] == "up" for t, u in pushes), 1.3), \
                 "Kuma up not pushed when the set emptied"
+            # Adjudication 1: the Mailrise message for a clearing may wait for the 10-minute
+            # per-alert cooldown (review minor, accepted); the alert state itself clears at once.
+            assert "judge alert A" not in as_set(rig.runtime.alerts), "the alert must clear at once"
             await asyncio.sleep(1.5)
-            assert sum(1 for t, _s, _b in notes if t >= t_off) == 1, "one notify per clearing"
+            assert sum(1 for t, _s, _b in notes if t >= t_off) <= 1, "at most one notify per clearing"
             assert "judge alert A" not in as_set(rig.runtime.alerts)
         finally:
             await rig.stop()
