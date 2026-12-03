@@ -43,7 +43,26 @@ def _note(msg: str) -> None:
 # --------------------------------------------------------------------- config
 def house_dict() -> dict[str, Any]:
     with HOUSE_YAML.open("r", encoding="utf-8") as fh:
-        return yaml.safe_load(fh)
+        data = yaml.safe_load(fh)
+    ensure_test_sensors(data)
+    return data
+
+
+def ensure_test_sensors(data: dict[str, Any]) -> None:
+    """Spec v6 removes the TV EPP from the great room (house.yaml keeps only
+    bar_epp). The round-2 scripts drive the living room through `tv_epp` and
+    `bar_epp`, so when house.yaml no longer has `tv_epp` the judge adds a test
+    copy of the bar EPP under that name (same keys, placeholder host) and lists
+    it in the living room. With the v5 house.yaml this does nothing."""
+    sensors = data.get("sensors") or {}
+    if "tv_epp" in sensors or "bar_epp" not in sensors:
+        return
+    tv = copy.deepcopy(sensors["bar_epp"])
+    tv["host"] = "<tv_epp_ip>"
+    sensors["tv_epp"] = tv
+    living = data.get("rooms", {}).get("living_room")
+    if living is not None and "tv_epp" not in living.get("sensors", []):
+        living["sensors"] = ["tv_epp"] + list(living.get("sensors", []))
 
 
 # Spec v5 section 10 keys that a stage-1 loader may not know yet.
@@ -74,6 +93,59 @@ def judge_config(mutate=None, v5: bool = True) -> HouseConfig:
         except ConfigError as exc:
             _note(f"loader refused v5 profile keys ({exc}); ran without them")
     return load_config_dict(data)
+
+
+# Spec v6 section 10 keys (round 3). Added only by judge_config_v6, so the
+# round-2 tests keep their exact v5 config.
+V6_ROOM_KEYS = {
+    "upstairs": {"end_fade_raise": "stay"},
+    "guest_bedroom": {"end_fade_raise": "stay"},
+    "downstairs_lamps": {"end_fade_raise": "1h"},
+}
+
+
+def judge_config_v6(mutate=None, top: dict[str, Any] | None = None) -> HouseConfig:
+    """Load the house config as spec v6 section 10 writes it (round 3 tests).
+
+    Same as ``judge_config`` (``owner: brain`` set by default, v5 profile keys),
+    plus the v6 room key ``end_fade_raise`` and any v6 top-level keys in
+    ``top`` (for example ``{"shadow": True}``). ``mutate(data)`` runs after the
+    owner default, so it may remove an ``owner`` key again. If the loader
+    refuses the v6 keys, the adapter drops them, records a note and loads the
+    v5 form: tests that need them then fail on behaviour, not on load.
+    """
+    data = house_dict()
+    for room in data["rooms"].values():
+        room.setdefault("owner", "brain")
+    if mutate is not None:
+        mutate(data)
+    for prof, keys in V5_PROFILE_KEYS.items():
+        if prof in data["profiles"]:
+            data["profiles"][prof].update(keys)
+    v6data = copy.deepcopy(data)
+    for rid, keys in V6_ROOM_KEYS.items():
+        if rid in v6data["rooms"]:
+            for k, v in keys.items():
+                v6data["rooms"][rid].setdefault(k, v)
+    v6data.update(top or {})
+    try:
+        cfg = load_config_dict(v6data)
+        errs = getattr(cfg, "room_errors", None)
+        if not errs:
+            return cfg
+        # spec 10: a room with an unknown key is refused on its own; the judge
+        # wants every room, so it runs the v5 form instead
+        _note(f"loader refused rooms with v6 keys ({sorted(errs)}); ran without them")
+    except ConfigError as exc:
+        _note(f"loader refused v6 keys ({exc}); ran without them")
+    try:
+        return load_config_dict(data)
+    except ConfigError as exc:
+        _note(f"loader refused v5 profile keys ({exc}); ran without them")
+        for prof, keys in V5_PROFILE_KEYS.items():
+            for k in keys:
+                data["profiles"].get(prof, {}).pop(k, None)
+        return load_config_dict(data)
 
 
 # --------------------------------------------------------------------- brain
@@ -136,6 +208,33 @@ def report_event(rep: Any) -> Any:
 
 def snap_event(reports: list[Any]) -> Any:
     return SnapEvent(reports)
+
+
+def automation_event(on: bool) -> Any:
+    """INTERFACE: dls.brain.AutomationEvent(enabled) carries an `A on|off`
+    line (spec 9.1, 9.4). Returns None (nothing delivered) if missing."""
+    cls = getattr(brain_mod, "AutomationEvent", None)
+    if cls is None:
+        _note("dls.brain.AutomationEvent missing: A lines not delivered")
+        return None
+    return cls(enabled=on)
+
+
+def shadow_log(brain: Brain) -> list[tuple[Any, int, str, int, str]]:
+    """INTERFACE (spec v6 13 step 5): in shadow mode the brain records every
+    command it would have sent in ``brain.shadow_log``: a list of objects (or
+    dicts) with ``time, light_id, kind, value`` and optionally ``transition``.
+    Returned as (time, light_id, kind, value, transition) tuples. Missing
+    attribute: empty list and a note (shadow tests then fail on behaviour)."""
+    log = getattr(brain, "shadow_log", None)
+    if log is None:
+        _note("brain.shadow_log missing: no would-be commands visible")
+        return []
+    out = []
+    for e in log:
+        g = (lambda k, d=None: e.get(k, d)) if isinstance(e, dict) else (lambda k, d=None: getattr(e, k, d))
+        out.append((g("time"), int(g("light_id")), str(g("kind", "SET")), int(g("value")), str(g("transition", ""))))
+    return out
 
 
 # --------------------------------------------------------------------- outputs

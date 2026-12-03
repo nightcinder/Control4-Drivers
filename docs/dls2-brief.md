@@ -1,15 +1,42 @@
 # DLS 2 — rewrite specification
 
-Status: version 5, 2026-12-02. Stage 1 was built from version 4: the brain's
-decision core with a four-day simulator (commit b712431) and the actuator driver
-0.1.0. Four independent reviews blocked the brain and cleared the actuator only
-for a connection-only test. Most faults came from rules this document left open
-or got wrong (daylight fallback flipping sample by sample, a stuck rule that
-tripped on a tracked person and looped, retries and reconcile that overrode a
-hand, an unordered priority lane), and the tests could not see them because they
-judged the brain against its own state. Version 5 closes those rules and
-rewrites section 14 so tests judge against the scenario script. Versions 1 to 4
-and their three prose audits are in git history.
+Status: version 6, 2026-12-03. Round 2 (commit 85715c4) fixed the brain
+against an independent judge suite written from version 5. That judge found ten
+places where version 5 was ambiguous, the live sensor tests of 2026-12-02
+changed what the sensors can be trusted for, and the owner settled four more
+questions. Version 6 folds all of that in. Version 5 is in git history.
+
+Stage 1 was built from version 4: the brain's decision core with a four-day
+simulator (commit b712431) and the actuator driver 0.1.0. Four independent
+reviews blocked the brain and cleared the actuator only for a connection-only
+test. Version 5 closed the rules behind those faults and rewrote section 14 so
+tests judge against the scenario script. Versions 1 to 4 and their three prose
+audits are in git history.
+
+### v6 changes
+
+- **Owner decisions** (section 16, items 5 to 8): night lights-on waits for 60 s
+  of sustained presence; Automation starts Off in the brain as well as the
+  actuator; a room's owner defaults to `dls`; a colour changed by hand is kept
+  on that lamp until the next morning while DLS keeps the level.
+- **Sensors** (8.1): lights-on needs PIR and presence to agree; either one keeps
+  the lights on; a stuck-static guard; a per-sensor evidence policy for sensors
+  without tracking (Aqara FP300); the adapter owns the sensor-to-room mapping and
+  zones; static ranges are set in ESPHome only. The great room now has only the
+  bar EPP; the master bedroom has its own EPP.
+- **Judge rulings** 1 to 10 of round 2 are written in: S2 on the real level
+  (section 1), entering is not a request (7, 8.5), retry keeps its lane (7),
+  periodic SNAP is an ordinary report (9.1, 9.2), hand during the end fade (6),
+  LIFX value equal to our command (9.2), own-light per room (4.2), S4 uses
+  `off_delay_held` (6, 14), first start (9.3), recomputed steps after a restart
+  (7, S6).
+- **Re-review findings**: shadow mode is specified (13, step 5); Automation Off
+  blocks `SET`/`CCT` in both the actuator and the brain (9.4); lux samples do
+  not trigger a save and the state file is written at most once a minute (5);
+  a walk-in after a restart uses a median, never one lux sample (4.2).
+- **Daylight**: optional measured outdoor lux (an Ecowitt station); own-light
+  tables per room; the master-bedroom night calibration (4.2).
+- **Tests**: section 14 lists the round-3 judge items.
 
 Markers used below:
 
@@ -24,12 +51,12 @@ sensor rooms and grow as sensors and Lutron loads are added.
 
 | # | Rule | Testable definition |
 |---|---|---|
-| S1 | Walk into a dark room and the lights rise at once | First command leaves the brain within 300 ms of the sensor event; every light in the room is commanded within 1 s. Nothing in sections 7 or 9 may delay a walk-in or a grace restore. |
-| S2 | Lights never go off or drop under a person | While a room's occupancy is `people`, `clearing` or `uncertain` (section 8.1), the brain sends no level 0 and no decrease larger than one drift step, except at a human's request. Daylight may lower a light to `min_on`, never to off. |
+| S1 | Walk into a dark room and the lights rise at once | First command leaves the brain within 300 ms of the sensor event that completes the room's on-evidence (section 8.1: the second of the two agreeing signals); every light in the room is commanded within 1 s. Inside the sensor night window the clock starts at the end of the 60 s sustained-presence gate instead (owner decision 5). Nothing in sections 7 or 9 may delay a walk-in or a grace restore beyond that. |
+| S2 | Lights never go off or drop under a person | While a room's occupancy is `people`, `clearing` or `uncertain` (section 8.1), the brain sends no level 0, and no automatic change lowers a light's **real** level (the level the light actually shows, from fade start, target and timing) by more than `min(4, max(1, floor(level x 0.15)))` points in any 30 s, where `level` is the real level at the start of that 30 s. Only a human's request is exempt: a hand, a scene, a re-on. Entering a room is not a request (section 7, walk-in). Daylight may lower a light to `min_on`, never to off. |
 | S3 | Automatic changes while occupied are too slow to see | No drift command changes a light by more than the larger of 1 point and 15% of its current level, and never more than 4 points, per 30 s. |
-| S4 | A touch wins and stays | After a hand or scene is detected on a light, the brain sends that light nothing except the commands section 6 names (night glide, vacancy), until the override ends. No colour command either, and no retry of a command sent before the touch. |
+| S4 | A touch wins and stays | After a hand or scene is detected on a light, the brain sends that light nothing except the commands section 6 names (night glide, vacancy), until the override ends. No colour command either, and no retry of a command sent before the touch. A colour changed by hand is a colour hold, not an override: it blocks colour commands to that lamp only, until the next morning (section 6). |
 | S5 | Same conditions, same level | `desired()` is deterministic in its listed inputs (section 4). Replaying a recorded day twice, in two separate processes, gives identical commands, priorities and fade times. |
-| S6 | Restarts are invisible | A restart causes no command of its own. The commands sent after a restart are the ones that would have been sent without it, at most delayed. The one exception: fading a vacant sensor room that is found lit, and only after its sensors have been re-read (section 9.3). |
+| S6 | Restarts are invisible | A restart causes no command of its own. The commands sent after a restart are the ones that would have been sent without it, at most delayed. Two allowances: a step of a stepped fade or wake ramp sent late is recomputed to end on the planned mark of the run without a restart (its fade shortened, never below 1 s); and after a restart each light's real level stays within one drift step of where it would have been without the restart. The one exception: fading a vacant sensor room that is found lit, and only after its sensors have been re-read (section 9.3). |
 | S7 | Never a snap | No automatic command has a fade shorter than 1000 ms. |
 
 Priority when rules meet: S4 (a human's choice) first, then S2, then S1, then
@@ -50,8 +77,17 @@ named in one table (section 5) with a defined restart behaviour.
 ESPHome sensors ─┐
 Roborock bridge ─┤
 UniFi / Life360 ─┼─>  dls-brain (Python, liesa)  <══ one TCP connection ══>  dls-actuator (Lua, EA-1) ──> Lutron / LIFX
-arrival triggers ┘         one YAML config, one state file
+arrival triggers ┤         one YAML config, one state file
+outdoor lux      ┘  (optional, planned Ecowitt weather station, section 4.2)
 ```
+
+- **Adapter and decision core.** Inside the brain, the source adapter (the
+  existing `dls-presence` code) owns everything about sensors: the sensor list,
+  which sensor belongs to which room, zones, and the ESPHome settings. It hands
+  the decision core one event per sensor reading. The decision core never holds
+  a sensor-to-room table of its own or a zone; it reads the mapping the adapter
+  publishes from the config. EPP static ranges are set in ESPHome only; neither
+  the adapter nor the brain writes them (version 5's `static_range_m` is gone).
 
 - **dls-brain**: the existing `dls-presence` service, grown. It keeps sensors,
   house Home/Away, night and cat rules, health and metrics, and gains the
@@ -71,14 +107,17 @@ arrival triggers ┘         one YAML config, one state file
 | liesa or the brain is down | Automation pauses. Lights stay as they are; dimmers, keypads and the app work. The actuator does nothing on its own. Uptime Kuma and autoheal alert and restart as today. |
 | EA-1 or actuator is down | The brain keeps computing, cannot send, alerts after 10 min. |
 | A room's sensors all drop | Section 8.4. |
+| The outdoor lux station is absent or silent | The brain uses the modelled daylight (4.2). It never needs the station. |
 | Either side restarts | Reconnect, snapshot, reconcile (section 9.3). No visible change (S6). |
 
 ## 4. The target: `desired(light, now)`
 
 Inputs, all of them: the clock, the config, the room's occupancy record, the
-room's daylight factor, the state file, and for colour lamps the kelvin range
-the lamp reports (section 9.1). Output: a level 0-100 (integer, rounded
-half up) and, for colour lamps, a colour temperature.
+room's daylight factor (which may use the measured outdoor lux, 4.2), the
+state file, and for colour lamps the kelvin range the lamp reports (section
+9.1) and the lamp's colour hold (section 6). Output: a level 0-100 (integer,
+rounded half up) and, for colour lamps, a colour temperature, or none while
+the lamp has a colour hold.
 
 ```
 level = curve(profile, now)            section 4.1
@@ -154,6 +193,31 @@ factor   = clamp((bright - estimate) / (bright - dark), 0, 1)
   between points. The brain looks it up at the mean of the expected levels of
   the room's enabled lights (each light counts equally, as the table assumes),
   overridden lights included. The estimate is floored at 0.
+- **Own-light tables are per room.** Every room that reads lux for any rule
+  (daylight, robot darkness, anything later) may have its own `own_light`
+  table, in its `daylight:` or `robot:` block. A room without one uses its raw
+  lux only while all its lights are off (real level 0 and no fade running);
+  while any of its lights is on, that room has no lux reading for any rule:
+  the daylight factor holds its last value and the 3-minute on-from-off timer
+  pauses. Today the robot's darkness test needs no table: it is judged once,
+  on entry to a vacant room, with the lights off (8.5).
+- **Measured outdoor lux (optional).** An outdoor lux source (the planned
+  Ecowitt weather station) may be named in the config (`outdoor_lux:`,
+  section 10). When it is connected and has given a value in the last 5
+  minutes, the brain uses it instead of the sun-elevation model wherever this
+  section uses the fallback: `factor = clamp((outdoor_bright - median outdoor
+  lux over 5 min) / (outdoor_bright - outdoor_dark), 0, 1)`, sampled every 10 s
+  like the room sensor. The source switches only on the edges named under
+  "Fallback" (station lost or stale, third sample reached). The room's own
+  lux sensor, when it has 3 samples, still wins over both. The brain runs
+  without the station.
+- **Walk-in with a short buffer.** A walk-in never takes its level from one
+  lux sample. While the room's buffer holds fewer than 3 samples (after a
+  restart, or a sensor that just came back), a walk-in uses the median of the
+  samples it does hold, each corrected for own light, when there are at least
+  2; with fewer than 2 it uses the fallback (measured outdoor lux, else the
+  sun model). The rule "may raise, never decrease" below still applies to the
+  drift that follows.
 - **Fallback.** Sun elevation gives the factor: 1.0 below 0 degrees, 0 above
   20 degrees, linear between. The brain uses it only while the room's lux
   sensor is disconnected or unknown, or while the buffer holds fewer than 3
@@ -182,6 +246,20 @@ factor   = clamp((bright - estimate) / (bright - dark), 0, 1)
   are placeholders: shadow mode logs the estimate for a full day and they are
   set from that. **CHECK 8**: repeat the table at night, and see how much lamp
   and TV light reach that sensor.
+- **Master bedroom calibration (measured 2026-12-02, at night).** The bedroom
+  EPP's raw lux against the Upstairs Lutron load (337) at fixed levels:
+
+  | 337 level | 0% | 25% | 50% | 75% | 100% |
+  |---|---|---|---|---|---|
+  | EPP lux (raw) | 1.9 | 5.1 | 14.5 | 26.7 | 33.2 |
+
+  The 1.9 at 0% is not light from 337 (the sensor's floor or other light in
+  the room), so the own-light table is the reading minus it:
+  `[[0,0],[25,3.2],[50,12.6],[75,24.8],[100,31.3]]`. The response is far from
+  linear below 50%, so the table needs all five points. 337 is capped at 30,
+  so only the first two segments matter today. Upstairs stays `source:
+  assumed` in this version; the table is ready for the day the bedroom EPP
+  becomes its occupancy sensor (an owner decision, not made here).
 
 ## 5. State: every remembered thing, in one table
 
@@ -190,16 +268,30 @@ table. A builder who needs to remember something else that affects behaviour
 stops and asks; it is a design change.
 
 Persisted items live in `/data/dls-state.json`, written atomically (temp file,
-rename) whenever one changes. The brain drops state for any room it does not
-own in the config, so a rollback needs no hand edit of this file.
+rename). The brain drops state for any room it does not own in the config, so
+a rollback needs no hand edit of this file.
+
+**When the file is written.** At most once a minute: a change marks the state
+dirty, and the next write happens when 60 s have passed since the last one.
+The brain also writes once on an orderly shutdown. A lux sample is not a
+change on its own: the sample buffer is written with whatever change comes
+next, or at the latest once a minute while samples arrive, never per sample.
+(Version 5 wrote on every change; with a lux sample every 10 s that was six
+writes a minute, all day.) A crash can therefore lose up to 60 s of state;
+every row below is safe to lose for that long, because a restart reconciles
+against the real lights (9.3). In shadow mode the file is never written or
+read (section 13, step 5).
 
 | State | Purpose | Persisted | After a brain restart |
 |---|---|---|---|
-| Override per light: level or off, kind (hand, scene, hand-on outside hours), set time, glide baseline | S4, night glide | yes | Kept exactly as saved. Reconcile does not touch an overridden light |
+| Override per light: level or off, kind (hand, scene, hand-on outside hours, end-fade raise), set time, glide baseline, and for an end-fade raise its end time (none for `stay`) | S4, night glide, end-fade raise (6) | yes | Kept exactly as saved. Reconcile does not touch an overridden light |
+| Colour hold per colour lamp: the hand's kelvin, set time, end time (the next `wake`) | colour hold (6) | yes | Kept until its end time |
 | Last level command per light: start level, target, sent time, fade end, transition type | ours-or-hand, reconcile, expected level, next fade step | yes | Used by the reconcile rule (9.3) |
 | Last colour command per colour lamp: kelvin, sent time | colour drift, colour confirm | yes | Kept |
 | Occupancy per room: vacant / clearing / people / uncertain / robot / wake, since when, the off delay chosen on entering `clearing`, and when `people` was last true | gating, off delay, effectively Home | yes | Sensor rooms re-read their sensors within 30 s; until then no on or off is sent to that room and reconcile fades nothing there |
 | Stuck timer per sensor room: time motion evidence was last fresh, and whether the stuck rule has tripped this visit | stuck rule (8.1) | yes | Kept. The timer keeps counting from the saved time |
+| Static-only timer per sensor: since when presence has been held with no PIR or tracking from that sensor, and whether it is distrusted | stuck-static guard (8.1) | yes | Kept. Counts on from the saved time |
+| On-evidence per sensor room: time of the last PIR and of the last presence signal (for the agreement window), and the start of the night sustained-presence gate | lights-on rule (8.1) | no | Restarts from zero. The re-read after a restart is not an entry: a room whose sensors show presence at the re-read keeps its saved occupancy (8.1) |
 | Vacancy snapshot per room: time, levels, overrides, curve level | grace restore | yes, 150 s life | Used if still within grace |
 | Walk-in level per room (`fixed_while_occupied`) | level stays put for the visit; re-on level | yes | Kept while the visit lasts |
 | Robot presence per room: in the room or not, since when | robot light | yes | Kept until the Roborock bridge is re-read at start (below) |
@@ -213,12 +305,18 @@ own in the config, so a rollback needs no hand edit of this file.
 | Latest report per light: level, target, kelvin | do not send blind, expected level | no | Rebuilt by the first snapshot |
 | Kelvin range per colour lamp | colour clamp | no | Rebuilt from the `R` lines after `WATCH`; no colour command until known |
 | Inputs: sensor readings, phone states, robot state | everything above | no (robot presence is also saved, above) | Re-read from their sources at start: ESPHome sensors on connect, phones from UniFi and Life360, the robot from the Roborock bridge. Until a source answers, its saved state stands and its rooms get no on or off |
-| Link and sender bookkeeping: boot id, event number, command sequence numbers, retry count, off-retry timer, pending colour confirm, drift tick per light, pending re-on, 5 s scene window, pending LIFX second report and its 2 s timer, Automation switch | transport | no | Reset on connect, followed by a snapshot. A pending re-on is re-derived: a `hand: level` room that is occupied with its light off gets the re-on again |
+| Link and sender bookkeeping: boot id, event number, command sequence numbers, retry count, off-retry timer, pending colour confirm, drift tick per light (re-derived from the saved last command's sent time), pending re-on, 5 s scene window, pending LIFX second report and its 2 s timer | transport | no | Reset on connect, followed by a snapshot. A pending re-on is re-derived: a `hand: level` room that is occupied with its light off gets the re-on again |
+| Automation switch as last reported by `A` | 9.4 | no | Off at every start, until the first `A on` arrives |
 | Light not-responding flag | alerting | no | Re-detected |
 
 Wake ramps, curve glides and stepped fades are functions of the clock: after a
 restart the brain computes where the ramp should be now and continues by the
-normal transition rules.
+normal transition rules. A step of a stepped fade or wake ramp that is sent
+late ends on the same planned mark as without the restart: its fade is the
+time left to that mark, at least 1 s (S6). The drift cadence is taken from the
+saved last command's sent time, so the first drift after a restart comes no
+earlier than 30 s after the last one before it, and every light's real level
+stays within one drift step of where it would have been without the restart.
 
 ## 6. Overrides
 
@@ -252,7 +350,7 @@ or an earlier target (9.2).
 | Room source | Level override | Off override (hand-off, Off scene) |
 |---|---|---|
 | `sensor` | when the room becomes `vacant` | when the room becomes `vacant` (owner decision 2: no return at dusk) |
-| `assumed` | a hand: after `hold` (default 4 h) or at the end of the room's hours, whichever is first. A scene: at the end of the room's hours | at the end of the room's hours |
+| `assumed` | a hand: after `hold` (default 4 h) or at the end of the room's hours, whichever is first. A scene: at the end of the room's hours. A raise during the end fade: by the room's `end_fade_raise` (below) | at the end of the room's hours |
 
 - **The night window** runs from the profile's `night_glide_from` until `wake`
   the next morning (23:30 to 06:45 on a workday). It governs three things:
@@ -266,7 +364,12 @@ or an earlier target (9.2).
   same scene. Off overrides use the normal `off_delay`, so pressing Off and
   leaving does not keep the room "held". Inside the night window every room
   uses `off_delay_night`, held or not, so a late-night scene does not burn
-  after bed.
+  after bed. The delay is chosen once, when the room enters `clearing`, in
+  this order: inside the night window `off_delay_night`; else, if a light is
+  held on by a level override, `off_delay_held`; else `off_delay`. An off
+  override does not count as held. An override in a sensor room therefore
+  ends when the room becomes `vacant` after that chosen delay, and S4 is
+  judged to that moment (section 14).
 - **Held lights join the night glide.** Owner decision of 2026-11-26. Each
   override has a baseline time `b`: the time it was set if that is inside a
   night window, otherwise the start of the next night window. An override set
@@ -285,8 +388,37 @@ or an earlier target (9.2).
   turned on by hand outside the room's hours stays on until turned off by
   hand. The brain never adopts it, including when the room's hours next
   begin, and reconcile never fades it. A later change to that light by hand
-  keeps this kind. Changing a light that the brain had on, during the room's
-  hours or its end fade, is an ordinary hand override that ends at hours end.
+  keeps this kind. Changing a light that the brain had on during the room's
+  hours is an ordinary hand override that ends at hours end. A change during
+  the end fade follows the next bullet.
+- **Hand during the end fade** (`assumed` rooms only; ruling of 2026-12-03).
+  The fade line is the level the end fade would give the light at that moment
+  (the straight line from the fade's start level to 0 over `end_fade`).
+  - A hand **at or below** the fade line (dimming, but not off): no override.
+    The end fade continues from the hand's level and still ends at the planned
+    end time, by the stepped-fade rules of section 7.
+  - A hand **above** the fade line (a raise) is an end-fade raise override.
+    What happens next is the room's `end_fade_raise` option (section 10):
+    `stay` (bedroom-type rooms without a sensor: Upstairs, Guest Bedroom)
+    never ends it automatically; the light stays at the hand's level until it
+    is turned off by hand. A duration such as `1h` (shared rooms without a
+    sensor: today the Downstairs den and lounge lamps; the default) holds the
+    light that long from the hand, then fades it off over `end_fade` as
+    stepped steps, as an hours-end transition. A later hand on the held light
+    restarts the hold from the new hand.
+  - A hand **off** during the end fade stays off: the brain sends that light
+    nothing more until the room's next hours start.
+  - **Sensor rooms** have no end fade: their lights end with vacancy, and a
+    hand there is an ordinary override that ends when the room becomes
+    `vacant`.
+- **Colour hold** (owner decision 8). A colour lamp whose colour is changed by
+  hand (9.2) gets a colour hold: the brain sends it no colour command until the
+  next `wake` time (06:45 on a workday, 08:00 at the weekend; resolved for the
+  day after the hand if the hand came after that day's wake). The brain still
+  controls the lamp's level, on and off and fades by every normal rule; a
+  colour hold is not an override, and S4 does not apply to the level. A colour
+  preface (section 7) is not sent while the hold lasts. A level override and a
+  colour hold can exist on the same lamp at once; each ends by its own rule.
 - When a **sensor** room with overrides becomes `vacant` its lights fade off
   like any other and the overrides are cleared.
 - In an **assumed** room an override ends only by its row in the table above.
@@ -317,7 +449,7 @@ walk-in, not an arrival.
 | Transition | When | Fade |
 |---|---|---|
 | grace restore | room goes vacant -> people within the grace window (section 6) | 1 s, priority lane |
-| walk-in | room goes vacant or robot -> people outside the grace window, target above 0. People arriving in a robot-lit room is a walk-in to the people level even when that is lower than the robot level | `fade_in` (2 s living, 1 s utility). Sent from the sensor event, not the 1 s tick, on the priority lane. |
+| walk-in | room goes vacant or robot -> people outside the grace window (after the on-evidence of 8.1), target above 0. Entering is not a human request: a walk-in only ever raises a light. A light already at or above the people level (a robot-lit room) gets no walk-in command; it drifts down to the people level by the drift rule, which S2 allows | `fade_in` (2 s living, 1 s utility). Sent from the sensor event, not the 1 s tick, on the priority lane. |
 | re-on | `hand: level` room switched off while `people` or `uncertain` | 1 s to the room's current level (section 6), sent 2 s after the hand-off |
 | scene | keypad scene | 2 s for the lights the brain moves |
 | arrival | house Home edge after dark, room not already occupied | 3 s |
@@ -339,7 +471,8 @@ walk-in, not an arrival.
   50 K dead band, whether or not the level is moving. Colour commands follow
   the same confirm, do-not-send-blind and retry rules as level commands, take
   their fade from this table like every other command, and are never sent to
-  a held lamp (section 6) or to a lamp whose kelvin range is unknown (4.1).
+  a held lamp (section 6), to a lamp with a colour hold (section 6) or to a
+  lamp whose kelvin range is unknown (4.1).
 - **Drift step.** `step = min(ceil(gap / 10), 4, max(1, floor(level x 0.15)))`
   points. Below level 14 that is 1 point per 30 s; it reaches 4 points only from level 27
   with a gap over 30. Low levels move slowly because one point
@@ -364,15 +497,23 @@ walk-in, not an arrival.
   costs nothing. If the report disagrees, section 9.2 decides (a hand). Walk-in,
   grace restore, re-on, scene, arrival and vacancy never wait for this.
 - **Confirm.** After a command a matching report must arrive within 5 s. If
-  not, the same command is sent once more with the time remaining; a second
-  miss marks the light not-responding, alerts once, and retries off commands
-  every 5 minutes. Only the newest command per light is tracked.
+  not, the same command is sent once more, in the same lane as the original
+  (a walk-in retry keeps `P`), with a fade of `max(1 s, time remaining of the
+  original fade)`; a second miss marks the light not-responding, alerts once,
+  and retries off commands every 5 minutes. Only the newest command per light
+  is tracked. A colour preface and its retry share the lane of their `SET`.
+- **Recomputed steps.** A step of a stepped fade, wake ramp or hours fade that
+  is sent late (after a restart, a reconnect, or a blind-check that waited)
+  ends on the planned mark it would have ended on: fade = time left to the
+  mark, at least 1 s. Its value is the planned value for that mark.
 - **Every send is checked at send time.** Every command path, including the
   confirm retry, the 5-minute off retry, reconcile and every later step of a
   stepped fade, checks the override and occupancy rules at the moment it
   sends, not when it was planned. A retry for a light that has since been
   taken by a hand or a scene is cancelled, not sent. A retry for a room whose
-  occupancy no longer calls for that level is cancelled.
+  occupancy no longer calls for that level is cancelled. Nothing is sent
+  while Automation is off (9.4) or in shadow mode (section 13, step 5); the
+  check is in the sender, so it covers every path.
 
 ## 8. Occupancy
 
@@ -382,11 +523,65 @@ One record per room: `vacant`, `clearing`, `people`, `uncertain`, `robot` or
 
 ### 8.1 Sensor rooms
 
-The existing tracker's sensing is kept: any sensor in the room seeing presence
-makes it `people`, and the great-room EPPs (`night_pir: ignore`) ignore their
-PIR inside the sensor night window. The sensor night window (23:00-07:00) is a
-sensor rule, separate from the lighting curves and from the night window of
-section 6. mmWave occupancy, not PIR, triggers walk-in at all hours.
+**What the sensors can be trusted for** (live tests of 2026-12-02):
+
+| Sensor | Inputs | Trust |
+|---|---|---|
+| Everything Presence Pro (EPP): great room (bar, the only one left there), master bedroom | PIR, mmWave presence (static), mmWave tracking | Tracking does not track the cats, still or moving. PIR fires on the cats and sees into neighbouring rooms (kitchen, den). Static presence can latch on a ghost |
+| Everything Presence One (EP1): laundry | PIR, mmWave presence | No tracking |
+| Aqara FP300 (most future sensors) | PIR, one 60 GHz mmWave presence | No tracking and no zones |
+
+Each sensor's inputs are named in the config (section 10): `pir`, `presence`
+and, where the sensor has it, `track`. The sensor night window (23:00-07:00)
+is a sensor rule, separate from the lighting curves and from the night window
+of section 6.
+
+**Lights on: two signals must agree.** A vacant room becomes `people` (and a
+walk-in follows) only on **on-evidence**: a PIR signal and a radar signal from
+the same room within `agree_window` (default 5 s) of each other, in either
+order. The radar signal is tracking on a sensor that has it, otherwise
+presence. Each alone does nothing: a PIR without radar is a cat or a person
+seen through a doorway; presence without PIR is a ghost or a static echo. S1's
+300 ms counts from the second of the two signals. On a sensor with `night_pir:
+ignore`, inside the sensor night window, tracking alone is the on-evidence
+(tracking does not see the cats).
+
+**Night lights-on waits 60 s** (owner decision 5). Inside the sensor night
+window, the on-evidence must also last: the radar signal must stay true for
+`night_gate` (default 60 s) before the room becomes `people`. Until then the
+room stays `vacant` and dark; if the radar signal drops, the gate starts
+again. The gate does not apply to a grace restore (the person was there a
+moment ago) or to the re-read after a restart: a room whose sensors show
+presence at that re-read keeps its saved occupancy, and one saved `vacant`
+becomes `people` at once (someone came in while the brain was away; the walk-in
+follows by section 9.3).
+
+**Keeping the lights on: either signal.** Once a room is `people`, any PIR
+that counts (not a `night_pir: ignore` PIR at night) or any trusted presence
+or tracking from its sensors keeps it `people`. The room enters `clearing`
+only when every sensor of the room reports neither, and becomes `vacant`
+after the off delay below.
+
+**Stuck-static guard.** A sensor whose presence input has stayed true with no
+PIR and no tracking from that same sensor for `static_trust` (default: the
+stuck time plus `uncertain_off`, so 70 minutes at night and 300 by day) is
+distrusted: its presence no longer counts for keeping the room on or for
+on-evidence, until it reports clear, or PIR or tracking. In a one-sensor room
+this is the same moment `uncertain_off` ends the visit (below); in a room with
+two sensors it stops one latched sensor from holding the room lit while the
+other sees nobody.
+
+**Evidence policy per sensor.** Motion evidence for the stuck rule below is
+named per sensor with `evidence:` (section 10). The default is tracking where
+the sensor has it, otherwise PIR. EPPs use tracking only, by day and by night,
+because their PIR sees the cats and the next room. A sensor without tracking
+(EP1, FP300) uses PIR; with `night_pir: ignore` it has no motion evidence at
+night at all, so a still person there reaches `uncertain` after the 10-minute
+stuck time and goes dark 60 minutes later (risk 9). FP300 rooms therefore keep
+their PIR at night unless a cat test shows they must not.
+
+**Mapping.** Which sensor belongs to which room, and any zones, live in the
+adapter (section 3), never in the decision core.
 
 A room that the tracker reports clear becomes `clearing`: lights, overrides
 and S2 are all unchanged, exactly as if still occupied. The off delay is
@@ -405,12 +600,12 @@ presence during `clearing` returns it to `people`. `desired()` is 0 only for
 `vacant`. A restart during `clearing` resumes the same countdown from the
 saved time with the saved delay. Room occupancy outranks house Away.
 
-**Motion evidence** is level-based, not edge-based. While any motion (PIR) or
-tracking input of the room's sensors is true, evidence is fresh, by day and by
-night; the stuck timer does not run. It starts when the last such input goes
-false. Inside the sensor night window, PIR on a sensor marked
-`night_pir: ignore` is not evidence; its tracking input still is. A person who
-is tracked continuously never trips the stuck rule.
+**Motion evidence** is level-based, not edge-based. While any input that the
+sensor's evidence policy counts (above: tracking on an EPP, PIR on a sensor
+without tracking) is true, evidence is fresh; the stuck timer does not run. It
+starts when the last such input goes false. Inside the sensor night window,
+PIR on a sensor marked `night_pir: ignore` is never evidence. A person who is
+tracked continuously never trips the stuck rule.
 
 **The stuck rule no longer switches lights off.** Today, a sensor that shows
 presence with no motion evidence for 10 minutes at night (240 by day) is
@@ -420,10 +615,11 @@ someone watching TV. In DLS 2 a stuck trip makes the room `uncertain`:
 
 - the lights keep following the curve (after 23:30 that is the slow glide to
   the night level), and S2 still applies;
-- any motion evidence returns the room to `people` at once. There is no
-  sustained-motion wait on the lighting side. The tracker's 60 s
-  sustained-motion restore is not used for lighting decisions; the cats are
-  kept out by ignoring night PIR on the great-room sensors;
+- any motion evidence returns the room to `people` at once; the room is
+  already lit, so the night gate (60 s) does not apply here. The gate is only
+  for a dark room becoming lit (`vacant` to `people`). The cats are kept out
+  by the evidence policy (EPP tracking does not see them) and by ignoring
+  night PIR where a sensor is marked so;
 - a sensor that reports clear moves the room to `clearing`, with the off
   delay chosen as above;
 - after `uncertain_off` (default 60 min) in `uncertain` with no evidence, the
@@ -435,9 +631,11 @@ someone watching TV. In DLS 2 a stuck trip makes the room `uncertain`:
 **After `uncertain_off` the visit is over.** The room is `vacant` and the
 stuck trip is cleared for that visit. The same unchanged sensor reading does
 not start a new `uncertain` period and does not relight the room. A new visit
-begins only when the sensor reports clear and then presence again, or on fresh
-motion evidence. Until then the room stays `vacant` and dark even though the
-sensor still says presence.
+begins only on new on-evidence (PIR and radar agreeing, and at night the 60 s
+gate), which needs the latched sensor either to report clear and then presence
+again, or to show fresh PIR or tracking (the stuck-static guard above). Until
+then the room stays `vacant` and dark even though the sensor still says
+presence.
 
 A latched sensor costs an hour of dim light, once. A still person keeps their
 light.
@@ -509,8 +707,13 @@ record, feeds `home_if_occupied`, and is never commanded.
   otherwise no light. When the robot enters a room that is already occupied
   (`people`, `clearing` or `uncertain`), the dark latch is set true without a
   lux reading, because the room's own lights would spoil it. If a person
-  arrives the room goes to the people level by walk-in, even when that is
-  lower than `robot.level`. If the person leaves and the robot stays, the
+  arrives and the people level is above the robot light, the walk-in raises
+  it. If the people level is lower (the laundry at 20 after 21:00, the robot
+  at 35), entering is not a request (S2, section 7): no walk-in command is
+  sent, and the light drifts down to the people level by the drift rule. In a
+  `fixed_while_occupied` room the level saved for the visit (the walk-in
+  level, section 5) is the people level at the moment of entry, never the
+  robot level, so a re-on or a return goes to 20, not 35. If the person leaves and the robot stays, the
   room goes to `robot.level` over 30 s (it was lit; staying lit for the robot
   is harmless). Robot light never creates an override. The robot may light a
   room while the house is Away.
@@ -534,8 +737,8 @@ Brain to actuator:
 AUTH <token> 1                     -> OK <driverVersion> <bootId>, then A <on|off> | ERR AUTH (and the socket is closed)
 WATCH <id,id,...>                  -> OK, then one L line per light, then one R line per lamp with a known range (replaces the watched set) | ERR
 WATCH+ <id,id,...>                 -> the same for the listed lights (adds them to the watched set) | ERR
-SET <seq> <id> <level> <ms> [P]    -> OK <seq> when sent to the device | ERR <seq> RANGE|LIGHT|BUSY|REPLACED
-CCT <seq> <id> <kelvin> <ms> [P]   -> OK <seq> when sent to the device | ERR <seq> RANGE|LIGHT|BUSY|REPLACED
+SET <seq> <id> <level> <ms> [P]    -> OK <seq> when sent to the device | ERR <seq> RANGE|LIGHT|BUSY|REPLACED|OFF
+CCT <seq> <id> <kelvin> <ms> [P]   -> OK <seq> when sent to the device | ERR <seq> RANGE|LIGHT|BUSY|REPLACED|OFF
 SNAP                               -> one L line per watched light, then one R line per lamp with a known range, then END
 PING                               -> PONG <on|off>                  (the Automation switch)
 ```
@@ -610,6 +813,13 @@ A <on|off>                                                     the Automation sw
   means reconnect with backoff 1, 2, 5, 10, 30 s. **CHECK 1**: the connection
   stays up for hours; if not, the brain polls `SNAP` every 2 s over short
   connections.
+- **Two kinds of SNAP.** Only the first `SNAP` of a session (after a brain
+  start or a reconnect) is a reconcile snapshot and goes through section 9.3.
+  Every other `SNAP` (the 60 s one, and one sent after a `<n>` gap) is a set
+  of ordinary reports: each `L` line in it is handled by section 9.2 exactly
+  like a spontaneous `L` line, and never by the reconcile table. The brain
+  knows which kind it sent; the decision core receives the kind with the
+  snapshot.
 
 ### 9.2 Ours or a hand
 
@@ -622,12 +832,19 @@ new glide baseline (section 6).
 - **Lutron** sends exactly one report per change, carrying the final level.
   A report equal to the last command's target is ours. Any other report is a
   hand, at once, on that single report. (Version 2 waited for a second report,
-  which on Lutron could take up to 60 s.)
+  which on Lutron could take up to 60 s.) **A periodic `SNAP` during our own
+  fade** reads the load's present level mid-ramp, which is neither the old
+  nor the new target. A periodic-SNAP value for a light whose last command's
+  fade is still running, and which lies between that command's start level
+  and its target (with the 1-point tolerance), is ours and is ignored; it is
+  never a hand. Outside that range it is a hand, as above.
 - **LIFX** reports its own target. A target equal to the last command's target
   is ours, whatever the level is doing mid-ramp. A different target is
   adopted as a hand after a second report shows the same target, or after 2 s
   with no report that contradicts it, whichever comes first. A report with a
-  third value restarts the wait with that value. LIFX reports ramp progress
+  third value restarts the wait with that value, except that a report whose
+  target equals the brain's last command's target ends the wait: the light is
+  ours and no hand is adopted. LIFX reports ramp progress
   every second, so this costs one or two seconds. **CHECK 3** confirms on
   hardware how a change made in the LIFX app appears.
 - A report with level `-` is neither ours nor a hand (9.1).
@@ -637,19 +854,45 @@ new glide baseline (section 6).
   arrives, any hand overrides created in that room in the 5 s before it are
   re-labelled as scene overrides, with the scene's time as their set time.
 - A colour command is confirmed by a report whose kelvin is within 50 K of it.
+- **Colour by hand.** A colour lamp report whose kelvin differs by more than
+  50 K from the brain's last colour command, while no colour command to that
+  lamp is waiting for its confirm and outside a scene's 5 s window, is a
+  colour change by hand: the lamp gets a colour hold (section 6). Its level
+  is judged separately by the rules above; a report that changes only the
+  kelvin is not a level hand. A lamp the brain has never sent a colour to has
+  no colour to compare against and gets no hold from its reports.
 
 ### 9.3 Reconcile after a restart or reconnect
 
 The brain takes a `SNAP` and compares each light with its **saved last
 command**, not with the target of the moment. Reconcile sends commands through
 the sender like every other path, so every command it sends is checked at send
-time (section 7). `robot` counts as occupied here.
+time (section 7). `robot` counts as occupied here. Only the first `SNAP` of a
+session is reconciled (9.1).
+
+**First start** (no state file, or a room the state file does not hold, such
+as a room just handed over from DLS). No light has a saved command, so the
+restart table further below is replaced, for that room, by these rules
+(ruling of 2026-12-03), applied once the room's occupancy is known (sensor
+rooms: after the re-read). In a `hand: level` room the "hand override" of the
+first row is what a hand means there: the shown level becomes the room's level
+for the visit (section 6).
+
+| Light at first start | Then |
+|---|---|
+| on, room occupied (`people`, `clearing`, `uncertain`, `robot`, `wake`, or an `assumed` room inside its hours while effectively Home) | A hand override at the level it shows, with the set time of the start. It ends by its normal row of section 6 and joins the night glide like any other (baseline = the start time if that is inside a night window). |
+| on, sensor room `vacant` after the re-read | Vacancy fade (30 s). |
+| on, `assumed` room not occupied | Left alone, no override; adopted at the room's next hours end (the "no saved command" row below). |
+| off (level 0) | Ours at 0, as if the brain had sent 0: every rule applies from there, so a walk-in lights it. |
+| reports `-` | Nothing until a real level arrives; then this table applies. |
+
+**After a restart or reconnect** (the room has saved state):
 
 | Light | Then |
 |---|---|
 | has a saved override | Nothing. The override stands as saved, whatever the light reports. |
 | reports `-` | Nothing until a real level arrives; then this table applies. |
-| no saved command for this light, in any room type | Leave it alone and create no override; until it is adopted the brain sends it nothing. The brain adopts it at the room's next vacancy (sensor room: it fades off with the room) or at the next hours end (assumed room: it fades with the hours end). |
+| no saved command for this light, in any room type (after a restart; for a first start see above) | Leave it alone and create no override; until it is adopted the brain sends it nothing. The brain adopts it at the room's next vacancy (sensor room: it fades off with the room) or at the next hours end (assumed room: it fades with the hours end). |
 | reports the saved last command's target (Lutron: level; LIFX: target, variable 1110) | The light is where the brain left it. Carry on: the next drift, wake or hours step moves it toward the current target by the normal rules. |
 | differs, `hand: level` room that is `people` or `uncertain`, light off | Not stored as an off override. The re-on is derived and sent (section 6). |
 | differs, room `people`, `clearing`, `uncertain`, `robot` or `wake` (other cases) | A hand moved it while the brain was away: new override, send nothing. |
@@ -667,8 +910,28 @@ The actuator has a property and two commands, Automation On and Off, usable
 from Composer programming and Navigator. Off: the brain keeps computing and
 sends nothing. Each room also has `enabled:` in the config. A new actuator
 instance starts with Automation Off, so nothing moves until it is switched on
-on purpose. Navigator reaches the switch through Composer programming that
-calls the two commands; the actuator has no Navigator tile of its own.
+on purpose.
+
+- **Both sides block** (owner decision 6). While Automation is off the
+  actuator refuses every `SET` and `CCT` itself (answer `ERR <seq> OFF`, the
+  device is not touched), and the brain sends none. Neither side relies on
+  the other: a brain bug cannot move a light while the switch is off, and an
+  actuator that has not yet told the brain still refuses.
+- **The brain starts Off.** At every start and after every reconnect the
+  brain treats Automation as off until it receives `A on` (sent by the
+  actuator right after `AUTH`, and on every change). While off it still
+  takes every input, keeps occupancy, overrides and timers, and computes
+  targets; its sender sends nothing, on every path: walk-in, scene, drift,
+  colour, reconcile, confirm retry, off retry.
+- **Switching on.** When `A on` arrives the brain does not replay what it
+  would have sent. It treats the moment like a reconnect: it reconciles the
+  first `SNAP` after the change by 9.3, and from then on every rule applies
+  to the present situation. An occupied sensor room whose lights are all off
+  and not held gets a walk-in (a person sitting in the dark is lit the way a
+  person entering is). The brain sends a `SNAP` when `A on` arrives.
+
+Navigator reaches the switch through Composer programming that calls the two
+commands; the actuator has no Navigator tile of its own.
 
 ### 9.5 Logging: who wrote each light
 
@@ -695,8 +958,10 @@ are written `90s`, `20m`, `4h`. Connection settings (actuator host, port,
 token, people, Life360) stay in the environment as today.
 
 ```yaml
+shadow: false                    # true: watch and compute every room, send nothing (section 13, step 5)
 wake: { workday: "06:45", weekend: "08:00" }
 home_if_occupied: [living_room]
+# outdoor_lux: { sensor: <station>, dark: <lux>, bright: <lux> }   # optional, Ecowitt (4.2)
 
 profiles:
   living:
@@ -733,7 +998,7 @@ rooms:
   living_room:
     profile: living
     source: sensor
-    sensors: [tv_epp, bar_epp]
+    sensors: [bar_epp]                 # the great room's only EPP since 2026-12-02
     daylight: { lux: bar_epp, dark: 2, bright: 12, own_light: [[0,0],[25,1.7],[50,5.1],[100,13.3]] }
     lights: [331, 333, 335]
     arrival: true
@@ -751,6 +1016,7 @@ rooms:
     hours: "sunset-60..23:30"
     lights: [{ id: 480, enabled: false }, 478, 476]     # 480 assumed to be the broken Living Room lamp: confirm
     away_lamp: { light: 478, level: 30, until: "22:30" }
+    end_fade_raise: 1h                 # shared room (den and lounge lamps): hold 1 h, then fade
     dls_key: Downstairs
   upstairs:
     profile: bedroom
@@ -758,12 +1024,14 @@ rooms:
     hours: "sunset-60..22:30"
     lights: [{ id: 337, max: 30 }]
     wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45" }
+    end_fade_raise: stay               # bedroom: a raise stays until turned off by hand
     dls_key: Upstairs
   guest_bedroom:
     profile: lamps
     source: assumed
     hours: "sunset-60..22:30"
     lights: [{ id: 482, max: 40 }]
+    end_fade_raise: stay
     dls_key: Guest Bedroom
 
 scenes:
@@ -774,11 +1042,12 @@ scenes:
     Dinner:  { 480: 50, 478: 75, 476: 50 }
     "Off":   { 480: 0, 476: 0 }          # 478 is left as it is, as today (ignore_room_off)
 
-sensors:
-  tv_epp:      { host: <tv_epp_ip>,  entity: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, static_range_m: 4.0 }
-  bar_epp:     { host: <bar_epp_ip>, entity: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, static_range_m: 4.0 }
-  laundry_ep1: { host: <laundry_ep1_ip>, entity: mmwave, pir: pir }
+sensors:                                 # read by the adapter (section 3); hosts are placeholders
+  bar_epp:     { host: <bar_epp_ip>, presence: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, evidence: [track] }
+  bedroom_epp: { host: <bedroom_epp_ip>, presence: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, evidence: [track] }
+  laundry_ep1: { host: <laundry_ep1_ip>, presence: mmwave, pir: pir }
 sensor_night: { from: "23:00", to: "07:00", stuck: 10m }
+on_evidence: { agree_window: 5s, night_gate: 60s }
 ```
 
 - Levels are percent. Values in `curve` and `daylight` are starting points to
@@ -800,8 +1069,24 @@ sensor_night: { from: "23:00", to: "07:00", stuck: 10m }
   room owned by `dls`.
 - A sensor listed only in a room's `daylight:` or `robot:` block is read for
   lux and never used for occupancy (4.2).
-- `static_range_m` sets both the sensor's maximum and trigger range and is
-  written to the sensor on connect, as today.
+- **Sensor keys** (version 6). `presence` (was `entity`), `pir` and `track`
+  name the ESPHome entities. `evidence` lists the inputs that count as motion
+  evidence for the stuck rule (default `[track]` where `track` exists, else
+  `[pir]`; 8.1). `night_pir: ignore` drops the PIR at night for evidence,
+  keep-on and on-evidence. `static_trust` (default: stuck time plus
+  `uncertain_off`) sets the stuck-static guard. `static_range_m` is removed:
+  static ranges are set in ESPHome only, never by the brain.
+- `on_evidence`: `agree_window` (default 5 s) and `night_gate` (default 60 s),
+  section 8.1.
+- `bedroom_epp` is read by the adapter and logged; no room uses it yet
+  (Upstairs stays `assumed`, 4.2).
+- Room `end_fade_raise` (`assumed` rooms only): `stay`, or a duration
+  (default `1h`). Section 6.
+- Room `own_light` may also sit in a `robot:` block (4.2).
+- `outdoor_lux` (optional): `sensor`, `dark`, `bright` for the measured
+  outdoor lux (4.2). Absent: the sun model.
+- `shadow` (default `false`): section 13, step 5. It is the only switch for
+  shadow mode; room owners are not changed by it.
 - Dropped from the old config on purpose: per-light window facing and gain,
   `on_daylight`, room `type`, `follow`, the morning block, lux targets by time,
   `nightAfterDark`, vacation pattern (replaced by the `away_lamp` shift), the
@@ -851,7 +1136,7 @@ a long glide down through the evening, near-dark nights.
 2. Actuator driver with a c4sim suite for the protocol, queue and load safety. The suite runs under Lua 5.1 as well as 5.4 whenever a Lua 5.1 interpreter is available, because 5.1 is the controller's version.
 3. Brain. Split the single file into: sources, occupancy (existing tracker, changed only as section 8.1 says), model (`desired`), sender (section 7), link (section 9), state, config. The YAML replaces the presence `rooms.json` at this step.
 4. **The old feed stays alive.** DLS still needs occupancy and Home/Away on port 8730 for every room it owns. Each room has an owner, `dls` (the default) or `brain`; the brain sends no light command to a DLS-owned room, and keeps sending `OCC` (using `dls_key`) for DLS-owned rooms and `PRESENCE` until DLS is retired.
-5. **Shadow mode**, all rooms owned by DLS. The brain connects, watches every light, computes, and sends no `SET` or `CCT`. Overrides are kept in memory only and never saved, because in shadow every DLS command looks like a hand. It logs, per decision: room, occupancy, target, actual level, the command it would have sent and its transition type. Pass criteria over at least one evening, night and morning: no would-be command breaks S2, S3 or S7; every difference from what DLS did is listed and explained; the daylight estimate is recorded for threshold setting.
+5. **Shadow mode** (`shadow: true`), all rooms owned by DLS. The brain connects, watches every light of every room, **including rooms owned by `dls`**, and computes every room as if it owned it, but its sender sends no `SET` or `CCT` on any path. Each command it would have sent goes to a would-be log instead (light, kind, value, fade, priority, transition, time) and is treated as sent for its own bookkeeping (last command, expected level), so the next decision follows on from it. Overrides are kept in memory only, because in shadow every DLS command looks like a hand. The state file is never read or written in shadow mode: no save on a change, none on shutdown, none at a restart, and a restart starts from nothing. It logs, per decision: room, occupancy, target, actual level, the command it would have sent and its transition type. Pass criteria over at least one evening, night and morning: no would-be command breaks S2, S3 or S7; every difference from what DLS did is listed and explained; the daylight estimate is recorded for threshold setting. `OCC` and `PRESENCE` to DLS on port 8730 continue as in step 4.
 6. **Cutover, one room at a time**: Laundry, Upstairs, lamps, Living Room. For each room, in this order:
    1. Room `enabled: false` in the YAML.
    2. Remove the room's lights from the DLS Rooms JSON (and its wake block for Upstairs).
@@ -879,16 +1164,25 @@ brain against its own state. These rules apply to every test below.
   ground truth**: the script's own presence, hands, scenes, phones and robot.
   They never read the brain's occupancy, overrides or other state.
 - **S1.** At every scripted vacant -> present moment where the room's target
-  is above 0, a command for every enabled light of the room must reach the
-  fake actuator within 1 s, the first within 300 ms. Zero commands is a
-  failure, not a pass.
+  is above 0 and the lights are below it, a command for every enabled light
+  of the room must reach the fake actuator within 1 s, the first within
+  300 ms. Zero commands is a failure, not a pass. The moment is the second of
+  the two agreeing signals (8.1); inside the sensor night window it is the end
+  of the 60 s gate. A scripted person sets PIR and radar together, so outside
+  the night window the two moments coincide.
 - **S2.** Judged against scripted presence, using the levels the lights
-  actually reach (fade start, target and timing), not the sent targets. The
-  allowed decrease is the drift step for the actual gap, not the 4-point cap.
+  actually reach (fade start, target and timing), not the sent targets. In
+  any 30 s the real level may fall by at most `min(4, max(1, floor(level x
+  0.15)))` points of the real level at the start of that 30 s (section 1). A
+  walk-in is not exempt.
 - **S4.** After every scripted hand or scene, no command to that light until
   the scripted end condition, except the night glide and vacancy that section
   6 allows. A colour command or a retry counts as a command. The check covers
-  overrides adopted during the step, and the night hours.
+  overrides adopted during the step, and the night hours. In a sensor room the
+  scripted end is the room becoming vacant after the off delay chosen as
+  section 6 says (night window first, then held on, then normal; an off
+  override is not held), so a brain that fades a held room after 20 minutes
+  instead of 60 is caught.
 - **S5.** Two replays in two separate processes give identical commands,
   priorities and fade times.
 - **S6.** Every scenario is repeated with restarts at random minutes chosen
@@ -898,7 +1192,12 @@ brain against its own state. These rules apply to every test below.
   bridge on its own schedule, phones on their next poll, ESPHome sensors on
   connect). Commands are compared with the run without restarts, in order,
   across lights, with timestamps and fade times; the only allowed differences
-  are delays and the S6 exception.
+  are delays, the two allowances of S6 (a late step recomputed to end on its
+  planned mark; a real level within one drift step of the run without a
+  restart) and the S6 exception.
+- **The fake actuator sends `A on`** after every `AUTH` (first start and each
+  restart), as the real one does, because the brain starts with Automation
+  off (9.4). Tests of the switch script `A off`, or no `A` line at all.
 - **An imperfect fake actuator.** It must be able to drop, delay and reorder
   reports; send a single LIFX report instead of a ramp; report `-` for a
   light; and queue commands with the gap and the two lanes of 9.1. Tests use
@@ -964,6 +1263,24 @@ brain against its own state. These rules apply to every test below.
   11. Feedback prints `40.0` on Lua 5.4 and unrounded values.
   12. `A` is not sent after `AUTH`.
   13. No `PACKAGE_NAMES` entry; Brain Token is not a password property.
+- **Round-3 judge items** (version 6; `tests/judge/test_judge_r3.py`, mapped in
+  `tests/judge/JUDGE-R3-REPORT.md`). Each must fail on the round-2 brain
+  (85715c4) and pass after the fix:
+  1. Shadow mode computes `dls`-owned rooms, sends nothing, keeps overrides in memory and never writes the state file.
+  2. Automation is off until the first `A on`.
+  3. No `SET` or `CCT` while Automation is off, on any path, including a brain restarted while it is off.
+  4. The state file is written at most once a minute over an hour of lux sampling.
+  5. A hand during the end fade follows the room's `end_fade_raise` (bedroom stays; shared room holds 1 h then fades; below the line the fade continues).
+  6. A walk-in after a restart uses a median, never a single lux sample.
+  7. A colour change by hand holds that lamp's colour until the next morning while its level stays automatic.
+  8. Lights-on needs PIR and presence to agree: PIR alone does not light, presence alone does not light, both within the window do (S1 from the second).
+  9. First start: light on in an occupied room is a hand override (night glide applies); light on in a vacant re-read sensor room fades; light off is ours at 0, so a walk-in works.
+  The night 60 s gate (owner decision 5) changes S1 at night for the round-2
+  judge (its night visits expect a light within 1 s): the judge's S1 check
+  now accepts, inside the sensor night window, a light within 300 ms / 1 s of
+  either the entry or the end of the gate, and needs none for a visit shorter
+  than the gate (JUDGE-R3-REPORT.md).
+- **Actuator, version 6:** `SET`/`CCT` while Automation is off answer `ERR <seq> OFF` and never reach a device (c4sim suite).
 - **Logs and reports come from the committed code.** Scenario logs and build reports are regenerated from the commit under review, and every report states the commit it describes. A log older than the commit is not evidence.
 - The 26 existing presence tests stay. The 41 DLS simulator suites retire with DLS; the incidents they encode were replayed through this design in the audit, and each one that could still happen has a rule here (confirm and retry, check before write, degraded sensors, robot latch, hand scope, grace across a curve change).
 
@@ -978,6 +1295,8 @@ brain against its own state. These rules apply to every test below.
 - `SET_COLOR_TARGET` works: lamp 482 moved from 3010 K to a reported 2710 K.
 
 - Composer programming read (check 6): keypad 329 events 201-204 call DLS `ApplyScene` with ROOM `Downstairs`; no programming uses DLS events.
+- Live sensor tests (sensors, not loads): EPP tracking does not track the cats, still or moving; EPP PIR fires on the cats and sees into the kitchen and den. The great room keeps only the bar EPP; the master bedroom has its own EPP; the laundry has the EP1 (section 8.1).
+- Master bedroom night calibration, bedroom EPP against 337 (section 4.2).
 
 **Still to do:**
 
@@ -997,12 +1316,24 @@ brain against its own state. These rules apply to every test below.
 Checks 5, 7, 9 and 11 are reads. 1 to 4 need the actuator or send commands. 10
 needs the actuator loaded but sends no light command (the connection-only test).
 
-## 16. Owner decisions (answered 2026-12-02)
+## 16. Owner decisions
+
+Answered 2026-12-02:
 
 1. **Weekend mornings** start at 08:00.
 2. **Lights turned off by hand while you stay in the room** stay off until you leave. They do not come back at dusk.
 3. **Laundry switch.** Presence owns on and off: switching the light off while standing in the room turns it back on.
 4. **Lamps while Away.** Presence wins: if the phone reads Away but someone is in the Living Room, the Downstairs lamps behave as if Home.
+
+Answered 2026-12-03:
+
+5. **Night lights-on waits for sustained presence.** Inside the sensor night window a dark room lights only after 60 s of presence (8.1). A short pass at night stays dark.
+6. **Automation starts Off**, in the brain as well as the actuator, and both refuse to move a light while it is off (9.4).
+7. **A room's owner defaults to `dls`** (section 10): a room is the brain's only when its config says `owner: brain`.
+8. **A colour changed by hand stays** on that lamp until the next morning; DLS keeps the brightness, on and off and fades (section 6).
+
+Rulings on the round-2 judge's ten questions (2026-12-03) are written into the sections they concern: S2 on the real level (1), entering is not a request (7, 8.5), retry lane and fade (7), periodic SNAP (9.1, 9.2), hand during the end fade (6), LIFX value equal to our command (9.2), own light per room (4.2), `off_delay_held` in S4 (6, 14), first start (9.3), recomputed steps (5, 7, S6).
+
 ## 17. Owner decisions already recorded, kept as rules
 
 - Room occupancy outranks house Away. A room that empties while Away turns off normally.
@@ -1016,7 +1347,7 @@ needs the actuator loaded but sends no light command (the connection-only test).
 - The robot may light the laundry while Away; robot light is never a hand and never outranks people.
 - Arrival lighting after dark, no minimum Away time.
 - Dim-to-warn stays dropped.
-- Cats roam the great room at night: PIR ignored at night on those sensors, 10-minute stuck rule, sustained motion to restore.
+- Cats roam the great room at night: PIR ignored at night on those sensors, 10-minute stuck rule, and (version 6) 60 s of sustained presence before a dark room lights at night.
 - Wake: 15% by the 06:45 alarm, gentle 30-minute rise, off about 07:45. Upstairs capped at 40% (light 337 at 30%).
 - Guest bedroom lamp on in the evening.
 - Keypad scenes Max / Dinner / Evening / Off (buttons 1007 / 999 / 1003 / 995) keep working.
@@ -1034,12 +1365,17 @@ needs the actuator loaded but sends no light command (the connection-only test).
 7. **Not every line of the old driver was read.** The audit replayed the changelog's incidents; a guard added for an unrecorded reason could still be lost.
 8. **This document has not met hardware.** Expect a tuning week. A fix that changes a number in a profile is the design working. A fix that needs a new remembered flag is a design change: it goes into the state table first, or it does not go in.
 
-9. **A person still for over 70 minutes at night** with no motion evidence at all would see the lights go off (10 minutes to `uncertain`, 60 more to off). Tracked targets count as evidence, so this needs the sensor to lose the target entirely. `uncertain_off` can be raised.
+9. **A person still for over 70 minutes at night** with no motion evidence at all would see the lights go off (10 minutes to `uncertain`, 60 more to off). Tracked targets count as evidence on an EPP, so this needs the sensor to lose the target entirely. `uncertain_off` can be raised. On a sensor without tracking (FP300) it depends on the PIR (risk 17).
 10. **Three audits of the prose and four reviews of the stage-1 code each found faults.** More remain. The scenario simulations in section 14, judged against the script, exist to find them before any light is touched.
 11. **Upstairs has no sensor.** Its lights end at 22:30 with the room's hours, even if someone goes up later. A hand-on after 22:30 stays on until turned off by hand (section 6). A sensor upstairs removes this.
 12. **Guests after midnight get the night level** (about 5% in the Living Room) unless someone presses a scene. The scene is then held and joins the night glide from the time it was pressed.
 13. **A scene-held lamp keeps its colour.** No colour command reaches a held lamp (section 6), so a lamp held from Dinner at 18:30 keeps its 18:30 colour until the room empties or the hours end.
-14. **Night off delay is short.** At night the Living Room fades 3 minutes after the sensors clear. A person who steps into the unsensed kitchen at 23:45 for longer than that comes back to a dark room and a walk-in at the night level.
+14. **Night off delay is short.** At night the Living Room fades 3 minutes after the sensors clear. A person who steps into the unsensed kitchen at 23:45 for longer than that comes back to a dark room and a walk-in at the night level, which at night comes after the 60 s gate.
+15. **A minute of darkness at night** (owner decision 5). Walking into a dark room inside the sensor night window, the light comes after 60 s of presence. That is the price of keeping the cats out; a grace restore is not gated.
+16. **Two signals to light a room.** A person who enters so slowly that the PIR does not fire, or stands outside the PIR's view, gets no walk-in until the PIR sees them. How often that happens is not measured; shadow mode logs every presence that came without a PIR.
+17. **FP300 rooms have only PIR as motion evidence.** With `night_pir: ignore` they would have none at night and a still person would go dark after 70 minutes (risk 9). The default is to keep their PIR at night; the cats can then hold such a room lit, and could light it too if the FP300's presence sees them (no tracking to tell them apart). A cat test on the first FP300 decides.
+18. **Up to 60 s of state can be lost in a crash** (section 5). Reconcile against the real lights covers it; the cost is at most a hand from the last minute being re-detected as a hand at reconcile.
+19. **A colour set by hand stays all evening** (owner decision 8), even if the lamp is later turned off and on again; it clears at the next wake time.
 
 ## 19. Research used
 

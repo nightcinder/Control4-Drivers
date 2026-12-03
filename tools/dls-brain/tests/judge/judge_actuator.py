@@ -130,6 +130,10 @@ class FakeActuator:
         self._reorder_flush_at: datetime | None = None
         self.outbox: list[tuple[datetime, LightReport]] = []
         self.connected = True
+        # Round 3 (spec v6 9.4): the actuator's own Automation switch. While it is
+        # off the actuator refuses SET/CCT (result AUTO_OFF, kept in `refused`).
+        # Default on, so the round-2 tests are unchanged.
+        self.automation = True
 
     # ------------------------------------------------------------------ setup
     def set_level(self, light_id: int, level: int, writer: str = "init") -> None:
@@ -221,6 +225,12 @@ class FakeActuator:
     def submit(self, cmd: Any, now: datetime) -> None:
         """Brain emitted `cmd` at `now`: queue it in its lane (replacement rule 9.1)."""
         if not self.connected:
+            return
+        if not self.automation:
+            self.refused.append(
+                Delivered(now, now, cmd.kind, cmd.light_id, int(cmd.value), int(cmd.fade_ms),
+                          bool(cmd.priority), str(cmd.transition), int(cmd.seq), -1.0, "AUTO_OFF")
+            )
             return
         for q in (self.prio, self.normal):
             for i, (sub, old) in enumerate(list(q)):
@@ -314,6 +324,14 @@ class FakeActuator:
             lt.last_progress = None
         lt.writer = writer
         self._record(lt)
+        self._emit(self.report_for(lt, now), now)
+
+    def hand_kelvin(self, light_id: int, kelvin: int, now: datetime) -> None:
+        """A person changes a LIFX lamp's colour in its app (round 3, colour hold).
+        Level and target are unchanged; one report carries the new kelvin."""
+        lt = self.lights[light_id]
+        lt.kelvin = int(kelvin)
+        lt.writer = "hand"
         self._emit(self.report_for(lt, now), now)
 
     def tick(self, now: datetime) -> None:

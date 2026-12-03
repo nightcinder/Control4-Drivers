@@ -86,3 +86,46 @@ mean real level of the room's enabled lights; Laundry: 0 to 80 gives about
 for the judge's own expectations), `dls.state.save_state`,
 `dls.state.PersistedState` (OPUS11f only). The sim's own-light lookup is the
 judge's own copy (`judge_harness.own_light_lux`).
+
+## Round 3 (spec v6, `test_judge_r3.py`)
+
+New or newly used interfaces. Status is on HEAD 85715c4. As before, a missing
+interface falls back so the test fails on behaviour, and the fallback is
+printed at the end of the run.
+
+| Interface | Use | Status on 85715c4 |
+|---|---|---|
+| `dls.brain.AutomationEvent(enabled: bool)` | the `A on|off` line (spec 9.1, 9.4). The harness now sends `A on` at first start and after every restart, before the `SNAP`, as the actuator does after `AUTH`. A v6 brain starts with Automation off, so every judge run needs this line | present (brain defaults to on, so the round-2 results are unchanged) |
+| `brain.shadow_log` | spec v6 13 step 5: list of would-be commands, each an object or dict with `time, light_id, kind, value` and optionally `transition`. Read through `A.shadow_log(brain)` | **missing**; fallback: empty list |
+| config top-level `shadow: true` | shadow mode | **refused** (`Unknown key(s) in root`); fallback: config without it |
+| room key `end_fade_raise: stay | <duration>` (`assumed` rooms) | hand raise during the end fade (spec v6 6). `judge_config_v6` sets `stay` on upstairs and guest_bedroom, `1h` on downstairs_lamps | **refused** (the room is refused, then the scene that names its light fails the whole config); fallback: v5 config |
+| `Brain.save()` and the state file | R3-04 counts writes of `state_path` (its mtime, polled every second); R3-01 checks the file never exists in shadow mode | present |
+| `SensorEvent(occupancy=..., pir=...)` with one field at a time | R3-08 sends PIR and presence as separate events. `occupancy` is the sensor's presence input (`presence:` in the v6 config, `entity:` in v5) | present |
+
+Harness additions (no effect on the round-2 tests):
+
+- `Rig(..., automation=True | False | None)`: the `A` line sent after each
+  `AUTH`. `True` (default) sends `A on`; `None` sends no `A` line; `False`
+  sends `A off` and turns the fake actuator's own switch off.
+- `Rig.set_automation(when, on)`: the switch changes; the fake actuator follows
+  at once and sends `A on|off`.
+- `FakeActuator.automation`: while `False` the fake actuator refuses `SET` and
+  `CCT` (recorded in `refused` with result `AUTO_OFF`), as spec v6 9.4 asks of
+  the real one.
+- `Rig.restart(when, downtime_s, link_delay_s=0)`: with `link_delay_s` the
+  brain comes back first and runs on its other sources (ESPHome at +1 s);
+  commands it emits before the link is up are recorded in `rig.emitted` but
+  lost; the `A` line, `SNAP` and `R` lines arrive when the link comes up.
+- `Rig.hand_colour(when, light, kelvin)` / `FakeActuator.hand_kelvin(...)`: a
+  colour change in the LIFX app; level and target unchanged, one report with
+  the new kelvin.
+- `judge_adapter.judge_config_v6(mutate=None, top=None)`: the v6 config
+  (v5 keys plus `end_fade_raise`, plus top-level keys such as `shadow`). If the
+  loader refuses a v6 key, or refuses a room because of one, the adapter notes
+  it and loads the v5 form.
+
+Not yet in the harness (open for a v6 brain): the config file
+`config/house.yaml` is still the v5 form (two great-room EPPs, `entity:`,
+`static_range_m`); the judge reads it as is. The v6 sensor keys (`presence`,
+`evidence`, `on_evidence`) are not exercised: R3-08 uses the v5 key names,
+which carry the same inputs.
