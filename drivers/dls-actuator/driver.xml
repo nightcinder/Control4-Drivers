@@ -1,0 +1,86 @@
+<devicedata>
+  <version>1</version>
+  <manufacturer>Custom</manufacturer>
+  <name>DLS Actuator</name>
+  <model>DLS Actuator</model>
+  <creator>Custom</creator>
+  <created>12/02/2026 12:00 PM</created>
+  <modified>12/02/2026 12:00 PM</modified>
+  <control>lua_gen</control>
+  <controlmethod>other</controlmethod>
+  <driver>DriverWorks</driver>
+  <combo>true</combo>
+  <proxies />
+  <capabilities />
+  <config>
+    <script file="driver.lua" />
+    <properties>
+      <property>
+        <name>Driver Version</name>
+        <type>STRING</type>
+        <default>0.1.0</default>
+        <readonly>true</readonly>
+      </property>
+      <property>
+        <name>Brain Port</name>
+        <type>RANGED_INTEGER</type>
+        <minimum>1</minimum>
+        <maximum>65535</maximum>
+        <default>8732</default>
+      </property>
+      <property>
+        <name>Brain Token</name>
+        <type>STRING</type>
+        <default></default>
+      </property>
+      <property>
+        <name>Command Gap (ms)</name>
+        <type>RANGED_INTEGER</type>
+        <minimum>1</minimum>
+        <maximum>2147483647</maximum>
+        <default>100</default>
+      </property>
+      <property>
+        <name>Automation</name>
+        <type>LIST</type>
+        <default>Off</default>
+        <items><item>Off</item><item>On</item></items>
+      </property>
+      <property>
+        <name>Status</name>
+        <type>STRING</type>
+        <default>Disconnected | watched 0 | queued 0</default>
+        <readonly>true</readonly>
+      </property>
+      <property>
+        <name>Last Error</name>
+        <type>STRING</type>
+        <default></default>
+        <readonly>true</readonly>
+      </property>
+      <property>
+        <name>Remote Log URL</name>
+        <type>STRING</type>
+        <default></default>
+      </property>
+    </properties>
+    <commands>
+      <command>
+        <name>ApplyScene</name>
+        <description>Report scene PARAM2 in room PARAM1 from NAME</description>
+        <params>
+          <param><name>ROOM</name><type>STRING</type></param>
+          <param><name>SCENE</name><type>STRING</type></param>
+        </params>
+      </command>
+      <command>
+        <name>Automation On</name>
+        <description>Turn automation on for NAME</description>
+      </command>
+      <command>
+        <name>Automation Off</name>
+        <description>Turn automation off for NAME</description>
+      </command>
+    </commands>
+  </config>
+</devicedata>
