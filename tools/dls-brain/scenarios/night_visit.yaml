@@ -1,0 +1,12 @@
+name: night_visit
+date: "2026-12-03"
+start: "02:30"
+duration_hours: 1.5
+initial_phone_home: true
+initial_sensors:
+  tv_epp: { occupancy: false, pir: false, track: false }
+  bar_epp: { occupancy: false, pir: false, track: false, lux: 0.2 }
+  laundry_ep1: { occupancy: false, pir: false, lux: 0.2 }
+events:
+  - { at: "03:00", type: sensor, sensor_id: tv_epp, occupancy: true, pir: true, track: false }
+  - { at: "03:02", type: sensor, sensor_id: tv_epp, occupancy: false, pir: false, track: false }

@@ -1,0 +1,4 @@
+astral==3.2
+pytest==9.2.0
+PyYAML==6.0.4
+tzdata==2026.6

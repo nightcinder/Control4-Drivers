@@ -1,0 +1,16 @@
+name: parents_home
+date: "2026-12-02"
+start: "15:00"
+duration_hours: 9.5
+initial_phone_home: true
+initial_sensors:
+  tv_epp: { occupancy: false, pir: false, track: false }
+  bar_epp: { occupancy: false, pir: false, track: false, lux: 0.5 }
+  laundry_ep1: { occupancy: false, pir: false, lux: 5.0 }
+events:
+  - { at: "16:00", type: phone, home: false }
+  - { at: "17:00", type: sensor, sensor_id: tv_epp, occupancy: true, pir: true, track: true }
+  - { at: "17:00", type: sensor, sensor_id: bar_epp, occupancy: true, pir: true, track: true, lux: 0.5 }
+  - { at: "19:10", type: human_light, light_id: 482, level: 70 }
+  - { at: "20:00", type: sensor, sensor_id: tv_epp, occupancy: false, pir: false, track: false }
+  - { at: "20:00", type: sensor, sensor_id: bar_epp, occupancy: false, pir: false, track: false }

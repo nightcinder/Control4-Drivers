@@ -1,0 +1,290 @@
+"""Overrides: scope, expiration, off_delay_held, night glide, and grace snapshot (spec section 6)."""
+
+from __future__ import annotations
+
+from datetime import datetime, time, timedelta
+
+from dls.config import HouseConfig, LightConfig, ProfileConfig, RoomConfig
+from dls.curve import evaluate_curve, resolve_time_expr, round_half_up
+from dls.state import (
+    OverrideRecord,
+    PersistedState,
+    VacancySnapshot,
+)
+
+
+def in_night_glide_window(
+    now: datetime,
+    night_glide_from: time,
+    config: HouseConfig,
+) -> bool:
+    """True when now is in [night_glide_from, night_end) across midnight.
+
+    # SPEC-QUESTION 1: Night-glide window after midnight extends from night_glide_from
+    # (e.g. 23:30) until sensor_night.to (07:00, or wake_workday if no sensor_night).
+    """
+    loc = config.location
+    local_now = now.astimezone(loc.tz) if now.tzinfo else now.replace(tzinfo=loc.tz)
+    t = local_now.time()
+    night_end = (
+        config.sensor_night.to_time
+        if config.sensor_night is not None
+        else config.wake_workday
+    )
+    if night_glide_from > night_end:
+        return t >= night_glide_from or t < night_end
+    return night_glide_from <= t < night_end
+
+
+def night_glide_baseline_time(
+    set_time: datetime,
+    night_glide_from: time,
+    config: HouseConfig,
+) -> datetime:
+    """Compute b = max(night_glide_from, set_time) handling after-midnight overrides."""
+    loc = config.location
+    st = set_time.astimezone(loc.tz) if set_time.tzinfo else set_time.replace(tzinfo=loc.tz)
+    night_end = (
+        config.sensor_night.to_time
+        if config.sensor_night is not None
+        else config.wake_workday
+    )
+    if st.time() < night_end and night_glide_from > night_end:
+        ng_dt = datetime.combine(st.date() - timedelta(days=1), night_glide_from, tzinfo=loc.tz)
+    else:
+        ng_dt = datetime.combine(st.date(), night_glide_from, tzinfo=loc.tz)
+    return max(st, ng_dt)
+
+
+def night_glide_target(
+    light: LightConfig,
+    ov: OverrideRecord,
+    now: datetime,
+    config: HouseConfig,
+) -> int:
+    """Compute current target level for an overridden light (spec section 6).
+
+    Returns ov.level if night glide has not started or does not apply.
+    """
+    if ov.is_off or ov.level <= 0 or ov.kind == "hand_outside_hours":
+        return 0 if ov.is_off else ov.level
+
+    room = config.rooms[light.room_id]
+    profile: ProfileConfig = config.profiles[room.profile]
+    if profile.night_glide_from is None:
+        return ov.level
+
+    loc = config.location
+    local_now = now.astimezone(loc.tz) if now.tzinfo else now.replace(tzinfo=loc.tz)
+    b = night_glide_baseline_time(ov.set_time, profile.night_glide_from, config)
+    if local_now < b:
+        return ov.level
+
+    cb = evaluate_curve(
+        profile.curve,
+        b,
+        config.wake_workday,
+        config.wake_weekend,
+        interp=profile.interp,
+        location=loc,
+    )
+    if cb <= 0:
+        return ov.level
+
+    ct = evaluate_curve(
+        profile.curve,
+        local_now,
+        config.wake_workday,
+        config.wake_weekend,
+        interp=profile.interp,
+        location=loc,
+    )
+    ratio = max(0.0, ct / cb)
+    ov.glide_baseline = min(ov.glide_baseline, ratio)
+    min_on = min(light.min_on, light.max_level, profile.max_level)
+    glided = round_half_up(ov.level * ov.glide_baseline)
+    return max(min_on, min(ov.level, glided))
+
+
+def has_held_on_override(
+    room: RoomConfig,
+    now: datetime,
+    config: HouseConfig,
+    state: PersistedState,
+) -> bool:
+    """True if a sensor room light is held ON before night_glide_from (spec 6)."""
+    if room.source != "sensor":
+        return False
+    profile = config.profiles[room.profile]
+    if profile.night_glide_from is not None and in_night_glide_window(
+        now, profile.night_glide_from, config
+    ):
+        return False
+    for lt in room.enabled_lights:
+        ov = state.overrides.get(lt.id)
+        if ov is not None and not ov.is_off and ov.level > 0:
+            return True
+    return False
+
+
+def effective_off_delay(
+    room: RoomConfig,
+    now: datetime,
+    config: HouseConfig,
+    state: PersistedState,
+) -> timedelta:
+    """Return off_delay_held if held on before night_glide_from, else off_delay."""
+    profile = config.profiles[room.profile]
+    if profile.off_delay_held is not None and has_held_on_override(
+        room, now, config, state
+    ):
+        return profile.off_delay_held
+    return profile.off_delay
+
+
+def is_in_hours(room: RoomConfig, now: datetime, config: HouseConfig) -> bool:
+    """Check whether local time now is inside an assumed room's hours."""
+    if room.hours is None:
+        return False
+    loc = config.location
+    local_now = now.astimezone(loc.tz) if now.tzinfo else now.replace(tzinfo=loc.tz)
+    d = local_now.date()
+    start_dt = resolve_time_expr(
+        room.hours[0], d, config.wake_workday, config.wake_weekend, location=loc
+    )
+    end_dt = resolve_time_expr(
+        room.hours[1], d, config.wake_workday, config.wake_weekend, location=loc
+    )
+    if end_dt <= start_dt:
+        # Handle overnight hours if configured
+        return local_now >= start_dt or local_now < end_dt
+    return start_dt <= local_now < end_dt
+
+
+def record_override(
+    light: LightConfig,
+    level: int,
+    kind: str,
+    now: datetime,
+    config: HouseConfig,
+    state: PersistedState,
+) -> OverrideRecord:
+    """Record or update an override for a light."""
+    room = config.rooms[light.room_id]
+    rs = state.rooms.get(room.id)
+    in_wake = rs is not None and rs.occupancy == "wake"
+    actual_kind = kind
+    if (
+        room.source == "assumed"
+        and kind == "hand"
+        and level > 0
+        and not in_wake
+        and not is_in_hours(room, now, config)
+    ):
+        actual_kind = "hand_outside_hours"
+
+    ov = OverrideRecord(
+        level=level,
+        is_off=(level == 0),
+        kind=actual_kind,
+        set_time=now,
+        glide_baseline=1.0,
+    )
+    state.overrides[light.id] = ov
+    return ov
+
+
+def expire_assumed_overrides(
+    room: RoomConfig,
+    now: datetime,
+    config: HouseConfig,
+    state: PersistedState,
+) -> list[int]:
+    """Expire overrides in an assumed room per section 6 table. Returns cleared light IDs."""
+    if room.source != "assumed":
+        return []
+    profile = config.profiles[room.profile]
+    in_hrs = is_in_hours(room, now, config)
+    rs = state.rooms.get(room.id)
+    in_wake = rs is not None and rs.occupancy == "wake"
+    cleared: list[int] = []
+    for lt in room.enabled_lights:
+        ov = state.overrides.get(lt.id)
+        if ov is None:
+            continue
+        if ov.kind == "hand_outside_hours":
+            continue
+        if ov.kind == "scene":
+            if not in_hrs:
+                del state.overrides[lt.id]
+                state.last_level_cmds.pop(lt.id, None)
+                cleared.append(lt.id)
+        elif ov.kind == "hand":
+            # During wake, a hand override lasts until hold_until (when wake ends)
+            if in_wake:
+                continue
+            if not in_hrs or (not ov.is_off and (now - ov.set_time) >= profile.hold):
+                del state.overrides[lt.id]
+                state.last_level_cmds.pop(lt.id, None)
+                cleared.append(lt.id)
+    return cleared
+
+
+def clear_room_overrides(room: RoomConfig, state: PersistedState) -> None:
+    """Clear all overrides in a room (e.g. sensor room became vacant)."""
+    for lt in room.lights:
+        if lt.id in state.overrides:
+            state.overrides.pop(lt.id, None)
+            state.last_level_cmds.pop(lt.id, None)
+
+
+def take_vacancy_snapshot(
+    room: RoomConfig,
+    now: datetime,
+    current_levels: dict[int, int],
+    config: HouseConfig,
+    state: PersistedState,
+) -> VacancySnapshot:
+    """Capture snapshot on room becoming vacant (section 6, 150 s life)."""
+    profile = config.profiles[room.profile]
+    curve_val = round_half_up(
+        evaluate_curve(
+            profile.curve,
+            now,
+            config.wake_workday,
+            config.wake_weekend,
+            interp=profile.interp,
+            location=config.location,
+        )
+    )
+    ov_copy: dict[int, OverrideRecord] = {}
+    levels_copy: dict[int, int] = {}
+    for lt in room.enabled_lights:
+        levels_copy[lt.id] = current_levels.get(lt.id, 0)
+        if lt.id in state.overrides:
+            ov = state.overrides[lt.id]
+            ov_copy[lt.id] = OverrideRecord(
+                level=ov.level,
+                is_off=ov.is_off,
+                kind=ov.kind,
+                set_time=ov.set_time,
+                glide_baseline=ov.glide_baseline,
+            )
+    snap = VacancySnapshot(
+        time=now,
+        levels=levels_copy,
+        overrides=ov_copy,
+        curve_level=curve_val,
+    )
+    state.rooms[room.id].snapshot = snap
+    return snap
+
+
+def snapshot_valid(
+    snap: VacancySnapshot | None,
+    now: datetime,
+) -> bool:
+    """Grace window is 150 s total (30 s fade + 120 s after) (spec 5 & 6)."""
+    if snap is None:
+        return False
+    return timedelta(0) <= (now - snap.time) <= timedelta(seconds=150)
