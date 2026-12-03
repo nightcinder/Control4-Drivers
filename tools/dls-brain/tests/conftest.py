@@ -7,8 +7,9 @@ import math
 from pathlib import Path
 
 import pytest
+import yaml
 
-from dls.config import HouseConfig, load_config
+from dls.config import HouseConfig, load_config, load_config_dict
 from dls.curve import HOME_TZ
 from sim.world import SimulationResult
 
@@ -19,7 +20,58 @@ SCENARIOS_DIR = BRAIN_ROOT / "scenarios"
 
 @pytest.fixture(scope="session")
 def house_config() -> HouseConfig:
-    return load_config(CONFIG_PATH)
+    """The house config with every room opted in to the brain.
+
+    Spec v5/v6 section 10: a room without an `owner` key belongs to DLS and the
+    brain sends it nothing. These legacy tests exercise the brain's own lighting,
+    so each room gets `owner: brain` here (round 3; the file itself is unchanged).
+    """
+    raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
+    for room in raw["rooms"].values():
+        room.setdefault("owner", "brain")
+    # Spec v6 drops the TV EPP from house.yaml; these tests and the scenarios
+    # still script `tv_epp`, so a test copy of the bar EPP is added under that
+    # name when house.yaml no longer has it (no effect on the v5 house.yaml).
+    sensors = raw.get("sensors") or {}
+    if "tv_epp" not in sensors and "bar_epp" in sensors:
+        tv = dict(sensors["bar_epp"])
+        tv["host"] = "<tv_epp_ip>"
+        sensors["tv_epp"] = tv
+        living = raw["rooms"].get("living_room")
+        if living is not None:
+            living["sensors"] = ["tv_epp"] + [s for s in living.get("sensors", []) if s != "tv_epp"]
+    return load_config_dict(raw)
+
+
+@pytest.fixture(autouse=True)
+def _link_sends_a_on_after_auth(request, monkeypatch):
+    """The actuator sends `A on|off` right after AUTH (spec 9.1). Spec v6 9.4: the
+    brain starts with Automation off until it sees `A on`. The legacy tests (and
+    the simulator in `sim/world.py`, which they drive) build `Brain` directly and
+    never send that line, so here every new Brain instance gets `A on` in front of
+    the events of its first `step`, as the real link would deliver it. A test
+    that scripts `A off` still gets it after this. The judge suite (tests/judge)
+    scripts its own `A` lines and is left alone.
+    """
+    if "judge" in Path(str(request.node.fspath)).parts:
+        yield
+        return
+    import dls.brain as brain_mod
+
+    a_event = getattr(brain_mod, "AutomationEvent", None)
+    if a_event is None:
+        yield
+        return
+    orig_step = brain_mod.Brain.step
+
+    def step(self, now, events=None):
+        if not getattr(self, "_test_link_a_on_sent", False):
+            self._test_link_a_on_sent = True
+            events = [a_event(True)] + list(events or [])
+        return orig_step(self, now, events)
+
+    monkeypatch.setattr(brain_mod.Brain, "step", step)
+    yield
 
 
 def assert_spec_invariants(res: SimulationResult, config: HouseConfig) -> None:

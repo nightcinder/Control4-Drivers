@@ -84,27 +84,79 @@ def check_s7(rig: Any) -> list[str]:
 
 
 # ---------------------------------------------------------------------- S1
+NIGHT_GATE_DEFAULT_S = 60.0  # spec v6 8.1, owner decision 5
+
+
+def _in_sensor_night(rig: Any, t: datetime) -> bool:
+    """Inside the sensor night window (spec 8.1, `sensor_night`, e.g. 23:00-07:00)."""
+    sn = getattr(rig.cfg, "sensor_night", None)
+    if sn is None:
+        return False
+    lt = t.astimezone(rig.cfg.location.tz).time()
+    a, b = sn.from_time, sn.to_time
+    return (a <= lt or lt < b) if a > b else (a <= lt < b)
+
+
+def _night_gate_s(rig: Any) -> float:
+    oe = getattr(rig.cfg, "on_evidence", None)
+    gate = getattr(oe, "night_gate", None) if oe is not None else None
+    if gate is None:
+        return NIGHT_GATE_DEFAULT_S
+    return gate.total_seconds() if isinstance(gate, timedelta) else float(gate)
+
+
+def _s1_at(rig: Any, lights: list[int], t0: datetime) -> tuple[dict[int, datetime], list[int]]:
+    got: dict[int, datetime] = {}
+    for d in rig.act.delivered:
+        if d.kind == "SET" and d.light_id in lights and d.value > 0 and t0 <= d.time <= t0 + timedelta(seconds=1):
+            got.setdefault(d.light_id, d.time)
+    return got, [lid for lid in lights if lid not in got]
+
+
 def check_s1(rig: Any, points: list[tuple[str, datetime]] | None = None) -> list[str]:
     """Every scripted vacant->present moment: a SET > 0 for every enabled light of
     the room reaches the actuator within 1 s, the first within 300 ms. Zero
-    commands is a failure."""
+    commands is a failure.
+
+    Spec v6 night gate (8.1, owner decision 5): inside the sensor night window
+    the brain may instead wait for the sustained-presence gate (`night_gate`,
+    60 s); then the same 300 ms / 1 s bounds count from the end of the gate.
+    Either timing passes. A night visit that ends before the gate is over needs
+    no light at all. Outside the night window the round-2 rule is unchanged."""
     out = []
     for room_id, t0 in (points if points is not None else rig.truth.s1_points):
         room = rig.cfg.rooms[room_id]
         lights = [lt.id for lt in room.enabled_lights]
-        got = {}
-        for d in rig.act.delivered:
-            if d.kind == "SET" and d.light_id in lights and d.value > 0 and t0 <= d.time <= t0 + timedelta(seconds=1):
-                got.setdefault(d.light_id, d.time)
         if not lights:
             continue
-        missing = [lid for lid in lights if lid not in got]
-        if missing:
-            out.append(f"S1 {room_id} entry {t0:%H:%M:%S}: no command within 1 s for {missing}")
-            continue
-        first = min(got.values())
-        if first > t0 + timedelta(milliseconds=300):
-            out.append(f"S1 {room_id} entry {t0:%H:%M:%S}: first command after {(first - t0).total_seconds():.3f} s")
+        anchors = [t0]
+        night = _in_sensor_night(rig, t0)
+        if night:
+            tg = t0 + timedelta(seconds=_night_gate_s(rig))
+            left = rig.truth.left_after(room_id, t0)
+            if left is not None and left <= tg:
+                # visit shorter than the gate: lighting at once or not at all both pass
+                got, missing = _s1_at(rig, lights, t0)
+                if got and (missing or min(got.values()) > t0 + timedelta(milliseconds=300)):
+                    out.append(f"S1 {room_id} night entry {t0:%H:%M:%S}: partial or late light at entry "
+                               f"(visit shorter than the night gate)")
+                continue
+            anchors.append(tg)
+        errs = []
+        for a in anchors:
+            got, missing = _s1_at(rig, lights, a)
+            if missing:
+                errs.append(f"no command within 1 s of {a:%H:%M:%S} for {missing}")
+                continue
+            first = min(got.values())
+            if first > a + timedelta(milliseconds=300):
+                errs.append(f"first command {(first - a).total_seconds():.3f} s after {a:%H:%M:%S}")
+                continue
+            errs = []
+            break
+        if errs:
+            what = "night entry" if night else "entry"
+            out.append(f"S1 {room_id} {what} {t0:%H:%M:%S}: " + "; ".join(errs))
     return out
 
 

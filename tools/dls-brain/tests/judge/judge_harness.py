@@ -126,7 +126,13 @@ class Rig:
         ambient: dict[str, float] | None = None,
         initial_sensors: dict[str, dict[str, Any]] | None = None,
         send_ranges: bool = True,
+        automation: bool | None = True,
     ) -> None:
+        """``automation``: the `A on|off` line the actuator sends right after
+        AUTH (spec 9.1), at first start and after every restart. True (default)
+        sends `A on`, as the round-2 runs assumed; None sends no `A` line at all
+        (round 3: the brain must then stay silent, spec v6 9.4)."""
+        self.automation = automation
         self.cfg = config
         self.base = start.date()
         self.start = start
@@ -136,6 +142,9 @@ class Rig:
         if self.state_path.exists():
             self.state_path.unlink()
         self.act = FakeActuator(config, gap_s=gap_s, seed=seed, lifx_single_report=lifx_single_report)
+        if automation is False:
+            self.act.automation = False
+        self.colour_hands: list[tuple[datetime, int, int]] = []
         for lid, lvl in (initial_levels or {}).items():
             self.act.set_level(lid, lvl)
         self.truth = Truth()
@@ -164,13 +173,20 @@ class Rig:
         self._pending_brain_events: list[Any] = []
         self.restart_log: list[tuple[datetime, datetime]] = []
         self.brain = A.new_brain(config, self.state_path)
-        # first start (not a restart): snapshot, ranges, phones, every sensor
-        ev: list[Any] = [A.snap_event(self.act.snapshot(start))]
+        # first start (not a restart): A line, snapshot, ranges, phones, every sensor
+        ev: list[Any] = self._a_line() + [A.snap_event(self.act.snapshot(start))]
         if send_ranges:
             ev += A.range_events(self.act.range_lines())
         ev += [A.phone_event(p, h) for p, h in self.phones.items()]
         ev += self._all_sensor_events()
         self._step(start, ev)
+
+    def _a_line(self) -> list[Any]:
+        """The `A on|off` line the actuator sends after AUTH (none if automation is None)."""
+        if self.automation is None:
+            return []
+        ev = A.automation_event(bool(self.automation))
+        return [ev] if ev is not None else []
 
     # ----------------------------------------------------------- time helpers
     def t(self, spec: str | datetime) -> datetime:
@@ -328,13 +344,37 @@ class Rig:
             return [A.sensor_event(sid, **self.sensor_vals[sid])]
         self._sched(when, fn)
 
+    def set_automation(self, when, on: bool) -> None:
+        """The Automation switch changes (Composer or Navigator): the actuator's own
+        switch follows at once and it sends `A on|off` to the brain (spec 9.4)."""
+        def fn() -> list[Any]:
+            self.automation = on
+            self.act.automation = on
+            ev = A.automation_event(on) if self.act.connected else None
+            return [ev] if ev is not None else []
+        self._sched(when, fn)
+
+    def hand_colour(self, when, light: int, kelvin: int) -> None:
+        """A person changes a LIFX lamp's colour in its app (spec v6 colour hold)."""
+        tt = self.t(when)
+        self.colour_hands.append((tt, light, kelvin))
+
+        def fn() -> list[Any]:
+            self.act.hand_kelvin(light, kelvin, self.now)
+            return []
+        self._sched(tt, fn)
+
     def call(self, when, fn: Callable[[], Any]) -> None:
         def wrap() -> list[Any]:
             r = fn()
             return list(r) if isinstance(r, list) else []
         self._sched(when, wrap)
 
-    def restart(self, when, downtime_s: float = 0.0) -> None:
+    def restart(self, when, downtime_s: float = 0.0, link_delay_s: float = 0.0) -> None:
+        """``link_delay_s`` (round 3): the actuator link comes back that long after
+        the brain. Until then the brain runs on its other sources (ESPHome at +1 s)
+        and every command it emits is lost; the SNAP, R lines and `A` line arrive
+        when the link is up. 0 keeps the round-2 behaviour."""
         tt = self.t(when)
         self.truth.restarts.append(tt)
 
@@ -352,11 +392,19 @@ class Rig:
             self.brain = A.restarted_brain(self.cfg, self.state_path, back)
             self.gen += 1
             self.brain_up = True
-            self.act.connected = True
             self.restart_log.append((tt, back))
-            ev = [A.snap_event(self.act.snapshot(back))]
-            if self.send_ranges:
-                ev += A.range_events(self.act.range_lines())
+
+            def link_up() -> list[Any]:
+                self.act.connected = True
+                lev = self._a_line() + [A.snap_event(self.act.snapshot(self.now))]
+                if self.send_ranges:
+                    lev += A.range_events(self.act.range_lines())
+                return lev
+            if link_delay_s > 0:
+                ev: list[Any] = []
+                self._sched(back + timedelta(seconds=link_delay_s), link_up)
+            else:
+                ev = link_up()
             # ESPHome re-sends on connect
             self._sched(back + timedelta(seconds=ESPHOME_RECONNECT_S), lambda: self._all_sensor_events())
             # phones on their next poll; robot bridge on its own schedule

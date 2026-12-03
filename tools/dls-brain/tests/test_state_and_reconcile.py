@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from dls.brain import (
+    AutomationEvent,
     Brain,
     LightReportEvent,
     PhoneEvent,
@@ -159,6 +160,7 @@ def test_reconcile_9_3_all_cells(house_config) -> None:
     cmds = b.step(
         t,
         [
+            AutomationEvent(True),  # the actuator's `A on` after AUTH (spec v6 9.4: brain starts off)
             SnapEvent(
                 [
                     _lutron_rep(331, 20, t),
@@ -173,14 +175,31 @@ def test_reconcile_9_3_all_cells(house_config) -> None:
             )
         ],
     )
-    # Only 568 gets a vacancy fade-off command
+    # Spec v5/v6 9.3: a vacant sensor room is faded only after its sensors have
+    # been re-read after the restart, so nothing is sent at the SNAP itself.
+    # (Round 3: was "only 568 at once", which v5 forbids.)
+    assert cmds == []
+    # Sensor rooms are reconciled once their sensors are re-read (spec 5, 9.3):
+    # the laundry (vacant) and the living room (still occupied).
+    cmds = b.step(
+        t + timedelta(seconds=1),
+        [
+            SensorEvent("laundry_ep1", occupancy=False, pir=False),
+            SensorEvent("tv_epp", occupancy=True, pir=True, track=True),
+            SensorEvent("bar_epp", occupancy=True, pir=True, track=True),
+        ],
+    )
+    # Only 568 gets a vacancy fade-off command, once the laundry sensor is re-read
     assert [c.light_id for c in cmds] == [568]
     assert cmds[0].transition == "vacancy" and cmds[0].value == 0
     assert b.state.overrides[331].level == 60
     assert 333 not in b.state.overrides
     assert b.state.overrides[335].level == 80
     assert b.state.overrides[482].level == 70
-    assert b.state.overrides[337].level == 25
+    # Spec v5/v6 9.3, "no saved command": leave the light alone and create no
+    # override (round 3: was an override at 25, which never ended).
+    assert 337 not in b.state.overrides
+    assert not [c for c in cmds if c.light_id == 337]
 
 
 def test_lifx_two_report_hand_and_lutron_single_report(house_config) -> None:
