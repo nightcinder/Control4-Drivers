@@ -530,6 +530,24 @@ class Rig:
             cmds = A.step(self.brain, now, acks + [A.report_event(r) for r in reps])
         nd = A.next_deadline(self.brain)
         self._deadline = nd if nd is not None and nd > now else None
+        # Round-4 adjudication: the link honours `brain.snapshot_requested` (spec
+        # 9.4: the brain sends a SNAP when `A on` arrives; step-5 build list).
+        # If no SNAP is already on its way, the answer arrives 1 s later.
+        if getattr(self.brain, "snapshot_requested", False) and self.act.connected \
+                and not getattr(self, "_snap_requested_pending", False):
+            self._snap_requested_pending = True
+            gen = self.gen
+
+            def requested_snap() -> list[Any]:
+                self._snap_requested_pending = False
+                if gen != self.gen or not self.brain_up or not self.act.connected \
+                        or not getattr(self.brain, "snapshot_requested", False):
+                    return []
+                ev = [A.snap_event(self.act.snapshot(self.now))]
+                if self.send_ranges:
+                    ev += A.range_events(self.act.range_lines())
+                return ev
+            self._sched(now + ONE_S, requested_snap)
 
     def run_until(self, end) -> None:
         end = self.t(end)

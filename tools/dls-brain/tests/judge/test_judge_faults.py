@@ -634,23 +634,44 @@ def test_F34_OPUS11e_bad_profile_refuses_only_its_rooms():
     assert "garage" not in cfg.rooms, "room using the faulty profile was not refused"
 
 
-def test_OPUS11f_save_state_retry_waits_between_attempts(tmp_path, monkeypatch):
-    """A state file briefly locked (Windows / OneDrive) for 50 ms must not make the
-    atomic save fail: retries are spread in time, not 20 back-to-back calls."""
-    import time as _time
+def test_OPUS11f_save_state_lock_retries_at_next_write(jcfg, tmp_path, monkeypatch):
+    """A state file briefly locked (Windows / OneDrive) must not break the brain.
+    Amended for spec v7 5 (round-4 adjudication): the core never sleeps or loops
+    on the file; a failed write raises no exception, raises an alert naming the
+    state file, keeps the state dirty, and the next write moment writes the file
+    and clears the alert. (Round 3 asked `save_state` itself to retry over 50 ms;
+    v7 moves the retry to the next scheduled write.)"""
+    import sys as _sys
     import dls.state as st
+
+    def no_sleep(*_a, **_k):
+        raise AssertionError("the decision core slept (spec v7 5)")
+    for name, mod in list(_sys.modules.items()):
+        if (name == "dls" or name.startswith("dls.")) and hasattr(mod, "sleep"):
+            monkeypatch.setattr(mod, "sleep", no_sleep)
     real_replace = os.replace
-    until = _time.monotonic() + 0.05
+    locked = {"on": True}
 
     def flaky(src, dst):
-        if _time.monotonic() < until:
+        if locked["on"]:
             raise PermissionError("locked")
         return real_replace(src, dst)
     monkeypatch.setattr(st.os, "replace", flaky)
+    path = tmp_path / "s.json"
+    brain = A.new_brain(jcfg, path)
     try:
-        st.save_state(tmp_path / "s.json", st.PersistedState())
-    except PermissionError:
-        pytest.fail("save_state gave up within 50 ms of a transient lock")
+        brain.save()
+    except Exception as exc:
+        pytest.fail(f"save raised {type(exc).__name__} on a locked state file: {exc}")
+    if not any("state" in a.lower() for a in A.brain_alerts(brain)):
+        pytest.fail(f"no alert about the failed state-file write (alerts: {A.brain_alerts(brain)})")
+    locked["on"] = False
+    brain.save()  # the next write moment
+    if not path.is_file():
+        pytest.fail("state file not written at the next write moment after the lock cleared")
+    still = [a for a in A.brain_alerts(brain) if "state" in a.lower()]
+    if still:
+        pytest.fail(f"state-file alert not cleared after a good write: {still}")
 
 
 # ---------------------------------------------------------------- v5 rules named by the reviews

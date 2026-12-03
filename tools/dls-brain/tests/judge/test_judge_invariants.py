@@ -94,7 +94,16 @@ def test_S6_seeded_random_restarts_are_invisible(day, seed, jcfg, baseline, tmp_
     restarts = S.random_restarts(day, jcfg, tmp_path / "pick", seed, count=S6_RESTARTS)
     print(f"seed {seed}: restarts at " + ", ".join(f"{t:%H:%M:%S}+{d:g}s" for t, d in restarts))
     rr = S.run(day, jcfg, tmp_path / "run", restarts=restarts)
-    v = J.compare_restart_run(base, rr)
+    # Spec v7 8.1 (round-4 adjudication): a restart that lands inside a night-gate
+    # wait starts the gate again at the re-read, so the run legitimately differs
+    # from the baseline (a short visit can stay dark). Such runs are not compared
+    # command by command; they are still judged on S1-S4 and S7 below.
+    gated = J.restarts_in_night_gate(rr)
+    if gated:
+        print("S6 comparison excused (restart inside a night gate): " + ", ".join(gated))
+        v = []
+    else:
+        v = J.compare_restart_run(base, rr)
     known = set(J.check_all(base))
     v += [x for x in J.check_all(rr) if x not in known]
     assert not v, f"seed {seed}, restarts {[f'{t:%H:%M:%S}+{d:g}s' for t, d in restarts]}\n" + "\n".join(v[:15])

@@ -85,3 +85,48 @@ earliest light is 03:02:21; the brain's light at 03:01:21 is an S1 failure and
 its 0 -> 5 walk-in (no longer near an allowed walk-in moment) shows as S3
 lines. It is the same finding as R4_03 and goes green with the same fix. The
 S6 comparison itself allows the 81 s delay (limit 120 s).
+
+## Round 4 adjudication (builder commit 97ef8e3)
+
+The builder's tree had 3 failures, 157 passes. I ruled on each failure against
+spec v7. All three tests were stale, not brain faults, and I amended them,
+keeping their intent:
+
+- **OPUS11f** (`test_judge_faults.py`): stale. It asked `save_state` to retry
+  a locked file for 50 ms, and v7 section 5 forbids that loop. Renamed to
+  `test_OPUS11f_save_state_lock_retries_at_next_write`. It now calls
+  `brain.save()` while `os.replace` is locked and checks that the core
+  neither raises nor sleeps and that a state-file alert appears. It then
+  frees the lock, calls `save()` again (the next write moment), and checks
+  that the file is written and the alert clears.
+- **S6 `night_visit-3`** (`test_judge_invariants.py`): stale. The restart at
+  03:01:00 lands on the gate end. v7 section 8.1 restarts the gate at the
+  re-read (03:01:21 + 60 s, after the visit ends), so the room correctly
+  stays dark, which is more than a delay of the baseline. A new
+  `judge_invariants.restarts_in_night_gate(rig)` finds such runs. For them
+  the command-by-command S6 comparison is excused (the excuse is printed).
+  S1-S4 and S7 still run on every restart run.
+- **R3-02** (`test_judge_r3.py`, unchanged file): stale harness. Under v7
+  section 9.4 the brain requests a SNAP after `A on`
+  (`snapshot_requested`), and the walk-in waits for it (M6). The harness
+  never answered that request, which the real link does (step-5 build
+  list). `Rig._step` now delivers a SNAP 1 s after a request when no SNAP
+  is already on its way. R4_12's link SNAP at +0.5 s comes first, so its
+  timing is unchanged.
+
+**Brain diff check** (`git diff a463517..97ef8e3 -- tools/dls-brain/dls`): I
+found nothing that games the tests. The diff has no references to the
+harness, pytest, test names or call stacks. The sleep was removed rather
+than renamed. The judge files match the base. Two notes, neither of them a
+failure:
+- Sensor rooms send no steady-state commands between `A on` and its
+  reconcile SNAP (`brain.py`, the `_reconcile_next_snapshot` return). This
+  is correct as long as the link always answers `snapshot_requested`. The
+  runtime must do so, or those rooms stay frozen.
+- The read alert (`state file unreadable`) stays for the whole run, as the
+  report says. Spec v7 section 5 leaves its clearing open.
+
+**Results after the amendments.** The 3 amended tests and all of
+`test_judge_r4.py` give 28 passed. All of `test_judge_r3.py` and
+`test_judge_faults.py` give 59 passed, which also covers the harness SNAP
+change. I have not rerun the full 13-minute suite.
