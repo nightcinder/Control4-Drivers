@@ -7,7 +7,7 @@ This repo is public. Never add secrets, tokens, hostnames, IP addresses or perso
 ## Build and test
 1. `git pull --ff-only`.
 2. Edit source under `drivers/<name>/`.
-3. Bump the version by hand: the `Driver Version` property `<default>` in the `.xml` and `DRIVER_VERSION` in the `.lua`, same string in both. Scheme is `major.minor.patch`: patch + 1 for every change, never reuse a number. Raise the minor only when the owner asks for a new feature set, the major only for a breaking rewrite.
+3. Bump the version by hand: the `Driver Version` property `<default>` in the `.xml` and `DRIVER_VERSION` in the `.lua`, same string in both. Scheme is `major.minor.patch`: patch + 1 for every change, never reuse a number. Raise the minor only when the maintainer asks for a new feature set, the major only for a breaking rewrite.
 4. `python tools/build_c4z.py <name>` (`--dry-run` checks and reports without writing). It runs the pre-flight checks (`tools/check_c4z.py`), then the c4sim smoke, command and property pumps and the whole simulator test suite, then writes `c4z/<package>.c4z`. It bumps the XML `<version>` (an integer Composer compares) and `<modified>` itself, so never edit those two by hand.
 5. Commit the source and the rebuilt `.c4z` together. A bumped source with an unbuilt package counts as untested.
 
@@ -33,10 +33,9 @@ Checks you can run on their own:
 - Commit only files you changed on purpose.
 
 ## Do not
-- Never write into the Composer driver folder. The owner imports `.c4z` files into Composer himself, so hand over the built package and stop.
-- Never push commands or changes to the live controller (EA-1) without asking the owner first. Reads are fine.
-- Do not tell the owner to remove old or superseded drivers from Composer. Leave them in place.
-- Do not add ESPHome Control4 drivers here, and do not build, commit, recreate or review copies of them. They are a third-party (Finite Labs) release that lives outside this repo.
+- Never write into the Composer driver folder. Importing a `.c4z` into Composer is a manual step: hand over the built package and stop.
+- Never push commands or changes to a live controller without asking the maintainer first. Reads are fine.
+- Do not add third-party ESPHome Control4 drivers here, and do not build, commit, recreate or review copies of them. They live outside this repo.
 - Only free or self-built drivers. Never decrypt or modify encrypted vendor drivers.
-- Do not touch Notion, Portainer, liesa or live hardware from driver work. The main session handles those.
+- Do not touch live hardware or external services from driver work.
 - Keep summaries short.

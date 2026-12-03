@@ -5,7 +5,9 @@ Usage:
   python3 tools/check_public.py [path ...]     (default: every git-tracked file)
 
 Fails on private IPv4 addresses (except the RFC 5737 documentation ranges and loopback), personal home
-paths and credential-looking strings. Binary files are skipped. The exit status is 1 on any finding.
+paths and credential-looking strings. Agent instruction files (CLAUDE.md, AGENTS.md and similar) also fail on
+private infrastructure hostnames, when a list is configured (see C4_PRIVATE_HOSTS below). Binary files are
+skipped. The exit status is 1 on any finding.
 """
 import argparse
 import os
@@ -25,6 +27,33 @@ DOC_IP_PREFIXES = ("192.0.2.", "198.51.100.", "203.0.113.", "127.", "0.0.0.0")
 WINDOWS_HOME = re.compile(r"C:\\Users\\([A-Za-z0-9._-]+)")
 UNIX_HOME = re.compile(r"/home/([a-z_][a-z0-9_-]*)")
 ALLOWED_USERS = {"user", "users", "example", "runner", "public"}
+# Agent instruction files must not name private infrastructure hosts.
+AGENT_FILE = re.compile(
+    r"(?:^|[\\/])(?:CLAUDE|AGENTS|GEMINI)\.md$|copilot-instructions\.md$|(?:^|[\\/])\.cursorrules$|"
+    r"(?:^|[\\/])\.(?:cursor|claude|agents)[\\/]", re.IGNORECASE)
+# The host names are private, so they are not listed here. They come from the C4_PRIVATE_HOSTS environment
+# variable (comma separated) or from the untracked file tools/private_hosts.txt (one name per line).
+# With neither set, the hostname rule does nothing.
+PRIVATE_HOSTS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "private_hosts.txt")
+
+
+def load_private_hosts(environ=None, hosts_file=PRIVATE_HOSTS_FILE):
+    """Return the private host names from the environment and the untracked file."""
+    environ = os.environ if environ is None else environ
+    names = [n for n in environ.get("C4_PRIVATE_HOSTS", "").split(",")]
+    if hosts_file and os.path.isfile(hosts_file):
+        with open(hosts_file, encoding="utf-8") as fh:
+            names += fh.read().splitlines()
+    return sorted({n.strip() for n in names if n.strip() and not n.strip().startswith("#")})
+
+
+def infra_host_pattern(hosts):
+    """Return a regex for whole-word matches of the given host names, or None for an empty list."""
+    if not hosts:
+        return None
+    return re.compile(r"\b(?:" + "|".join(re.escape(h) for h in hosts) + r")\b", re.IGNORECASE)
+
+
 TOKEN = re.compile(
     r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|pcp_board_[A-Za-z0-9]{20,}|"
     r"sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})\b|-----BEGIN [A-Z ]*PRIVATE KEY-----"
@@ -37,9 +66,12 @@ def is_text(path, data):
     return b"\x00" not in data[:8192]
 
 
-def scan_text(text):
+def scan_text(text, agent_file=False, infra_host=None):
     """Yield (line number, kind, matched text) for private data in one file's text."""
     for lineno, line in enumerate(text.splitlines(), 1):
+        if agent_file and infra_host:
+            for m in infra_host.finditer(line):
+                yield lineno, "infrastructure hostname in an agent file", m.group(0)
         for m in PRIVATE_IP.finditer(line):
             ip = m.group(0)
             if ip.startswith(DOC_IP_PREFIXES):
@@ -64,7 +96,7 @@ def git_files():
     return [f for f in r.stdout.decode("utf-8", "replace").split("\0") if f]
 
 
-def scan_paths(paths):
+def scan_paths(paths, infra_host=None):
     findings = []
     for path in paths:
         if not os.path.isfile(path):
@@ -73,7 +105,8 @@ def scan_paths(paths):
             data = fh.read()
         if not is_text(path, data):
             continue
-        for lineno, kind, text in scan_text(data.decode("utf-8", "replace")):
+        for lineno, kind, text in scan_text(
+                data.decode("utf-8", "replace"), bool(AGENT_FILE.search(path)), infra_host):
             findings.append((path, lineno, kind, text))
     return findings
 
@@ -83,7 +116,7 @@ def main(argv=None):
     ap.add_argument("paths", nargs="*", help="files to scan (default: every git-tracked file)")
     args = ap.parse_args(argv)
     paths = args.paths or git_files()
-    findings = scan_paths(paths)
+    findings = scan_paths(paths, infra_host_pattern(load_private_hosts()))
     for path, lineno, kind, text in findings:
         print(f"FAIL {path}:{lineno} [S001] {kind}: {text}")
     print(f"{len(findings)} finding(s) in {len(paths)} file(s)")
