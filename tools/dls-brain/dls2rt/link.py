@@ -130,7 +130,8 @@ class ActuatorMonitor:
                     self.log(f"Actuator session ended: {cause}")
                     if writer is not None:
                         writer.close()
-                        self.on_event(LinkDownEvent())
+                        if self._ready_since is not None:
+                            self.on_event(LinkDownEvent())
                         try:
                             await asyncio.wait_for(writer.wait_closed(), 1)
                         except (OSError, TimeoutError):
@@ -240,7 +241,8 @@ class ActuatorMonitor:
     def _automation_event(self, enabled, *, explicit=False):
         if explicit or enabled != self._automation:
             self._automation = enabled
-            self.on_event(AutomationEvent(enabled))
+            if self.state == "up":
+                self.on_event(AutomationEvent(enabled))
 
     def _start_snap(self, *, reconcile):
         self._snapshot = (reconcile, {}, {})
@@ -270,6 +272,7 @@ class ActuatorMonitor:
                 self._ready_since = asyncio.get_running_loop().time()
                 self._outage_timer.cancel()
                 self._set_alert(UNREACHABLE, False)
+                self._automation_event(self._automation, explicit=True)
             self.on_event(SnapEvent(list(reports.values()), reconcile))
             for event in ranges.values():
                 self.on_event(event)

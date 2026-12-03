@@ -5,7 +5,9 @@ from queue import Queue
 import sys
 from urllib.parse import parse_qsl, urlsplit
 
-from dls2rt.alerts import KumaPush, Mailrise
+import pytest
+
+from dls2rt.alerts import HTTPStatusError, KumaPush, Mailrise
 from dls2rt.shadowlog import LokiSink, logfmt
 from shadow import fetch
 
@@ -68,10 +70,44 @@ def test_shadow_export_emits_judge_trace_format(monkeypatch, capsys):
     }
 
 
-def test_mailrise_delivers_each_edge():
+@pytest.mark.parametrize(("status", "discarded"), [(400, True), (499, True), (429, False), (503, False)])
+def test_loki_http_error_discards_only_permanently_rejected_batches(status, discarded):
+    async def run():
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        labels = {"stream": "sensor"}
+        attempts = []
+
+        async def post(method, url, *, json):
+            attempts.append([line for _, line in json["streams"][0]["values"]])
+            if len(attempts) == 1:
+                sink.emit(labels, now, "arrived during push")
+                raise HTTPStatusError(status)
+
+        sink = LokiSink("https://logs.example", http=post)
+        sink.emit(labels, now, "first batch")
+        await sink.flush()
+        assert sink.dropped == int(discarded)
+        await sink.flush()
+        second_batch = ["arrived during push"]
+        if not discarded:
+            second_batch.insert(0, "first batch")
+        assert attempts == [["first batch"], second_batch]
+        assert not sink.buffer
+
+    asyncio.run(run())
+
+
+def test_mailrise_limits_each_alert_to_one_message_per_ten_minutes():
     messages = Queue()
-    mailrise = Mailrise(lambda subject, body: messages.put(body))
+    now = 0
+    mailrise = Mailrise(lambda subject, body: messages.put(body), monotonic=lambda: now)
     mailrise.change("Laundry sensor lost", True)
+    now = 599
+    mailrise.change("Laundry sensor lost", False)
+    mailrise.change("Laundry sensor lost", True)
+    mailrise.change("Hall sensor lost", True)
+    now = 600
     mailrise.change("Laundry sensor lost", False)
     assert messages.get(timeout=2) == "Laundry sensor lost"
+    assert messages.get(timeout=2) == "Hall sensor lost"
     assert messages.get(timeout=2) == "Laundry sensor back"

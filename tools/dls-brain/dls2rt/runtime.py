@@ -23,6 +23,10 @@ LOG = logging.getLogger(__name__)
 STEP_FAILURE_PREFIX = "DLS2 step failed: "
 
 
+class ShadowRequiredError(RuntimeError):
+    """The shadow-only guard rejected a live configuration."""
+
+
 class Clock:
     @staticmethod
     def now():
@@ -40,7 +44,8 @@ class Runtime:
         self.link_factory, self.clock, self.brain_factory = link_factory, clock or Clock(), brain_factory
         self.sinks = tuple(sinks) if isinstance(sinks, (list, tuple)) else (sinks,)
         self.sensor_hosts = sensor_hosts
-        self.kuma, self.mail = kuma, Mailrise(notify) if notify else None
+        self.kuma = kuma
+        self.mail = Mailrise(notify, monotonic=self.clock.monotonic) if notify else None
         self.config = self.adapter = self.robot = self.link = None
         self.alerts = set()
         self._source_alerts = set()
@@ -70,12 +75,16 @@ class Runtime:
         """Resolve shared devices before the legacy watcher starts its threads."""
         if self._prepared:
             return
-        self._prepared = True
         try:
-            self.config = load_config(self.config_path)
+            config = load_config(self.config_path)
         except Exception as exc:
+            self._prepared = True
             self.set_alert(f"DLS2 config could not load ({type(exc).__name__})", True)
             return
+        if os.environ.get("DLS2_SHADOW_ONLY", "1") != "0" and not config.shadow:
+            raise ShadowRequiredError("DLS2 shadow-only startup requires shadow: true")
+        self.config = config
+        self._prepared = True
         for alert in self.config.alerts:
             self.set_alert(alert, True)
         for room, error in self.config.room_errors.items():
@@ -199,13 +208,13 @@ class Runtime:
         if deadline is not None:
             delay = min(delay, (deadline - now).total_seconds())
         items = []
-        if self._queue.empty() and delay > 0:
+        if self._queue.empty():
             try:
-                items.append(await asyncio.wait_for(self._queue.get(), delay))
+                items.append(await asyncio.wait_for(self._queue.get(), max(0.01, delay)))
             except TimeoutError:
                 pass
         else:
-            # A due deadline still gives the socket reader and submitted inputs a turn.
+            # Give the socket reader a turn before draining queued inputs.
             await asyncio.sleep(0)
         while not self._queue.empty():
             items.append(self._queue.get_nowait())
@@ -320,6 +329,7 @@ class Runtime:
                 self._enqueue(None)
 
     def start_thread(self):
+        self.prepare()
         thread = threading.Thread(target=self._thread_main, name="dls2-runtime", daemon=True)
         thread.start()
         return thread

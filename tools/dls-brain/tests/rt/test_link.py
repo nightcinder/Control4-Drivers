@@ -107,25 +107,32 @@ def test_backoff_after_refused_auth_and_oversize():
         attempts = 0
         finished = asyncio.Event()
 
-        def receive(event):
-            events.append(event)
-            if len(events) == 3:
+        def log(message):
+            logs.append(message)
+            if attempts >= 3 and message.startswith("Actuator reconnect"):
                 finished.set()
 
         async def server(reader, writer):
             nonlocal attempts
             attempts += 1
             await reader.readline()
-            writer.write(b"ERR AUTH\n" if attempts == 1 else b"X" * 201 + b"\n")
+            if attempts == 1:
+                writer.write(b"ERR AUTH\n")
+            elif attempts == 2:
+                writer.write(b"X" * 201 + b"\n")
+            else:
+                writer.write(b"OK version boot\nA on\n")
+                await writer.drain()
+                assert await reader.readline() == b"SNAP\n"
             await writer.drain()
             writer.close()
             await writer.wait_closed()
 
         async with await asyncio.start_server(server, "127.0.0.1", 0) as sock:
             link = ActuatorLink(
-                "127.0.0.1", sock.sockets[0].getsockname()[1], token_urlsafe(12), on_event=receive,
+                "127.0.0.1", sock.sockets[0].getsockname()[1], token_urlsafe(12), on_event=events.append,
                 watch_ids=(), shadow=True, timings=LinkTimings(backoff_s=(0.01, 0.02), unreachable_alert_s=0.015),
-                log=logs.append, on_alert=lambda message, active: alerts.append((message, active)),
+                log=log, on_alert=lambda message, active: alerts.append((message, active)),
             )
             task = asyncio.create_task(link.run())
             try:
@@ -133,7 +140,7 @@ def test_backoff_after_refused_auth_and_oversize():
             finally:
                 await link.stop()
                 await asyncio.gather(task, return_exceptions=True)
-        assert events == [LinkDownEvent()] * 3
+        assert events == []
         backoffs = [line for line in logs if "reconnect" in line]
         assert backoffs[:2] == ["Actuator reconnect in 0.01 s", "Actuator reconnect in 0.02 s"]
         assert all(line == backoffs[1] for line in backoffs[2:])

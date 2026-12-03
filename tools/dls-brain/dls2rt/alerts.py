@@ -5,9 +5,16 @@ from inspect import isawaitable
 import logging
 from queue import SimpleQueue
 from threading import Thread
+from time import monotonic
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 LOG = logging.getLogger(__name__)
+
+
+class HTTPStatusError(OSError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"HTTP {status}")
 
 
 async def http_request(method, url, **kwargs):
@@ -16,7 +23,7 @@ async def http_request(method, url, **kwargs):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as session:
         async with session.request(method, url, allow_redirects=False, **kwargs) as response:
             if not 200 <= response.status < 300:
-                raise OSError(f"HTTP {response.status}")
+                raise HTTPStatusError(response.status)
 
 
 async def kuma_get(url):
@@ -44,12 +51,18 @@ class KumaPush:
 class Mailrise:
     """Run the existing synchronous notify function outside the runtime loop."""
 
-    def __init__(self, notify):
+    def __init__(self, notify, *, monotonic=monotonic):
         self.notify = notify
+        self._monotonic = monotonic
+        self._last_sent = {}
         self._messages = SimpleQueue()
         self._worker = None
 
     def change(self, alert, active):
+        now = self._monotonic()
+        if now - self._last_sent.get(alert, float("-inf")) < 600:
+            return
+        self._last_sent[alert] = now
         message = alert if active else (
             alert.removesuffix(" lost") + " back" if alert.endswith(" lost") else f"Cleared: {alert}"
         )
