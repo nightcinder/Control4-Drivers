@@ -52,7 +52,7 @@ class B9UnifiEmptyExporter(unittest.TestCase):
         self.assertIsNone(st, "no AWAY from a dead exporter")
 
     def test_b9_version(self):
-        self.assertTrue(dp.VERSION.startswith("1.6."))  # 1.6.1 or later
+        self.assertGreaterEqual(tuple(map(int, dp.VERSION.split("."))), (1, 6, 1))
 
 
 if __name__ == "__main__":

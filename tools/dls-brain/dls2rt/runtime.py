@@ -1,0 +1,336 @@
+"""Single-owner brain loop and the thread boundary used by dls-presence."""
+
+import asyncio
+from datetime import UTC, datetime
+import logging
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+import traceback
+
+from dls.brain import ArrivalTriggerEvent, Brain, PhoneEvent, RobotEvent, SensorEvent, SensorLostEvent
+from dls.config import load_config
+
+from .adapter import FP300Source, RobotAdapter, SensorAdapter, sensor_hosts_from_env
+from .alerts import KumaPush, Mailrise, push_alerts
+from .introspect import BrainLog
+from .link import ActuatorLink
+from .shadowlog import LokiSink, logfmt
+
+LOG = logging.getLogger(__name__)
+STEP_FAILURE_PREFIX = "DLS2 step failed: "
+
+
+class Clock:
+    @staticmethod
+    def now():
+        return datetime.now(UTC)
+
+    monotonic = staticmethod(time.monotonic)
+
+
+class Runtime:
+    """link_factory(config, on_event) supplies an optional substitute for the TCP link."""
+
+    def __init__(self, config_path, state_path, *, link_factory=None, sinks=(), clock=None,
+                 brain_factory=Brain, sensor_hosts=None, kuma=None, notify=None):
+        self.config_path, self.state_path = config_path, Path(state_path)
+        self.link_factory, self.clock, self.brain_factory = link_factory, clock or Clock(), brain_factory
+        self.sinks = tuple(sinks) if isinstance(sinks, (list, tuple)) else (sinks,)
+        self.sensor_hosts = sensor_hosts if sensor_hosts is not None else {}
+        self.kuma, self.mail = kuma, Mailrise(notify) if notify else None
+        self.config = self.adapter = self.robot = self.link = None
+        self.alerts = set()
+        self._source_alerts = set()
+        self._run_alerts = set()
+        self._lock = threading.RLock()
+        self._latest = {}
+        self._loop = self._queue = self._stop = None
+        self._thread = None
+        self._thread_stop = threading.Event()
+        self._started = self.clock.monotonic()
+        self._last_step = None
+        self._prepared = False
+
+    @classmethod
+    def from_env(cls, notify):
+        level = os.environ.get("DLS2_LOG_LEVEL", "INFO").upper()
+        logging.basicConfig(level=getattr(logging, level, logging.INFO), stream=sys.stdout)
+        return cls(
+            os.environ.get("DLS2_CONFIG") or "/config/house.yaml",
+            os.environ.get("DLS2_STATE_FILE") or "/data/dls2-state.json",
+            sinks=(LokiSink(os.environ.get("DLS2_LOKI_URL")),),
+            sensor_hosts=os.environ.get("DLS2_SENSOR_HOSTS", ""),
+            kuma=KumaPush(os.environ.get("DLS2_KUMA_PUSH_URL")),
+            notify=notify,
+        )
+
+    def prepare(self):
+        """Resolve shared devices before the legacy watcher starts its threads."""
+        if self._prepared:
+            return
+        self._prepared = True
+        try:
+            self.config = load_config(self.config_path)
+        except Exception as exc:
+            self.set_alert(f"DLS2 config could not load ({type(exc).__name__})", True)
+            return
+        for alert in self.config.alerts:
+            self.set_alert(alert, True)
+        for room, error in self.config.room_errors.items():
+            self.set_alert(f"Room {room}: {error}", True)
+        try:
+            hosts = sensor_hosts_from_env(self.sensor_hosts) if isinstance(self.sensor_hosts, str) else self.sensor_hosts
+        except ValueError as exc:
+            self.set_alert(str(exc), True)
+            hosts = {}
+        self.adapter = SensorAdapter(self.config, hosts, self.submit, alert=self.set_alert)
+        self.robot = RobotAdapter(self.config, self.submit)
+
+    def attach_sensors(self, watcher):
+        if self.adapter is not None:
+            self.adapter.attach(watcher)
+        FP300Source().attach(watcher)
+
+    def health(self):
+        step = self._last_step
+        age = self.clock.monotonic() - (self._started if step is None else step)
+        idle = self._prepared and self.config is None
+        return {
+            "last_step_age_s": None if idle else round(age),
+            "stale": not idle and age > 30,
+            "link": getattr(self.link, "state", "down"),
+        }
+
+    def _enqueue(self, item):
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, item)
+
+    def submit(self, event):
+        at = self.clock.now()
+        with self._lock:
+            if isinstance(event, SensorLostEvent):
+                for field in ("occupancy", "pir", "track", "lux"):
+                    self._latest.pop(("sensor", event.sensor_id, field), None)
+                self._latest[("lost", event.sensor_id)] = event
+            elif isinstance(event, SensorEvent):
+                self._latest.pop(("lost", event.sensor_id), None)
+                for field in ("occupancy", "pir", "track", "lux"):
+                    value = getattr(event, field)
+                    if value is not None:
+                        self._latest[("sensor", event.sensor_id, field)] = SensorEvent(
+                            event.sensor_id, **{field: value},
+                        )
+            elif isinstance(event, PhoneEvent):
+                if self._latest.get(("phone", event.phone_id)) == event:
+                    return
+                self._latest[("phone", event.phone_id)] = event
+            elif isinstance(event, RobotEvent):
+                self._latest[("robot", event.room_id)] = event
+            self._enqueue((event, at))
+
+    def phone(self, name, home):
+        self.submit(PhoneEvent(name, home))
+
+    def arrival(self):
+        self.submit(ArrivalTriggerEvent())
+
+    def set_alert(self, message, active):
+        with self._lock:
+            if active == (message in self._source_alerts):
+                return
+            if active:
+                self._source_alerts.add(message)
+            else:
+                self._source_alerts.remove(message)
+            self._enqueue(None)
+
+    def _emit(self, stream, at, message):
+        for sink in self.sinks:
+            sink.emit(stream, at, message)
+
+    def _log(self, stream, message, level=logging.INFO):
+        LOG.log(level, "%s: %s", stream, message)
+        self._emit(stream, self.clock.now(), message)
+
+    def _publish(self, brain=None):
+        with self._lock:
+            alerts = self._source_alerts | self._run_alerts
+        if brain is not None:
+            alerts.update(brain.alerts)
+        if alerts == self.alerts:
+            return
+        now = self.clock.now()
+        for active, messages in ((True, alerts - self.alerts), (False, self.alerts - alerts)):
+            for message in sorted(messages):
+                self._emit("alert", now, logfmt(alert=message, state="on" if active else "off"))
+                self._log("runtime", f"{'Alert' if active else 'Cleared'}: {message}")
+                if self.mail:
+                    self.mail.change(message, active)
+        self.alerts = alerts
+        self._alert_changes.put_nowait(alerts)
+
+    def _make_link(self):
+        if self.link_factory is not None:
+            return self.link_factory(self.config, self.submit)
+        return ActuatorLink(
+            os.environ.get("DLS2_ACTUATOR_HOST") or os.environ.get("EA1_HOST", ""),
+            int(os.environ.get("DLS2_ACTUATOR_PORT") or "8732"),
+            os.environ.get("DLS2_TOKEN", ""),
+            on_event=self.submit, shadow=self.config.shadow, watched_light_ids=self.config.watched_light_ids,
+            on_alert=self.set_alert, log=lambda message: self._log("link", message), now=self.clock.now,
+        )
+
+    def _make_brain(self):
+        if self.state_path.exists() and hasattr(self.brain_factory, "from_state_file"):
+            return self.brain_factory.from_state_file(self.config, self.state_path, restarted_at=self.clock.now())
+        return self.brain_factory(self.config, state_path=self.state_path)
+
+    async def _sleep_until_step(self, brain):
+        now = self.clock.now()
+        deadline = brain.next_deadline()
+        delay = 1 - now.microsecond / 1_000_000
+        if deadline is not None:
+            delay = min(delay, (deadline - now).total_seconds())
+        items = []
+        if self._queue.empty() and delay > 0:
+            try:
+                items.append(await asyncio.wait_for(self._queue.get(), delay))
+            except TimeoutError:
+                pass
+        else:
+            # A due deadline still gives the socket reader and submitted inputs a turn.
+            await asyncio.sleep(0)
+        while not self._queue.empty():
+            items.append(self._queue.get_nowait())
+        return [item for item in items if item is not None]
+
+    async def _run_brain(self):
+        brain = self._make_brain()
+        logger = BrainLog(self.config, self._emit)
+        with self._lock:
+            self._queue = asyncio.Queue()
+            replayed = [(event, self.clock.now()) for event in self._latest.values()]
+        self.link = self._make_link()
+        link_task = asyncio.create_task(self.link.run())
+        failures = 0
+        try:
+            pending = replayed
+            while not self._stop.is_set():
+                if link_task.done():
+                    link_task.result()
+                    raise RuntimeError("actuator link stopped unexpectedly")
+                now = self.clock.now()
+                for event, at in pending:
+                    logger.sensor(event, at)
+                try:
+                    commands = brain.step(now, [event for event, _ in pending])
+                except Exception as exc:
+                    self._log("runtime", traceback.format_exc(), logging.ERROR)
+                    self._run_alerts.add(STEP_FAILURE_PREFIX + type(exc).__name__)
+                    self._failure_at = self.clock.monotonic()
+                    failures += 1
+                    logger.step(brain, now, sampled=False)
+                    self._publish(brain)
+                    if failures >= 10:
+                        self._log("runtime", "Rebuilding the brain after ten failed steps")
+                        return
+                else:
+                    self._last_step = self.clock.monotonic()
+                    failures = 0
+                    self._run_alerts.discard("DLS2 runtime crashed")
+                    if self._last_step - self._failure_at >= 600:
+                        self._run_alerts = {a for a in self._run_alerts if not a.startswith(STEP_FAILURE_PREFIX)}
+                    self.link.send(commands)
+                    if brain.snapshot_requested:
+                        self.link.request_snap()
+                    logger.step(brain, now)
+                    self._publish(brain)
+                pending = await self._sleep_until_step(brain)
+        finally:
+            try:
+                if self._stop.is_set() and not self.config.shadow:
+                    brain.save()
+            finally:
+                await self.link.stop()
+                link_task.cancel()
+                await asyncio.gather(link_task, return_exceptions=True)
+                self.link = None
+
+    async def run(self):
+        self.prepare()
+        with self._lock:
+            self._loop = asyncio.get_running_loop()
+            self._queue, self._stop = asyncio.Queue(), asyncio.Event()
+            if self._thread_stop.is_set():
+                self._stop.set()
+        self._alert_changes = asyncio.Queue()
+        self._failure_at = float("-inf")
+        workers = []
+        loki = [sink for sink in self.sinks if isinstance(sink, LokiSink)]
+        try:
+            for sink in loki:
+                sink.mode = "shadow" if self.config is None or self.config.shadow else "live"
+                if sink.url:
+                    workers.append(asyncio.create_task(sink.run()))
+            self._publish()
+            if self.kuma:
+                workers.append(asyncio.create_task(
+                    push_alerts(self.kuma, self._alert_changes, self.clock, self.alerts),
+                ))
+            if self.config is None:
+                await self._stop.wait()
+            while self.config is not None and not self._stop.is_set():
+                try:
+                    await self._run_brain()
+                except Exception:
+                    self._log("runtime", traceback.format_exc(), logging.ERROR)
+                    self._run_alerts.add("DLS2 runtime crashed")
+                    self._publish()
+                    try:
+                        await asyncio.wait_for(self._stop.wait(), 30)
+                    except TimeoutError:
+                        pass
+        finally:
+            with self._lock:
+                self._loop = self._queue = None
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            if self._stop.is_set():
+                try:
+                    async with asyncio.timeout(2):
+                        await asyncio.gather(*(sink.flush() for sink in loki))
+                except TimeoutError:
+                    pass
+
+    async def stop(self):
+        self._thread_stop.set()
+        if self._stop is not None:
+            self._stop.set()
+        with self._lock:
+            self._enqueue(None)
+
+    def start_thread(self):
+        self._thread = threading.Thread(target=self._thread_main, name="dls2-runtime", daemon=True)
+        self._thread.start()
+
+    def _thread_main(self):
+        while not self._thread_stop.is_set():
+            try:
+                asyncio.run(self.run())
+                return
+            except Exception:
+                LOG.exception("DLS2 runtime thread failed")
+                self._thread_stop.wait(30)
+
+    def stop_thread(self):
+        self._thread_stop.set()
+        with self._lock:
+            if self._loop is not None:
+                self._loop.call_soon_threadsafe(self._stop.set)
+                self._enqueue(None)
+        if self._thread is not None:
+            self._thread.join(timeout=4.5)
