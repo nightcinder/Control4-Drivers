@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
 import tempfile
+from time import sleep
 from typing import Any
 
 
@@ -154,6 +155,12 @@ class RoomPersistedState:
     wake_early_end_level: int | None = None
     degraded: bool = False
     degraded_since: datetime | None = None
+    clearing_delay: timedelta | None = None
+    motion_evidence_at: datetime | None = None
+    stuck_tripped: bool = False
+    robot_present: bool = False
+    robot_since: datetime | None = None
+    lux_samples: list[tuple[datetime, float, float]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -169,6 +176,14 @@ class RoomPersistedState:
             "wake_early_end_level": self.wake_early_end_level,
             "degraded": self.degraded,
             "degraded_since": _dt_to_iso(self.degraded_since),
+            "clearing_delay": (
+                self.clearing_delay.total_seconds() if self.clearing_delay is not None else None
+            ),
+            "motion_evidence_at": _dt_to_iso(self.motion_evidence_at),
+            "stuck_tripped": self.stuck_tripped,
+            "robot_present": self.robot_present,
+            "robot_since": _dt_to_iso(self.robot_since),
+            "lux_samples": [(at.isoformat(), lux, level) for at, lux, level in self.lux_samples],
         }
 
     @classmethod
@@ -193,6 +208,17 @@ class RoomPersistedState:
             ),
             degraded=bool(d.get("degraded", False)),
             degraded_since=_iso_to_dt(d.get("degraded_since")),
+            clearing_delay=(
+                timedelta(seconds=d["clearing_delay"]) if d.get("clearing_delay") is not None else None
+            ),
+            motion_evidence_at=_iso_to_dt(d.get("motion_evidence_at")),
+            stuck_tripped=bool(d.get("stuck_tripped", d.get("occupancy") == "uncertain")),
+            robot_present=bool(d.get("robot_present", d.get("occupancy") == "robot" and not d.get("robot_gone_time"))),
+            robot_since=_iso_to_dt(d.get("robot_since")),
+            lux_samples=[
+                (datetime.fromisoformat(at), float(lux), float(level))
+                for at, lux, level in d.get("lux_samples", [])
+            ],
         )
 
 
@@ -203,6 +229,7 @@ class HousePersistedState:
     home: bool = True
     away_since: datetime | None = None
     presence_latch: bool = False
+    presence_latch_at: datetime | None = None
     phone_came_home_while_latched: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -210,6 +237,7 @@ class HousePersistedState:
             "home": self.home,
             "away_since": _dt_to_iso(self.away_since),
             "presence_latch": self.presence_latch,
+            "presence_latch_at": _dt_to_iso(self.presence_latch_at),
             "phone_came_home_while_latched": self.phone_came_home_while_latched,
         }
 
@@ -219,6 +247,7 @@ class HousePersistedState:
             home=bool(d.get("home", True)),
             away_since=_iso_to_dt(d.get("away_since")),
             presence_latch=bool(d.get("presence_latch", False)),
+            presence_latch_at=_iso_to_dt(d.get("presence_latch_at")),
             phone_came_home_while_latched=bool(
                 d.get("phone_came_home_while_latched", False)
             ),
@@ -287,7 +316,7 @@ class LightReport:
     """Section 5 volatile row: Latest report per light."""
 
     light_id: int
-    level: int
+    level: int | None
     target: int | None  # None for Lutron ('-'), int for LIFX
     kelvin: int | None
     ramp_left_ms: int | None
@@ -308,6 +337,7 @@ class PendingConfirm:
     transition_type: str
     retries: int = 0
     last_off_retry: datetime | None = None
+    priority: bool = False
 
 
 @dataclass
@@ -316,6 +346,7 @@ class PendingLifxReport:
 
     target: int
     first_seen: datetime
+    previous_target: int | None = None
 
 
 @dataclass
@@ -327,17 +358,20 @@ class VolatileState:
     event_number: int = 0
     cmd_seq: int = 0
     pending_confirms: dict[int, PendingConfirm] = field(default_factory=dict)
+    pending_colour_confirms: dict[int, PendingConfirm] = field(default_factory=dict)
+    kelvin_ranges: dict[int, tuple[int, int]] = field(default_factory=dict)
+    pending_reconcile: set[int] = field(default_factory=set)
+    unadopted_lights: set[int] = field(default_factory=set)
     not_responding: set[int] = field(default_factory=set)
     drift_ticks: dict[int, datetime] = field(default_factory=dict)
     colour_drift_ticks: dict[int, datetime] = field(default_factory=dict)
-    pending_re_on: dict[str, tuple[datetime, int]] = field(default_factory=dict)
+    pending_re_on: dict[int, datetime] = field(default_factory=dict)
     scene_windows: dict[str, tuple[str, datetime]] = field(default_factory=dict)
     pending_lifx_second: dict[int, PendingLifxReport] = field(default_factory=dict)
     automation_enabled: bool = True
     # Restart sensor-reread window tracking (30 s after restart until sensor reports)
     restart_at: datetime | None = None
     rooms_awaiting_sensor_reread: set[str] = field(default_factory=set)
-    reconciled: bool = False
 
 
 def save_state(path: str | Path, state: PersistedState) -> None:
@@ -358,6 +392,7 @@ def save_state(path: str | Path, state: PersistedState) -> None:
             except PermissionError:
                 if attempt == 19:
                     raise
+                sleep(0.01)
     except Exception:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)

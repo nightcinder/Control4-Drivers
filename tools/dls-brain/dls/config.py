@@ -48,6 +48,7 @@ _PROFILE_KEYS = {
     "daylight",
     "off_delay",
     "off_delay_held",
+    "off_delay_night",
     "uncertain_off",
     "fade_in",
     "night_glide_from",
@@ -123,6 +124,7 @@ class ProfileConfig:
     daylight: bool = False
     off_delay: timedelta = timedelta(minutes=20)
     off_delay_held: timedelta | None = None
+    off_delay_night: timedelta | None = None
     uncertain_off: timedelta = timedelta(minutes=60)
     fade_in: timedelta = timedelta(seconds=2)
     night_glide_from: time | None = None
@@ -192,7 +194,7 @@ class RoomConfig:
     away_lamp: AwayLampConfig | None = None
     wake: WakeRoomConfig | None = None
     enabled: bool = True
-    owner: str = "brain"
+    owner: str = "dls"
 
     @property
     def enabled_lights(self) -> list[LightConfig]:
@@ -251,7 +253,7 @@ class HouseConfig:
     def watched_light_ids(self) -> list[int]:
         ids: list[int] = []
         for room in self.rooms.values():
-            if not room.enabled:
+            if not room.enabled or room.owner != "brain":
                 continue
             for lt in room.lights:
                 if lt.enabled:
@@ -342,6 +344,9 @@ def _parse_profile(
         daylight=bool(raw.get("daylight", False)),
         off_delay=off_delay,
         off_delay_held=off_delay_held,
+        off_delay_night=(
+            parse_duration(raw["off_delay_night"]) if "off_delay_night" in raw else None
+        ),
         uncertain_off=uncertain_off,
         fade_in=fade_in,
         night_glide_from=ng_time,
@@ -397,7 +402,7 @@ def _parse_room(
     if source not in ("sensor", "assumed"):
         raise ConfigError(f"Room {room_id}: invalid source {source!r}")
 
-    owner = raw.get("owner", "brain")
+    owner = raw.get("owner", "dls")
     if owner not in ("brain", "dls"):
         raise ConfigError(f"Room {room_id}: invalid owner {owner!r}")
 
@@ -583,19 +588,31 @@ def load_config_dict(
         sensors[str(sid)] = _parse_sensor(str(sid), sraw)
 
     profiles: dict[str, ProfileConfig] = {}
+    profile_errors: dict[str, str] = {}
     for pid, praw in (data.get("profiles") or {}).items():
-        profiles[str(pid)] = _parse_profile(
-            str(pid), praw, wake_workday, wake_weekend, location
-        )
+        try:
+            profiles[str(pid)] = _parse_profile(
+                str(pid), praw, wake_workday, wake_weekend, location
+            )
+        except (ValueError, TypeError) as exc:
+            profile_errors[str(pid)] = str(exc)
 
     rooms: dict[str, RoomConfig] = {}
     room_errors: dict[str, str] = {}
     alerts: list[str] = []
     seen_lights: dict[int, str] = {}
+    refused_lights: set[int] = set()
 
     for rid, rraw in (data.get("rooms") or {}).items():
         rid_str = str(rid)
         try:
+            if isinstance(rraw, dict) and str(rraw.get("profile")) in profile_errors:
+                profile = str(rraw["profile"])
+                for item in rraw.get("lights") or []:
+                    light_id = item.get("id") if isinstance(item, dict) else item
+                    if isinstance(light_id, int):
+                        refused_lights.add(light_id)
+                raise ConfigError(f"Profile {profile}: {profile_errors[profile]}")
             room = _parse_room(rid_str, rraw, profiles, sensors)
             for lt in room.lights:
                 if lt.id in seen_lights:
@@ -634,6 +651,8 @@ def load_config_dict(
             for lid_raw, lvl_raw in smap.items():
                 lid = int(lid_raw)
                 lvl = int(lvl_raw)
+                if lid in refused_lights and lid not in all_light_ids:
+                    continue
                 if lid not in all_light_ids:
                     raise ConfigError(f"Scene {room_key}.{sname}: unknown light {lid}")
                 if not (0 <= lvl <= 100):

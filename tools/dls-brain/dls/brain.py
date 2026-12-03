@@ -9,15 +9,17 @@ from typing import Union
 
 from dls.config import HouseConfig, LightConfig, RoomConfig
 from dls.curve import evaluate_curve, resolve_time_expr, round_half_up
-from dls.daylight import DaylightTracker
+from dls.daylight import DaylightTracker, clamp, own_light_lux
 from dls.feedback import (
     close_expired_scene_windows,
     handle_light_report,
     handle_scene_event,
-    reconcile_snapshot,
+    adopt_lifx_timeouts,
+    queue_snapshot,
+    reconcile_light,
 )
 from dls.model import away_lamp_active, desired, desired_cct
-from dls.occupancy import OccupancyEvent, OccupancyManager
+from dls.occupancy import OccupancyEvent, OccupancyManager, SensorReading
 from dls.override import night_glide_target, snapshot_valid
 from dls.sender import (
     DRIFT_INTERVAL,
@@ -25,7 +27,7 @@ from dls.sender import (
     Sender,
     expected_level_at,
     next_drift_level,
-    stepped_fade_next_target,
+    TRANSITION_PRIORITY,
 )
 from dls.state import (
     LightReport,
@@ -44,6 +46,18 @@ class SensorEvent:
     pir: bool | None = None
     track: bool | None = None
     lux: float | None = None
+
+
+@dataclass(frozen=True)
+class SensorLostEvent:
+    sensor_id: str
+
+
+@dataclass(frozen=True)
+class RangeEvent:
+    light_id: int
+    min_k: int
+    max_k: int
 
 
 @dataclass(frozen=True)
@@ -82,10 +96,13 @@ class AutomationEvent:
 @dataclass(frozen=True)
 class SnapEvent:
     reports: list[LightReport]
+    reconcile: bool = True
 
 
 BrainEvent = Union[
     SensorEvent,
+    SensorLostEvent,
+    RangeEvent,
     PhoneEvent,
     ArrivalTriggerEvent,
     RobotEvent,
@@ -115,8 +132,14 @@ class Brain:
         else:
             self.state = PersistedState()
 
-        owned_rooms = set(config.rooms.keys())
-        owned_lights = set(config.lights_by_id.keys())
+        owned_rooms = {rid for rid, room in config.rooms.items() if room.owner == "brain" and room.enabled}
+        owned_lights = set(config.watched_light_ids)
+        self.watched_lights = owned_lights
+        self.reread_sensors: set[str] = set()
+        self.alerts: list[str] = []
+        self.sensor_rooms = tuple(rid for rid, room in config.rooms.items() if rid in owned_rooms and room.source == "sensor")
+        self.assumed_rooms = tuple(rid for rid, room in config.rooms.items() if rid in owned_rooms and room.source == "assumed")
+        self.daylight_rooms = tuple(rid for rid in self.sensor_rooms if config.rooms[rid].daylight is not None)
         self.state.prune_unowned(owned_rooms, owned_lights)
         for rid in owned_rooms:
             self.state.rooms.setdefault(rid, RoomPersistedState())
@@ -129,10 +152,10 @@ class Brain:
         if restarted_at is not None:
             self.volatile.restart_at = restarted_at
             self.volatile.rooms_awaiting_sensor_reread = {
-                rid for rid, r in config.rooms.items() if r.source == "sensor" and r.enabled
+                rid for rid in self.sensor_rooms
             }
 
-        self.daylight = DaylightTracker(config)
+        self.daylight = DaylightTracker(config, self.state)
         self.occupancy = OccupancyManager(config, self.state)
         self.sender = Sender(config, self.state, self.volatile)
         self._last_saved_snapshot: str | None = None
@@ -164,6 +187,10 @@ class Brain:
         tz = self.config.location.tz
         return now.astimezone(tz) if now.tzinfo else now.replace(tzinfo=tz)
 
+    def _desired_colour(self, light: LightConfig, now: datetime) -> int | None:
+        bounds = self.volatile.kelvin_ranges.get(light.id)
+        return desired_cct(light, now, self.config, kelvin_range=bounds) if bounds is not None else None
+
     def _current_levels(self) -> dict[int, int]:
         return {
             lid: self.sender.current_known_level(lid)
@@ -177,18 +204,28 @@ class Brain:
         target: int,
         transition: str,
         now: datetime,
-        desired_cct_k: int | None = None,
         explicit_fade_ms: int | None = None,
         ignore_dead_band: bool = False,
+        glide: bool = False,
     ) -> bool:
+        if any(
+            cmd.kind == "SET" and cmd.light_id == light.id
+            and TRANSITION_PRIORITY[cmd.transition] <= TRANSITION_PRIORITY[transition]
+            for cmd in out
+        ):
+            return False
         cmds = self.sender.send_level(
             light,
             target,
             transition,
             now,
-            desired_cct_k=desired_cct_k,
+            desired_cct_k=(
+                self._desired_colour(light, now)
+                if target > 0 and self.sender.current_known_level(light.id) == 0 else None
+            ),
             explicit_fade_ms=explicit_fade_ms,
             ignore_dead_band=ignore_dead_band,
+            glide=glide,
         )
         out.extend(cmds)
         return len(cmds) > 0
@@ -210,8 +247,8 @@ class Brain:
 
     def _in_hours_end_window(
         self, room: RoomConfig, local_now: datetime, end_fade: timedelta
-    ) -> datetime | None:
-        """If local_now is inside [hours_end, hours_end + end_fade), return window_end."""
+    ) -> tuple[datetime, datetime] | None:
+        """Find the current end-fade window, including overnight fades."""
         if room.hours is None:
             return None
         loc = self.config.location
@@ -226,7 +263,7 @@ class Brain:
             )
             w_end = e_dt + end_fade
             if e_dt <= local_now < w_end:
-                return w_end
+                return e_dt, w_end
         return None
 
     def step(
@@ -245,9 +282,6 @@ class Brain:
             self.volatile.rooms_awaiting_sensor_reread.clear()
 
         arrival_trigger = False
-        reconciled_this_step = False
-        rooms_sensor_updated: set[str] = set()
-
         for ev in events:
             if isinstance(ev, AutomationEvent):
                 self.volatile.automation_enabled = ev.enabled
@@ -256,145 +290,136 @@ class Brain:
             elif isinstance(ev, ArrivalTriggerEvent):
                 arrival_trigger = True
             elif isinstance(ev, RobotEvent):
-                self.occupancy.robot_in_room[ev.room_id] = ev.active
-            elif isinstance(ev, SensorEvent):
-                srd = self.occupancy.sensor_readings[ev.sensor_id]
-                if ev.occupancy is not None:
-                    srd.occupancy = ev.occupancy
-                if ev.pir is not None:
-                    srd.pir = ev.pir
-                if ev.track is not None:
-                    srd.track = ev.track
-                if ev.lux is not None:
-                    srd.lux = ev.lux
-                for rid, room in self.config.rooms.items():
-                    if ev.sensor_id in room.sensors:
-                        self.volatile.rooms_awaiting_sensor_reread.discard(rid)
-                        rooms_sensor_updated.add(rid)
-                        if (
-                            ev.lux is not None
-                            and room.daylight is not None
-                            and room.daylight.lux_sensor == ev.sensor_id
-                        ):
-                            exp_lvls = [
-                                expected_level_at(lt.id, now, self.state, self.volatile)
-                                for lt in room.enabled_lights
-                            ]
-                            avg_exp = sum(exp_lvls) / len(exp_lvls) if exp_lvls else 0.0
-                            self.daylight.record_lux(rid, now, ev.lux, avg_exp)
+                rs = self.state.rooms.get(ev.room_id)
+                if rs is not None and ev.active != rs.robot_present:
+                    rs.robot_present = ev.active
+                    rs.robot_since = now
+                    if ev.active and rs.occupancy in ("people", "clearing", "uncertain"):
+                        rs.robot_dark_latch = True
+            elif isinstance(ev, (SensorEvent, SensorLostEvent)):
+                reading = self.occupancy.sensor_readings.get(ev.sensor_id)
+                if reading is None:
+                    continue
+                if isinstance(ev, SensorLostEvent):
+                    self.occupancy.sensor_readings[ev.sensor_id] = SensorReading()
+                    self.reread_sensors.add(ev.sensor_id)
+                    for rid in self.daylight_rooms:
+                        if self.config.rooms[rid].daylight.lux_sensor == ev.sensor_id:
+                            self.daylight.lose_sensor(rid)
+                else:
+                    if ev.occupancy is not None:
+                        reading.occupancy = ev.occupancy
+                        self.reread_sensors.add(ev.sensor_id)
+                    if ev.pir is not None:
+                        reading.pir = ev.pir
+                    if ev.track is not None:
+                        reading.track = ev.track
+                    if ev.lux is not None:
+                        reading.lux = ev.lux
+            elif isinstance(ev, RangeEvent):
+                if ev.light_id in self.watched_lights and 0 < ev.min_k <= ev.max_k:
+                    self.volatile.kelvin_ranges[ev.light_id] = (ev.min_k, ev.max_k)
             elif isinstance(ev, LightReportEvent):
-                handle_light_report(
-                    ev.report, now, self.config, self.state, self.volatile
-                )
+                handle_light_report(ev.report, now, self.config, self.state, self.volatile)
             elif isinstance(ev, SceneEvent):
-                sc_cmds = handle_scene_event(
-                    ev.room_key,
-                    ev.scene_name,
-                    now,
-                    self.config,
-                    self.state,
-                    self.volatile,
-                )
-                lights_by_id = self.config.lights_by_id
-                for lid, lvl, ms, trans in sc_cmds:
-                    lt = lights_by_id[lid]
-                    cct_k = desired_cct(lt, now, self.config)
-                    self._emit(
-                        commands,
-                        lt,
-                        lvl,
-                        trans,
-                        now,
-                        desired_cct_k=cct_k,
-                        explicit_fade_ms=ms,
-                        ignore_dead_band=False,
-                    )
+                for lid, level in handle_scene_event(
+                    ev.room_key, ev.scene_name, now, self.config, self.state, self.volatile,
+                ):
+                    self._emit(commands, self.config.lights_by_id[lid], level, "scene", now)
             elif isinstance(ev, SnapEvent):
-                vac_lights = reconcile_snapshot(
-                    ev.reports, now, self.config, self.state, self.volatile
-                )
-                reconciled_this_step = True
-                lights_by_id = self.config.lights_by_id
-                for lid in vac_lights:
-                    lt = lights_by_id[lid]
-                    self._emit(commands, lt, 0, "vacancy", now)
+                if ev.reconcile:
+                    queue_snapshot(ev.reports, self.volatile, self.watched_lights)
+                else:
+                    for report in ev.reports:
+                        handle_light_report(report, now, self.config, self.state, self.volatile)
 
-        # Close expired 5 s scene windows
+        for rid in sorted(self.volatile.rooms_awaiting_sensor_reread):
+            room = self.config.rooms[rid]
+            if self.reread_sensors.issuperset(room.sensors) or self.occupancy.room_sensor_signals(room, now)[0] is True:
+                self.volatile.rooms_awaiting_sensor_reread.discard(rid)
+
+        adopt_lifx_timeouts(now, self.config, self.state, self.volatile)
         close_expired_scene_windows(now, self.config, self.state, self.volatile)
+        self._sample_daylight(now)
 
-        # Pending re-on (hand: level switched off while occupied -> 1 s after 2 s)
-        for rid in list(self.volatile.pending_re_on.keys()):
-            due_at, restore_lvl = self.volatile.pending_re_on[rid]
-            if now >= due_at:
-                self.volatile.pending_re_on.pop(rid)
-                room = self.config.rooms[rid]
-                rs = self.state.rooms[rid]
-                if rs.occupancy == "people":
-                    for lt in room.enabled_lights:
-                        self._emit(commands, lt, restore_lvl, "re_on", now)
-
-        # Confirm timeouts & retries (do not retry on the exact SnapEvent reconcile step)
-        if not reconciled_this_step:
-            commands.extend(self.sender.process_confirm_timeouts(now))
-
-        # Update house Home/Away, debounce, presence latch, arrival
-        old_eff = self.occupancy.effectively_home()
         current_levels = self._current_levels()
+        for rid in self.sensor_rooms:
+            self._step_sensor_room(
+                self.config.rooms[rid], now, current_levels, commands,
+                awaiting_reread=rid in self.volatile.rooms_awaiting_sensor_reread,
+            )
+        self.alerts = [
+            f"Room {rid} sensors unavailable" for rid in self.sensor_rooms
+            if self.state.rooms[rid].degraded
+        ]
+
+        old_eff = self.occupancy.effectively_home()
         home_entered, home_exited, house_events = self.occupancy.update_house_presence(
-            now, current_levels, arrival_trigger=arrival_trigger
+            now, current_levels, arrival_trigger=arrival_trigger,
         )
         new_eff = self.occupancy.effectively_home()
-
-        # Emit arrival commands (3 s) for rooms marked people by arrival
         for aev in house_events:
-            if aev.reason == "arrival":
-                room = self.config.rooms[aev.room_id]
-                fac, _, _ = self.daylight.factor(room.id, now)
-                for lt in room.enabled_lights:
-                    if lt.id in self.state.overrides:
-                        continue
-                    tgt = desired(
-                        lt,
-                        now,
-                        self.config,
-                        "people",
-                        daylight_factor=fac,
-                        is_light_on=(current_levels.get(lt.id, 0) > 0),
-                    )
-                    if tgt.level > 0:
-                        self._emit(
-                            commands, lt, tgt.level, "arrival", now, desired_cct_k=tgt.cct
-                        )
+            room = self.config.rooms[aev.room_id]
+            fac, _, _ = self.daylight.factor(room.id, now)
+            for lt in room.enabled_lights:
+                tgt = desired(
+                    lt, now, self.config, "people", daylight_factor=fac,
+                    is_light_on=current_levels.get(lt.id, 0) > 0,
+                )
+                if tgt.level > 0:
+                    self._emit(commands, lt, tgt.level, "arrival", now)
 
-        # Process each enabled brain-owned room
-        for rid, room in self.config.rooms.items():
-            if not room.enabled or room.owner != "brain":
-                continue
-            if room.source == "sensor":
-                self._step_sensor_room(
-                    room,
-                    now,
-                    current_levels,
-                    commands,
-                    awaiting_reread=(rid in self.volatile.rooms_awaiting_sensor_reread),
-                )
-            else:
-                home_changed = home_entered or home_exited or (old_eff != new_eff)
-                self._step_assumed_room(
-                    room,
-                    now,
-                    local_now,
-                    current_levels,
-                    commands,
-                    home_changed=home_changed,
-                    eff_home=new_eff,
-                )
+        for rid in self.assumed_rooms:
+            room = self.config.rooms[rid]
+            self._reconcile_room(room, now, commands)
+            self._step_assumed_room(
+                room, now, local_now, current_levels, commands,
+                home_changed=home_entered or home_exited or old_eff != new_eff,
+                eff_home=new_eff,
+            )
+
+        commands.extend(self.sender.process_confirm_timeouts(now))
 
         # Persist state if changed (save_state handles atomic write)
         if self.state_path is not None:
             self.save()
 
         return commands
+
+    def _sample_daylight(self, now: datetime) -> None:
+        for rid in self.daylight_rooms:
+            room = self.config.rooms[rid]
+            lux = self.occupancy.room_lux(room, room.daylight.lux_sensor)
+            if lux is None:
+                self.daylight.prune(rid, now)
+                continue
+            self.daylight.rooms[rid].connected = True
+            if self.daylight.sample_due(rid, now):
+                levels = [expected_level_at(lt.id, now, self.state, self.volatile) for lt in room.enabled_lights]
+                self.daylight.record_lux(rid, now, lux, sum(levels) / len(levels) if levels else 0.0)
+
+    def _walk_in_factor(self, room: RoomConfig, now: datetime, fallback: float) -> float:
+        if room.daylight is None or not self.daylight.in_daylight_window(now):
+            return fallback
+        daylight = self.daylight.rooms[room.id]
+        if daylight.connected and 0 < len(daylight.samples) < 3:
+            _, lux, level = daylight.samples[-1]
+            dl = room.daylight
+            ambient = max(0.0, lux - own_light_lux(dl.own_light, level))
+            return clamp((dl.bright - ambient) / (dl.bright - dl.dark), 0.0, 1.0)
+        return fallback
+
+    def _reconcile_room(
+        self, room: RoomConfig, now: datetime, commands: list[Command], *, occupancy_known: bool = True,
+    ) -> None:
+        if not self.volatile.pending_reconcile:
+            return
+        for lt in room.enabled_lights:
+            if lt.id in self.volatile.pending_reconcile and reconcile_light(
+                lt, now, self.config, self.state, self.volatile,
+                first_start=self.volatile.restart_at is None, occupancy_known=occupancy_known,
+            ):
+                self._emit(commands, lt, 0, "vacancy", now)
 
     def _step_sensor_room(
         self,
@@ -410,9 +435,11 @@ class Brain:
             room, now, current_levels, awaiting_reread=awaiting_reread
         )
 
-        # No on/off sent while awaiting sensor re-read or while degraded (spec 5 & 8.4)
-        if awaiting_reread or rs.degraded:
+        if awaiting_reread:
             return
+
+        known_occupancy = self.occupancy.room_sensor_signals(room, now)[0] is not None
+        self._reconcile_room(room, now, commands, occupancy_known=known_occupancy)
 
         fac, _, _ = self.daylight.factor(room.id, now)
         commanded_lights: set[int] = set()
@@ -453,7 +480,6 @@ class Brain:
                                     tgt_lvl,
                                     "grace_restore",
                                     now,
-                                    desired_cct_k=desired_cct(lt, now, self.config),
                                 ):
                                     commanded_lights.add(lt.id)
                         else:
@@ -468,10 +494,8 @@ class Brain:
                                     walk_in_level=rs.walk_in_level,
                                 )
                                 tgt_lvl = tgt.level
-                                cct_k = tgt.cct
                             else:
                                 tgt_lvl = snap.levels.get(lt.id, 0)
-                                cct_k = desired_cct(lt, now, self.config)
                             if tgt_lvl > 0:
                                 if self._emit(
                                     commands,
@@ -479,7 +503,6 @@ class Brain:
                                     tgt_lvl,
                                     "grace_restore",
                                     now,
-                                    desired_cct_k=cct_k,
                                 ):
                                     commanded_lights.add(lt.id)
                 else:
@@ -493,7 +516,7 @@ class Brain:
                             now,
                             self.config,
                             "people",
-                            daylight_factor=fac,
+                            daylight_factor=self._walk_in_factor(room, now, fac),
                             is_light_on=(current_levels.get(lt.id, 0) > 0),
                             walk_in_level=rs.walk_in_level,
                         )
@@ -504,7 +527,6 @@ class Brain:
                                 tgt.level,
                                 "walk_in",
                                 now,
-                                desired_cct_k=tgt.cct,
                             ):
                                 commanded_lights.add(lt.id)
 
@@ -523,7 +545,7 @@ class Brain:
                     if trans == "robot_on" and tgt.level == 0:
                         continue
                     if self._emit(
-                        commands, lt, tgt.level, trans, now, desired_cct_k=tgt.cct
+                        commands, lt, tgt.level, trans, now
                     ):
                         commanded_lights.add(lt.id)
 
@@ -531,11 +553,24 @@ class Brain:
                 self.daylight.reset_on_from_off(room.id)
                 trans = "robot_off" if oev.old_state == "robot" else "vacancy"
                 for lt in room.enabled_lights:
-                    if lt.id in self.state.overrides:
-                        continue
+                    self.volatile.unadopted_lights.discard(lt.id)
                     if self.sender.current_known_level(lt.id) > 0:
                         if self._emit(commands, lt, 0, trans, now):
                             commanded_lights.add(lt.id)
+
+        for lt in room.enabled_lights:
+            due = self.volatile.pending_re_on.get(lt.id)
+            if due is None or now < due:
+                continue
+            if rs.occupancy not in ("people", "uncertain"):
+                self.volatile.pending_re_on.pop(lt.id)
+                continue
+            if rs.degraded:
+                continue
+            tgt = desired(lt, now, self.config, rs.occupancy, walk_in_level=rs.walk_in_level)
+            if self._emit(commands, lt, tgt.level, "re_on", now):
+                commanded_lights.add(lt.id)
+                self.volatile.pending_re_on.pop(lt.id)
 
         # Steady-state drift / on-from-off / night-glide while occupied
         if rs.occupancy in ("people", "clearing", "uncertain"):
@@ -563,7 +598,7 @@ class Brain:
                         ):
                             step_lvl = next_drift_level(curr, glided)
                             if step_lvl != curr:
-                                self._emit(commands, lt, step_lvl, "drift", now)
+                                self._emit(commands, lt, step_lvl, "drift", now, glide=True)
                     # SPEC-QUESTION 2: S4 forbids sending CCT to overridden lights
                     continue
 
@@ -583,7 +618,10 @@ class Brain:
                         or not self.daylight.in_daylight_window(now)
                         or on_from_off_ready
                     )
-                    if tgt.level > 0 and allow_on:
+                    if (
+                        tgt.level > 0 and allow_on and not rs.degraded
+                        and lt.id not in self.volatile.pending_re_on
+                    ):
                         min_on = min(lt.min_on, lt.max_level, profile.max_level)
                         last_dt = self.volatile.drift_ticks.get(lt.id)
                         if last_dt is None or (now - last_dt) >= DRIFT_INTERVAL:
@@ -593,18 +631,22 @@ class Brain:
                                 min_on,
                                 "on_from_off",
                                 now,
-                                desired_cct_k=tgt.cct,
                             )
                 else:
                     last_dt = self.volatile.drift_ticks.get(lt.id)
+                    warming_up = (
+                        self.volatile.restart_at is not None and room.daylight is not None
+                        and profile.daylight and self.daylight.in_daylight_window(now)
+                        and len(self.daylight.rooms[room.id].samples) < 3
+                    )
                     if abs(tgt.level - curr) >= 1 and (
                         last_dt is None or (now - last_dt) >= DRIFT_INTERVAL
-                    ):
+                    ) and (not warming_up or tgt.level > curr):
                         step_lvl = next_drift_level(curr, tgt.level)
                         if step_lvl != curr:
                             self._emit(commands, lt, step_lvl, "drift", now)
-                    if tgt.cct is not None:
-                        commands.extend(self.sender.send_colour_drift(lt, tgt.cct, now))
+                    if (kelvin := self._desired_colour(lt, now)) is not None:
+                        commands.extend(self.sender.send_colour_drift(lt, kelvin, now))
 
     def _step_assumed_room(
         self,
@@ -618,218 +660,108 @@ class Brain:
     ) -> None:
         rs = self.state.rooms[room.id]
         profile = self.config.profiles[room.profile]
+        wake_holds = {
+            lt.id for lt in room.enabled_lights
+            if lt.id in self.state.overrides and self.state.overrides[lt.id].kind == "wake_hand"
+        }
         occ_events = self.occupancy.step_assumed_room(
-            room, now, current_levels, home_changed=home_changed
+            room, now, current_levels, home_changed=home_changed,
         )
-        commanded_lights: set[int] = set()
-
-        for oev in occ_events:
-            if oev.reason == "home_edge":
-                for lt in room.enabled_lights:
-                    if lt.id in self.state.overrides:
-                        continue
-                    tgt = desired(lt, now, self.config, "people", effectively_home=True)
-                    if tgt.level > 0:
-                        if self._emit(
-                            commands,
-                            lt,
-                            tgt.level,
-                            "home_away_edge",
-                            now,
-                            desired_cct_k=tgt.cct,
-                        ):
-                            commanded_lights.add(lt.id)
-            elif oev.reason == "away_edge":
-                for lt in room.enabled_lights:
-                    if lt.id in self.state.overrides:
-                        continue
-                    tgt = desired(lt, now, self.config, "vacant", effectively_home=False)
-                    if self._emit(
-                        commands,
-                        lt,
-                        tgt.level,
-                        "home_away_edge",
-                        now,
-                        desired_cct_k=tgt.cct,
-                    ):
-                        commanded_lights.add(lt.id)
-
-        # Wake ramp (section 8.3)
+        edge = next((ev.reason for ev in occ_events), None)
         if rs.occupancy == "wake":
-            _, wake_start, _ = self.occupancy.wake_window(room, now)
-            for lt in room.enabled_lights:
-                if lt.id in commanded_lights or lt.id in self.state.overrides:
-                    continue
-                curr = self.sender.current_known_level(lt.id)
-                tgt = desired(
-                    lt,
-                    now,
-                    self.config,
-                    "wake",
-                    wake_start=wake_start,
-                    effectively_home=eff_home,
-                )
-                if abs(tgt.level - curr) >= 1:
-                    step_tgt = curr + (1 if tgt.level > curr else -1)
-                    if self._emit(
-                        commands,
-                        lt,
-                        step_tgt,
-                        "wake",
-                        now,
-                        desired_cct_k=tgt.cct,
-                        explicit_fade_ms=60000,
-                    ):
-                        commanded_lights.add(lt.id)
-            return
-
-        # Wake early-end (5-minute fade when Away cut wake short)
-        if rs.occupancy == "vacant" and rs.wake_early_end_start is not None:
-            fade_end_dt = rs.wake_early_end_start + timedelta(minutes=5)
-            any_on = False
+            _, start, _ = self.occupancy.wake_window(room, now)
+            assert start is not None and room.wake is not None
             for lt in room.enabled_lights:
                 if lt.id in self.state.overrides:
                     continue
-                curr = self.sender.current_known_level(lt.id)
-                if curr > 0:
-                    any_on = True
-                    last_cmd = self.state.last_level_cmds.get(lt.id)
-                    if last_cmd is None or now >= last_cmd.fade_end:
-                        nxt, ms = stepped_fade_next_target(curr, 0, now, fade_end_dt)
-                        if self._emit(
-                            commands, lt, nxt, "wake", now, explicit_fade_ms=ms
-                        ):
-                            commanded_lights.add(lt.id)
-            if not any_on:
-                rs.wake_early_end_start = None
-                rs.wake_early_end_level = None
-            return
-
-        # Normal wake fade-out after hold_until (5 minutes)
-        if rs.occupancy == "vacant" and room.wake is not None and eff_home:
-            if local_now.weekday() in room.wake.days:
-                hold_dt = datetime.combine(
-                    local_now.date(), room.wake.hold_until, tzinfo=self.config.location.tz
-                )
-                if hold_dt <= local_now < hold_dt + timedelta(minutes=5):
-                    for lt in room.enabled_lights:
-                        if lt.id in self.state.overrides:
-                            continue
-                        curr = self.sender.current_known_level(lt.id)
-                        if curr > 0:
-                            last_cmd = self.state.last_level_cmds.get(lt.id)
-                            if last_cmd is None or now >= last_cmd.fade_end:
-                                nxt, ms = stepped_fade_next_target(
-                                    curr, 0, local_now, hold_dt + timedelta(minutes=5)
-                                )
-                                if self._emit(
-                                    commands, lt, nxt, "wake", now, explicit_fade_ms=ms
-                                ):
-                                    commanded_lights.add(lt.id)
-                    return
-
-        bounds = self._hours_window_bounds(room, local_now)
-        in_hours_start = False
-        if rs.occupancy == "people" and bounds is not None:
-            s_dt, _ = bounds
-            start_end = s_dt + profile.start_fade
-            if s_dt <= local_now < start_end:
-                in_hours_start = True
-                for lt in room.enabled_lights:
-                    if lt.id in commanded_lights or lt.id in self.state.overrides:
-                        continue
-                    curr = self.sender.current_known_level(lt.id)
-                    tgt = desired(lt, now, self.config, "people", effectively_home=True)
-                    if abs(tgt.level - curr) >= 1:
-                        last_cmd = self.state.last_level_cmds.get(lt.id)
-                        if last_cmd is None or now >= last_cmd.fade_end or curr == 0:
-                            nxt, ms = stepped_fade_next_target(
-                                curr, tgt.level, local_now, start_end
-                            )
-                            if self._emit(
-                                commands,
-                                lt,
-                                nxt,
-                                "hours_start",
-                                now,
-                                desired_cct_k=tgt.cct,
-                                explicit_fade_ms=ms,
-                            ):
-                                commanded_lights.add(lt.id)
-
-        # Hours end stepped fade
-        if rs.occupancy == "vacant":
-            end_w_end = self._in_hours_end_window(room, local_now, profile.end_fade)
-            if end_w_end is not None:
-                for lt in room.enabled_lights:
-                    if lt.id in commanded_lights or lt.id in self.state.overrides:
-                        continue
-                    curr = self.sender.current_known_level(lt.id)
-                    if curr > 0:
-                        last_cmd = self.state.last_level_cmds.get(lt.id)
-                        if last_cmd is None or now >= last_cmd.fade_end:
-                            nxt, ms = stepped_fade_next_target(
-                                curr, 0, local_now, end_w_end
-                            )
-                            if self._emit(
-                                commands,
-                                lt,
-                                nxt,
-                                "hours_end",
-                                now,
-                                explicit_fade_ms=ms,
-                            ):
-                                commanded_lights.add(lt.id)
-                return
-
-        # Away lamp while vacant & not effectively Home (spec 8.2)
-        if rs.occupancy == "vacant" and not eff_home and room.away_lamp is not None:
-            for lt in room.enabled_lights:
-                if (
-                    lt.id != room.away_lamp.light_id
-                    or lt.id in commanded_lights
-                    or lt.id in self.state.overrides
-                ):
-                    continue
-                curr = self.sender.current_known_level(lt.id)
-                active = away_lamp_active(room, now, self.config, eff_home)
-                tgt_lvl = (
-                    min(room.away_lamp.level, lt.max_level, profile.max_level)
-                    if active
-                    else 0
-                )
-                if curr != tgt_lvl:
+                step = self.sender.wake_target(lt, now, start, room.wake.ramp, room.wake.level)
+                if step is not None:
+                    level, ms = step
                     self._emit(
-                        commands,
-                        lt,
-                        tgt_lvl,
-                        "home_away_edge",
-                        now,
-                        desired_cct_k=desired_cct(lt, now, self.config),
+                        commands, lt, level, "wake", now,
+                        explicit_fade_ms=ms,
                     )
             return
 
-        # Occupied steady-state drift and colour drift in assumed room
-        if rs.occupancy == "people":
+        wake_fade = None
+        if rs.occupancy == "vacant" and room.wake is not None:
+            hold = datetime.combine(
+                local_now.date(), room.wake.hold_until, tzinfo=self.config.location.tz,
+            )
+            if rs.wake_early_end_start is not None:
+                start = rs.wake_early_end_start
+                if now < start + timedelta(minutes=5):
+                    wake_fade = start
+                if local_now >= hold:
+                    rs.wake_early_end_start = None
+                    rs.wake_early_end_level = None
+                    for lt in room.enabled_lights:
+                        if lt.id in wake_holds and lt.id not in self.state.overrides:
+                            self._emit(commands, lt, 0, "vacancy", now)
+            elif eff_home and local_now.weekday() in room.wake.days and hold <= local_now < hold + timedelta(minutes=5):
+                wake_fade = hold
+        if wake_fade is not None:
+            self._send_room_fade(
+                room, now, "wake", wake_fade, wake_fade + timedelta(minutes=5), commands,
+            )
+            return
+
+        if rs.occupancy == "vacant":
+            window = self._in_hours_end_window(room, local_now, profile.end_fade)
+            if window is not None:
+                for lt in room.enabled_lights:
+                    self.volatile.unadopted_lights.discard(lt.id)
+                self._send_room_fade(room, now, "hours_end", *window, commands)
+                return
             for lt in room.enabled_lights:
-                if lt.id in commanded_lights or lt.id in self.state.overrides:
-                    continue
-                curr = self.sender.current_known_level(lt.id)
-                tgt = desired(lt, now, self.config, "people", effectively_home=True)
-                if not in_hours_start:
-                    last_dt = self.volatile.drift_ticks.get(lt.id)
-                    if abs(tgt.level - curr) >= 1 and (
-                        last_dt is None or (now - last_dt) >= DRIFT_INTERVAL
-                    ):
-                        step_lvl = next_drift_level(curr, tgt.level)
-                        if step_lvl != curr:
-                            self._emit(
-                                commands,
-                                lt,
-                                step_lvl,
-                                "drift",
-                                now,
-                                desired_cct_k=tgt.cct,
-                            )
-                if tgt.cct is not None and curr > 0:
-                    commands.extend(self.sender.send_colour_drift(lt, tgt.cct, now))
+                active_away_lamp = (
+                    room.away_lamp is not None and room.away_lamp.light_id == lt.id
+                    and away_lamp_active(room, now, self.config, eff_home)
+                )
+                if edge == "away_edge" or (not eff_home and room.away_lamp is not None and room.away_lamp.light_id == lt.id):
+                    level = min(room.away_lamp.level, lt.max_level, profile.max_level) if active_away_lamp else 0
+                    self._emit(
+                        commands, lt, level, "home_away_edge", now,
+                    )
+            return
+
+        bounds = self._hours_window_bounds(room, local_now)
+        for lt in room.enabled_lights:
+            curr = self.sender.current_known_level(lt.id)
+            tgt = desired(lt, now, self.config, "people", effectively_home=True)
+            if bounds is not None and bounds[0] <= local_now < bounds[0] + profile.start_fade:
+                step = self.sender.stepped_target(
+                    lt, tgt.level, "hours_start", now, bounds[0], bounds[0] + profile.start_fade,
+                )
+                if step is not None:
+                    level, ms = step
+                    self._emit(
+                        commands, lt, level, "hours_start", now,
+                        explicit_fade_ms=ms,
+                    )
+            elif edge == "home_edge" and tgt.level > 0:
+                self._emit(commands, lt, tgt.level, "home_away_edge", now)
+            else:
+                last = self.volatile.drift_ticks.get(lt.id)
+                if last is None or now - last >= DRIFT_INTERVAL:
+                    if curr == 0 and tgt.level > 0:
+                        self._emit(
+                            commands, lt, min(lt.min_on, lt.max_level, profile.max_level),
+                            "on_from_off", now,
+                        )
+                    elif curr > 0 and tgt.level > 0:
+                        self._emit(commands, lt, next_drift_level(curr, tgt.level), "drift", now)
+            if (kelvin := self._desired_colour(lt, now)) is not None:
+                commands.extend(self.sender.send_colour_drift(lt, kelvin, now))
+
+    def _send_room_fade(
+        self, room: RoomConfig, now: datetime, transition: str,
+        start: datetime, end: datetime, commands: list[Command],
+    ) -> None:
+        for lt in room.enabled_lights:
+            if lt.id in self.state.overrides:
+                continue
+            step = self.sender.stepped_target(lt, 0, transition, now, start, end)
+            if step is not None:
+                level, ms = step
+                self._emit(commands, lt, level, transition, now, explicit_fade_ms=ms)

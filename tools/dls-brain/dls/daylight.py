@@ -8,6 +8,7 @@ from statistics import median
 
 from dls.config import DaylightConfig, HouseConfig, RoomConfig
 from dls.curve import DEFAULT_LOCATION, LocationConfig, sun_elevation, sun_times_for_date
+from dls.state import PersistedState
 
 
 def clamp(val: float, lo: float, hi: float) -> float:
@@ -43,62 +44,46 @@ def sun_elevation_factor(now: datetime, location: LocationConfig = DEFAULT_LOCAT
 
 
 @dataclass
-class LuxSample:
-    time: datetime
-    lux: float
-    expected_level: float
-
-
-@dataclass
 class RoomDaylightState:
-    """Volatile (non-persisted) daylight state per room (spec section 5)."""
-
-    samples: list[LuxSample] = field(default_factory=list)
     on_from_off_since: datetime | None = None
-
-    def add_sample(self, now: datetime, lux: float, expected_level: float) -> None:
-        self.samples.append(LuxSample(time=now, lux=lux, expected_level=expected_level))
-        cutoff = now - timedelta(minutes=30)
-        self.samples = [s for s in self.samples if s.time >= cutoff]
-
-    def recent_5m(self, now: datetime) -> list[LuxSample]:
-        cutoff = now - timedelta(minutes=5)
-        return [s for s in self.samples if cutoff <= s.time <= now]
-
-    def lux_unchanged_30m(self, now: datetime) -> bool:
-        """True if samples span >= 30 minutes (within buffer) and all lux values match."""
-        if len(self.samples) < 2:
-            return False
-        # Check if oldest sample in ~30 min window is at least 30m old (or >= 29m59s)
-        # Wait: we prune < now - 30m, so check if we have samples spanning >= 29m
-        # Actually keep 31m in add_sample? Let's compare against first sample >= 30m ago?
-        # Simpler: keep 35m of samples, check last 30m span >= 30m.
-        recent_30 = [s for s in self.samples if now - timedelta(minutes=30) <= s.time <= now]
-        if len(recent_30) < 2:
-            return False
-        span = (now - recent_30[0].time).total_seconds()
-        if span < 30 * 60:
-            return False
-        first_val = recent_30[0].lux
-        return all(s.lux == first_val for s in recent_30)
+    samples: list[tuple[datetime, float, float]] = field(default_factory=list)
+    connected: bool = False
 
 
 class DaylightTracker:
     """Computes daylight factors and tracks on-from-off 3-minute timers."""
 
-    def __init__(self, config: HouseConfig) -> None:
+    def __init__(self, config: HouseConfig, state: PersistedState | None = None) -> None:
         self.config = config
         self.rooms: dict[str, RoomDaylightState] = {
-            rid: RoomDaylightState() for rid in config.rooms
+            rid: RoomDaylightState(samples=state.rooms[rid].lux_samples)
+            if state is not None and rid in state.rooms else RoomDaylightState()
+            for rid in config.rooms
         }
 
     def record_lux(
         self, room_id: str, now: datetime, lux: float, expected_level: float
     ) -> None:
-        st = self.rooms.setdefault(room_id, RoomDaylightState())
-        st.samples.append(LuxSample(time=now, lux=lux, expected_level=expected_level))
-        cutoff = now - timedelta(minutes=35)
-        st.samples = [s for s in st.samples if s.time >= cutoff]
+        st = self.rooms[room_id]
+        st.connected = True
+        st.samples.append((now, lux, expected_level))
+        self.prune(room_id, now)
+
+    def prune(self, room_id: str, now: datetime) -> None:
+        samples = self.rooms[room_id].samples
+        cutoff = now - timedelta(minutes=5)
+        if samples and samples[0][0] < cutoff:
+            samples[:] = [sample for sample in samples if sample[0] >= cutoff]
+
+    def sample_due(self, room_id: str, now: datetime) -> bool:
+        samples = self.rooms[room_id].samples
+        slot = int(now.timestamp()) // 10
+        return not samples or int(samples[-1][0].timestamp()) // 10 < slot
+
+    def lose_sensor(self, room_id: str) -> None:
+        st = self.rooms[room_id]
+        st.connected = False
+        st.samples.clear()
 
     def in_daylight_window(self, now: datetime) -> bool:
         """Daylight factor applies only between sunrise-30 and sunset+60 (spec 4.2)."""
@@ -117,11 +102,9 @@ class DaylightTracker:
             return (1.0, None, False)
 
         dl: DaylightConfig = room.daylight
-        st = self.rooms.setdefault(room_id, RoomDaylightState())
-        recent_5 = st.recent_5m(now)
-        # SPEC-QUESTION 6: lux sample buffer is non-persisted (Section 5 Row 13), so after a daytime
-        # restart < 3 samples triggers sun-elevation fallback even during a storm (tensions with S6).
-        if len(recent_5) < 3 or st.lux_unchanged_30m(now):
+        st = self.rooms[room_id]
+        self.prune(room_id, now)
+        if not st.connected or len(st.samples) < 3:
             return (
                 sun_elevation_factor(now, location=self.config.location),
                 None,
@@ -129,9 +112,9 @@ class DaylightTracker:
             )
 
         corrected = [
-            s.lux - own_light_lux(dl.own_light, s.expected_level) for s in recent_5
+            lux - own_light_lux(dl.own_light, level) for _, lux, level in st.samples
         ]
-        est = float(median(corrected))
+        est = max(0.0, float(median(corrected)))
         fac = clamp((dl.bright - est) / (dl.bright - dl.dark), 0.0, 1.0)
         return (fac, est, False)
 
