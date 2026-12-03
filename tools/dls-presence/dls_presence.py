@@ -565,8 +565,13 @@ class _FreshHandler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}") if n else {}
         except Exception:
             body = {}
-        if _dls2 is not None:
-            _dls2.arrival()
+        try:
+            from dls.brain import ArrivalTriggerEvent
+        except ModuleNotFoundError as exc:
+            if exc.name not in ("dls", "dls.brain"):
+                raise
+        else:
+            dls2_submit(ArrivalTriggerEvent())
         if _last_state == "HOME":
             record("trigger", source=self.client_address[0], value="noop", detail=json.dumps(body))
             self._json(200, {"ok": True, "action": "noop", "state": "HOME"})
@@ -987,9 +992,8 @@ class EsphomeWatcher:
                     dev["objs"].add(d["track"])
                     self.room_tracks.setdefault(key, []).append((host, d["track"]))
 
-    def add_device(self, host, key, objects):
+    def add_device(self, host, key=""):
         device = self.devs.setdefault(host, {"key": key, "objs": set(), "runtime_only": True})
-        device["listen_objs"] = objects
         if not device["key"]:
             device["key"] = key
 
@@ -1065,7 +1069,6 @@ class EsphomeWatcher:
     async def _device_loop(self, host, dev):
         import asyncio
         legacy = not dev.get("runtime_only")
-        listened = dev.get("listen_objs", ())
         try:
             import aioesphomeapi  # lazy: only needed when a room has esp devices
         except ImportError:
@@ -1084,7 +1087,6 @@ class EsphomeWatcher:
                 entities, _services = await cli.list_entities_services()
                 binary = {e.key: e.object_id for e in entities if type(e).__name__ == "BinarySensorInfo"}
                 keys = {key: oid for key, oid in binary.items() if oid in dev["objs"]}
-                listener_keys = {key: oid for key, oid in binary.items() if oid in listened}
                 btns, nums = {}, {}
                 if dev.get("apply") or dev.get("numbers"):
                     btns = {e.object_id: e.key for e in entities if type(e).__name__ == "ButtonInfo"}
@@ -1112,7 +1114,22 @@ class EsphomeWatcher:
                 lux_keys = {e.key: e.object_id for e in entities
                             if type(e).__name__ == "SensorInfo" and getattr(e, "unit_of_measurement", "") == "lx"}
 
-                def on_state(st, keys=keys, lux_keys=lux_keys, listener_keys=listener_keys):
+                # The native API can deliver initial states before subscribe returns.
+                # Keep legacy updates immediate and defer listener states until on_up.
+                initial_states = []
+
+                def tell_state(oid, value, unit):
+                    self._tell("on_state", host, oid, value, unit)
+                    if value is None:
+                        self._tell("on_missing", host, oid)
+
+                def listener_state(oid, value, unit):
+                    if initial_states is None:
+                        tell_state(oid, value, unit)
+                    else:
+                        initial_states.append((oid, value, unit))
+
+                def on_state(st, keys=keys, lux_keys=lux_keys, binary=binary):
                     k = getattr(st, "key", None)
                     loid = lux_keys.get(k)
                     if loid is not None:
@@ -1122,15 +1139,15 @@ class EsphomeWatcher:
                         if legacy:
                             with self.lock:
                                 self.lux[(host, loid)] = val
-                        self._tell("on_state", host, loid, val, "lx")
+                        listener_state(loid, val, "lx")
                         return
                     oid = keys.get(k)
                     val = None if getattr(st, "missing_state", False) else bool(getattr(st, "state", False))
                     if oid is not None:
                         with self.lock:
                             self.state[(host, oid)] = val
-                    if k in listener_keys:
-                        self._tell("on_state", host, listener_keys[k], val, None)
+                    if k in binary:
+                        listener_state(binary[k], val, None)
 
                 if legacy:
                     with self.lock:
@@ -1139,11 +1156,14 @@ class EsphomeWatcher:
                         for loid in lux_keys.values():
                             self.lux.setdefault((host, loid), None)
                         self.up[host] = True
-                self._tell("on_up", host)
-                self._tell("on_entities", host, set(binary.values()), set(lux_keys.values()))
                 res = cli.subscribe_states(on_state)
                 if asyncio.iscoroutine(res):
                     await res
+                self._tell("on_up", host)
+                self._tell("on_entities", host, set(binary.values()), set(lux_keys.values()))
+                for state in initial_states:
+                    tell_state(*state)
+                initial_states = None
                 delay = 5
                 while cli.is_connected:
                     if legacy:
@@ -1581,26 +1601,53 @@ def l360_report():
               f"acc_m={rec['acc']} home={_l360_home(rec)}")
 
 
-def start_dls2():
+def dls2_submit(event):
+    runtime = _dls2
+    if runtime is not None:
+        runtime.submit(event)
+
+
+class Dls2Handle:
+    def __init__(self, runtime, thread):
+        self.runtime, self.thread = runtime, thread
+
+    def stop(self, timeout=5):
+        global _dls2
+        self.runtime.request_stop()
+        self.thread.join(timeout=timeout)
+        if _dls2 is self.runtime:
+            _dls2 = None
+
+
+def start_dls2(esp=None, robot=None):
+    global _dls2
     if os.environ.get("DLS2_ENABLE") != "1":
         return None
-    import signal
     from dls2rt.runtime import Runtime
 
     runtime = Runtime.from_env(notify if NOTIFY_TO else None)
     runtime.prepare()
 
-    def terminate(_signum, _frame):
-        runtime.stop_thread()
-        raise SystemExit(0)
+    if esp is not None:
+        runtime.attach_sensors(esp)
+    if robot is not None and runtime.robot and runtime.robot.rooms:
+        previous = robot.on_poll
 
-    signal.signal(signal.SIGTERM, terminate)
-    runtime.start_thread()
-    return runtime
+        def update():
+            if previous is not None:
+                previous()
+            now = time.time()
+            runtime.robot.update(lambda name: robot.robot.room_value(now, (name,)))
+
+        robot.on_poll = update
+    handle = Dls2Handle(runtime, runtime.start_thread())
+    _dls2 = runtime
+    return handle
 
 
 def main():
-    global _dls2
+    import signal
+
     if "--notify-test" in sys.argv:
         ok = notify("DLS presence: test alert", "Test from dls_presence.py --notify-test.")
         sys.exit(0 if ok else "no alert sent: set NOTIFY_TO (and check NOTIFY_SMTP)")
@@ -1618,7 +1665,13 @@ def main():
         sys.exit("DLS_TOKEN is not set: export it in /etc/dls-presence.env (must match the driver's Presence Token)")
     if not HOST:
         sys.exit("set EA1_HOST to the EA-1 IP address")
-    _dls2 = start_dls2()
+    handle = start_dls2()
+    if handle is not None:
+        def terminate(_signum, _frame):
+            handle.stop()
+            raise SystemExit(0)
+
+        signal.signal(signal.SIGTERM, terminate)
     start_freshness()
     print(f"dls_presence v{VERSION} starting", flush=True)
     rooms = load_rooms(ROOMS_FILE)

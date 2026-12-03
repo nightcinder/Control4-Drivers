@@ -10,12 +10,13 @@ import dls_presence as dp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dls-brain"))
 
-from dls.brain import SensorEvent, SensorLostEvent
+from dls.brain import ArrivalTriggerEvent, SensorEvent, SensorLostEvent
 from dls.config import SensorConfig
 from dls2rt.adapter import SensorAdapter
 
 
 def test_runtime_is_loaded_only_for_exact_opt_in(monkeypatch):
+    monkeypatch.setattr(dp, "_dls2", None)
     for value in (None, "0", "true"):
         if value is None:
             monkeypatch.delenv("DLS2_ENABLE", raising=False)
@@ -26,17 +27,29 @@ def test_runtime_is_loaded_only_for_exact_opt_in(monkeypatch):
     monkeypatch.setenv("DLS2_ENABLE", "1")
     runtime = Mock()
     factory = Mock(return_value=runtime)
-    with patch("dls2rt.runtime.Runtime.from_env", factory), patch.object(signal, "signal") as sig:
-        assert dp.start_dls2() is runtime
+    with patch("dls2rt.runtime.Runtime.from_env", factory):
+        handle = dp.start_dls2()
+        assert handle.runtime is runtime
+        assert handle.thread is runtime.start_thread.return_value
         runtime.prepare.assert_called_once_with()
         runtime.start_thread.assert_called_once_with()
+    monkeypatch.setattr(dp, "TOKEN", object())
+    monkeypatch.setattr(dp, "HOST", "actuator.example")
+    monkeypatch.setattr(dp, "start_dls2", lambda: handle)
+    monkeypatch.setattr(dp, "start_freshness", lambda: None)
+    monkeypatch.setattr(dp, "load_rooms", lambda _: {"room": object()})
+    monkeypatch.setattr(dp, "run_rooms", lambda _: None)
+    with patch.object(sys, "argv", ["dls_presence.py"]), patch.object(signal, "signal") as sig:
+        dp.main()
         signum, handler = sig.call_args.args
         assert signum == signal.SIGTERM
         try:
             handler(signum, None)
         except SystemExit as exc:
             assert exc.code == 0
-        runtime.stop_thread.assert_called_once_with()
+        runtime.request_stop.assert_called_once_with()
+        handle.thread.join.assert_called_once_with(timeout=5)
+        assert dp._dls2 is None
 
 
 def test_existing_esp_connection_feeds_tracker_and_adapter():
@@ -116,12 +129,12 @@ def test_health_uses_step_age_and_arrival_preserves_legacy_answer(monkeypatch):
     handler.path = "/arrival"
     handler._token_ok = lambda: False
     handler.do_POST()
-    runtime.arrival.assert_not_called()
+    runtime.submit.assert_not_called()
     handler._json.assert_called_with(403, {"ok": False, "error": "forbidden"})
     handler._token_ok = lambda: True
     handler.headers, handler.rfile, handler.client_address = {}, io.BytesIO(), ("localhost", 0)
     monkeypatch.setattr(dp, "_last_state", "HOME")
     monkeypatch.setattr(dp, "record", lambda *args, **kwargs: None)
     handler.do_POST()
-    runtime.arrival.assert_called_once_with()
+    runtime.submit.assert_called_once_with(ArrivalTriggerEvent())
     handler._json.assert_called_with(200, {"ok": True, "action": "noop", "state": "HOME"})

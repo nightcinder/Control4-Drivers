@@ -21,3 +21,20 @@ Base commit `f956a69`.
 - The running ESPHome client version was unavailable in this workspace. The requirements use the published `aioesphomeapi==46.31.0` provisionally. Compare that pin with the deployed version before building the image. [PyPI release](https://pypi.org/project/aioesphomeapi/46.31.0/)
 - Docker was unavailable. Image build and dependency installation, live service integrations, hardware checks and the shadow week remain unverified. The polling fallback remains conditional on CHECK 1.
 - The shared memory MCP was unavailable. All changes are in the working tree.
+
+## Round 2
+
+Base commit `bdf1052`. The baseline was 24 runtime judge passes, 43 runtime judge failures and 17 builder test passes.
+
+- `WATCH` and `WATCH+` now send comma-separated IDs, as required by spec §9.1 and actuator 0.3.0. The link exposes its connection state and alerts and accepts the interface's timing names.
+- The runtime passes `watch_ids`, `on_event` and `shadow` to the link factory, merges link alerts, and accepts thread-safe stop requests. Submitted phone events wake the loop even when they repeat. The legacy phone poller still emits only changes. ESPHome configuration alerts come from the adapter when that source is configured.
+- dls-presence exposes `dls2_submit()` and a start/stop handle. The shared watcher forwards binary and lux states, including missing states, to listeners and delivers reconnect state after `on_up`. The legacy tracker retains its own state updates.
+- Kuma sends URL-encoded status and message parameters on status changes and at the configured interval. Shadow sinks accept label dictionaries, and the exporter writes the judge's ISO timestamp and `mode` fields.
+
+No runtime judge assertion was found to contradict the spec. The legacy HTTP golden test exercises the endpoint with no running DLS 2 runtime. With a running runtime, `/health` retains the `dls2` entry required by Step 5 plan §4.
+
+### Verification
+
+From `tools/dls-brain`, `.venv\Scripts\python.exe -m pytest tests/judge_rt tests/rt -q -p no:cacheprovider` passed **85 tests** in 136.22 seconds. That includes all 67 runtime judge tests and 18 builder tests. `PYTEST_ADDOPTS` pointed pytest to a temporary directory under `.venv` because the default Windows temp location denied access.
+
+The core judge suite passed 131 tests. The dls-presence suite passed 75 tests and 9 subtests. The public-file scan found zero findings. `git diff --check` and the Python 3.12 syntax check passed. Both judge suites and the DLS core match `bdf1052`. No Git writes were made. Live hardware, Docker and external service delivery remain untested. The shared memory MCP was unavailable.

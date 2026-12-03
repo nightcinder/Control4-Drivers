@@ -23,8 +23,10 @@ def test_parser_and_watch_limits():
     for ids in (range(1, 120), range(9007199254740800, 9007199254740900)):
         lines = list(watch_lines(ids))
         assert [line.split()[0] for line in lines] == ["WATCH"] + ["WATCH+"] * (len(lines) - 1)
-        assert all(len(line.encode()) <= 200 and len(line.split()) <= 41 for line in lines)
-        assert [int(i) for line in lines for i in line.split()[1:]] == list(ids)
+        batches = [line.split(" ", 1)[1].split(",") for line in lines]
+        assert all(len(line.encode()) <= 200 for line in lines)
+        assert all(len(batch) <= 40 for batch in batches)
+        assert [int(i) for batch in batches for i in batch] == list(ids)
 
 
 def test_socket_handshake_gap_snapshot_ack_and_shadow_guard():
@@ -71,7 +73,7 @@ def test_socket_handshake_gap_snapshot_ack_and_shadow_guard():
 
         async with await asyncio.start_server(server, "127.0.0.1", 0) as sock:
             link = ActuatorLink("127.0.0.1", sock.sockets[0].getsockname()[1], credential,
-                                on_event=receive, shadow=shadow, watched_light_ids=range(10, 53),
+                                on_event=receive, shadow=shadow, watch_ids=range(10, 53),
                                 on_alert=lambda message, active: alerts.append((message, active)))
             task = asyncio.create_task(link.run())
             try:
@@ -122,7 +124,7 @@ def test_backoff_after_refused_auth_and_oversize():
         async with await asyncio.start_server(server, "127.0.0.1", 0) as sock:
             link = ActuatorLink(
                 "127.0.0.1", sock.sockets[0].getsockname()[1], token_urlsafe(12), on_event=receive,
-                shadow=True, timings=LinkTimings(backoff_s=(0.01, 0.02), unreachable_s=0.015),
+                watch_ids=(), shadow=True, timings=LinkTimings(backoff_s=(0.01, 0.02), unreachable_alert_s=0.015),
                 log=logs.append, on_alert=lambda message, active: alerts.append((message, active)),
             )
             task = asyncio.create_task(link.run())
@@ -173,7 +175,7 @@ def test_pong_recovers_a_missed_automation_change_then_times_out():
         async with await asyncio.start_server(server, "127.0.0.1", 0) as sock:
             link = ActuatorLink(
                 "127.0.0.1", sock.sockets[0].getsockname()[1], token_urlsafe(12), on_event=receive,
-                shadow=True, timings=LinkTimings(ping_s=0.01, pong_timeout_s=0.015, snap_s=1),
+                watch_ids=(), shadow=True, timings=LinkTimings(ping_s=0.01, pong_timeout_s=0.015, snap_s=1),
                 log=logs.append,
             )
             task = asyncio.create_task(link.run())

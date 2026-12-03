@@ -14,9 +14,11 @@ HOUSE = Path(__file__).resolve().parents[2] / "config" / "house.yaml"
 
 class Link:
     state = "down"
+    connected = False
 
-    def __init__(self, on_event):
+    def __init__(self, *, watch_ids, on_event, shadow):
         self.on_event = on_event
+        self.alerts = set()
         self.closed = asyncio.Event()
         self.requests = 0
         self.commands = []
@@ -59,13 +61,13 @@ def test_runtime_step_failure_early_wake_and_shutdown(tmp_path, shadow):
                 super().save()
 
         runtime = Runtime(config, state, sinks=sink, brain_factory=FlakyBrain,
-                          link_factory=lambda cfg, on_event: Link(on_event))
+                          link_factory=Link)
         task = asyncio.create_task(runtime.run())
         try:
             while not attempts:
                 await asyncio.sleep(0)
             assert "DLS2 step failed: ValueError" in runtime.alerts
-            assert any("Traceback" in row.line for row in sink.lines)
+            assert any("Traceback" in row["line"] for row in sink.records)
             link = runtime.link
             sender = threading.Thread(target=lambda: runtime.submit(AutomationEvent(True)))
             sender.start()
@@ -104,7 +106,7 @@ def test_pending_input_and_subsecond_deadline(tmp_path):
                 return super().step(now, events)
 
         runtime = Runtime(HOUSE, tmp_path / "state.json", brain_factory=DeadlineBrain,
-                          link_factory=lambda cfg, on_event: Link(on_event))
+                          link_factory=Link)
         runtime.phone("phone", True)
         runtime.submit(SensorEvent("bar_epp", occupancy=True))
         task = asyncio.create_task(runtime.run())
@@ -129,7 +131,7 @@ def test_invalid_config_stays_idle_and_alerts(tmp_path):
             assert runtime.config is None and runtime.link is None
             assert "DLS2 config could not load (FileNotFoundError)" in runtime.alerts
             assert not runtime.health()["stale"]
-            assert any(row.stream == "alert" for row in sink.lines)
+            assert any(row["labels"]["stream"] == "alert" for row in sink.records)
         finally:
             await runtime.stop()
             await asyncio.wait_for(task, 2)
@@ -146,9 +148,9 @@ def test_real_shadow_brain_drains_would_commands_without_sending(tmp_path):
         brains = []
 
         class Sink(MemorySink):
-            def emit(self, stream, at, line):
-                super().emit(stream, at, line)
-                if stream == "would":
+            def emit(self, labels, at, line):
+                super().emit(labels, at, line)
+                if labels["stream"] == "would":
                     logged.set()
 
         def brain_factory(cfg, *, state_path):
@@ -158,7 +160,7 @@ def test_real_shadow_brain_drains_would_commands_without_sending(tmp_path):
 
         sink = Sink()
         runtime = Runtime(config, tmp_path / "state.json", sinks=sink, brain_factory=brain_factory,
-                          link_factory=lambda cfg, on_event: Link(on_event))
+                          link_factory=Link)
         task = asyncio.create_task(runtime.run())
         try:
             await asyncio.sleep(0)
@@ -166,7 +168,8 @@ def test_real_shadow_brain_drains_would_commands_without_sending(tmp_path):
             await asyncio.wait_for(logged.wait(), 2)
             assert not runtime.link.commands
             assert not brains[0].shadow_log and not brains[0].writer_log
-            assert any(row.stream == "would" and "transition=scene" in row.line for row in sink.lines)
+            assert any(row["labels"]["stream"] == "would" and "transition=scene" in row["line"]
+                       for row in sink.records)
         finally:
             await runtime.stop()
             await asyncio.wait_for(task, 2)
