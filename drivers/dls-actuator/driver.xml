@@ -1,11 +1,12 @@
 <devicedata>
-  <version>1</version>
+  <version>2</version>
   <manufacturer>Custom</manufacturer>
   <name>DLS Actuator</name>
+  <description>DLS Actuator version 0.2.0</description>
   <model>DLS Actuator</model>
   <creator>Custom</creator>
   <created>12/02/2026 12:00 PM</created>
-  <modified>12/02/2026 12:00 PM</modified>
+  <modified>12/02/2026 08:15 PM</modified>
   <control>lua_gen</control>
   <controlmethod>other</controlmethod>
   <driver>DriverWorks</driver>
@@ -18,7 +19,7 @@
       <property>
         <name>Driver Version</name>
         <type>STRING</type>
-        <default>0.1.0</default>
+        <default>0.2.0</default>
         <readonly>true</readonly>
       </property>
       <property>
@@ -31,6 +32,7 @@
       <property>
         <name>Brain Token</name>
         <type>STRING</type>
+        <password>true</password>
         <default></default>
       </property>
       <property>
@@ -49,7 +51,7 @@
       <property>
         <name>Status</name>
         <type>STRING</type>
-        <default>Disconnected | watched 0 | queued 0</default>
+        <default>not listening | Disconnected | watched 0 | queued 0</default>
         <readonly>true</readonly>
       </property>
       <property>

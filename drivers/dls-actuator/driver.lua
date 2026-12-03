@@ -1,20 +1,23 @@
-local DRIVER_VERSION = "0.1.0"
+-- DLS Actuator. Version: 0.2.0
+local DRIVER_VERSION = "0.2.0"
 local BOOT_ID = os.time()
-local MAX_LINE = 200
-local LEVEL, TARGET, KELVIN, RAMP_LEFT = 1001, 1110, 1202, 1121
-local FEEDBACK = { LEVEL, TARGET, KELVIN, RAMP_LEFT }
+local MAX_LINE, MAX_PENDING, MAX_INTEGER = 200, 4, 9007199254740991
+local AUTH_TIMEOUT, BRAIN_TIMEOUT, SERVER_RETRY = 5000, 30000, 30000
+local LEVEL, TARGET, KELVIN, RAMP_LEFT, KELVIN_RANGE = 1001, 1110, 1202, 1121, 1300
+local OPTIONAL_FEEDBACK = { TARGET, KELVIN, RAMP_LEFT, KELVIN_RANGE }
+local MIN_K, MAX_K = 1667, 25000
 
-local clients, brain, serverPort = {}, nil, nil
+local clients, brain, serverPort, serverTarget = {}, nil, nil, nil
 local watched, watchOrder, registered = {}, {}, {}
-local queue, sendTimer, timerGap = {}, nil, nil
-local heartbeatTimer, logTimer
+local queue, sendTimer, nextSendAt, cooldownGap = {}, nil, nil, nil
+local heartbeatTimer, logTimer, serverRetryTimer
 local eventNumber = 0
 -- SPEC-QUESTION 10: require an explicit Automation On setting for the brain.
 local automation = "off"
-local addedVariables, running = false, false
-local lastError = ""
-local logEntries, logSecond, logSequence = {}, nil, 0
-local beaconDay, configuredLogURL, configuredToken
+local addedVariables, running = {}, false
+local lastError, recentErrors = "", {}
+local logEntries, logPost, logSecond, logSequence = {}, nil, nil, 0
+local beaconDay, configuredLogURL, configuredToken, displayedStatus
 
 local function property(name, value)
   return pcall(function() return C4:UpdateProperty(name, value) end)
@@ -22,6 +25,10 @@ end
 
 local function isoTime()
   return os.date("%Y-%m-%dT%H:%M:%S")
+end
+
+local function cancel(timer)
+  if timer then pcall(function() timer:Cancel() end) end
 end
 
 local function logURL()
@@ -37,7 +44,7 @@ local function remoteLog(message)
     logSecond, logSequence = now, 0
   end
   if #logEntries == 500 then table.remove(logEntries, 1) end
-  logEntries[#logEntries + 1] = { string.format("%d%09d", now, logSequence * 1000), message }
+  logEntries[#logEntries + 1] = { string.format("%.0f%09d", now, logSequence * 1000), message }
 end
 
 local function jsonString(s)
@@ -47,28 +54,61 @@ local function jsonString(s)
   end) .. '"'
 end
 
+local function finishLogPost(post, retry)
+  if logPost ~= post then return end
+  logPost = nil
+  if not retry then return end
+  local pending = {}
+  for _, entry in ipairs(post.entries) do
+    entry[3] = (entry[3] or 0) + 1
+    if entry[3] <= 3 then pending[#pending + 1] = entry end
+  end
+  for _, entry in ipairs(logEntries) do pending[#pending + 1] = entry end
+  while #pending > 500 do table.remove(pending, 1) end
+  logEntries = pending
+end
+
 local function flushRemoteLog()
-  local url = logURL()
-  if url == "" then logEntries = {} end
+  if configuredLogURL == "" or not configuredLogURL then return end
+  local now = os.time()
+  if logPost then
+    if now - logPost.started < 60 then return end
+    finishLogPost(logPost, true)
+  end
   if #logEntries == 0 then return end
   local lines = {}
   for i, entry in ipairs(logEntries) do
     lines[i] = "[" .. jsonString(entry[1]) .. "," .. jsonString(entry[2]) .. "]"
   end
-  local body = '{"streams":[{"stream":{"job":"control4","driver":"dls","version":'
+  local body = '{"streams":[{"stream":{"job":"control4","driver":"dls-actuator","version":'
     .. jsonString(DRIVER_VERSION) .. '},"values":[' .. table.concat(lines, ",") .. ']}]}'
-  local result = C4:urlPost(url, body, { ["Content-Type"] = "application/json" }, false, function() end)
-  if result ~= false then logEntries = {} end
+  local post = { entries = logEntries, started = now }
+  logEntries, logPost = {}, post
+  local ok, result = pcall(function()
+    return C4:urlPost(configuredLogURL, body, { ["Content-Type"] = "application/json" }, false,
+      function(_, _, statusCode)
+        local code = tonumber(statusCode) or 0
+        finishLogPost(post, code < 200 or code == 429 or code >= 500)
+      end)
+  end)
+  if not ok or not result then finishLogPost(post, true) end
 end
 
 local function beacon(kind)
   local ok, version = pcall(function() return C4:GetDriverConfigInfo("version") end)
   local xmlVersion = ok and version and tostring(version) or "?"
-  remoteLog(string.format("dls %s version %s xml v%s", kind, DRIVER_VERSION, xmlVersion))
+  remoteLog(string.format("dls-actuator %s version %s xml v%s (%s)", kind, DRIVER_VERSION, xmlVersion, _VERSION))
 end
 
 local function recordError(message)
-  lastError = (isoTime() .. " " .. message):sub(1, 200)
+  local now = os.time()
+  for previous, at in pairs(recentErrors) do
+    if now < at or now - at >= 60 then recentErrors[previous] = nil end
+  end
+  if recentErrors[message] then return end
+  recentErrors[message] = now
+  local ok, timestamp = pcall(isoTime)
+  lastError = ((ok and timestamp .. " " or "") .. message):sub(1, 200)
   property("Last Error", lastError)
   pcall(function() C4:SetVariable("LAST_ERROR", lastError) end)
   if type(PersistData) == "table" then PersistData.actuatorLastError = lastError end
@@ -76,13 +116,14 @@ local function recordError(message)
 end
 
 local function guard(label, fn, ...)
-  local ok = pcall(fn, ...)
-  if not ok then pcall(recordError, label .. " failed") end
+  local ok, err = pcall(fn, ...)
+  if not ok then pcall(recordError, label .. " failed: " .. tostring(err)) end
   return ok
 end
 
 local function heartbeat()
-  pcall(function() C4:SetVariable("HEARTBEAT", isoTime()) end)
+  local stamp = isoTime()
+  pcall(function() C4:SetVariable("HEARTBEAT", stamp) end)
   if os.date("*t").hour >= 12 then
     local today = os.date("%Y-%m-%d")
     if today ~= beaconDay and logURL() ~= "" then
@@ -93,15 +134,25 @@ local function heartbeat()
 end
 
 local function status()
-  property("Status", string.format("%s | watched %d | queued %d",
-    brain and "Connected" or "Disconnected", #watchOrder, #queue))
+  local value = string.format("%s | %s | watched %d | queued %d",
+    serverPort and "listening" or "not listening",
+    brain and "Connected" or "Disconnected", #watchOrder, #queue)
+  if value ~= displayedStatus then
+    local ok, result = property("Status", value)
+    if ok and result ~= false then displayedStatus = value end
+  end
 end
 
 local function forgetClient(handle)
+  local client = clients[handle]
+  if not client then return end
   clients[handle] = nil
+  cancel(client.timer)
   if brain == handle then
     -- SPEC-QUESTION 1: a dead or superseded session cannot authorize a later send.
     brain, queue = nil, {}
+    cancel(sendTimer)
+    sendTimer = nil
     status()
   end
 end
@@ -111,12 +162,42 @@ local function closeClient(handle)
   pcall(function() C4:ServerCloseClient(handle) end)
 end
 
+local function armClientTimeout(handle, client, delay)
+  cancel(client.timer)
+  local ok = guard("TCP client timer", function()
+    local timer
+    timer = C4:SetTimer(delay, function()
+      guard("TCP client timeout", function()
+        if clients[handle] == client and client.timer == timer then closeClient(handle) end
+      end)
+    end, false)
+    if not timer then error("SetTimer returned no client timer") end
+    client.timer = timer
+  end)
+  if not ok then closeClient(handle) end
+  return ok
+end
+
+local function admitClient(handle)
+  local count = 0
+  for peer in pairs(clients) do
+    if peer ~= brain then count = count + 1 end
+  end
+  if count >= MAX_PENDING then
+    closeClient(handle)
+    return nil
+  end
+  local client = { tail = "" }
+  clients[handle] = client
+  if armClientTimeout(handle, client, AUTH_TIMEOUT) then return client end
+end
+
 local function sendWire(handle, data)
   if not clients[handle] then return false end
   local ok, result = pcall(function() return C4:ServerSend(handle, data) end)
   if not ok or result == false then
     closeClient(handle)
-    recordError("TCP send failed")
+    recordError(ok and "TCP send failed" or "TCP send failed: " .. tostring(result))
     return false
   end
   return true
@@ -133,132 +214,149 @@ local function integer(value, low, high)
 end
 
 local function deviceID(value)
-  return integer(value, 1, 9007199254740991)
-end
-
-local function eligible(light, kind)
-  -- SPEC-QUESTION 4: require evidence that the watched proxy exposes colour feedback.
-  return light and (kind == "SET" or light.vars[KELVIN])
+  return integer(value, 1, MAX_INTEGER)
 end
 
 local function unsignedText(n)
   return string.format("%.0f", n)
 end
 
+local function getVariable(id, var)
+  local ok, value = pcall(function() return C4:GetDeviceVariable(id, var) end)
+  if ok then return value end
+end
+
 local function feedbackNumber(raw, low, high)
   local n = tonumber(raw)
-  if n and n >= low and n <= high and n < math.huge then return tostring(n) end
+  if n and n >= low and n <= high then
+    local whole = math.floor(n)
+    return n - whole >= 0.5 and whole + 1 or whole
+  end
+end
+
+local function kelvinRange(raw)
+  -- SPEC-QUESTION 4: accept only an unambiguous range within the xy conversion domain.
+  if type(raw) ~= "string" then return end
+  local minText, maxText = raw:match("^%s*(%d+)%s*%-%s*(%d+)%s*$")
+  local minK, maxK = integer(minText, MIN_K, MAX_K), integer(maxText, MIN_K, MAX_K)
+  if minK and maxK and minK <= maxK then return minK, maxK end
+end
+
+local function registerListener(id, var)
+  local vars = registered[id]
+  if vars[var] then return end
+  local result = C4:RegisterVariableListener(id, var)
+  if result == false then error("RegisterVariableListener failed for " .. unsignedText(id) .. ":" .. var) end
+  vars[var] = true
+end
+
+local function syncListeners(lights)
+  for id, vars in pairs(registered) do
+    if not lights[id] then
+      for var in pairs(vars) do
+        local result = C4:UnregisterVariableListener(id, var)
+        if result == false then error("UnregisterVariableListener failed for " .. unsignedText(id) .. ":" .. var) end
+        vars[var] = nil
+      end
+      registered[id] = nil
+    end
+  end
+  for id in pairs(lights) do
+    if not registered[id] then registered[id] = {} end
+    registerListener(id, LEVEL)
+    -- Some proxies don't expose these variables. Their absence cannot block WATCH.
+    for _, var in ipairs(OPTIONAL_FEEDBACK) do pcall(registerListener, id, var) end
+  end
 end
 
 local function lightReport(light, changedVar, changedValue)
-  local function value(var, low, high)
-    if not light.vars[var] then return "-" end
+  local function read(var)
     local raw
-    if var == changedVar then
-      raw = changedValue
-    else
-      raw = C4:GetDeviceVariable(light.id, var)
-    end
-    return feedbackNumber(raw, low, high) or "-"
+    if var == changedVar then raw = changedValue else raw = getVariable(light.id, var) end
+    if var ~= LEVEL and raw ~= nil and raw ~= "" then pcall(registerListener, light.id, var) end
+    return raw
   end
-  local level = value(LEVEL, 0, 100)
-  -- SPEC-QUESTION 2: do not turn missing feedback into a false level of zero.
-  if level == "-" then return nil end
-  return table.concat({ unsignedText(light.id), level, value(TARGET, 0, 100),
-    value(KELVIN, 1, math.huge), value(RAMP_LEFT, 0, math.huge) }, " ")
+  local function value(var, low, high)
+    local n = feedbackNumber(read(var), low, high)
+    return n and unsignedText(n) or "-"
+  end
+  local id = unsignedText(light.id)
+  local minK, maxK = kelvinRange(read(KELVIN_RANGE))
+  local range = minK and string.format("R %s %d %d", id, minK, maxK) or nil
+  if changedVar == KELVIN_RANGE then return nil, range end
+  return table.concat({ id, value(LEVEL, 0, 100), value(TARGET, 0, 100),
+    value(KELVIN, 1, MAX_INTEGER), value(RAMP_LEFT, 0, MAX_INTEGER) }, " "), range
 end
 
-local function sendReports(handle, reports, first, last)
+local function sendReports(handle, reports, ranges, first, last)
   local lines = {}
   if first then lines[#lines + 1] = first .. "\n" end
   for i, report in ipairs(reports) do
     lines[#lines + 1] = "L " .. unsignedText(eventNumber + i) .. " " .. report .. "\n"
   end
+  for _, range in ipairs(ranges) do lines[#lines + 1] = range .. "\n" end
   if last then lines[#lines + 1] = last .. "\n" end
   if #lines > 0 and sendWire(handle, table.concat(lines)) then
     eventNumber = eventNumber + #reports
   end
 end
 
-local function syncListeners(lights)
-  for id, vars in pairs(registered) do
-    for var in pairs(vars) do
-      if not lights[id] or not lights[id].vars[var] then
-        local result = C4:UnregisterVariableListener(id, var)
-        if result == false then error("UnregisterVariableListener") end
-        vars[var] = nil
-      end
-    end
-    if next(vars) == nil then registered[id] = nil end
+local function reportBatch(handle, ids, first, last)
+  local reports, ranges = {}, {}
+  for _, id in ipairs(ids) do
+    local light = watched[id]
+    local report, range = lightReport(light)
+    light.range = range
+    reports[#reports + 1] = report
+    if range then ranges[#ranges + 1] = range end
   end
-  for id, light in pairs(lights) do
-    local vars = registered[id] or {}
-    registered[id] = vars
-    for _, var in ipairs(FEEDBACK) do
-      if light.vars[var] and not vars[var] then
-        local result = C4:RegisterVariableListener(id, var)
-        if result == false then error("RegisterVariableListener") end
-        vars[var] = true
-      end
-    end
-  end
+  sendReports(handle, reports, ranges, first, last)
 end
 
-local function watch(handle, list)
+local function watch(handle, list, append)
   -- SPEC-QUESTION 3: reject empty lists and malformed IDs without changing WATCH.
   if not list or not list:match("^%d[%d,]*$") or list:match(",$") or list:find(",,", 1, true) then
-    return reply(handle, "ERR LIGHT")
+    return reply(handle, "ERR")
   end
-  local lights, order, reports = {}, {}, {}
+  local lights, order, batch, seen = {}, {}, {}, {}
+  if append then
+    for _, id in ipairs(watchOrder) do
+      lights[id] = watched[id]
+      order[#order + 1] = id
+    end
+  end
   for text in list:gmatch("%d+") do
     local id = deviceID(text)
-    if not id then return reply(handle, "ERR LIGHT") end
+    if not id then return reply(handle, "ERR") end
+    if not seen[id] then
+      seen[id] = true
+      batch[#batch + 1] = id
+    end
     if not lights[id] then
-      local light = { id = id, vars = { [LEVEL] = true } }
-      for _, var in ipairs(FEEDBACK) do
-        if var ~= LEVEL then
-          local ok, raw = pcall(function() return C4:GetDeviceVariable(id, var) end)
-          light.vars[var] = ok and raw ~= nil and raw ~= ""
-        end
-      end
-      local report = lightReport(light)
-      if not report then return reply(handle, "ERR LIGHT") end
-      lights[id] = light
+      lights[id] = watched[id] or { id = id }
       order[#order + 1] = id
-      reports[#reports + 1] = report
     end
   end
   if not guard("WATCH listeners", syncListeners, lights) then
     guard("WATCH listener rollback", syncListeners, watched)
-    return reply(handle, "ERR BUSY")
+    return reply(handle, "ERR")
   end
   watched, watchOrder = lights, order
 
   -- SPEC-QUESTION 1: WATCH removal revokes queued commands for the removed light.
   local kept, dropped = {}, {}
   for _, command in ipairs(queue) do
-    local lane = eligible(watched[command.id], command.kind) and kept or dropped
+    local lane = lights[command.id] and kept or dropped
     lane[#lane + 1] = command
   end
   queue = kept
   status()
-  sendReports(handle, reports, "OK")
+  reportBatch(handle, batch, "OK")
   for _, command in ipairs(dropped) do reply(handle, "ERR " .. command.seq .. " LIGHT") end
-end
-
-local function snapshot(handle)
-  local reports = {}
-  for _, id in ipairs(watchOrder) do
-    local report = lightReport(watched[id])
-    if not report then return reply(handle, "ERR LIGHT") end -- SPEC-QUESTION 2
-    reports[#reports + 1] = report
-  end
-  sendReports(handle, reports, nil, "END")
 end
 
 -- Kim et al. Planckian locus approximation, as used by the previous driver.
 local function cctToXY(k)
-  k = math.max(1667, math.min(25000, k))
   local x, y
   if k <= 4000 then
     x = -0.2661239e9 / k^3 - 0.2343589e6 / k^2 + 0.8776956e3 / k + 0.179910
@@ -292,72 +390,82 @@ local function commandGap()
   return integer(Properties["Command Gap (ms)"], 1, 2147483647) or 100
 end
 
-local function cancel(timer)
-  if timer then pcall(function() timer:Cancel() end) end
+local function clockMs()
+  local now = C4:GetTime()
+  if type(now) ~= "number" or now ~= now or now < 0 or now == math.huge then
+    error("GetTime returned no millisecond clock")
+  end
+  return now
 end
 
-local dispatch
-local function armDispatch()
-  if sendTimer then return end
-  local gap = commandGap()
-  local timer
-  local ok = guard("Command gap timer", function()
-    timer = C4:SetTimer(gap, function()
-      if sendTimer ~= timer or not running then return end
-      sendTimer, timerGap = nil, nil
-      guard("Device command queue", dispatch)
-    end, false)
-    if not timer then error("SetTimer") end
-  end)
-  if ok then
-    sendTimer, timerGap = timer, gap
-  else
-    local pending, handle = queue, brain
-    queue = {}
-    status()
-    if handle then
-      for _, command in ipairs(pending) do reply(handle, "ERR " .. command.seq .. " BUSY") end
-    end
+local function commandRejection(id, kind, value)
+  if not watched[id] then return "LIGHT" end
+  if kind == "CCT" then
+    local minK, maxK = kelvinRange(getVariable(id, KELVIN_RANGE))
+    local current = feedbackNumber(getVariable(id, KELVIN), 1, MAX_INTEGER)
+    if not current or not minK then return "LIGHT" end
+    if value < minK or value > maxK then return "RANGE" end
   end
 end
 
-dispatch = function()
-  if not brain or #queue == 0 then return end
-  local command = table.remove(queue, 1)
-  local handle = brain
+local function rejectQueue()
+  local pending, handle = queue, brain
+  queue = {}
   status()
-  if not eligible(watched[command.id], command.kind) then
-    reply(handle, "ERR " .. command.seq .. " LIGHT")
-  else
-    -- Arm the cooldown even when this was the last command so a reconnect or
-    -- a new command cannot bypass the gap.
-    armDispatch()
-    if not sendTimer then
-      reply(handle, "ERR " .. command.seq .. " BUSY")
+  for _, command in ipairs(pending) do reply(handle, "ERR " .. command.seq .. " BUSY") end
+end
+
+local pumpQueue
+local function dispatch()
+  while brain and #queue > 0 and not sendTimer do
+    local now = clockMs()
+    if nextSendAt and now < nextSendAt then
+      local timer
+      timer = C4:SetTimer(math.ceil(nextSendAt - now), function()
+        if sendTimer ~= timer or not running then return end
+        sendTimer = nil
+        pumpQueue()
+      end, false)
+      if not timer then error("SetTimer returned no command gap timer") end
+      sendTimer = timer
       return
     end
-    local ok, result = pcall(sendDevice, command)
-    if ok and result ~= false then
-      reply(handle, "OK " .. command.seq)
+
+    local command = queue[1]
+    local handle = brain
+    local reason = commandRejection(command.id, command.kind, command.value)
+    if not reason then
+      -- Preserve the gap across session changes and failed timer creation.
+      local gap = commandGap()
+      nextSendAt, cooldownGap = clockMs() + gap, gap
+    end
+    table.remove(queue, 1)
+    if reason then
+      reply(handle, "ERR " .. command.seq .. " " .. reason)
     else
-      recordError("Device send failed")
-      reply(handle, "ERR " .. command.seq .. " BUSY") -- SPEC-QUESTION 5
+      local ok, result = pcall(sendDevice, command)
+      if ok and result ~= false then
+        reply(handle, "OK " .. command.seq)
+      else
+        recordError(ok and "Device send failed" or "Device send failed: " .. tostring(result))
+        reply(handle, "ERR " .. command.seq .. " BUSY")
+      end
     end
   end
-  if #queue > 0 then armDispatch() end
+end
+
+pumpQueue = function()
+  if not guard("Device command queue", dispatch) then rejectQueue() end
+  status()
 end
 
 local function enqueue(handle, kind, seq, idText, valueText, msText, priority)
   local id = deviceID(idText)
-  local value
-  if kind == "SET" then
-    value = integer(valueText, 0, 100)
-  else
-    value = integer(valueText, 1000, 20000)
-  end
+  local value = integer(valueText, kind == "SET" and 0 or 1, kind == "SET" and 100 or MAX_INTEGER)
   local ms = integer(msText, 0, 60000)
   if not value or not ms then return reply(handle, "ERR " .. seq .. " RANGE") end
-  if not eligible(watched[id], kind) then return reply(handle, "ERR " .. seq .. " LIGHT") end
+  local reason = commandRejection(id, kind, value)
+  if reason then return reply(handle, "ERR " .. seq .. " " .. reason) end
   for i, command in ipairs(queue) do
     if command.kind == kind and command.id == id then
       table.remove(queue, i)
@@ -365,14 +473,17 @@ local function enqueue(handle, kind, seq, idText, valueText, msText, priority)
       break
     end
   end
-  local command = { kind = kind, seq = seq, id = id, value = value, ms = ms }
+  local position = #queue + 1
   if priority then
-    table.insert(queue, 1, command)
-  else
-    queue[#queue + 1] = command
+    for i, pending in ipairs(queue) do
+      if not pending.priority then
+        position = i
+        break
+      end
+    end
   end
-  status()
-  armDispatch()
+  table.insert(queue, position, { kind = kind, seq = seq, id = id, value = value, ms = ms, priority = priority })
+  pumpQueue()
 end
 
 local function processLine(handle, line)
@@ -380,41 +491,40 @@ local function processLine(handle, line)
     local token = line:match("^AUTH ([^%s%c]+) 1$")
     local configured = Properties["Brain Token"]
     if not token or configured == "" or token ~= configured then
-      reply(handle, "ERR AUTH")
-      closeClient(handle)
+      if reply(handle, "ERR AUTH") then closeClient(handle) end
       return
     end
+    if not armClientTimeout(handle, clients[handle], BRAIN_TIMEOUT) then return end
     if brain then closeClient(brain) end
     brain = handle
     status()
-    reply(handle, "OK " .. DRIVER_VERSION .. " " .. unsignedText(BOOT_ID))
+    sendWire(handle, "OK " .. DRIVER_VERSION .. " " .. unsignedText(BOOT_ID) .. "\nA " .. automation .. "\n")
     return
   end
 
-  if line == "SNAP" then return snapshot(handle) end
+  if line == "SNAP" then return reportBatch(handle, watchOrder, nil, "END") end
   if line == "PING" then return reply(handle, "PONG " .. automation) end
   if line == "WATCH" or line:sub(1, 6) == "WATCH " then return watch(handle, line:sub(7)) end
+  if line == "WATCH+" or line:sub(1, 7) == "WATCH+ " then return watch(handle, line:sub(8), true) end
 
   local kind, seq, id, value, ms, suffix = line:match(
     "^(%u+) (%d+) ([^%s%c]+) ([^%s%c]+) ([^%s%c]+)(.*)$")
-  if (kind == "SET" and (suffix == "" or suffix == " P")) or (kind == "CCT" and suffix == "") then
+  if (kind == "SET" or kind == "CCT") and (suffix == "" or suffix == " P") then
     return enqueue(handle, kind, seq, id, value, ms, suffix == " P")
   end
-  -- SPEC-QUESTION 5: v1 supplies no generic syntax error code.
   reply(handle, "ERR")
 end
 
 local function receive(handle, data)
   if not running or not serverPort then return end
-  local client = clients[handle] or { tail = "" }
-  clients[handle] = client
+  local client = clients[handle] or admitClient(handle)
+  if not client then return end
   local pos = 1
+  local refreshed = false
   while pos <= #data and clients[handle] == client do
     local newline = data:find("\n", pos, true)
     local stop = newline or (#data + 1)
     if #client.tail + stop - pos > MAX_LINE then
-      -- SPEC-QUESTION 5: reject an oversized line and close this stream.
-      reply(handle, handle == brain and "ERR" or "ERR AUTH")
       closeClient(handle)
       return
     end
@@ -424,9 +534,19 @@ local function receive(handle, data)
       return
     end
     client.tail = ""
-    if not guard("TCP command", processLine, handle, line) then
-      reply(handle, handle == brain and "ERR" or "ERR AUTH") -- SPEC-QUESTION 5
-      if handle ~= brain then closeClient(handle) end
+    line = line:gsub("\r$", "")
+    if line ~= "" then
+      if handle == brain and not refreshed then
+        if not armClientTimeout(handle, client, BRAIN_TIMEOUT) then return end
+        refreshed = true
+      end
+      if not guard("TCP command", processLine, handle, line) then
+        if handle == brain then
+          reply(handle, "ERR")
+        elseif reply(handle, "ERR AUTH") then
+          closeClient(handle)
+        end
+      end
     end
     pos = newline + 1
   end
@@ -437,14 +557,35 @@ local function stopServer()
   serverPort = nil
   for handle in pairs(clients) do closeClient(handle) end
   if oldPort then guard("TCP server teardown", function() C4:DestroyServer() end) end
+  status()
+end
+
+local function brainPort()
+  return integer(Properties["Brain Port"], 1, 65535) or 8732
 end
 
 local function startServer()
-  local port = integer(Properties["Brain Port"], 1, 65535) or 8732
+  local port = brainPort()
+  serverTarget = port
   if port == serverPort then return end
-  stopServer()
-  if C4:CreateServer(port) == false then error("CreateServer") end
-  serverPort = port
+  if serverPort then stopServer() end
+  if guard("TCP server start", function()
+    if not C4:CreateServer(port) then error("CreateServer returned no listener") end
+  end) then
+    serverPort = port
+    cancel(serverRetryTimer)
+    serverRetryTimer = nil
+  elseif not serverRetryTimer then
+    guard("TCP server retry timer", function()
+      local timer
+      timer = C4:SetTimer(SERVER_RETRY, function()
+        if running and serverRetryTimer == timer then guard("TCP server retry", startServer) end
+      end, true)
+      if not timer then error("SetTimer returned no server retry timer") end
+      serverRetryTimer = timer
+    end)
+  end
+  status()
 end
 
 local function updateAutomation()
@@ -460,7 +601,7 @@ end
 local function updateLogURL()
   local url = logURL()
   if configuredLogURL == url then return end
-  configuredLogURL, logEntries = url, {}
+  configuredLogURL, logEntries, logPost = url, {}, nil
   if url ~= "" then
     beacon("loaded")
     if os.date("*t").hour >= 12 then beaconDay = os.date("%Y-%m-%d") end
@@ -469,13 +610,15 @@ end
 
 function OnDriverInit()
   pcall(function() C4:UpdateProperty("Driver Version", DRIVER_VERSION) end)
-  if addedVariables then return end
-  addedVariables = true
-  if type(PersistData) == "table" and type(PersistData.actuatorLastError) == "string" then
+  if lastError == "" and type(PersistData) == "table" and type(PersistData.actuatorLastError) == "string" then
     lastError = PersistData.actuatorLastError
   end
-  pcall(function() C4:AddVariable("HEARTBEAT", "", "STRING", true, false) end)
-  pcall(function() C4:AddVariable("LAST_ERROR", lastError, "STRING", true, false) end)
+  for name, value in pairs({ HEARTBEAT = "", LAST_ERROR = lastError }) do
+    if not addedVariables[name] then
+      local ok, result = pcall(function() return C4:AddVariable(name, value, "STRING", true, false) end)
+      if ok and result ~= false then addedVariables[name] = true end
+    end
+  end
   pcall(function() C4:SetVariable("LAST_ERROR", lastError) end)
   property("Last Error", lastError)
 end
@@ -483,6 +626,7 @@ end
 function OnDriverLateInit()
   if running then return end
   running = true
+  guard("Driver variables", OnDriverInit)
   guard("Late init", function()
     configuredToken = Properties["Brain Token"]
     updateAutomation()
@@ -494,11 +638,13 @@ function OnDriverLateInit()
     heartbeatTimer = C4:SetTimer(300000, function()
       if running then guard("Heartbeat", heartbeat) end
     end, true)
+    if not heartbeatTimer then error("SetTimer returned no heartbeat timer") end
   end)
   guard("Remote log timer", function()
     logTimer = C4:SetTimer(15000, function()
       if running then guard("Remote log", flushRemoteLog) end
     end, true)
+    if not logTimer then error("SetTimer returned no remote log timer") end
   end)
   guard("TCP server start", startServer)
 end
@@ -507,15 +653,20 @@ function OnPropertyChanged(name)
   if not running then return end
   guard("Property change", function()
     if name == "Brain Port" then
-      startServer()
+      if brainPort() ~= serverTarget then startServer() end
     elseif name == "Brain Token" and Properties["Brain Token"] ~= configuredToken then
       configuredToken = Properties["Brain Token"]
       for handle in pairs(clients) do closeClient(handle) end
-    elseif name == "Command Gap (ms)" and sendTimer and commandGap() > timerGap then
+    elseif name == "Command Gap (ms)" and nextSendAt then
       -- SPEC-QUESTION 9: take a longer gap from this point, retaining any old cooldown on decreases.
-      cancel(sendTimer)
-      sendTimer, timerGap = nil, nil
-      armDispatch()
+      local gap = commandGap()
+      local now = clockMs()
+      if now < nextSendAt and gap > cooldownGap then
+        nextSendAt, cooldownGap = now + gap, gap
+        cancel(sendTimer)
+        sendTimer = nil
+        pumpQueue()
+      end
     elseif name == "Automation" then
       updateAutomation()
     elseif name == "Remote Log URL" then
@@ -528,9 +679,17 @@ function OnServerDataIn(handle, data)
   guard("TCP input", receive, handle, data)
 end
 
-function OnServerConnectionStatusChanged(handle, _, _state)
-  -- SPEC-QUESTION 6: any connection status edge invalidates old data for this handle.
-  guard("TCP status", forgetClient, handle)
+function OnServerConnectionStatusChanged(handle, _, state)
+  if not running or not serverPort then return end
+  guard("TCP status", function()
+    -- SPEC-QUESTION 6: CHECK 10 will confirm Director's status names.
+    local edge = tostring(state):lower()
+    if edge == "offline" or edge == "closed" or edge == "disconnected" then
+      forgetClient(handle)
+    elseif (edge == "online" or edge == "connected") and not clients[handle] then
+      admitClient(handle)
+    end
+  end)
 end
 
 function OnWatchedVariableChanged(device, var, value)
@@ -538,13 +697,11 @@ function OnWatchedVariableChanged(device, var, value)
     if not brain then return end
     local light = watched[tonumber(device)]
     var = tonumber(var)
-    if not light or not light.vars[var] then return end
-    local report = lightReport(light, var, value)
-    if report then
-      sendReports(brain, { report })
-    else
-      recordError("Light feedback unavailable") -- SPEC-QUESTION 2
-    end
+    if not light or not registered[light.id][var] then return end
+    local report, range = lightReport(light, var, value)
+    local changed = range ~= light.range
+    light.range = range
+    sendReports(brain, { report }, { changed and range or nil })
   end)
 end
 
@@ -578,8 +735,11 @@ function OnDriverDestroyed()
   cancel(sendTimer)
   cancel(heartbeatTimer)
   cancel(logTimer)
-  sendTimer, timerGap, heartbeatTimer, logTimer = nil, nil, nil, nil
-  queue, watched, watchOrder, logEntries = {}, {}, {}, {}
+  cancel(serverRetryTimer)
+  sendTimer, nextSendAt, cooldownGap, serverRetryTimer = nil, nil, nil, nil
+  heartbeatTimer, logTimer = nil, nil
+  queue, watched, watchOrder, logEntries, logPost = {}, {}, {}, {}, nil
+  configuredLogURL = nil
   for id, vars in pairs(registered) do
     for var in pairs(vars) do
       pcall(function() C4:UnregisterVariableListener(id, var) end)
