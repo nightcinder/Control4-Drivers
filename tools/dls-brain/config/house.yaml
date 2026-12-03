@@ -1,0 +1,83 @@
+wake: { workday: "06:45", weekend: "08:00" }
+home_if_occupied: [living_room]
+
+profiles:
+  living:
+    hand: full
+    daylight: true
+    off_delay: 20m
+    off_delay_held: 60m
+    uncertain_off: 60m
+    fade_in: 2s
+    night_glide_from: "23:30"
+    curve: [["00:00", 5], ["wake-30", 5], ["wake", 30], ["sunrise+120", 70],
+            ["sunset", 70], ["sunset+60", 45], ["21:00", 45], ["23:30", 20]]
+  utility:
+    hand: level
+    off_delay: 60s
+    fade_in: 1s
+    fixed_while_occupied: true
+    interp: step
+    curve: [["00:00", 20], ["06:30", 80], ["21:00", 20]]
+  bedroom:
+    hand: full
+    start_fade: 10m
+    end_fade: 5m
+    curve: [["sunset-60", 40], ["21:00", 25], ["22:30", 10]]
+  lamps:
+    hand: full
+    start_fade: 10m
+    end_fade: 30m
+    curve: [["sunset-60", 50], ["21:00", 50], ["23:30", 35]]
+    cct:   [["00:00", 2200], ["12:00", 4000], ["sunset", 2700], ["21:00", 2200]]
+
+rooms:
+  living_room:
+    profile: living
+    source: sensor
+    sensors: [tv_epp, bar_epp]
+    daylight: { lux: bar_epp, dark: 2, bright: 12, own_light: [[0,0],[25,1.7],[50,5.1],[100,13.3]] }
+    lights: [331, 333, 335]
+    arrival: true
+    dls_key: LivingRoom
+  laundry:
+    profile: utility
+    source: sensor
+    sensors: [laundry_ep1]
+    robot: { name: Laundry, lux: laundry_ep1, dark: 18, level: 35 }
+    lights: [568]
+    dls_key: Laundry
+  downstairs_lamps:
+    profile: lamps
+    source: assumed
+    hours: "sunset-60..23:30"
+    lights: [{ id: 480, enabled: false }, 478, 476]     # 480 assumed to be the broken Living Room lamp: confirm
+    away_lamp: { light: 478, level: 30, until: "22:30" }
+    dls_key: Downstairs
+  upstairs:
+    profile: bedroom
+    source: assumed
+    hours: "sunset-60..22:30"
+    lights: [{ id: 337, max: 30 }]
+    wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45" }
+    dls_key: Upstairs
+  guest_bedroom:
+    profile: lamps
+    source: assumed
+    hours: "sunset-60..22:30"
+    lights: [{ id: 482, max: 40 }]
+    dls_key: Guest Bedroom
+
+scenes:
+  Downstairs:                            # the ROOM name the keypad programming sends
+    rooms: [downstairs_lamps, living_room]
+    Max:     { 480: 100, 478: 100, 476: 100 }
+    Evening: { 480: 50, 478: 50, 476: 50 }
+    Dinner:  { 480: 50, 478: 75, 476: 50 }
+    "Off":   { 480: 0, 476: 0 }          # 478 is left as it is, as today (ignore_room_off)
+
+sensors:
+  tv_epp:      { host: 172.21.1.73,  entity: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, static_range_m: 4.0 }
+  bar_epp:     { host: 172.21.1.119, entity: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, static_range_m: 4.0 }
+  laundry_ep1: { host: 172.21.1.105, entity: mmwave, pir: pir }
+sensor_night: { from: "23:00", to: "07:00", stuck: 10m }
