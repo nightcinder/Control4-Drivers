@@ -105,6 +105,33 @@ def _night_gate_s(rig: Any) -> float:
     return gate.total_seconds() if isinstance(gate, timedelta) else float(gate)
 
 
+REREAD_AFTER_RESTART_S = 1.0  # ESPHome re-sends 1 s after the brain is back (harness)
+
+
+def _restart_shifted(rig: Any, a: datetime) -> datetime | None:
+    """Spec S6: a restart may delay a command. If the brain was down at moment
+    `a` (or came back less than the re-read delay before it), the earliest the
+    brain can answer is its sensor re-read after coming back."""
+    for down, back in getattr(rig, "restart_log", []):
+        if down <= a <= back + timedelta(seconds=REREAD_AFTER_RESTART_S):
+            return back + timedelta(seconds=REREAD_AFTER_RESTART_S)
+    return None
+
+
+def _entry_anchors(rig: Any, room_id: str, t0: datetime) -> list[datetime]:
+    """Moments a walk-in for the entry at t0 may answer: the entry itself, the end
+    of the v6 night gate when the entry is inside the sensor night window, and
+    each of those moved to the re-read after a restart that covered it."""
+    anchors = [t0]
+    if _in_sensor_night(rig, t0):
+        anchors.append(t0 + timedelta(seconds=_night_gate_s(rig)))
+    for a in list(anchors):
+        s = _restart_shifted(rig, a)
+        if s is not None and s not in anchors:
+            anchors.append(s)
+    return anchors
+
+
 def _s1_at(rig: Any, lights: list[int], t0: datetime) -> tuple[dict[int, datetime], list[int]]:
     got: dict[int, datetime] = {}
     for d in rig.act.delivered:
@@ -129,7 +156,7 @@ def check_s1(rig: Any, points: list[tuple[str, datetime]] | None = None) -> list
         lights = [lt.id for lt in room.enabled_lights]
         if not lights:
             continue
-        anchors = [t0]
+        anchors = _entry_anchors(rig, room_id, t0)
         night = _in_sensor_night(rig, t0)
         if night:
             tg = t0 + timedelta(seconds=_night_gate_s(rig))
@@ -141,7 +168,6 @@ def check_s1(rig: Any, points: list[tuple[str, datetime]] | None = None) -> list
                     out.append(f"S1 {room_id} night entry {t0:%H:%M:%S}: partial or late light at entry "
                                f"(visit shorter than the night gate)")
                 continue
-            anchors.append(tg)
         errs = []
         for a in anchors:
             got, missing = _s1_at(rig, lights, a)
@@ -195,10 +221,24 @@ def check_s2(rig: Any, extra_present: Any = None) -> list[str]:
 
 
 # ---------------------------------------------------------------------- S3
+def _walk_in_moment_near(rig: Any, room_id: str, t: datetime, window_s: float) -> bool:
+    """Within window_s after a moment a walk-in for a scripted entry may answer
+    (spec v6: the end of the night gate, or the re-read after a restart that
+    covered the entry or the gate end; see _entry_anchors)."""
+    w = timedelta(seconds=window_s)
+    for t0 in rig.truth.entries(room_id):
+        for a in _entry_anchors(rig, room_id, t0)[1:]:
+            if a <= t <= a + w:
+                return True
+    return False
+
+
 def check_s3(rig: Any) -> list[str]:
     """Automatic changes while a person is present: at most one drift step per
     30 s per light. Commands within 3 s of a scripted cause in the room (entry,
-    hand, scene) are not automatic and are skipped."""
+    hand, scene) are not automatic and are skipped; so are commands within 3 s
+    of the delayed walk-in moments spec v6 allows (night-gate end, re-read after
+    a restart that covered the entry)."""
     out = []
     last: dict[int, Any] = {}
     for em in rig.emitted:
@@ -209,7 +249,7 @@ def check_s3(rig: Any) -> list[str]:
         if not rig.truth.person_in(room.id, em.time):
             last.pop(c.light_id, None)
             continue
-        if _script_event_near(rig, room.id, em.time, 3.0):
+        if _script_event_near(rig, room.id, em.time, 3.0) or _walk_in_moment_near(rig, room.id, em.time, 3.0):
             last.pop(c.light_id, None)
             continue
         real = _hist_level(rig, em)

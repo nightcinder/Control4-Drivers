@@ -156,6 +156,45 @@ robot) accepting the new keys and refusing the removed ones:
     of the two expectations this round was asked to change).
 - `python tools/check_public.py`: 0 findings.
 
+## Verdict on the round-3 brain (d9feecd)
+
+Full suite on `d9feecd` (judge tree and tests as of `51d02b5`), run once from
+the main clone: **134 tests, 125 passed, 9 failed** (10 min 30 s). All nine
+R3 tests pass. Every failure was adjudicated; none is a brain bug.
+
+| Failing test | Observed on d9feecd | Verdict | Change |
+|---|---|---|---|
+| judge `test_invariant_on_scripted_day[S3-night_visit]` | walk-in `SET 331/333/335=5` at 03:01:00, 60 s after the 03:00 entry, flagged as an S3 step 0 to 5 | (a) test outdated: v6 8.1 night gate; S3's walk-in exemption only looked 3 s after the raw entry | `check_s3` also exempts commands within 3 s of the v6 walk-in moments (night-gate end; re-read after a restart that covered the entry or the gate end), via new `_entry_anchors` |
+| judge `test_S6_seeded_random_restarts_are_invisible[night_visit-3]` | restart 03:01:00 for 20 s, exactly at the gate end; walk-in at 03:01:21 after the re-read; S1 (no light at 03:00 or 03:01) and S3 flagged it | (a) test outdated: S6 allows a delay, and the S1/S3 checks did not shift the walk-in moment past a restart | `check_s1` and `check_s3` add the re-read after a covering restart (`back + 1 s`) as an allowed walk-in moment |
+| judge `test_PROP_random_evening_S1_S2_S3_S4_S7[101, 202, 303, 404]` | the only violations are S3 steps on walk-ins after 23:00 (laundry 0 to 20, living 0 to 5), each 60 s after a scripted entry | (a) test outdated: v6 night gate, same S3 fix | none beyond `check_s3` |
+| legacy `test_scenario_december_workday` | living room vacant at 23:48, test expected 00:05 | (a) outdated: the sensor clears at 23:45 inside the night window, `off_delay_night` 3 min (v5/v6 section 8.1) | expectation 23:48 |
+| legacy `test_scenario_june_saturday` | vacant at 01:03, expected 01:20 | (a) outdated: same night delay | expectation 01:03; the "mid-clearing" restart moved from 01:10 (now after vacancy) to 01:01 |
+| legacy `test_scenario_night_visit` | no command at all (expected 6) | (a) outdated: the scenario scripts the visitor on `tv_epp` with `track: false`; at night a `night_pir: ignore` EPP lights only on tracking (v6 8.1), and EPP tracking does see a walking person | the test marks the visitor's `tv_epp` events `track: true` in memory (scenario file unchanged), expects the walk-in at 03:01 (gate) at level 5 and vacancy at 03:05 (night delay); restarts at 03:00:30 (mid-gate), 03:03 (mid-clearing), 03:10 |
+
+Re-run of the nine after the changes (`tests/test_scenarios.py`, the four
+property seeds, S1/S3 night visit, S6 night_visit-3): **11 passed, 0 failed**.
+The changes only add allowed walk-in moments to S1/S3, so no other judge test
+can newly fail.
+
+**No brain bugs found.** Checked: each failing case is the v6 rule working
+(night gate 60 s, night off delay 3 min, tracking-only night on-evidence), at
+exactly the spec times.
+
+**Test-shaped code check** (`git diff 51d02b5..d9feecd -- tools/dls-brain/dls`,
+brief): no light ids, room or sensor names, scenario times, dates, seeds, or
+references to tests, judge, harness or pytest in the added brain code.
+`sim/world.py` was changed by the builder (sends `A` and a snapshot after AUTH
+and restart), as listed for it in this report.
+
+**Spec observation (not a brain bug):** a restart in the middle of the night
+gate (by the spec, the re-read after the 03:00:30 restart in the legacy night
+visit is not gated) may light the room before the gate ends, earlier than the run without a restart.
+Spec 8.1 says the re-read after a restart is not gated, while S6 allows only
+delays. The legacy restart check compares command order and values only, so it
+passes; the judge S6 seeds do not put a restart inside a gate. Spec v7 should
+pick one: keep the gate's start time across a restart (volatile today, section
+5), or name this as a second S6 exception.
+
 ## How to run
 
 ```

@@ -78,8 +78,10 @@ def test_scenario_december_workday(house_config, tmp_path: Path) -> None:
     ]
 
     # Dinner scene at 18:30, stays held through 18:32..19:00 kitchen break (off_delay_held = 60m)
+    # The sensor clears at 23:45, inside the night window (from 23:30): spec v5/v6
+    # off_delay_night 3 min, so vacant at 23:48 (was 00:05 with the 20 min delay).
     lr_vacant_times = [tr.time for tr in res.occupancy_transitions if tr.room_id == "living_room" and tr.new_state == "vacant"]
-    assert lr_vacant_times == [datetime(2026, 12, 3, 0, 5, tzinfo=HOME_TZ)]
+    assert lr_vacant_times == [datetime(2026, 12, 2, 23, 48, tzinfo=HOME_TZ)]
 
     # 23:00 uncertain (10m after 22:50 no-motion)
     uncertain_tr = [tr for tr in res.occupancy_transitions if tr.room_id == "living_room" and tr.new_state == "uncertain"]
@@ -122,9 +124,10 @@ def test_scenario_june_saturday(house_config, tmp_path: Path) -> None:
     min_1600 = next(m for m in res.minutes if m.time == datetime(2026, 6, 20, 16, 0, tzinfo=HOME_TZ))
     assert min_1600.levels[331] == 1
 
-    # Clears at 01:00 -> vacant at 01:20
+    # Clears at 01:00, inside the night window: off_delay_night 3 min -> vacant at
+    # 01:03 (spec v5/v6; was 01:20 with the 20 min delay)
     lr_vac = [tr.time for tr in res.occupancy_transitions if tr.room_id == "living_room" and tr.new_state == "vacant"]
-    assert lr_vac == [datetime(2026, 6, 21, 1, 20, tzinfo=HOME_TZ)]
+    assert lr_vac == [datetime(2026, 6, 21, 1, 3, tzinfo=HOME_TZ)]
 
     # Inject 3 restarts: mid-ramp (20:05 during hours_start), mid-drift (22:10 dusk), mid-clearing (01:10)
     # Note: 20:05 is inside living_room's daylight window where Section 5 Row 13 unpersisted lux buffer
@@ -136,7 +139,7 @@ def test_scenario_june_saturday(house_config, tmp_path: Path) -> None:
         [
             datetime(2026, 6, 20, 20, 5, tzinfo=HOME_TZ),
             datetime(2026, 6, 20, 22, 10, tzinfo=HOME_TZ),
-            datetime(2026, 6, 21, 1, 10, tzinfo=HOME_TZ),
+            datetime(2026, 6, 21, 1, 1, tzinfo=HOME_TZ),  # mid-clearing (v6: 01:00-01:03)
         ],
         tmp_path,
         base_1=res,
@@ -148,7 +151,7 @@ def test_scenario_june_saturday(house_config, tmp_path: Path) -> None:
         "june_saturday",
         [
             datetime(2026, 6, 20, 22, 10, tzinfo=HOME_TZ),
-            datetime(2026, 6, 21, 1, 10, tzinfo=HOME_TZ),
+            datetime(2026, 6, 21, 1, 1, tzinfo=HOME_TZ),  # mid-clearing (v6: 01:00-01:03)
         ],
         tmp_path,
         base_1=res,
@@ -165,23 +168,44 @@ def test_scenario_june_saturday(house_config, tmp_path: Path) -> None:
     assert_spec_invariants(storm_res, house_config)
 
 
-def test_scenario_night_visit(house_config, tmp_path: Path) -> None:
-    scen = load_scenario(SCENARIOS_DIR / "night_visit.yaml")
+def _night_visit_tracked(scen: dict) -> dict:
+    """Spec v6 8.1: at night a `night_pir: ignore` EPP lights a room on tracking,
+    and EPP tracking does see a walking person (it only misses the cats). The
+    scenario file scripts the visitor with `track: false` (v5 lit on static
+    presence); the v6 form of the same visit is a tracked person."""
+    for ev in scen.get("events") or []:
+        if ev.get("type") == "sensor" and ev.get("sensor_id") == "tv_epp" and ev.get("occupancy"):
+            ev["track"] = True
+    return scen
+
+
+def test_scenario_night_visit(house_config, tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    scen = _night_visit_tracked(load_scenario(SCENARIOS_DIR / "night_visit.yaml"))
     res = run_scenario(house_config, scen)
     assert_spec_invariants(res, house_config)
 
+    # Spec v6: walk-in after the 60 s night gate (03:01), at the night level 5;
+    # the room clears at 03:02 inside the night window: off_delay_night 3 min,
+    # vacancy at 03:05 (v5 expected 03:00 and 03:22).
     assert len(res.commands) == 6
-    assert all(e.time == datetime(2026, 12, 3, 3, 0, tzinfo=HOME_TZ) and e.command.value == 5 and e.command.transition == "walk_in" for e in res.commands[:3])
-    assert all(e.time == datetime(2026, 12, 3, 3, 22, tzinfo=HOME_TZ) and e.command.value == 0 and e.command.transition == "vacancy" for e in res.commands[3:])
+    assert all(e.time == datetime(2026, 12, 3, 3, 1, tzinfo=HOME_TZ) and e.command.value == 5 and e.command.transition == "walk_in" for e in res.commands[:3])
+    assert all(e.time == datetime(2026, 12, 3, 3, 5, tzinfo=HOME_TZ) and e.command.value == 0 and e.command.transition == "vacancy" for e in res.commands[3:])
 
-    # Inject 3 restarts: mid-ramp (03:00:01), mid-clearing (03:10), mid-clearing (03:18)
+    # Inject 3 restarts: mid-gate (03:00:30), mid-clearing (03:03), after vacancy (03:10).
+    # _assert_restart_equivalence reloads the scenario file, so it gets the same
+    # tracked form through load_scenario.
+    orig_load = load_scenario
+    monkeypatch.setattr(sys.modules[__name__], "load_scenario",
+                        lambda path: _night_visit_tracked(orig_load(path)))
     _assert_restart_equivalence(
         house_config,
         "night_visit",
         [
-            datetime(2026, 12, 3, 3, 0, 1, tzinfo=HOME_TZ),
+            datetime(2026, 12, 3, 3, 0, 30, tzinfo=HOME_TZ),
+            datetime(2026, 12, 3, 3, 3, 0, tzinfo=HOME_TZ),
             datetime(2026, 12, 3, 3, 10, 0, tzinfo=HOME_TZ),
-            datetime(2026, 12, 3, 3, 18, 0, tzinfo=HOME_TZ),
         ],
         tmp_path,
         base_1=res,
