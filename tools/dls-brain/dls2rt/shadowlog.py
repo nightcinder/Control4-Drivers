@@ -2,7 +2,6 @@
 
 import asyncio
 from collections import defaultdict, deque
-from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
 import logging
@@ -25,51 +24,45 @@ def logfmt(**fields):
     return " ".join(f"{key}={value(val)}" for key, val in fields.items())
 
 
-@dataclass(frozen=True)
-class Record:
-    stream: str
-    time: datetime
-    line: str
-
-
 class MemorySink:
     def __init__(self):
-        self.lines = []
+        self.records = []
 
-    def emit(self, stream, at, line):
-        self.lines.append(Record(stream, at, line))
+    def emit(self, labels, at, line):
+        self.records.append({"labels": dict(labels), "time": at, "line": line})
 
 
 class LokiSink:
-    def __init__(self, url, *, mode="shadow", http=http_request, capacity=5000):
-        self.url, self.mode, self.http = url, mode, http
+    def __init__(self, url, *, http=http_request, capacity=5000):
+        self.url, self.http = url, http
         self.buffer = deque(maxlen=capacity)
         self.dropped = 0
         self._seq = 0
 
-    def emit(self, stream, at, line):
+    def emit(self, labels, at, line):
         if not self.url:
+            stream = labels["stream"]
             if stream not in ("runtime", "link"):
                 LOG.info("%s %s: %s", at.isoformat(), stream, line)
             return
         if len(self.buffer) == self.buffer.maxlen:
             self.dropped += 1
         self._seq += 1
-        self.buffer.append((self._seq, Record(stream, at, line)))
+        self.buffer.append((self._seq, dict(labels), at, line))
 
     async def flush(self):
         if not self.buffer:
             return
         last_seq = self.buffer[-1][0]
         streams = defaultdict(list)
-        for _, record in self.buffer:
-            elapsed = record.time - EPOCH
+        for _, labels, at, line in self.buffer:
+            elapsed = at - EPOCH
             timestamp = ((elapsed.days * 86400 + elapsed.seconds) * 1_000_000 + elapsed.microseconds) * 1000
-            streams[record.stream].append((timestamp, record.line))
+            streams[tuple(sorted(labels.items()))].append((timestamp, line))
         body = {"streams": [
-            {"stream": {"job": "dls2", "mode": self.mode, "stream": stream},
+            {"stream": dict(labels),
              "values": [[str(at), line] for at, line in sorted(values, key=lambda item: item[0])]}
-            for stream, values in streams.items()
+            for labels, values in streams.items()
         ]}
         try:
             await self.http("POST", self.url, json=body)

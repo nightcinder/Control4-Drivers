@@ -1,9 +1,13 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
+import json
 from queue import Queue
+import sys
+from urllib.parse import parse_qsl, urlsplit
 
 from dls2rt.alerts import KumaPush, Mailrise
 from dls2rt.shadowlog import LokiSink, logfmt
+from shadow import fetch
 
 
 def test_loki_ring_retries_with_event_time_and_low_cardinality_labels():
@@ -16,13 +20,16 @@ def test_loki_ring_retries_with_event_time_and_low_cardinality_labels():
             if len(attempts) == 1:
                 raise OSError("temporary failure")
             if len(attempts) == 2:
-                sink.emit("sensor", now + timedelta(seconds=2), "sensor=later")
+                emit("sensor", now + timedelta(seconds=2), "sensor=later")
+
+        def emit(stream, at, line):
+            sink.emit({"job": "dls2", "mode": "shadow", "stream": stream}, at, line)
 
         now = datetime(2026, 1, 1, tzinfo=UTC)
         sink = LokiSink("https://logs.example/loki/api/v1/push", http=post, capacity=2)
-        sink.emit("sensor", now, "sensor=dropped")
-        sink.emit("sensor", now, "sensor=kept")
-        sink.emit("would", now + timedelta(seconds=1), logfmt(room="Guest Room", light=42))
+        emit("sensor", now, "sensor=dropped")
+        emit("sensor", now, "sensor=kept")
+        emit("would", now + timedelta(seconds=1), logfmt(room="Guest Room", light=42))
         await sink.flush()
         assert sink.dropped == 1 and len(sink.buffer) == 2
         await sink.flush()
@@ -39,21 +46,26 @@ def test_loki_ring_retries_with_event_time_and_low_cardinality_labels():
 
 
 def test_kuma_heartbeat_and_edges():
-    async def run():
-        calls = []
+    calls = []
+    kuma = KumaPush("https://kuma.example/push", http=calls.append)
+    for t, alerts in [(0, set()), (1, {"B", "A"}), (2, {"A"}), (61, {"A"}), (62, set()), (122, set())]:
+        kuma.report(alerts, t)
+    assert [dict(parse_qsl(urlsplit(url).query)) for url in calls] == [
+        {"status": status, "msg": msg}
+        for status, msg in [("up", "OK"), ("down", "A; B"), ("down", "A"), ("up", "OK"), ("up", "OK")]
+    ]
 
-        async def get(method, url, *, params):
-            calls.append((method, params))
 
-        kuma = KumaPush("https://kuma.example/push", get)
-        for t, alerts in [(0, set()), (1, {"B", "A"}), (2, {"A"}), (61, {"A"}), (62, set()), (122, set())]:
-            await kuma.update(alerts, t)
-        assert calls == [
-            ("GET", {"status": status, "msg": msg})
-            for status, msg in [("up", "OK"), ("down", "A; B"), ("down", "A"), ("up", "OK"), ("up", "OK")]
-        ]
-
-    asyncio.run(run())
+def test_shadow_export_emits_judge_trace_format(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["fetch", "--url", "https://logs.example",
+                                     "--start", "2026-01-01T00:00:00Z", "--end", "2026-01-01T00:00:01Z"])
+    monkeypatch.setattr(fetch, "query", lambda *_: [
+        {"ts": "1767225600123456789", "labels": {"mode": "shadow"}, "stream": "would", "line": "light=42"},
+    ])
+    fetch.main()
+    assert json.loads(capsys.readouterr().out) == {
+        "ts": "2026-01-01T00:00:00.123456789+00:00", "mode": "shadow", "stream": "would", "line": "light=42",
+    }
 
 
 def test_mailrise_delivers_each_edge():

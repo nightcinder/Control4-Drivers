@@ -1,9 +1,11 @@
 """Kuma heartbeat and independent per-change Mailrise delivery."""
 
 import asyncio
+from inspect import isawaitable
 import logging
 from queue import SimpleQueue
 from threading import Thread
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 LOG = logging.getLogger(__name__)
 
@@ -17,22 +19,26 @@ async def http_request(method, url, **kwargs):
                 raise OSError(f"HTTP {response.status}")
 
 
+async def kuma_get(url):
+    await http_request("GET", url)
+
+
 class KumaPush:
-    def __init__(self, url, http=http_request):
-        self.url, self.http = url, http
+    def __init__(self, url, *, http=kuma_get, interval_s=60.0):
+        self.url, self.http, self.interval_s = url, http, interval_s
         self._down = None
         self._next_push = float("-inf")
 
-    async def update(self, alerts, now):
+    def report(self, alerts, monotonic):
         down = bool(alerts)
-        if not self.url or (self._down == down and now < self._next_push):
+        if not self.url or (self._down == down and monotonic < self._next_push):
             return
-        self._down, self._next_push = down, now + 60
+        self._down, self._next_push = down, monotonic + self.interval_s
         params = {"status": "down" if down else "up", "msg": "; ".join(sorted(alerts)) if down else "OK"}
-        try:
-            await self.http("GET", self.url, params=params)
-        except Exception as exc:
-            LOG.warning("Kuma push failed: %s", type(exc).__name__)
+        url = urlsplit(self.url)
+        query = dict(parse_qsl(url.query, keep_blank_values=True))
+        query.update(params)
+        return self.http(urlunsplit(url._replace(query=urlencode(query))))
 
 
 class Mailrise:
@@ -63,10 +69,16 @@ class Mailrise:
 
 async def push_alerts(kuma, changes, clock, alerts):
     current = set(alerts)
-    await kuma.update(current, clock.monotonic())
     while True:
         try:
-            current = await asyncio.wait_for(changes.get(), 1)
+            push = kuma.report(current, clock.monotonic())
+            if isawaitable(push):
+                await push
+        except Exception as exc:
+            LOG.warning("Kuma push failed: %s", type(exc).__name__)
+        try:
+            delay = max(0, kuma._next_push - clock.monotonic())
+            async with asyncio.timeout(delay):
+                current = await changes.get()
         except TimeoutError:
             pass
-        await kuma.update(current, clock.monotonic())

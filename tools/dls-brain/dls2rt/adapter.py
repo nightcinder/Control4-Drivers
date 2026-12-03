@@ -42,6 +42,8 @@ class Device:
 class SensorAdapter(SensorSource):
     def __init__(self, config, sensor_hosts, emit, *, alert=lambda message, active: None):
         self.emit, self.alert = emit, alert
+        self.alerts = set()
+        self.hosts = {}
         self.by_host = defaultdict(dict)
         self.host_keys = {}
         for sid, sensor in config.sensors.items():
@@ -50,11 +52,12 @@ class SensorAdapter(SensorSource):
             key = entry.get("key", "") if isinstance(entry, dict) else ""
             if (not isinstance(host, str) or not host or host.startswith("<")
                     or any(c.isspace() for c in host) or not isinstance(key, str)):
-                alert(f"Sensor {sid} has no valid DLS2_SENSOR_HOSTS entry", True)
+                self._set_alert(f"Sensor {sid} has no valid DLS2_SENSOR_HOSTS entry", True)
                 continue
             if self.host_keys.setdefault(host, key) != key:
-                alert(f"Sensor {sid} has a conflicting ESPHome key", True)
+                self._set_alert(f"Sensor {sid} has a conflicting ESPHome key", True)
                 continue
+            self.hosts[sid] = host
             config.sensors[sid] = replace(sensor, host=host)
             fields = defaultdict(list)
             for name, oid in (("occupancy", sensor.presence), ("pir", sensor.pir), ("track", sensor.track)):
@@ -63,10 +66,18 @@ class SensorAdapter(SensorSource):
             self.by_host[host][sid] = Device(fields, {}, set(), set())
 
     def attach(self, watcher):
-        for host, devices in self.by_host.items():
-            objects = {oid for device in devices.values() for oid in device.fields}
-            watcher.add_device(host, self.host_keys[host], objects)
+        for host, key in self.host_keys.items():
+            watcher.add_device(host, key)
         watcher.listeners.append(self)
+
+    def _set_alert(self, message, active):
+        if active == (message in self.alerts):
+            return
+        if active:
+            self.alerts.add(message)
+        else:
+            self.alerts.discard(message)
+        self.alert(message, active)
 
     def on_up(self, host):
         for device in self.by_host.get(host, {}).values():
@@ -78,7 +89,7 @@ class SensorAdapter(SensorSource):
     def on_entities(self, host, binary_entities, lux_entities):
         for sid, device in self.by_host.get(host, {}).items():
             device.lux_entities = set(lux_entities)
-            self.alert(f"Sensor {sid} has multiple lx entities", len(lux_entities) > 1)
+            self._set_alert(f"Sensor {sid} has multiple lx entities", len(lux_entities) > 1)
             device.missing = device.fields.keys() - binary_entities
             if device.missing:
                 self._lose(sid, device)
@@ -112,7 +123,7 @@ class SensorAdapter(SensorSource):
                     continue
                 device.lux_entities.add(object_id)
                 if len(device.lux_entities) > 1:
-                    self.alert(f"Sensor {sid} has multiple lx entities", True)
+                    self._set_alert(f"Sensor {sid} has multiple lx entities", True)
                     device.missing.difference_update(device.lux_entities - device.fields.keys())
                     if device.values.pop("lux", None) is not None:
                         self._lose(sid, device)

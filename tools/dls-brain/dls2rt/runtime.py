@@ -10,7 +10,7 @@ import threading
 import time
 import traceback
 
-from dls.brain import ArrivalTriggerEvent, Brain, PhoneEvent, RobotEvent, SensorEvent, SensorLostEvent
+from dls.brain import Brain, PhoneEvent, RobotEvent, SensorEvent, SensorLostEvent
 from dls.config import load_config
 
 from .adapter import FP300Source, RobotAdapter, SensorAdapter, sensor_hosts_from_env
@@ -32,14 +32,14 @@ class Clock:
 
 
 class Runtime:
-    """link_factory(config, on_event) supplies an optional substitute for the TCP link."""
+    """The injected link factory receives watch_ids, on_event and shadow by keyword."""
 
     def __init__(self, config_path, state_path, *, link_factory=None, sinks=(), clock=None,
                  brain_factory=Brain, sensor_hosts=None, kuma=None, notify=None):
         self.config_path, self.state_path = config_path, Path(state_path)
         self.link_factory, self.clock, self.brain_factory = link_factory, clock or Clock(), brain_factory
         self.sinks = tuple(sinks) if isinstance(sinks, (list, tuple)) else (sinks,)
-        self.sensor_hosts = sensor_hosts if sensor_hosts is not None else {}
+        self.sensor_hosts = sensor_hosts
         self.kuma, self.mail = kuma, Mailrise(notify) if notify else None
         self.config = self.adapter = self.robot = self.link = None
         self.alerts = set()
@@ -48,7 +48,6 @@ class Runtime:
         self._lock = threading.RLock()
         self._latest = {}
         self._loop = self._queue = self._stop = None
-        self._thread = None
         self._thread_stop = threading.Event()
         self._started = self.clock.monotonic()
         self._last_step = None
@@ -81,12 +80,14 @@ class Runtime:
             self.set_alert(alert, True)
         for room, error in self.config.room_errors.items():
             self.set_alert(f"Room {room}: {error}", True)
-        try:
-            hosts = sensor_hosts_from_env(self.sensor_hosts) if isinstance(self.sensor_hosts, str) else self.sensor_hosts
-        except ValueError as exc:
-            self.set_alert(str(exc), True)
-            hosts = {}
-        self.adapter = SensorAdapter(self.config, hosts, self.submit, alert=self.set_alert)
+        if self.sensor_hosts is not None:
+            try:
+                hosts = (sensor_hosts_from_env(self.sensor_hosts)
+                         if isinstance(self.sensor_hosts, str) else self.sensor_hosts)
+            except ValueError as exc:
+                self.set_alert(str(exc), True)
+                hosts = {}
+            self.adapter = SensorAdapter(self.config, hosts, self.submit, alert=self.set_alert)
         self.robot = RobotAdapter(self.config, self.submit)
 
     def attach_sensors(self, watcher):
@@ -124,18 +125,16 @@ class Runtime:
                             event.sensor_id, **{field: value},
                         )
             elif isinstance(event, PhoneEvent):
-                if self._latest.get(("phone", event.phone_id)) == event:
-                    return
                 self._latest[("phone", event.phone_id)] = event
             elif isinstance(event, RobotEvent):
                 self._latest[("robot", event.room_id)] = event
             self._enqueue((event, at))
 
     def phone(self, name, home):
-        self.submit(PhoneEvent(name, home))
-
-    def arrival(self):
-        self.submit(ArrivalTriggerEvent())
+        event = PhoneEvent(name, home)
+        with self._lock:
+            if self._latest.get(("phone", name)) != event:
+                self.submit(event)
 
     def set_alert(self, message, active):
         with self._lock:
@@ -148,8 +147,10 @@ class Runtime:
             self._enqueue(None)
 
     def _emit(self, stream, at, message):
+        labels = {"job": "dls2", "mode": "live" if self.config and not self.config.shadow else "shadow",
+                  "stream": stream}
         for sink in self.sinks:
-            sink.emit(stream, at, message)
+            sink.emit(labels, at, message)
 
     def _log(self, stream, message, level=logging.INFO):
         LOG.log(level, "%s: %s", stream, message)
@@ -160,6 +161,8 @@ class Runtime:
             alerts = self._source_alerts | self._run_alerts
         if brain is not None:
             alerts.update(brain.alerts)
+        if self.link is not None:
+            alerts.update(self.link.alerts)
         if alerts == self.alerts:
             return
         now = self.clock.now()
@@ -173,18 +176,19 @@ class Runtime:
         self._alert_changes.put_nowait(alerts)
 
     def _make_link(self):
+        options = dict(watch_ids=self.config.watched_light_ids, on_event=self.submit, shadow=self.config.shadow)
         if self.link_factory is not None:
-            return self.link_factory(self.config, self.submit)
+            return self.link_factory(**options)
         return ActuatorLink(
             os.environ.get("DLS2_ACTUATOR_HOST") or os.environ.get("EA1_HOST", ""),
             int(os.environ.get("DLS2_ACTUATOR_PORT") or "8732"),
             os.environ.get("DLS2_TOKEN", ""),
-            on_event=self.submit, shadow=self.config.shadow, watched_light_ids=self.config.watched_light_ids,
-            on_alert=self.set_alert, log=lambda message: self._log("link", message), now=self.clock.now,
+            **options, on_alert=lambda *_: self._enqueue(None),
+            log=lambda message: self._log("link", message), now=self.clock.now,
         )
 
     def _make_brain(self):
-        if self.state_path.exists() and hasattr(self.brain_factory, "from_state_file"):
+        if self.state_path.exists():
             return self.brain_factory.from_state_file(self.config, self.state_path, restarted_at=self.clock.now())
         return self.brain_factory(self.config, state_path=self.state_path)
 
@@ -272,11 +276,10 @@ class Runtime:
         loki = [sink for sink in self.sinks if isinstance(sink, LokiSink)]
         try:
             for sink in loki:
-                sink.mode = "shadow" if self.config is None or self.config.shadow else "live"
                 if sink.url:
                     workers.append(asyncio.create_task(sink.run()))
             self._publish()
-            if self.kuma:
+            if self.kuma and self.kuma.url:
                 workers.append(asyncio.create_task(
                     push_alerts(self.kuma, self._alert_changes, self.clock, self.alerts),
                 ))
@@ -307,15 +310,19 @@ class Runtime:
                     pass
 
     async def stop(self):
+        self.request_stop()
+
+    def request_stop(self):
         self._thread_stop.set()
-        if self._stop is not None:
-            self._stop.set()
         with self._lock:
-            self._enqueue(None)
+            if self._loop is not None:
+                self._loop.call_soon_threadsafe(self._stop.set)
+                self._enqueue(None)
 
     def start_thread(self):
-        self._thread = threading.Thread(target=self._thread_main, name="dls2-runtime", daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=self._thread_main, name="dls2-runtime", daemon=True)
+        thread.start()
+        return thread
 
     def _thread_main(self):
         while not self._thread_stop.is_set():
@@ -325,12 +332,3 @@ class Runtime:
             except Exception:
                 LOG.exception("DLS2 runtime thread failed")
                 self._thread_stop.wait(30)
-
-    def stop_thread(self):
-        self._thread_stop.set()
-        with self._lock:
-            if self._loop is not None:
-                self._loop.call_soon_threadsafe(self._stop.set)
-                self._enqueue(None)
-        if self._thread is not None:
-            self._thread.join(timeout=4.5)

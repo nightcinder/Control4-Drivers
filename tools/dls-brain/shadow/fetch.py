@@ -1,7 +1,7 @@
 """Export DLS2 Loki logs as JSONL for a time range."""
 
 import argparse
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 import os
 import sys
@@ -62,7 +62,11 @@ def main():
     if not url.endswith("/loki/api/v1/query_range"):
         url += "/loki/api/v1/query_range"
     for row in fetch(url, args.start, args.end - 1):
-        print(json.dumps(row), file=sys.stdout)
+        seconds, nanoseconds = divmod(int(row["ts"]), 1_000_000_000)
+        at = EPOCH + timedelta(seconds=seconds)
+        print(json.dumps({"ts": f"{at:%Y-%m-%dT%H:%M:%S}.{nanoseconds:09d}+00:00",
+                          "stream": row["stream"], "mode": row["labels"]["mode"],
+                          "line": row["line"]}), file=sys.stdout)
 
 
 if __name__ == "__main__":

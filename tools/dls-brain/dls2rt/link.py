@@ -26,8 +26,8 @@ class LinkTimings:
     snap_s: float = 60
     auth_timeout_s: float = 5
     backoff_s: tuple = (1, 2, 5, 10, 30)
-    stable_s: float = 60
-    unreachable_s: float = 600
+    backoff_reset_s: float = 60
+    unreachable_alert_s: float = 600
 
 
 class ProtocolError(ConnectionError):
@@ -38,12 +38,12 @@ def watch_lines(ids):
     prefix, batch = "WATCH", []
     for item in dict.fromkeys(ids):
         oid = str(item)
-        if batch and (len(batch) == 40 or len(" ".join([prefix, *batch, oid])) > MAX_LINE):
-            yield " ".join([prefix, *batch])
+        if batch and (len(batch) == 40 or len(prefix) + 1 + len(",".join([*batch, oid])) > MAX_LINE):
+            yield f"{prefix} {','.join(batch)}"
             prefix, batch = "WATCH+", []
         batch.append(oid)
     if batch:
-        yield " ".join([prefix, *batch])
+        yield f"{prefix} {','.join(batch)}"
 
 
 def parse_line(line, received_at):
@@ -76,9 +76,11 @@ class ActuatorMonitor:
                  watched_light_ids=(), on_alert=lambda message, active: None,
                  log=LOG.info, trace=None, now=lambda: datetime.now(UTC)):
         self.host, self.port, self.token = host, port, token
-        self.timings, self.on_event, self.on_alert = timings, on_event, on_alert
+        self.timings, self.on_event, self._on_alert = timings, on_event, on_alert
         self.watched_light_ids = list(watched_light_ids)
-        self.log, self.trace, self.now = log, trace, now
+        self.log, self.trace, self.now = LOG.info if log is None else log, trace, now
+        self.alerts = set()
+        self.connected = False
         self.state = "down"
         self._stopped = asyncio.Event()
         self._wake_timer = asyncio.Event()
@@ -93,8 +95,17 @@ class ActuatorMonitor:
 
     def _start_outage_timer(self):
         self._outage_timer = asyncio.get_running_loop().call_later(
-            self.timings.unreachable_s, self.on_alert, UNREACHABLE, True,
+            self.timings.unreachable_alert_s, self._set_alert, UNREACHABLE, True,
         )
+
+    def _set_alert(self, message, active):
+        if active == (message in self.alerts):
+            return
+        if active:
+            self.alerts.add(message)
+        else:
+            self.alerts.discard(message)
+        self._on_alert(message, active)
 
     async def run(self):
         self._task = asyncio.current_task()
@@ -113,18 +124,19 @@ class ActuatorMonitor:
                     cause = type(exc).__name__
                 finally:
                     self.state = "down"
+                    self.connected = False
                     self._snapshot = None
                     writer, self._writer = self._writer, None
-                    self.on_event(LinkDownEvent())
                     self.log(f"Actuator session ended: {cause}")
                     if writer is not None:
                         writer.close()
+                        self.on_event(LinkDownEvent())
                         try:
                             await asyncio.wait_for(writer.wait_closed(), 1)
                         except (OSError, TimeoutError):
                             pass
                 if self._ready_since is not None:
-                    if loop.time() - self._ready_since >= self.timings.stable_s:
+                    if loop.time() - self._ready_since >= self.timings.backoff_reset_s:
                         delay_index = 0
                     self._start_outage_timer()
                     self._ready_since = None
@@ -133,6 +145,9 @@ class ActuatorMonitor:
                 delay_index = min(delay_index + 1, len(delays) - 1)
                 self.log(f"Actuator reconnect in {delay:g} s")
                 await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            if not self._stopped.is_set():
+                raise
         finally:
             self._outage_timer.cancel()
             self._task = None
@@ -180,13 +195,14 @@ class ActuatorMonitor:
             self._write(f"AUTH {self.token} 1", trace="AUTH [redacted] 1")
             answer = await self._read()
             if answer == "ERR AUTH":
-                self.on_alert(AUTH_REFUSED, True)
+                self._set_alert(AUTH_REFUSED, True)
                 raise ProtocolError(AUTH_REFUSED)
             fields = answer.split()
             if len(fields) != 3 or fields[0] != "OK":
                 raise ProtocolError("unexpected AUTH answer")
             version, boot = fields[1:]
-            self.on_alert(AUTH_REFUSED, False)
+            self.connected = True
+            self._set_alert(AUTH_REFUSED, False)
             automation = await self._read()
             if automation not in ("A on", "A off"):
                 raise ProtocolError("missing initial Automation state")
@@ -203,9 +219,9 @@ class ActuatorMonitor:
                 while (answer := await self._read()) not in ("OK", "ERR"):
                     self._dispatch(answer)
             if answer == "ERR":
-                self.on_alert(WATCH_REFUSED, True)
+                self._set_alert(WATCH_REFUSED, True)
                 raise ProtocolError(WATCH_REFUSED)
-        self.on_alert(WATCH_REFUSED, False)
+        self._set_alert(WATCH_REFUSED, False)
         self.state = "reconciling"
         self._pong_due = None
         self._ping_at = loop.time() + self.timings.ping_s
@@ -244,7 +260,7 @@ class ActuatorMonitor:
 
     def _dispatch(self, line):
         if line == "ERR AUTH":
-            self.on_alert(AUTH_REFUSED, True)
+            self._set_alert(AUTH_REFUSED, True)
             raise ProtocolError(AUTH_REFUSED)
         if line == "END" and self._snapshot is not None:
             reconcile, reports, ranges = self._snapshot
@@ -253,7 +269,7 @@ class ActuatorMonitor:
                 self.state = "up"
                 self._ready_since = asyncio.get_running_loop().time()
                 self._outage_timer.cancel()
-                self.on_alert(UNREACHABLE, False)
+                self._set_alert(UNREACHABLE, False)
             self.on_event(SnapEvent(list(reports.values()), reconcile))
             for event in ranges.values():
                 self.on_event(event)
@@ -317,8 +333,10 @@ class ActuatorMonitor:
 
 
 class ActuatorLink(ActuatorMonitor):
-    def __init__(self, host, port, token, *, shadow, **kwargs):
-        super().__init__(host, port, token, **kwargs)
+    def __init__(self, host, port, token, *, watch_ids, timings=LinkTimings(), on_event, shadow,
+                 log=None, on_alert=lambda message, active: None, now=lambda: datetime.now(UTC)):
+        super().__init__(host, port, token, watched_light_ids=watch_ids, timings=timings,
+                         on_event=on_event, log=log, on_alert=on_alert, now=now)
         self.shadow = shadow
 
     def send(self, commands):
@@ -326,7 +344,7 @@ class ActuatorLink(ActuatorMonitor):
             return
         if self.shadow:
             self.log(SHADOW_COMMAND)
-            self.on_alert(SHADOW_COMMAND, True)
+            self._set_alert(SHADOW_COMMAND, True)
             return
         if (self.state != "up" or not self._automation or self._commands_refused
                 or self._writer.is_closing()):
