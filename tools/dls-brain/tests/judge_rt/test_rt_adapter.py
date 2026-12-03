@@ -70,16 +70,18 @@ def test_rt07_unknown_entities_and_hosts_ignored(cfg):
     assert need(a, "hosts", "SensorAdapter")["bar_epp"] == "bar-epp.test"
 
 
-def test_rt07_lux_from_lx_entity_with_01_threshold(cfg):
+def test_rt07_lux_from_lx_entity_with_1lx_threshold(cfg):
+    # Adjudication 1: the threshold is 1 lx from the last sent value (review minor, accepted;
+    # the plan said 0.1 lx).
     a, out = adapter(cfg)
     a.on_up("bar-epp.test")
     a.on_state("bar-epp.test", "illuminance", 5.0, "lx")
-    a.on_state("bar-epp.test", "illuminance", 5.05, "lx")      # under 0.1 lx: not sent
-    a.on_state("bar-epp.test", "illuminance", 5.09, "lx")      # still under 0.1 from the last sent value
-    a.on_state("bar-epp.test", "illuminance", 5.2, "lx")
+    a.on_state("bar-epp.test", "illuminance", 5.5, "lx")       # under 1 lx: not sent
+    a.on_state("bar-epp.test", "illuminance", 5.9, "lx")       # still under 1 lx from the last sent value
+    a.on_state("bar-epp.test", "illuminance", 6.2, "lx")
     lux = [e.lux for e in out if isinstance(e, SensorEvent) and e.lux is not None]
     assert lux[0] == pytest.approx(5.0)
-    assert lux[1:] == [pytest.approx(5.2)], f"lux events {lux}: changes under 0.1 lx must not be sent"
+    assert lux[1:] == [pytest.approx(6.2)], f"lux events {lux}: changes under 1 lx must not be sent"
     assert all(e.sensor_id == "bar_epp" for e in out)
 
 

@@ -146,14 +146,26 @@ def test_rt12_dls2_enabled_connects_and_stops(monkeypatch, tmp_path):
         lst.close()
 
 
-def test_rt12_arrival_also_sends_arrival_trigger(monkeypatch):
+@pytest.mark.parametrize("running", [True, False])
+def test_rt12_arrival_also_sends_arrival_trigger(monkeypatch, running):
+    """Adjudication 1: the event is submitted only while a runtime runs (`_dls2` set); accepted."""
     dp = presence(monkeypatch, "1")
     got: list = []
     need(dp, "dls2_submit", "dls_presence")
+    need(dp, "_dls2", "dls_presence")
     monkeypatch.setattr(dp, "dls2_submit", got.append)
+    class RunningStub:   # stands for a running runtime; /health asks it for its entry
+        def health(self):
+            return {"step_age_s": 0, "stale": False, "link": "up"}
+
+        def submit(self, event):
+            got.append(event)
+
+    monkeypatch.setattr(dp, "_dls2", RunningStub() if running else None)
     out = S.http_probe(dp, last_state=None)
-    assert out["arrival"] == GOLDEN["http_away"]["arrival"]
-    assert any(isinstance(e, ArrivalTriggerEvent) for e in got), "POST /arrival did not submit ArrivalTriggerEvent"
+    assert out["arrival"] == GOLDEN["http_away"]["arrival"], "POST /arrival answer differs from 1.6.7"
+    sent = any(isinstance(e, ArrivalTriggerEvent) for e in got)
+    assert sent is running, f"ArrivalTriggerEvent submitted={sent} with runtime running={running}"
 
 
 def test_rt12_runtime_failure_does_not_stop_the_feed(monkeypatch, tmp_path):

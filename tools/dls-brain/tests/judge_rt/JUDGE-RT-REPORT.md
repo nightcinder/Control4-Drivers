@@ -99,3 +99,26 @@ phase-2 adjudication, not judged yet:
   `WATCH <id,id,...>` (commas), and actuator 0.3.0 (`driver.lua` `watch()`,
   pattern `^%d[%d,]*$`) answers a space list with `ERR`, so every session
   would end at WATCH. The fake answers the same way.
+
+## Adjudication 1 (builder round 3, 03f2568)
+
+Inputs: `STEP5-REVIEW.md`, `STEP5-REPORT.md` "Round 3", the main run's
+rulings. Before: 75 passed / 18 failed under the default guard, 86 / 7 with
+`DLS2_SHADOW_ONLY=0`.
+
+| Item | Ruling | Judge change |
+|---|---|---|
+| `DLS2_SHADOW_ONLY` guard (review M1) | Intended (main run). | `conftest.py` sets `DLS2_SHADOW_ONLY=0` for every test. New `test_rt_guard.py`: default and `1` refuse a live config (no handle, no actuator connection, no thread, no state file) while the legacy 8730 trace stays identical to 1.6.7; the default accepts `shadow: true`. |
+| Lux threshold 1 lx | Accepted (review minor). | RT-07 test now checks 1 lx. |
+| `LinkDownEvent` only for sessions that reached reconcile (4 tests) | **Builder conforms.** M4 exists so that after a session ends the brain treats Automation as off, holds no pending confirms or walk-in, and reconciles the next SNAP. A session that dies before its reconcile SNAP has, in this build, delivered nothing that changes those: the `A` line is published only with the completed reconcile SNAP, and no command can be sent before it (Automation off), so no confirm or Ack can exist. The previous session's LinkDown (or the brain start) already put the brain in the M4 state. Spec 9.1's literal list ("on a refused AUTH") is wider than needed; the owner may reword M4 as "every session that delivered events". | RT-03 backoff and the three pre-reconcile faults (WATCH ERR, silent, close mid-SNAP) now accept zero or one LinkDown but require that such a session delivered no `AutomationEvent`, `SnapEvent` or `AckEvent`. New `test_rt03_brain_never_left_on_across_a_session_end`: replaying the delivered events, the brain's Automation state is off at the moment every new connection opens, across sessions killed mid-SNAP, at WATCH and at AUTH. Sessions that reconciled still need exactly one LinkDown. |
+| `ArrivalTriggerEvent` only with a runtime | Accepted. | RT-12 test parametrised: submitted with `_dls2` set (stub with `health()`), not without; the HTTP answer stays 1.6.7's. |
+| Mailrise clear subject to the 10-minute cooldown | Accepted. | RT-11 allows 0 or 1 clearing notify, but still requires `Runtime.alerts` to drop the alert at once and Kuma `up` at once. |
+
+No builder bug kept red. `INTERFACE-RT.md` has an "Adjudication 1 changes"
+section.
+
+Result after adjudication, from `tools/dls-brain`,
+`.venv\Scripts\python.exe -m pytest tests/judge_rt tests/rt -q -p no:cacheprovider`
+with no environment set: **98 passed, 0 failed** (72 judge_rt tests plus the new
+guard, arrival and session-end tests, and 26 builder tests). `check_public.py`
+over `tests/judge_rt`: 0 findings.
