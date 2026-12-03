@@ -154,6 +154,18 @@ def _night_gate_start(rig: Any, t0: datetime) -> datetime:
     return start
 
 
+def restarts_in_night_gate(rig: Any) -> list[str]:
+    """Scripted night entries (ground truth) whose gate a restart interrupted or
+    covered, so spec v7 8.1 starts the gate again at the re-read. Used by S6:
+    such a run may differ from the baseline beyond a delay."""
+    out = []
+    for room_id in rig.truth.presence:
+        for t0 in rig.truth.entries(room_id):
+            if _night_strict(rig, room_id, t0) and _night_gate_start(rig, t0) != t0:
+                out.append(f"{room_id} {t0:%H:%M:%S}")
+    return out
+
+
 def _night_strict(rig: Any, room_id: str, t0: datetime) -> bool:
     """Spec v7 14: inside the sensor night window the gate is enforced, except for
     a grace restore (the room was lit just before the entry)."""
