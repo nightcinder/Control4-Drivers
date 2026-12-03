@@ -1,5 +1,5 @@
--- DLS Actuator. Version: 0.3.1
-local DRIVER_VERSION = "0.3.1"
+-- DLS Actuator. Version: 0.3.0
+local DRIVER_VERSION = "0.3.0"
 local BOOT_ID = os.time()
 local MAX_LINE, MAX_PENDING, MAX_INTEGER = 200, 4, 9007199254740991
 local AUTH_TIMEOUT, BRAIN_TIMEOUT, SERVER_RETRY = 5000, 30000, 30000
