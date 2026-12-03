@@ -1,0 +1,174 @@
+import asyncio
+from datetime import timedelta
+from pathlib import Path
+import threading
+
+import pytest
+
+from dls.brain import AutomationEvent, Brain, PhoneEvent, SceneEvent, SensorEvent
+from dls2rt.runtime import Runtime
+from dls2rt.shadowlog import MemorySink
+
+HOUSE = Path(__file__).resolve().parents[2] / "config" / "house.yaml"
+
+
+class Link:
+    state = "down"
+
+    def __init__(self, on_event):
+        self.on_event = on_event
+        self.closed = asyncio.Event()
+        self.requests = 0
+        self.commands = []
+
+    async def run(self):
+        await self.closed.wait()
+
+    async def stop(self):
+        self.closed.set()
+
+    def send(self, commands):
+        self.commands.extend(commands)
+
+    def request_snap(self):
+        self.requests += 1
+
+
+@pytest.mark.parametrize("shadow", [True, False])
+def test_runtime_step_failure_early_wake_and_shutdown(tmp_path, shadow):
+    config = tmp_path / "house.yaml"
+    config.write_text(HOUSE.read_text().replace("shadow: false", f"shadow: {str(shadow).lower()}"))
+    state = tmp_path / "state.json"
+    sink = MemorySink()
+
+    async def run():
+        attempts, saves = [], []
+        stepped = asyncio.Event()
+
+        class FlakyBrain(Brain):
+            def step(self, now, events):
+                attempts.append((now, events))
+                if len(attempts) == 1:
+                    raise ValueError("simulated one-step fault")
+                result = super().step(now, events)
+                stepped.set()
+                return result
+
+            def save(self):
+                saves.append(True)
+                super().save()
+
+        runtime = Runtime(config, state, sinks=sink, brain_factory=FlakyBrain,
+                          link_factory=lambda cfg, on_event: Link(on_event))
+        task = asyncio.create_task(runtime.run())
+        try:
+            while not attempts:
+                await asyncio.sleep(0)
+            assert "DLS2 step failed: ValueError" in runtime.alerts
+            assert any("Traceback" in row.line for row in sink.lines)
+            link = runtime.link
+            sender = threading.Thread(target=lambda: runtime.submit(AutomationEvent(True)))
+            sender.start()
+            sender.join()
+            await asyncio.wait_for(stepped.wait(), 0.3)
+            assert link.requests == 1
+            assert runtime.health() == {"last_step_age_s": 0, "stale": False, "link": "down"}
+            saves.clear()  # The live core also saves during normal steps.
+        finally:
+            await runtime.stop()
+            await asyncio.wait_for(task, 2)
+        assert saves == ([] if shadow else [True])
+        assert state.exists() is not shadow
+
+    asyncio.run(run())
+
+
+def test_pending_input_and_subsecond_deadline(tmp_path):
+    async def run():
+        stepped = asyncio.Event()
+        calls = []
+
+        class DeadlineBrain(Brain):
+            deadline = None
+
+            def next_deadline(self):
+                return self.deadline
+
+            def step(self, now, events):
+                calls.append((now, events))
+                if len(calls) == 1:
+                    self.deadline = now + timedelta(milliseconds=60)
+                if len(calls) > 1 and now >= self.deadline:
+                    self.deadline = None
+                    stepped.set()
+                return super().step(now, events)
+
+        runtime = Runtime(HOUSE, tmp_path / "state.json", brain_factory=DeadlineBrain,
+                          link_factory=lambda cfg, on_event: Link(on_event))
+        runtime.phone("phone", True)
+        runtime.submit(SensorEvent("bar_epp", occupancy=True))
+        task = asyncio.create_task(runtime.run())
+        try:
+            await asyncio.wait_for(stepped.wait(), 0.4)
+        finally:
+            await runtime.stop()
+            await asyncio.wait_for(task, 2)
+        assert calls[0][1] == [PhoneEvent("phone", True), SensorEvent("bar_epp", occupancy=True)]
+        assert 0.055 <= (calls[-1][0] - calls[0][0]).total_seconds() < 0.15
+
+    asyncio.run(run())
+
+
+def test_invalid_config_stays_idle_and_alerts(tmp_path):
+    async def run():
+        sink = MemorySink()
+        runtime = Runtime(tmp_path / "missing.yaml", tmp_path / "state.json", sinks=sink)
+        task = asyncio.create_task(runtime.run())
+        try:
+            await asyncio.sleep(0)
+            assert runtime.config is None and runtime.link is None
+            assert "DLS2 config could not load (FileNotFoundError)" in runtime.alerts
+            assert not runtime.health()["stale"]
+            assert any(row.stream == "alert" for row in sink.lines)
+        finally:
+            await runtime.stop()
+            await asyncio.wait_for(task, 2)
+
+    asyncio.run(run())
+
+
+def test_real_shadow_brain_drains_would_commands_without_sending(tmp_path):
+    config = tmp_path / "shadow.yaml"
+    config.write_text(HOUSE.read_text().replace("shadow: false", "shadow: true"))
+
+    async def run():
+        logged = asyncio.Event()
+        brains = []
+
+        class Sink(MemorySink):
+            def emit(self, stream, at, line):
+                super().emit(stream, at, line)
+                if stream == "would":
+                    logged.set()
+
+        def brain_factory(cfg, *, state_path):
+            brain = Brain(cfg, state_path=state_path)
+            brains.append(brain)
+            return brain
+
+        sink = Sink()
+        runtime = Runtime(config, tmp_path / "state.json", sinks=sink, brain_factory=brain_factory,
+                          link_factory=lambda cfg, on_event: Link(on_event))
+        task = asyncio.create_task(runtime.run())
+        try:
+            await asyncio.sleep(0)
+            runtime.submit(SceneEvent("Downstairs", "Max"))
+            await asyncio.wait_for(logged.wait(), 2)
+            assert not runtime.link.commands
+            assert not brains[0].shadow_log and not brains[0].writer_log
+            assert any(row.stream == "would" and "transition=scene" in row.line for row in sink.lines)
+        finally:
+            await runtime.stop()
+            await asyncio.wait_for(task, 2)
+
+    asyncio.run(run())

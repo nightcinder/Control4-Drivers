@@ -1,0 +1,339 @@
+"""Protocol 1 actuator sessions. The monitor is also used by the read-only probe."""
+
+import asyncio
+from dataclasses import dataclass
+from datetime import UTC, datetime
+import logging
+
+from dls.brain import (
+    AckEvent, AutomationEvent, LightReportEvent, LinkDownEvent,
+    RangeEvent, SceneEvent, SnapEvent,
+)
+from dls.state import LightReport
+
+LOG = logging.getLogger(__name__)
+MAX_LINE = 200
+UNREACHABLE = "DLS2 actuator unreachable"
+AUTH_REFUSED = "actuator refused AUTH"
+WATCH_REFUSED = "actuator refused WATCH"
+SHADOW_COMMAND = "DLS2 shadow blocked an actuator command"
+
+
+@dataclass(frozen=True)
+class LinkTimings:
+    ping_s: float = 10
+    pong_timeout_s: float = 5
+    snap_s: float = 60
+    auth_timeout_s: float = 5
+    backoff_s: tuple = (1, 2, 5, 10, 30)
+    stable_s: float = 60
+    unreachable_s: float = 600
+
+
+class ProtocolError(ConnectionError):
+    pass
+
+
+def watch_lines(ids):
+    prefix, batch = "WATCH", []
+    for item in dict.fromkeys(ids):
+        oid = str(item)
+        if batch and (len(batch) == 40 or len(" ".join([prefix, *batch, oid])) > MAX_LINE):
+            yield " ".join([prefix, *batch])
+            prefix, batch = "WATCH+", []
+        batch.append(oid)
+    if batch:
+        yield " ".join([prefix, *batch])
+
+
+def parse_line(line, received_at):
+    """Return an optional event counter and the core event carried by a line."""
+    match line.split():
+        case ["L", n, oid, level, target, kelvin, ramp]:
+            values = [None if atom == "-" else int(atom) for atom in (level, target, kelvin, ramp)]
+            report = LightReport(int(oid), *values, any(v is not None for v in values[1:]), received_at)
+            return int(n), LightReportEvent(report)
+        case ["R", oid, low, high]:
+            return None, RangeEvent(int(oid), int(low), int(high))
+        case ["S", n, room, scene]:
+            return int(n), SceneEvent(room, scene)
+        case ["A" | "PONG", "on" | "off" as value]:
+            return None, AutomationEvent(value == "on")
+        case ["OK", seq]:
+            return None, AckEvent(int(seq), True)
+        case ["ERR", seq, reason]:
+            return None, AckEvent(int(seq), False, reason)
+        case _:
+            return None, None
+
+
+class ActuatorMonitor:
+    """Read-only AUTH, WATCH, PING and SNAP operations on one persistent socket."""
+
+    mode = "persistent"
+
+    def __init__(self, host, port, token, *, timings=LinkTimings(), on_event,
+                 watched_light_ids=(), on_alert=lambda message, active: None,
+                 log=LOG.info, trace=None, now=lambda: datetime.now(UTC)):
+        self.host, self.port, self.token = host, port, token
+        self.timings, self.on_event, self.on_alert = timings, on_event, on_alert
+        self.watched_light_ids = list(watched_light_ids)
+        self.log, self.trace, self.now = log, trace, now
+        self.state = "down"
+        self._stopped = asyncio.Event()
+        self._wake_timer = asyncio.Event()
+        self._writer = None
+        self._task = None
+        self._boot = self._number = None
+        self._ready_since = None
+        self._outage_timer = None
+        self._automation = None
+        self._commands_refused = False
+        self._snapshot = None
+
+    def _start_outage_timer(self):
+        self._outage_timer = asyncio.get_running_loop().call_later(
+            self.timings.unreachable_s, self.on_alert, UNREACHABLE, True,
+        )
+
+    async def run(self):
+        self._task = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+        self._start_outage_timer()
+        delay_index = 0
+        try:
+            while not self._stopped.is_set():
+                self.state = "connecting"
+                cause = "stopped"
+                try:
+                    await self._session()
+                except (ProtocolError, TimeoutError) as exc:
+                    cause = str(exc) or type(exc).__name__
+                except Exception as exc:
+                    cause = type(exc).__name__
+                finally:
+                    self.state = "down"
+                    self._snapshot = None
+                    writer, self._writer = self._writer, None
+                    self.on_event(LinkDownEvent())
+                    self.log(f"Actuator session ended: {cause}")
+                    if writer is not None:
+                        writer.close()
+                        try:
+                            await asyncio.wait_for(writer.wait_closed(), 1)
+                        except (OSError, TimeoutError):
+                            pass
+                if self._ready_since is not None:
+                    if loop.time() - self._ready_since >= self.timings.stable_s:
+                        delay_index = 0
+                    self._start_outage_timer()
+                    self._ready_since = None
+                delays = self.timings.backoff_s
+                delay = delays[delay_index]
+                delay_index = min(delay_index + 1, len(delays) - 1)
+                self.log(f"Actuator reconnect in {delay:g} s")
+                await asyncio.sleep(delay)
+        finally:
+            self._outage_timer.cancel()
+            self._task = None
+
+    async def stop(self):
+        self._stopped.set()
+        task = self._task
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _read(self):
+        while True:
+            try:
+                data = await self._reader.readuntil(b"\n")
+            except asyncio.IncompleteReadError:
+                raise ProtocolError("socket closed") from None
+            except asyncio.LimitOverrunError:
+                raise ProtocolError("line exceeds 200 bytes") from None
+            data = data[:-1].removesuffix(b"\r")
+            if len(data) > MAX_LINE:
+                raise ProtocolError("line exceeds 200 bytes")
+            if data:
+                line = data.decode("ascii")
+                if self.trace:
+                    self.trace("received", line)
+                return line
+
+    def _write(self, line, *, trace=None):
+        data = line.encode("ascii")
+        if len(data) > MAX_LINE or b"\r" in data or b"\n" in data:
+            raise ProtocolError("invalid outgoing line")
+        self._writer.write(data + b"\n")
+        if self.trace:
+            self.trace("sent", trace if trace is not None else line)
+
+    async def _session(self):
+        loop = asyncio.get_running_loop()
+        async with asyncio.timeout(self.timings.auth_timeout_s):
+            self._reader, self._writer = await asyncio.open_connection(
+                self.host, self.port, limit=MAX_LINE + 1,
+            )
+            if not self.token or any(not c.isascii() or not c.isprintable() or c.isspace() for c in self.token):
+                raise ProtocolError("invalid actuator credential")
+            self._write(f"AUTH {self.token} 1", trace="AUTH [redacted] 1")
+            answer = await self._read()
+            if answer == "ERR AUTH":
+                self.on_alert(AUTH_REFUSED, True)
+                raise ProtocolError(AUTH_REFUSED)
+            fields = answer.split()
+            if len(fields) != 3 or fields[0] != "OK":
+                raise ProtocolError("unexpected AUTH answer")
+            version, boot = fields[1:]
+            self.on_alert(AUTH_REFUSED, False)
+            automation = await self._read()
+            if automation not in ("A on", "A off"):
+                raise ProtocolError("missing initial Automation state")
+        if boot != self._boot:
+            self._boot, self._number = boot, None
+        self.log(f"Actuator session started: version={version} boot={boot}")
+        self._automation = None
+        self._commands_refused = False
+        self._automation_event(automation == "A on")
+        self.state = "watching"
+        for line in watch_lines(self.watched_light_ids):
+            self._write(line)
+            async with asyncio.timeout(self.timings.auth_timeout_s):
+                while (answer := await self._read()) not in ("OK", "ERR"):
+                    self._dispatch(answer)
+            if answer == "ERR":
+                self.on_alert(WATCH_REFUSED, True)
+                raise ProtocolError(WATCH_REFUSED)
+        self.on_alert(WATCH_REFUSED, False)
+        self.state = "reconciling"
+        self._pong_due = None
+        self._ping_at = loop.time() + self.timings.ping_s
+        self._start_snap(reconcile=True)
+        reader = asyncio.create_task(self._read_events())
+        timer = asyncio.create_task(self._timers())
+        try:
+            done, _ = await asyncio.wait((reader, timer), return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            for task in (reader, timer):
+                task.cancel()
+            await asyncio.gather(reader, timer, return_exceptions=True)
+
+    def _automation_event(self, enabled, *, explicit=False):
+        if explicit or enabled != self._automation:
+            self._automation = enabled
+            self.on_event(AutomationEvent(enabled))
+
+    def _start_snap(self, *, reconcile):
+        self._snapshot = (reconcile, {}, {})
+        now = asyncio.get_running_loop().time()
+        self._snap_due = now + self.timings.auth_timeout_s
+        self._snap_at = now + self.timings.snap_s
+        self._write("SNAP")
+        self._wake_timer.set()
+
+    def request_snap(self):
+        if self.state == "up" and self._snapshot is None and not self._writer.is_closing():
+            self._start_snap(reconcile=False)
+
+    async def _read_events(self):
+        while True:
+            self._dispatch(await self._read())
+
+    def _dispatch(self, line):
+        if line == "ERR AUTH":
+            self.on_alert(AUTH_REFUSED, True)
+            raise ProtocolError(AUTH_REFUSED)
+        if line == "END" and self._snapshot is not None:
+            reconcile, reports, ranges = self._snapshot
+            self._snapshot = None
+            if reconcile:
+                self.state = "up"
+                self._ready_since = asyncio.get_running_loop().time()
+                self._outage_timer.cancel()
+                self.on_alert(UNREACHABLE, False)
+            self.on_event(SnapEvent(list(reports.values()), reconcile))
+            for event in ranges.values():
+                self.on_event(event)
+            self._wake_timer.set()
+            return
+        number, event = parse_line(line, self.now())
+        if line.startswith("PONG ") and isinstance(event, AutomationEvent):
+            self._pong_due = None
+            self._wake_timer.set()
+        if isinstance(event, SceneEvent):
+            self.log(line)
+        if isinstance(event, AutomationEvent):
+            explicit = line.startswith("A ")
+            if not explicit and self._commands_refused and event.enabled == self._automation:
+                return
+            self._commands_refused = False
+            self._automation_event(event.enabled, explicit=explicit)
+        elif self._snapshot is not None and isinstance(event, LightReportEvent):
+            # WATCH feedback has no end marker. The subsequent SNAP provides
+            # the last report per light before END.
+            self._snapshot[1][event.report.light_id] = event.report
+        elif self._snapshot is not None and isinstance(event, RangeEvent):
+            self._snapshot[2][event.light_id] = event
+        elif event is not None:
+            if isinstance(event, AckEvent) and event.reason == "OFF":
+                # The core stops on the ACK. Keep the last wire A value so a later
+                # PONG only represents a genuinely missed change.
+                self._commands_refused = True
+            self.on_event(event)
+        elif line == "ERR":
+            self.log("Actuator sent an unsolicited ERR")
+        else:
+            self.log("Unexpected actuator line")
+        if number is not None and (self._number is None or number > self._number):
+            gap = self._number is not None and number > self._number + 1
+            self._number = number
+            if gap:
+                self.request_snap()
+
+    async def _timers(self):
+        loop = asyncio.get_running_loop()
+        while True:
+            now = loop.time()
+            if self._pong_due is not None and now >= self._pong_due:
+                raise ProtocolError("PONG timeout")
+            if self._snapshot is not None and now >= self._snap_due:
+                raise ProtocolError("SNAP timeout")
+            if self._pong_due is None and now >= self._ping_at:
+                self._write("PING")
+                self._ping_at = now + self.timings.ping_s
+                self._pong_due = now + self.timings.pong_timeout_s
+            if self._snapshot is None and now >= self._snap_at:
+                self.request_snap()
+            due = min(self._ping_at if self._pong_due is None else self._pong_due,
+                      self._snap_at if self._snapshot is None else self._snap_due)
+            self._wake_timer.clear()
+            try:
+                await asyncio.wait_for(self._wake_timer.wait(), max(0, due - loop.time()))
+            except TimeoutError:
+                pass
+
+
+class ActuatorLink(ActuatorMonitor):
+    def __init__(self, host, port, token, *, shadow, **kwargs):
+        super().__init__(host, port, token, **kwargs)
+        self.shadow = shadow
+
+    def send(self, commands):
+        if not commands:
+            return
+        if self.shadow:
+            self.log(SHADOW_COMMAND)
+            self.on_alert(SHADOW_COMMAND, True)
+            return
+        if (self.state != "up" or not self._automation or self._commands_refused
+                or self._writer.is_closing()):
+            return
+        for command in commands:
+            if command.kind not in ("SET", "CCT"):
+                raise ValueError("unknown actuator command kind")
+            suffix = " P" if command.priority else ""
+            self._write(f"{command.kind} {command.seq:d} {command.light_id:d} "
+                        f"{command.value:d} {command.fade_ms:d}{suffix}")

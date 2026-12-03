@@ -43,7 +43,8 @@ import csv, json, math, os, re, smtplib, socket, sys, threading, time, urllib.pa
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.6.7"  # v1.6.7: night rule re-writes the EPP static ranges and presses the static apply buttons to clear a latched static_presence; a night-rule trip is restored only by sustained motion (rooms.json "restoreHoldSec", default 60 s, 0 disables); v1.6.6: rooms.json esp entry "numbers" writes ESPHome number entities (e.g. mmWave ranges) on every connect; v1.6.5: rooms.json esp entry "nightPir": false drops that device's PIR as motion evidence inside the room night window (cats); v1.6.4: press EPP static apply buttons on connect (rooms.json applyStatic); v1.6.3: log what restores a stuck sensor at night; v1.6.2: tracking entity counts as motion; night stuck rule (rooms.json "night")
+VERSION = "2.0.0"
+_dls2 = None
 # was 1.6.1:  # v1.6.1: UniFi with no client series is unknown (None), not away; _last_ok only on data
 PROM = os.environ.get("PROM_URL", "http://localhost:9090").rstrip("/")
 HOST = os.environ.get("EA1_HOST", "")
@@ -343,9 +344,12 @@ def household():
     states, detail = [], {}
     for p in people():
         st, srcs = person_state(p)
-        detail[p.get("name", "?")] = srcs
+        name = p.get("name", "?")
+        detail[name] = srcs
         if st is not None:
             states.append(st)
+            if _dls2 is not None:
+                _dls2.phone(name, st)
     if not states:
         return None, detail  # nothing reachable: keep last state
     return any(states), detail
@@ -514,6 +518,8 @@ class _FreshHandler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path in ("/health", "/freshness"):
             srcs = freshness()
+            if path == "/health" and _dls2 is not None:
+                srcs["dls2"] = _dls2.health()
             stale = any(s["stale"] for s in srcs.values())
             self._json(503 if stale else 200, {"ok": not stale, "sources": srcs})
             return
@@ -559,6 +565,8 @@ class _FreshHandler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}") if n else {}
         except Exception:
             body = {}
+        if _dls2 is not None:
+            _dls2.arrival()
         if _last_state == "HOME":
             record("trigger", source=self.client_address[0], value="noop", detail=json.dumps(body))
             self._json(200, {"ok": True, "action": "noop", "state": "HOME"})
@@ -895,10 +903,12 @@ class RobotSource:
 
 
 class RobotWatcher:
-    def __init__(self, url, poll, robot, log=print, fetch=None, sleep=time.sleep):
+    def __init__(self, url, poll, robot, log=print, fetch=None, sleep=time.sleep, *, legacy=True, on_poll=None):
         self.url, self.poll, self.robot, self.log = url, poll, robot, log
         self.fetch = fetch or self._default_fetch
         self.sleep = sleep
+        self.legacy = legacy
+        self.on_poll = on_poll
 
     def _default_fetch(self):
         with urllib.request.urlopen(self.url, timeout=10) as r:
@@ -916,16 +926,23 @@ class RobotWatcher:
                 body = self.fetch()
                 state, room = parse_robot_state(body)
                 self.robot.observe(time.time(), state, room)
-                set_health("robot", True, self.poll)
+                if self.legacy:
+                    set_health("robot", True, self.poll)
                 had_ok = True
                 warned = False
             except Exception as e:
-                set_health("robot", False, self.poll)
+                if self.legacy:
+                    set_health("robot", False, self.poll)
                 if not warned:
                     detail = f" ({str(e)[:200]})" if isinstance(e, ValueError) and str(e) else ""
                     prefix = "waiting for first poll: " if not had_ok else ""
                     self.log(f"robot bridge: {prefix}{type(e).__name__}{detail}; robot treated as docked until it answers")
                     warned = True
+            if self.on_poll is not None:
+                try:
+                    self.on_poll()
+                except Exception as exc:
+                    self.log(f"Robot listener failed: {type(exc).__name__}")
             if had_ok:
                 wait = self.poll
             else:
@@ -949,6 +966,7 @@ class EsphomeWatcher:
         self.room_static = {}  # v1.6.7: roomKey -> [host] devices with applyStatic, for the night static reset
         self.static_pending = set()  # v1.6.7: hosts asked to re-write their static numbers and press apply
         self.devs = {}       # host -> {"key": str, "objs": set}
+        self.listeners = []
         for key, devs in room_esp.items():
             self.room_devs[key] = []
             for d in devs:
@@ -968,6 +986,22 @@ class EsphomeWatcher:
                 if d.get("track"):
                     dev["objs"].add(d["track"])
                     self.room_tracks.setdefault(key, []).append((host, d["track"]))
+
+    def add_device(self, host, key, objects):
+        device = self.devs.setdefault(host, {"key": key, "objs": set(), "runtime_only": True})
+        device["listen_objs"] = objects
+        if not device["key"]:
+            device["key"] = key
+
+    def _tell(self, method, *args):
+        for listener in self.listeners:
+            callback = getattr(listener, method, None)
+            if callback is None:
+                continue
+            try:
+                callback(*args)
+            except Exception as exc:
+                self.log(f"ESPHome listener failed: {type(exc).__name__}")
 
     def start(self):
         import asyncio
@@ -1030,11 +1064,15 @@ class EsphomeWatcher:
 
     async def _device_loop(self, host, dev):
         import asyncio
+        legacy = not dev.get("runtime_only")
+        listened = dev.get("listen_objs", ())
         try:
             import aioesphomeapi  # lazy: only needed when a room has esp devices
         except ImportError:
             self.log(f"esp {host}: aioesphomeapi not installed; this device stays unknown")
-            set_health(f"esp:{host}", False, 60)
+            if legacy:
+                set_health(f"esp:{host}", False, 60)
+            self._tell("on_down", host)
             return
         delay = 5
         while True:
@@ -1044,8 +1082,9 @@ class EsphomeWatcher:
                 cli = aioesphomeapi.APIClient(host, self.port, "", noise_psk=dev["key"] or None)
                 await cli.connect(login=True)
                 entities, _services = await cli.list_entities_services()
-                keys = {e.key: e.object_id for e in entities
-                        if type(e).__name__ == "BinarySensorInfo" and e.object_id in dev["objs"]}
+                binary = {e.key: e.object_id for e in entities if type(e).__name__ == "BinarySensorInfo"}
+                keys = {key: oid for key, oid in binary.items() if oid in dev["objs"]}
+                listener_keys = {key: oid for key, oid in binary.items() if oid in listened}
                 btns, nums = {}, {}
                 if dev.get("apply") or dev.get("numbers"):
                     btns = {e.object_id: e.key for e in entities if type(e).__name__ == "ButtonInfo"}
@@ -1073,34 +1112,42 @@ class EsphomeWatcher:
                 lux_keys = {e.key: e.object_id for e in entities
                             if type(e).__name__ == "SensorInfo" and getattr(e, "unit_of_measurement", "") == "lx"}
 
-                def on_state(st, keys=keys, lux_keys=lux_keys):
+                def on_state(st, keys=keys, lux_keys=lux_keys, listener_keys=listener_keys):
                     k = getattr(st, "key", None)
                     loid = lux_keys.get(k)
                     if loid is not None:
                         v = getattr(st, "state", None)
                         ok = not getattr(st, "missing_state", False) and isinstance(v, (int, float)) and math.isfinite(v)
-                        with self.lock:
-                            self.lux[(host, loid)] = float(v) if ok else None
+                        val = float(v) if ok else None
+                        if legacy:
+                            with self.lock:
+                                self.lux[(host, loid)] = val
+                        self._tell("on_state", host, loid, val, "lx")
                         return
                     oid = keys.get(k)
-                    if oid is None:
-                        return
                     val = None if getattr(st, "missing_state", False) else bool(getattr(st, "state", False))
-                    with self.lock:
-                        self.state[(host, oid)] = val
+                    if oid is not None:
+                        with self.lock:
+                            self.state[(host, oid)] = val
+                    if k in listener_keys:
+                        self._tell("on_state", host, listener_keys[k], val, None)
 
-                with self.lock:
-                    for oid in dev["objs"]:
-                        self.state.setdefault((host, oid), None)
-                    for loid in lux_keys.values():
-                        self.lux.setdefault((host, loid), None)
-                    self.up[host] = True
+                if legacy:
+                    with self.lock:
+                        for oid in dev["objs"]:
+                            self.state.setdefault((host, oid), None)
+                        for loid in lux_keys.values():
+                            self.lux.setdefault((host, loid), None)
+                        self.up[host] = True
+                self._tell("on_up", host)
+                self._tell("on_entities", host, set(binary.values()), set(lux_keys.values()))
                 res = cli.subscribe_states(on_state)
                 if asyncio.iscoroutine(res):
                     await res
                 delay = 5
                 while cli.is_connected:
-                    set_health(f"esp:{host}", not missing, 60, reason=missing_reason)
+                    if legacy:
+                        set_health(f"esp:{host}", not missing, 60, reason=missing_reason)
                     if dev.get("apply") and self._take_static_reset(host):   # v1.6.7: night rule hit a latched static target
                         try:
                             self._write_numbers(host, cli, nums)
@@ -1111,8 +1158,10 @@ class EsphomeWatcher:
                 raise ConnectionError("disconnected")
             except Exception as e:
                 failed = True
-                self._set_all(host, None)
-                set_health(f"esp:{host}", False, 60)
+                if legacy:
+                    self._set_all(host, None)
+                    set_health(f"esp:{host}", False, 60)
+                self._tell("on_down", host)
                 self.log(f"esp {host}: {type(e).__name__}; retry in {delay} s")
             finally:
                 if cli is not None:
@@ -1425,17 +1474,31 @@ def presence_loop(poller):
         _wake.clear()
 
 
-def run_rooms(rooms):
+def room_sources(rooms):
     global _esp_watcher
     esp_rooms = {k: c.esp for k, c in rooms.items() if c.esp}
-    esp = EsphomeWatcher(esp_rooms, log=print) if esp_rooms else None
-    if esp is not None:
+    esp = EsphomeWatcher(esp_rooms, log=print) if esp_rooms or _dls2 is not None else None
+    if _dls2 is not None:
+        _dls2.attach_sensors(esp)
+    if esp is not None and esp.devs:
         esp.start()
-    _esp_watcher = esp
+    _esp_watcher = esp if esp_rooms else None
     robot = None
-    if ROBOT_URL and any("robot" in c.sources and c.robot for c in rooms.values()):
+    old_robot = any("robot" in c.sources and c.robot for c in rooms.values())
+    dls2_robot = _dls2.robot if _dls2 is not None and _dls2.robot and _dls2.robot.rooms else None
+    if ROBOT_URL and (old_robot or dls2_robot):
         robot = RobotSource()
-        RobotWatcher(robot_state_url(ROBOT_URL), ROBOT_POLL, robot).start()
+        def update():
+            now = time.time()
+            dls2_robot.update(lambda name: robot.room_value(now, (name,)))
+
+        RobotWatcher(robot_state_url(ROBOT_URL), ROBOT_POLL, robot,
+                     legacy=old_robot, on_poll=update if dls2_robot else None).start()
+    return _esp_watcher, robot if old_robot else None
+
+
+def run_rooms(rooms):
+    esp, robot = room_sources(rooms)
     poller = Poller(rooms, token=TOKEN, transport=ea1_batch, notify=notify, log=print, esp=esp, robot=robot)
     threading.Thread(target=presence_loop, args=(poller,), daemon=True).start()
     while True:
@@ -1518,7 +1581,26 @@ def l360_report():
               f"acc_m={rec['acc']} home={_l360_home(rec)}")
 
 
+def start_dls2():
+    if os.environ.get("DLS2_ENABLE") != "1":
+        return None
+    import signal
+    from dls2rt.runtime import Runtime
+
+    runtime = Runtime.from_env(notify if NOTIFY_TO else None)
+    runtime.prepare()
+
+    def terminate(_signum, _frame):
+        runtime.stop_thread()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, terminate)
+    runtime.start_thread()
+    return runtime
+
+
 def main():
+    global _dls2
     if "--notify-test" in sys.argv:
         ok = notify("DLS presence: test alert", "Test from dls_presence.py --notify-test.")
         sys.exit(0 if ok else "no alert sent: set NOTIFY_TO (and check NOTIFY_SMTP)")
@@ -1536,6 +1618,7 @@ def main():
         sys.exit("DLS_TOKEN is not set: export it in /etc/dls-presence.env (must match the driver's Presence Token)")
     if not HOST:
         sys.exit("set EA1_HOST to the EA-1 IP address")
+    _dls2 = start_dls2()
     start_freshness()
     print(f"dls_presence v{VERSION} starting", flush=True)
     rooms = load_rooms(ROOMS_FILE)
@@ -1543,6 +1626,8 @@ def main():
         print(f"per-room occupancy: {len(rooms)} room(s) from {ROOMS_FILE}", flush=True)
         return run_rooms(rooms)
     print("no rooms file: household PRESENCE only (v1.3.0 behaviour)", flush=True)
+    if _dls2 is not None:
+        room_sources({})
     global _last_state
     last_sent, away_since = None, None
     prev_detail = {}
