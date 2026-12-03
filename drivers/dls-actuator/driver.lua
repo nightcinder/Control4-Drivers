@@ -1,5 +1,5 @@
--- DLS Actuator. Version: 0.2.0
-local DRIVER_VERSION = "0.2.0"
+-- DLS Actuator. Version: 0.3.0
+local DRIVER_VERSION = "0.3.0"
 local BOOT_ID = os.time()
 local MAX_LINE, MAX_PENDING, MAX_INTEGER = 200, 4, 9007199254740991
 local AUTH_TIMEOUT, BRAIN_TIMEOUT, SERVER_RETRY = 5000, 30000, 30000
@@ -12,7 +12,6 @@ local watched, watchOrder, registered = {}, {}, {}
 local queue, sendTimer, nextSendAt, cooldownGap = {}, nil, nil, nil
 local heartbeatTimer, logTimer, serverRetryTimer
 local eventNumber = 0
--- SPEC-QUESTION 10: require an explicit Automation On setting for the brain.
 local automation = "off"
 local addedVariables, running = {}, false
 local lastError, recentErrors = "", {}
@@ -408,11 +407,13 @@ local function commandRejection(id, kind, value)
   end
 end
 
-local function rejectQueue()
+local function rejectQueue(reason)
   local pending, handle = queue, brain
   queue = {}
+  cancel(sendTimer)
+  sendTimer = nil
   status()
-  for _, command in ipairs(pending) do reply(handle, "ERR " .. command.seq .. " BUSY") end
+  for _, command in ipairs(pending) do reply(handle, "ERR " .. command.seq .. " " .. reason) end
 end
 
 local pumpQueue
@@ -455,11 +456,12 @@ local function dispatch()
 end
 
 pumpQueue = function()
-  if not guard("Device command queue", dispatch) then rejectQueue() end
+  if not guard("Device command queue", dispatch) then rejectQueue("BUSY") end
   status()
 end
 
 local function enqueue(handle, kind, seq, idText, valueText, msText, priority)
+  if automation == "off" then return reply(handle, "ERR " .. seq .. " OFF") end
   local id = deviceID(idText)
   local value = integer(valueText, kind == "SET" and 0 or 1, kind == "SET" and 100 or MAX_INTEGER)
   local ms = integer(msText, 0, 60000)
@@ -595,6 +597,7 @@ local function updateAutomation()
   if value ~= automation then
     automation = value
     if brain then reply(brain, "A " .. value) end
+    if value == "off" then rejectQueue("OFF") end
   end
 end
 

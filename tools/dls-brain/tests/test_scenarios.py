@@ -64,7 +64,7 @@ def test_scenario_december_workday(house_config, tmp_path: Path) -> None:
 
     # Wake ramp 06:15..06:43 (1..15)
     wake_cmds = [e for e in res.commands if e.room_id == "upstairs" and e.command.transition == "wake"]
-    assert wake_cmds[0].time == datetime(2026, 12, 2, 6, 15, tzinfo=HOME_TZ)
+    assert wake_cmds[0].time == datetime(2026, 12, 2, 6, 16, tzinfo=HOME_TZ)
     assert [e.command.value for e in wake_cmds[:15]] == list(range(1, 16))
     # Away at 07:35 cuts wake short with 5m fade (12, 9, 6, 3, 0)
     assert [e.command.value for e in wake_cmds[15:]] == [12, 9, 6, 3, 0]

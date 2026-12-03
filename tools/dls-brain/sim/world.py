@@ -105,11 +105,10 @@ def run_scenario(
     actuator = FakeActuator(config)
     brain = Brain(config=config, state_path=state_path)
 
-    # Set initial state before ticks begin
-    init_events: list[BrainEvent] = []
+    automation_enabled = True
     init_phone = bool(scenario.get("initial_phone_home", True))
     current_phones: dict[str, bool] = {"owner": init_phone}
-    init_events.append(PhoneEvent(phone_id="owner", home=init_phone))
+    init_events: list[BrainEvent] = [PhoneEvent(phone_id="owner", home=init_phone)]
 
     current_sensors: dict[str, dict[str, Any]] = {}
     for sid, sinit in (scenario.get("initial_sensors") or {}).items():
@@ -130,10 +129,6 @@ def run_scenario(
         at = _parse_scenario_time(str(ev["at"]), base_date)
         scripted.setdefault(at, []).append(ev)
 
-    # Initial snap + initial events at start_dt
-    init_events.insert(0, SnapEvent(actuator.snapshot(start_dt)))
-    brain.step(start_dt, init_events)
-
     result = SimulationResult(
         scenario_name=name,
         restart_times=sorted(restart_set.keys()),
@@ -143,7 +138,7 @@ def run_scenario(
     lights_by_id = config.lights_by_id
     pending_sensor_reread_at: datetime | None = None
 
-    # Step 1 s at a time from start_dt + 1s up to end_dt
+    # Step 1 s at a time from start_dt up to end_dt
     now = start_dt
     while now <= end_dt:
         tick_events: list[BrainEvent] = []
@@ -157,9 +152,15 @@ def run_scenario(
                 raise ValueError("state_path required when restart_times are injected")
             del brain
             brain = Brain.from_state_file(config, saved_path, restarted_at=now)
-            tick_events.append(SnapEvent(actuator.snapshot(now)))
             # ESPHome reconnects and re-reads sensors 1 s after restart
             pending_sensor_reread_at = now + timedelta(seconds=1)
+
+        # The authenticated actuator reports its Automation switch before SNAP.
+        if now == start_dt or now in restart_set:
+            tick_events.append(AutomationEvent(enabled=automation_enabled))
+            tick_events.append(SnapEvent(actuator.snapshot(now)))
+        if now == start_dt:
+            tick_events.extend(init_events)
 
         if pending_sensor_reread_at is not None and now == pending_sensor_reread_at:
             pending_sensor_reread_at = None
@@ -212,7 +213,11 @@ def run_scenario(
                     RobotEvent(room_id=str(sev["room_id"]), active=bool(sev["active"]))
                 )
             elif etype == "automation":
-                tick_events.append(AutomationEvent(enabled=bool(sev["enabled"])))
+                enabled = bool(sev["enabled"])
+                tick_events.append(AutomationEvent(enabled=enabled))
+                if enabled and not automation_enabled:
+                    tick_events.append(SnapEvent(actuator.snapshot(now)))
+                automation_enabled = enabled
             elif etype == "human_light":
                 lid = int(sev["light_id"])
                 lvl = int(sev["level"])
@@ -257,7 +262,7 @@ def run_scenario(
                     OccupancyTransitionLog(
                         time=now,
                         room_id=rid,
-                        old_state=prev_occ[rid],
+                        old_state=prev_occ.get(rid, "vacant"),
                         new_state=rs.occupancy,
                     )
                 )

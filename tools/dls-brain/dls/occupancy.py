@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from dls.config import HouseConfig, RoomConfig
@@ -13,12 +13,13 @@ from dls.override import (
     effective_off_delay,
     expire_assumed_overrides,
     is_in_hours,
+    snapshot_valid,
     take_vacancy_snapshot,
 )
 from dls.state import PersistedState
 
 AWAY_DEBOUNCE = timedelta(minutes=5)
-DAY_STUCK_MIN = 240.0
+DAY_STUCK = timedelta(minutes=240)
 UNKNOWN_DEGRADED_SEC = 180.0
 DEGRADED_VACANT_AFTER = timedelta(hours=2)
 ROBOT_GONE_DELAY = timedelta(seconds=90)
@@ -30,6 +31,8 @@ class SensorReading:
     pir: bool | None = None
     track: bool | None = None
     lux: float | None = None
+    pir_at: datetime | None = None
+    radar_at: datetime | None = None
 
 
 @dataclass
@@ -37,6 +40,7 @@ class RoomSensorEval:
     """Sensor evidence that is re-read after a restart."""
 
     unknown_since: datetime | None = None
+    night_gate_starts: dict[str, datetime] = field(default_factory=dict)
 
 
 @dataclass
@@ -105,26 +109,140 @@ class OccupancyManager:
             return None
         return False
 
+    def update_sensor(
+        self, sid: str, now: datetime, *, occupancy: bool | None = None,
+        pir: bool | None = None, track: bool | None = None, lux: float | None = None,
+    ) -> None:
+        reading = self.sensor_readings[sid]
+        cfg = self.config.sensors[sid]
+        radar, previous_radar = (track, reading.track) if cfg.track else (occupancy, reading.occupancy)
+        if cfg.pir and pir is True and reading.pir is not True:
+            reading.pir_at = now if not (cfg.night_pir_ignore and self.in_sensor_night(now)) else None
+        if radar is True and previous_radar is not True:
+            reading.radar_at = now
+        if occupancy is not None:
+            reading.occupancy = occupancy
+        if pir is not None:
+            reading.pir = pir
+        if track is not None:
+            reading.track = track
+        if lux is not None:
+            reading.lux = lux
+
+    def lose_sensor(self, sid: str) -> None:
+        self.sensor_readings[sid] = SensorReading()
+
+    def room_has_presence(self, room: RoomConfig) -> bool:
+        """Positive presence for a re-read, independent of PIR-only motion."""
+        distrusted = self.state.rooms[room.id].static_distrusted
+        return any(
+            (self.config.sensors[sid].track and self.sensor_readings[sid].track is True)
+            or (self.sensor_readings[sid].occupancy is True and sid not in distrusted)
+            for sid in room.sensors
+        )
+
     def room_sensor_signals(
         self, room: RoomConfig, now: datetime
     ) -> tuple[bool | None, bool | None]:
-        """Return (esp_occ, motion_evidence) obeying night_pir exclusion (spec 8.1)."""
-        night = self.in_sensor_night(now)
+        """Return keep-on and stuck-rule motion evidence for the room."""
+        return self._room_sensor_signals(room, self.in_sensor_night(now))
+
+    def _room_sensor_signals(self, room: RoomConfig, night: bool) -> tuple[bool | None, bool | None]:
+        distrusted = self.state.rooms[room.id].static_distrusted
         esp_vals: list[bool | None] = []
         mot_vals: list[bool | None] = []
         for sid in room.sensors:
             scfg = self.config.sensors[sid]
-            srd = self.sensor_readings.get(sid)
-            if srd is None:
-                esp_vals.append(None)
-                mot_vals.append(None)
-                continue
-            esp_vals.append(srd.occupancy)
-            if scfg.pir is not None and not (night and scfg.night_pir_ignore):
-                mot_vals.append(srd.pir)
-            if scfg.track is not None:
-                mot_vals.append(srd.track)
+            srd = self.sensor_readings[sid]
+            pir = srd.pir if scfg.pir and not (night and scfg.night_pir_ignore) else None
+            track = srd.track if scfg.track else None
+            presence = False if srd.occupancy is True and sid in distrusted else srd.occupancy
+            esp_vals.extend((presence, pir, track))
+            if "pir" in scfg.evidence:
+                mot_vals.append(pir)
+            if "track" in scfg.evidence:
+                mot_vals.append(track)
         return self._combine(esp_vals), self._combine(mot_vals)
+
+    def _default_static_deadline(self, since: datetime, uncertain_off: timedelta) -> datetime:
+        """Use the first clock time the static reading could trip the stuck rule."""
+        night = self.config.sensor_night
+        day_at = since + DAY_STUCK
+        if night is None or night.from_time == night.to_time:
+            return day_at + uncertain_off
+
+        tz = self.config.location.tz
+        night_at = (since + night.stuck).astimezone(tz)
+        if not self.in_sensor_night(night_at):
+            opening = datetime.combine(night_at.date(), night.from_time, tz)
+            night_at = opening if opening >= night_at else opening + timedelta(days=1)
+        if self.in_sensor_night(day_at):
+            day_at = day_at.astimezone(tz)
+            closing = datetime.combine(day_at.date(), night.to_time, tz)
+            day_at = closing if closing >= day_at else closing + timedelta(days=1)
+        return min(day_at, night_at) + uncertain_off
+
+    def _refresh_static_trust(self, room: RoomConfig, now: datetime) -> None:
+        rs = self.state.rooms[room.id]
+        uncertain_off = self.config.profiles[room.profile].uncertain_off
+        for sid in room.sensors:
+            cfg = self.config.sensors[sid]
+            reading = self.sensor_readings[sid]
+            motion = (cfg.pir and reading.pir is True) or (cfg.track and reading.track is True)
+            if motion or reading.occupancy is False:
+                # Fresh PIR validates the still-active presence input again.
+                if sid in rs.static_distrusted and not cfg.track and reading.occupancy is True:
+                    reading.radar_at = now
+                rs.static_since.pop(sid, None)
+                rs.static_distrusted.discard(sid)
+            elif reading.occupancy is True and sid not in rs.static_distrusted:
+                since = rs.static_since.setdefault(sid, now)
+                if cfg.static_trust is not None:
+                    deadline = since + cfg.static_trust
+                else:
+                    # Every default deadline includes the full uncertain hold.
+                    if now - since < uncertain_off:
+                        continue
+                    deadline = self._default_static_deadline(since, uncertain_off)
+                if now >= deadline:
+                    rs.static_distrusted.add(sid)
+
+    def _entry_ready(self, room: RoomConfig, now: datetime, night: bool, *, wait_for_night: bool) -> bool:
+        rs = self.state.rooms[room.id]
+        gate_starts = self.evals[room.id].night_gate_starts
+        policy = self.config.on_evidence
+        recent_pir = False
+        for sid in room.sensors:
+            cfg = self.config.sensors[sid]
+            pir_at = self.sensor_readings[sid].pir_at
+            if pir_at is not None and not (night and cfg.night_pir_ignore) and now - pir_at <= policy.agree_window:
+                recent_pir = True
+                break
+        ready = False
+        for sid in room.sensors:
+            cfg = self.config.sensors[sid]
+            reading = self.sensor_readings[sid]
+            radar = reading.track if cfg.track else reading.occupancy
+            if radar is not True or (not cfg.track and sid in rs.static_distrusted):
+                gate_starts.pop(sid, None)
+                continue
+            agreement = (
+                (night and cfg.night_pir_ignore and cfg.track is not None)
+                or (recent_pir and reading.radar_at is not None
+                    and now - reading.radar_at <= policy.agree_window)
+            )
+            if not wait_for_night:
+                gate_starts.pop(sid, None)
+                ready |= agreement
+            else:
+                since = gate_starts.get(sid)
+                if since is not None and reading.radar_at is not None and reading.radar_at > since:
+                    gate_starts.pop(sid)
+                if agreement:
+                    gate_starts.setdefault(sid, now)
+                since = gate_starts.get(sid)
+                ready |= since is not None and now - since >= policy.night_gate
+        return ready
 
     def room_lux(self, room: RoomConfig, sensor_id: str | None) -> float | None:
         if sensor_id is None:
@@ -198,7 +316,7 @@ class OccupancyManager:
         # Arrival lighting (spec 8.5): Home edge after dark, arrival: true, not occupied
         if home_entered and sun_elevation(local_now, location=loc) < 0.0:
             for rid, room in self.config.rooms.items():
-                if not room.enabled or room.owner != "brain" or not room.arrival or room.source != "sensor":
+                if rid not in self.state.rooms or not room.arrival or room.source != "sensor":
                     continue
                 rs = self.state.rooms[rid]
                 if rs.occupancy == "vacant" and not rs.degraded:
@@ -223,19 +341,27 @@ class OccupancyManager:
         now: datetime,
         current_levels: dict[int, int],
         awaiting_reread: bool = False,
+        *,
+        reread: bool = False,
+        robot_lux: float | None = None,
     ) -> list[OccupancyEvent]:
         """Evaluate sensor room occupancy for one tick/event."""
         rs = self.state.rooms[room.id]
         ev = self.evals[room.id]
         profile = self.config.profiles[room.profile]
-        esp, motion = self.room_sensor_signals(room, now)
-        night = self.in_sensor_night(now)
         events: list[OccupancyEvent] = []
         if awaiting_reread:
             return events
 
+        night_cfg = self.config.sensor_night
+        night = self.in_sensor_night(now)
+        stuck = night_cfg.stuck if night_cfg is not None and night else DAY_STUCK
+        self._refresh_static_trust(room, now)
+        esp, motion = self._room_sensor_signals(room, night)
+
         # Degraded handling (spec 8.4)
         if esp is None:
+            ev.night_gate_starts.clear()
             if ev.unknown_since is None:
                 ev.unknown_since = now
             if not rs.degraded and (now - ev.unknown_since).total_seconds() >= UNKNOWN_DEGRADED_SEC:
@@ -264,28 +390,45 @@ class OccupancyManager:
 
         # A live motion signal suspends the timer. With no running timer
         # saved, a clear motion input on reconnect starts a fresh countdown.
+        old_occ = rs.occupancy
+        # Automatic static expiry does not count as a sensor reporting clear
+        # midway through an already-running uncertain hold.
+        static_timeout = esp is False and old_occ == "uncertain" and any(
+            sid in rs.static_distrusted and self.sensor_readings[sid].occupancy is True
+            and self.config.sensors[sid].static_trust is None for sid in room.sensors
+        )
         untrip = motion is True and rs.stuck_tripped
-        if esp is False or motion is True:
+        if (esp is False and not static_timeout) or motion is True:
             rs.stuck_tripped = False
             rs.motion_evidence_at = None
         elif rs.motion_evidence_at is None:
             rs.motion_evidence_at = now
 
         # Stuck check -> uncertain (spec 8.1)
-        limit_min = (
-            self.config.sensor_night.stuck.total_seconds() / 60.0
-            if (night and self.config.sensor_night is not None)
-            else DAY_STUCK_MIN
-        )
+        within_visit = old_occ in ("people", "clearing", "uncertain")
         if (
-            esp is True and motion is not True and not rs.stuck_tripped
-            and rs.motion_evidence_at is not None and limit_min > 0
-            and (now - rs.motion_evidence_at).total_seconds() >= limit_min * 60.0
+            within_visit and motion is not True and not rs.stuck_tripped
+            and rs.motion_evidence_at is not None and stuck > timedelta(0)
+            and now - rs.motion_evidence_at >= stuck and self.room_has_presence(room)
         ):
             rs.stuck_tripped = True
 
         robot_present = room.robot is not None and rs.robot_present
-        old_occ = rs.occupancy
+        entering = old_occ in ("vacant", "robot")
+        entry_ready = False
+        if entering and esp is True:
+            restore = old_occ == "vacant" and snapshot_valid(rs.snapshot, now)
+            robot_lit = old_occ == "robot" and any(current_levels.get(lt.id, 0) > 0 for lt in room.enabled_lights)
+            entry_ready = self._entry_ready(
+                room, now, night, wait_for_night=night and not (restore or robot_lit),
+            )
+        else:
+            ev.night_gate_starts.clear()
+        if reread and self.room_has_presence(room):
+            if old_occ == "vacant" and not rs.stuck_tripped:
+                entry_ready = True
+            elif within_visit:
+                return events  # Reconcile against the saved occupancy.
 
         # Arrival hold expiration
         if rs.arrival_end_time is not None and now >= rs.arrival_end_time:
@@ -306,7 +449,7 @@ class OccupancyManager:
                 return events
 
         # State transitions
-        if esp is True and not rs.stuck_tripped:
+        if esp is True and not rs.stuck_tripped and (not entering or entry_ready):
             # Active presence
             rs.arrival_end_time = None
             rs.robot_gone_time = None
@@ -315,6 +458,7 @@ class OccupancyManager:
                 rs.since = now
                 rs.clearing_delay = None
                 rs.last_people_time = now
+                ev.night_gate_starts.clear()
                 if old_occ in ("vacant", "robot") and profile.fixed_while_occupied and room.enabled_lights:
                     raw = desired(
                         room.enabled_lights[0],
@@ -330,7 +474,7 @@ class OccupancyManager:
                     rs.last_people_time = now
             return events
 
-        if esp is True and rs.stuck_tripped:
+        if (esp is True or static_timeout) and rs.stuck_tripped and within_visit:
             # Stuck -> uncertain (spec 8.1)
             if old_occ in ("people", "clearing"):
                 rs.occupancy = "uncertain"
@@ -338,6 +482,8 @@ class OccupancyManager:
                 events.append(OccupancyEvent(room.id, old_occ, "uncertain", "stuck"))
             elif old_occ == "uncertain":
                 if rs.since is not None and (now - rs.since) >= profile.uncertain_off:
+                    rs.motion_evidence_at = None
+                    rs.stuck_tripped = False
                     if robot_present:
                         clear_room_overrides(room, self.state)
                         rs.occupancy = "robot"
@@ -353,7 +499,7 @@ class OccupancyManager:
                         events.append(OccupancyEvent(room.id, old_occ, "vacant", "uncertain_off"))
             return events
 
-        # esp is False (sensor clear)
+        # No trusted keep-on signal, or a vacant room without on-evidence.
         # Keep arrival hold if arrival_end_time is still active
         if rs.arrival_end_time is not None and now < rs.arrival_end_time:
             return events
@@ -397,8 +543,7 @@ class OccupancyManager:
             if robot_present:
                 rs.robot_gone_time = None
                 if old_occ == "vacant":
-                    lux = self.room_lux(room, room.robot.lux_sensor)
-                    rs.robot_dark_latch = bool(lux is not None and lux < room.robot.dark)
+                    rs.robot_dark_latch = robot_lux is not None and robot_lux < room.robot.dark
                     rs.occupancy = "robot"
                     rs.since = now
                     events.append(OccupancyEvent(room.id, "vacant", "robot", "robot_enter"))

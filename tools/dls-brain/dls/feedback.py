@@ -6,8 +6,9 @@ from datetime import datetime, timedelta
 
 from dls.config import HouseConfig, LightConfig, RoomConfig
 from dls.curve import resolve_time_expr
-from dls.override import clear_room_overrides, is_in_hours, record_override, snapshot_valid
+from dls.override import clear_room_overrides, end_fade_window, is_in_hours, record_override, snapshot_valid
 from dls.state import (
+    ColourHold,
     LightReport,
     PersistedState,
     PendingLifxReport,
@@ -55,7 +56,7 @@ def handle_scene_event(
 
     for rid in scene.rooms:
         room = config.rooms.get(rid)
-        if room is None or not room.enabled or room.owner != "brain":
+        if room is None or not room.enabled or not (config.shadow or room.owner == "brain"):
             continue
         volatile.scene_windows[rid] = (scene_name, now)
         for lt in room.enabled_lights:
@@ -69,7 +70,7 @@ def handle_scene_event(
         if lt is None or not lt.enabled:
             continue
         room = config.rooms.get(lt.room_id)
-        if room is None or not room.enabled or room.owner != "brain" or lt.room_id not in scene.rooms:
+        if room is None or not room.enabled or not (config.shadow or room.owner == "brain") or lt.room_id not in scene.rooms:
             continue
         record_override(lt, lvl, "scene", now, config, state)
         cmds.append((lid, lvl))
@@ -89,7 +90,7 @@ def close_expired_scene_windows(
         if (now - started).total_seconds() >= SCENE_WINDOW_SEC:
             expired.append(rid)
             room = config.rooms.get(rid)
-            if room is None or not room.enabled or room.owner != "brain":
+            if room is None or not room.enabled or not (config.shadow or room.owner == "brain"):
                 continue
             for lt in room.enabled_lights:
                 existing = state.overrides.get(lt.id)
@@ -110,6 +111,8 @@ def handle_light_report(
     config: HouseConfig,
     state: PersistedState,
     volatile: VolatileState,
+    *,
+    periodic: bool = False,
 ) -> None:
     """Confirm our latest commands and resolve reports that may be from a hand."""
     lid = report.light_id
@@ -119,10 +122,22 @@ def handle_light_report(
     previous = volatile.latest_reports.get(lid)
     if previous is not None and report.reported_at < previous.reported_at:
         return
+    last = state.last_level_cmds.get(lid)
+    if (
+        periodic and not config.shadow and not report.is_lifx and report.level is not None and last is not None
+        and last.sent_time <= report.reported_at < last.fade_end
+        and min(last.start_level, last.target) - LUTRON_TOL <= report.level
+        <= max(last.start_level, last.target) + LUTRON_TOL
+        and not matches_target(report, last.target)
+    ):
+        return
     volatile.latest_reports[lid] = report
     level = reported_target(report)
     if level is None or lid in volatile.pending_reconcile:
         return
+    if config.shadow and previous is not None and reported_target(previous) == level and previous.kelvin == report.kelvin:
+        if lid not in volatile.pending_lifx_second:
+            return
 
     level_pending = volatile.pending_confirms.get(lid)
     colour_pending = volatile.pending_colour_confirms.get(lid)
@@ -145,8 +160,25 @@ def handle_light_report(
             record_override(light, level, "scene", scene[1], config, state)
         return
 
-    last = state.last_level_cmds.get(lid)
-    if last is not None and matches_target(report, last.target):
+    colour_changed = previous is not None and previous.kelvin != report.kelvin
+    colour = state.last_colour_cmds.get(lid)
+    if (
+        report.is_lifx and colour is not None and report.kelvin is not None
+        and colour_pending is None and (previous is None or colour_changed)
+        and abs(report.kelvin - colour.kelvin) > 50
+    ):
+        local = now.astimezone(config.location.tz)
+        next_wake = resolve_time_expr(
+            "wake", local.date(), config.wake_workday, config.wake_weekend, location=config.location,
+        )
+        if next_wake <= now:
+            next_wake = resolve_time_expr(
+                "wake", local.date() + timedelta(days=1), config.wake_workday, config.wake_weekend,
+                location=config.location,
+            )
+        state.colour_holds[lid] = ColourHold(report.kelvin, now, next_wake)
+
+    if not config.shadow and last is not None and matches_target(report, last.target):
         volatile.pending_lifx_second.pop(lid, None)
         return
 
@@ -159,6 +191,8 @@ def handle_light_report(
             return
 
     previous_level = reported_target(previous) if previous is not None else None
+    if report.is_lifx and colour_changed and previous_level == level and lid not in volatile.pending_lifx_second:
+        return
     if report.is_lifx:
         pending = volatile.pending_lifx_second.get(lid)
         prior = pending.previous_target if pending is not None else previous_level
@@ -217,6 +251,42 @@ def apply_hand_change(
             record_override(light, level, "hand_outside_hours", now, config, state)
         return
 
+    if room.source == "assumed" and not reconciled:
+        window = end_fade_window(room, now, config)
+        held_raise = old_override is not None and old_override.kind in ("end_fade_raise", "end_fade_off")
+        if held_raise or window is not None:
+            if level == 0:
+                next_start = None
+                if room.hours is not None:
+                    local = now.astimezone(config.location.tz)
+                    for day in (local.date(), local.date() + timedelta(days=1)):
+                        at = resolve_time_expr(
+                            room.hours[0], day, config.wake_workday, config.wake_weekend,
+                            location=config.location,
+                        )
+                        if at > now:
+                            next_start = at
+                            break
+                record_override(light, 0, "end_fade_off", now, config, state, end_time=next_start)
+            elif held_raise:
+                hold_until = now + room.end_fade_raise if room.end_fade_raise is not None else None
+                record_override(light, level, "end_fade_raise", now, config, state, end_time=hold_until)
+            else:
+                start, end = window
+                baseline = previous_level if previous_level is not None else level
+                if last is not None and last.transition_type == "hours_end" and last.sent_time >= start:
+                    baseline = last.fade_plan_start_level
+                    if baseline is None:
+                        baseline = last.start_level
+                fade_line = baseline * ((end - now) / (end - start))
+                if level > fade_line:
+                    hold_until = now + room.end_fade_raise if room.end_fade_raise is not None else None
+                    record_override(light, level, "end_fade_raise", now, config, state, end_time=hold_until)
+                else:
+                    state.overrides.pop(lid, None)
+                    state.last_level_cmds.pop(lid, None)
+            return
+
     if room.source == "sensor" and rs.occupancy == "vacant" and level == 0:
         state.overrides.pop(lid, None)
         return
@@ -230,19 +300,6 @@ def apply_hand_change(
             was_off = previous_level == 0
         if level > 0 and old_override is None and was_off:
             kind = "hand_outside_hours"
-        elif not reconciled and room.hours is not None:
-            local = now.astimezone(config.location.tz)
-            for day in (local.date(), local.date() - timedelta(days=1)):
-                end = resolve_time_expr(
-                    room.hours[1], day, config.wake_workday, config.wake_weekend,
-                    location=config.location,
-                )
-                if end <= local < end + profile.end_fade:
-                    # An ordinary hand ends at hours end, which has already
-                    # arrived. Continue the plan from the reported level.
-                    state.overrides.pop(lid, None)
-                    state.last_level_cmds.pop(lid, None)
-                    return
     record_override(light, level, kind, now, config, state)
 
 
@@ -267,6 +324,7 @@ def reconcile_light(
     *,
     first_start: bool,
     occupancy_known: bool,
+    effectively_home: bool = False,
 ) -> bool:
     """Return whether a known, vacant sensor load needs a vacancy fade."""
     lid = light.id
@@ -281,13 +339,28 @@ def reconcile_light(
     rs = state.rooms[room.id]
     last = state.last_level_cmds.get(lid)
     if last is None:
+        if first_start and room.source == "sensor" and not occupancy_known:
+            return False
         volatile.pending_reconcile.discard(lid)
-        # Presence owns on/off in a level-only room. A vacant room with an
-        # off load is already at its adoption boundary.
-        if level > 0 or (
-            first_start and room.source == "sensor" and rs.occupancy != "vacant"
-            and config.profiles[room.profile].hand == "full"
-        ):
+        if first_start:
+            if level == 0:
+                if room.source == "sensor" and rs.occupancy != "vacant" and config.profiles[room.profile].hand == "full":
+                    # The startup re-read is neither a walk-in nor a dusk edge.
+                    volatile.startup_off_lights.add(lid)
+                return False
+            if (
+                rs.occupancy != "vacant"
+                or (room.source == "assumed" and effectively_home and is_in_hours(room, now, config))
+            ):
+                # A first snapshot describes the physical level, even while a lamp is fading.
+                held_level = report.level if report.level is not None else level
+                if config.profiles[room.profile].hand == "level":
+                    rs.walk_in_level = held_level
+                record_override(light, held_level, "hand", now, config, state)
+                return False
+            if room.source == "sensor" and (config.shadow or volatile.automation_enabled):
+                return True
+        if level > 0:
             volatile.unadopted_lights.add(lid)
         return False
     grace = rs.snapshot

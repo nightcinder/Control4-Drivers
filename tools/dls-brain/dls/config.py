@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import time, timedelta
 import logging
 from pathlib import Path
@@ -34,6 +34,7 @@ _DAY_NAMES = {
 }
 
 _TOP_KEYS = {
+    "shadow",
     "wake",
     "home_if_occupied",
     "profiles",
@@ -41,6 +42,8 @@ _TOP_KEYS = {
     "scenes",
     "sensors",
     "sensor_night",
+    "on_evidence",
+    "outdoor_lux",
 }
 
 _PROFILE_KEYS = {
@@ -77,15 +80,18 @@ _ROOM_KEYS = {
     "wake",
     "enabled",
     "owner",
+    "end_fade_raise",
 }
 
-_LIGHT_KEYS = {"id", "enabled", "max", "min_on", "cct_range"}
+_LIGHT_KEYS = {"id", "enabled", "max", "min_on"}
 _DAYLIGHT_KEYS = {"lux", "dark", "bright", "own_light"}
-_ROBOT_KEYS = {"name", "lux", "dark", "level"}
+_ROBOT_KEYS = {"name", "lux", "dark", "level", "own_light"}
 _AWAY_LAMP_KEYS = {"light", "level", "until"}
 _WAKE_ROOM_KEYS = {"days", "ramp", "level", "hold_until"}
-_SENSOR_KEYS = {"host", "entity", "pir", "track", "night_pir", "static_range_m"}
+_SENSOR_KEYS = {"host", "presence", "entity", "pir", "track", "night_pir", "evidence", "static_trust"}
 _SENSOR_NIGHT_KEYS = {"from", "to", "stuck"}
+_ON_EVIDENCE_KEYS = {"agree_window", "night_gate"}
+_OUTDOOR_LUX_KEYS = {"sensor", "dark", "bright"}
 
 
 class ConfigError(ValueError):
@@ -162,6 +168,7 @@ class RobotConfig:
     lux_sensor: str
     dark: float
     level: int
+    own_light: list[tuple[float, float]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -195,6 +202,7 @@ class RoomConfig:
     wake: WakeRoomConfig | None = None
     enabled: bool = True
     owner: str = "dls"
+    end_fade_raise: timedelta | None = timedelta(hours=1)
 
     @property
     def enabled_lights(self) -> list[LightConfig]:
@@ -205,11 +213,12 @@ class RoomConfig:
 class SensorConfig:
     id: str
     host: str
-    entity: str
+    presence: str
     pir: str | None = None
     track: str | None = None
     night_pir_ignore: bool = False
-    static_range_m: float | None = None
+    evidence: frozenset[str] = frozenset()
+    static_trust: timedelta | None = None
 
 
 @dataclass(frozen=True)
@@ -217,6 +226,19 @@ class SensorNightConfig:
     from_time: time
     to_time: time
     stuck: timedelta
+
+
+@dataclass(frozen=True)
+class OnEvidenceConfig:
+    agree_window: timedelta = timedelta(seconds=5)
+    night_gate: timedelta = timedelta(seconds=60)
+
+
+@dataclass(frozen=True)
+class OutdoorLuxConfig:
+    sensor: str
+    dark: float
+    bright: float
 
 
 @dataclass(frozen=True)
@@ -240,6 +262,9 @@ class HouseConfig:
     room_errors: dict[str, str] = field(default_factory=dict)
     alerts: list[str] = field(default_factory=list)
     location: LocationConfig = DEFAULT_LOCATION
+    shadow: bool = False
+    on_evidence: OnEvidenceConfig = field(default_factory=OnEvidenceConfig)
+    outdoor_lux: OutdoorLuxConfig | None = None
 
     @property
     def lights_by_id(self) -> dict[int, LightConfig]:
@@ -253,7 +278,7 @@ class HouseConfig:
     def watched_light_ids(self) -> list[int]:
         ids: list[int] = []
         for room in self.rooms.values():
-            if not room.enabled or room.owner != "brain":
+            if not room.enabled or (not self.shadow and room.owner != "brain"):
                 continue
             for lt in room.lights:
                 if lt.enabled:
@@ -365,22 +390,51 @@ def _parse_sensor(name: str, raw: dict[str, Any]) -> SensorConfig:
     if not isinstance(raw, dict):
         raise ConfigError(f"Sensor {name} must be a mapping")
     _check_keys(raw, _SENSOR_KEYS, f"sensor {name}")
-    if "host" not in raw or "entity" not in raw:
-        raise ConfigError(f"Sensor {name} missing host or entity")
+    if "presence" in raw and "entity" in raw:
+        raise ConfigError(f"Sensor {name}: specify presence only once")
+    presence = raw.get("presence", raw.get("entity"))  # v5 configs named this entity
+    if "host" not in raw or not isinstance(presence, str) or not presence:
+        raise ConfigError(f"Sensor {name} missing host or presence")
     np = raw.get("night_pir")
     if np is not None and np not in ("ignore", "allow"):
         raise ConfigError(f"Sensor {name}: invalid night_pir {np!r}")
+    pir = str(raw["pir"]) if raw.get("pir") is not None else None
+    track = str(raw["track"]) if raw.get("track") is not None else None
+    evidence = raw.get("evidence", ["track"] if track else ["pir"] if pir else [])
+    available = [input_name for input_name, signal in (("pir", pir), ("track", track)) if signal]
+    if not isinstance(evidence, list) or any(signal not in available for signal in evidence):
+        raise ConfigError(f"Sensor {name}: evidence must list configured PIR or track inputs")
+    static_trust = raw.get("static_trust")
     return SensorConfig(
         id=name,
         host=str(raw["host"]),
-        entity=str(raw["entity"]),
-        pir=str(raw["pir"]) if raw.get("pir") is not None else None,
-        track=str(raw["track"]) if raw.get("track") is not None else None,
+        presence=presence,
+        pir=pir,
+        track=track,
         night_pir_ignore=(np == "ignore"),
-        static_range_m=(
-            float(raw["static_range_m"]) if raw.get("static_range_m") is not None else None
-        ),
+        evidence=frozenset(evidence),
+        static_trust=parse_duration(static_trust) if static_trust is not None else None,
     )
+
+
+def _parse_own_light(raw: Any, label: str) -> list[tuple[float, float]]:
+    if not isinstance(raw, list):
+        raise ConfigError(f"{label}.own_light must be a list")
+    table: list[tuple[float, float]] = []
+    for point in raw:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise ConfigError(f"{label}.own_light: invalid point {point!r}")
+        level, lux = point
+        if (
+            type(level) not in (int, float) or not 0 <= level <= 100
+            or type(lux) not in (int, float) or not 0 <= lux < float("inf")
+        ):
+            raise ConfigError(f"{label}.own_light: invalid point {point!r}")
+        table.append((float(level), float(lux)))
+    table.sort()
+    if len({level for level, _ in table}) != len(table):
+        raise ConfigError(f"{label}.own_light: duplicate level")
+    return table
 
 
 def _parse_room(
@@ -426,8 +480,6 @@ def _parse_room(
             enabled = True
             max_lvl = 100
             min_on = profile.min_on
-            # SPEC-QUESTION 5: default colour lamp range [2500, 9000] when profile has cct
-            cct_range = (2500, 9000) if profile.cct is not None else None
         elif isinstance(item, dict):
             _check_keys(item, _LIGHT_KEYS, f"room {room_id} light")
             if "id" not in item or isinstance(item["id"], bool) or not isinstance(item["id"], int):
@@ -436,13 +488,6 @@ def _parse_room(
             enabled = bool(item.get("enabled", True))
             max_lvl = int(item.get("max", 100))
             min_on = int(item.get("min_on", profile.min_on))
-            if "cct_range" in item and item["cct_range"] is not None:
-                cr = item["cct_range"]
-                if not isinstance(cr, (list, tuple)) or len(cr) != 2:
-                    raise ConfigError(f"Room {room_id}: invalid cct_range {cr!r}")
-                cct_range = (int(cr[0]), int(cr[1]))
-            else:
-                cct_range = (2500, 9000) if profile.cct is not None else None
         else:
             raise ConfigError(f"Room {room_id}: invalid light entry {item!r}")
         if lid in room_light_ids:
@@ -457,7 +502,7 @@ def _parse_room(
                 enabled=enabled,
                 max_level=max_lvl,
                 min_on=min_on,
-                cct_range=cct_range,
+                cct_range=(2500, 9000) if profile.cct is not None else None,
             )
         )
 
@@ -474,11 +519,9 @@ def _parse_room(
         bright = float(dl["bright"])
         if bright <= dark:
             raise ConfigError(f"Room {room_id}.daylight: bright must be > dark")
-        own_raw = dl.get("own_light", [[0, 0]])
-        own_table = [(float(p[0]), float(p[1])) for p in own_raw]
-        own_table.sort(key=lambda p: p[0])
         daylight_cfg = DaylightConfig(
-            lux_sensor=lux_s, dark=dark, bright=bright, own_light=own_table
+            lux_sensor=lux_s, dark=dark, bright=bright,
+            own_light=_parse_own_light(dl.get("own_light", []), f"Room {room_id}.daylight"),
         )
 
     robot_cfg: RobotConfig | None = None
@@ -498,7 +541,14 @@ def _parse_room(
             lux_sensor=lux_s,
             dark=float(rb["dark"]),
             level=lvl,
+            own_light=_parse_own_light(rb.get("own_light", []), f"Room {room_id}.robot"),
         )
+
+    if daylight_cfg and robot_cfg and daylight_cfg.lux_sensor == robot_cfg.lux_sensor:
+        if not daylight_cfg.own_light and robot_cfg.own_light:
+            daylight_cfg = replace(daylight_cfg, own_light=robot_cfg.own_light)
+        elif not robot_cfg.own_light and daylight_cfg.own_light:
+            robot_cfg = replace(robot_cfg, own_light=daylight_cfg.own_light)
 
     hours_cfg: tuple[str, str] | None = None
     if "hours" in raw and raw["hours"] is not None:
@@ -550,6 +600,10 @@ def _parse_room(
             days=frozenset(days), ramp=ramp, level=w_lvl, hold_until=hold_until
         )
 
+    if "end_fade_raise" in raw and source != "assumed":
+        raise ConfigError(f"Room {room_id}: end_fade_raise requires an assumed room")
+    end_fade_raise = raw.get("end_fade_raise", "1h")
+
     return RoomConfig(
         id=room_id,
         profile=prof_name,
@@ -565,6 +619,7 @@ def _parse_room(
         wake=wake_cfg,
         enabled=bool(raw.get("enabled", True)),
         owner=owner,
+        end_fade_raise=None if end_fade_raise == "stay" else parse_duration(end_fade_raise),
     )
 
 
@@ -576,6 +631,37 @@ def load_config_dict(
     if not isinstance(data, dict):
         raise ConfigError("Config root must be a mapping")
     _check_keys(data, _TOP_KEYS, "root")
+
+    shadow = data.get("shadow", False)
+    if not isinstance(shadow, bool):
+        raise ConfigError("shadow must be a boolean")
+
+    evidence_raw = data.get("on_evidence", {})
+    if not isinstance(evidence_raw, dict):
+        raise ConfigError("on_evidence must be a mapping")
+    _check_keys(evidence_raw, _ON_EVIDENCE_KEYS, "on_evidence")
+    on_evidence = OnEvidenceConfig(
+        agree_window=parse_duration(evidence_raw.get("agree_window", "5s")),
+        night_gate=parse_duration(evidence_raw.get("night_gate", "60s")),
+    )
+
+    outdoor_lux = None
+    outdoor_raw = data.get("outdoor_lux")
+    if outdoor_raw is not None:
+        if not isinstance(outdoor_raw, dict):
+            raise ConfigError("outdoor_lux must be a mapping")
+        _check_keys(outdoor_raw, _OUTDOOR_LUX_KEYS, "outdoor_lux")
+        sensor = outdoor_raw.get("sensor")
+        dark = outdoor_raw.get("dark")
+        bright = outdoor_raw.get("bright")
+        if not isinstance(sensor, str) or not sensor:
+            raise ConfigError("outdoor_lux must name a sensor")
+        if (
+            type(dark) not in (int, float) or type(bright) not in (int, float)
+            or not 0 <= dark < bright < float("inf")
+        ):
+            raise ConfigError("outdoor_lux thresholds must satisfy 0 <= dark < bright")
+        outdoor_lux = OutdoorLuxConfig(sensor, float(dark), float(bright))
 
     wake_raw = data.get("wake", {})
     if not isinstance(wake_raw, dict) or "workday" not in wake_raw or "weekend" not in wake_raw:
@@ -689,6 +775,9 @@ def load_config_dict(
         room_errors=room_errors,
         alerts=alerts,
         location=location,
+        shadow=shadow,
+        on_evidence=on_evidence,
+        outdoor_lux=outdoor_lux,
     )
 
 

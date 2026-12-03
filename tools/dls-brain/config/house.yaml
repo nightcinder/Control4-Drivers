@@ -1,5 +1,7 @@
+shadow: false
 wake: { workday: "06:45", weekend: "08:00" }
 home_if_occupied: [living_room]
+# outdoor_lux: { sensor: <station>, dark: <lux>, bright: <lux> }
 
 profiles:
   living:
@@ -7,6 +9,7 @@ profiles:
     daylight: true
     off_delay: 20m
     off_delay_held: 60m
+    off_delay_night: 3m
     uncertain_off: 60m
     fade_in: 2s
     night_glide_from: "23:30"
@@ -35,7 +38,7 @@ rooms:
   living_room:
     profile: living
     source: sensor
-    sensors: [tv_epp, bar_epp]
+    sensors: [bar_epp]
     daylight: { lux: bar_epp, dark: 2, bright: 12, own_light: [[0,0],[25,1.7],[50,5.1],[100,13.3]] }
     lights: [331, 333, 335]
     arrival: true
@@ -53,6 +56,7 @@ rooms:
     hours: "sunset-60..23:30"
     lights: [{ id: 480, enabled: false }, 478, 476]     # 480 assumed to be the broken Living Room lamp: confirm
     away_lamp: { light: 478, level: 30, until: "22:30" }
+    end_fade_raise: 1h
     dls_key: Downstairs
   upstairs:
     profile: bedroom
@@ -60,12 +64,14 @@ rooms:
     hours: "sunset-60..22:30"
     lights: [{ id: 337, max: 30 }]
     wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45" }
+    end_fade_raise: stay
     dls_key: Upstairs
   guest_bedroom:
     profile: lamps
     source: assumed
     hours: "sunset-60..22:30"
     lights: [{ id: 482, max: 40 }]
+    end_fade_raise: stay
     dls_key: Guest Bedroom
 
 scenes:
@@ -77,7 +83,8 @@ scenes:
     "Off":   { 480: 0, 476: 0 }          # 478 is left as it is, as today (ignore_room_off)
 
 sensors:
-  tv_epp:      { host: <tv_epp_ip>,  entity: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, static_range_m: 4.0 }
-  bar_epp:     { host: <bar_epp_ip>, entity: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, static_range_m: 4.0 }
-  laundry_ep1: { host: <laundry_ep1_ip>, entity: mmwave, pir: pir }
+  bar_epp:     { host: <bar_epp_ip>, presence: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, evidence: [track] }
+  bedroom_epp: { host: <bedroom_epp_ip>, presence: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, evidence: [track] }
+  laundry_ep1: { host: <laundry_ep1_ip>, presence: mmwave, pir: pir }
 sensor_night: { from: "23:00", to: "07:00", stuck: 10m }
+on_evidence: { agree_window: 5s, night_gate: 60s }
