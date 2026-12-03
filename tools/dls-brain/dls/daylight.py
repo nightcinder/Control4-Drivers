@@ -51,6 +51,7 @@ class RoomDaylightState:
     connected: bool = False
     obscured_since: datetime | None = None
     last_factor: tuple[float, float | None, bool] | None = None
+    restart_warmup: bool = False
 
 
 class DaylightTracker:
@@ -102,6 +103,8 @@ class DaylightTracker:
         st.connected = True
         st.samples.append((now, lux, expected_level))
         self.prune(room_id, now)
+        if len(st.samples) >= 3:
+            st.restart_warmup = False
 
     def prune(self, room_id: str, now: datetime) -> None:
         samples = self.rooms[room_id].samples

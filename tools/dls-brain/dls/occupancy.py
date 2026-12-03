@@ -32,6 +32,7 @@ class SensorReading:
     track: bool | None = None
     lux: float | None = None
     pir_at: datetime | None = None
+    pir_cleared_at: datetime | None = None
     radar_at: datetime | None = None
 
 
@@ -116,8 +117,11 @@ class OccupancyManager:
         reading = self.sensor_readings[sid]
         cfg = self.config.sensors[sid]
         radar, previous_radar = (track, reading.track) if cfg.track else (occupancy, reading.occupancy)
-        if cfg.pir and pir is True and reading.pir is not True:
-            reading.pir_at = now if not (cfg.night_pir_ignore and self.in_sensor_night(now)) else None
+        if cfg.pir:
+            if pir is True and reading.pir is not True:
+                reading.pir_at = now
+            elif pir is False and reading.pir is True:
+                reading.pir_cleared_at = now
         if radar is True and previous_radar is not True:
             reading.radar_at = now
         if occupancy is not None:
@@ -207,17 +211,24 @@ class OccupancyManager:
                 if now >= deadline:
                     rs.static_distrusted.add(sid)
 
-    def _entry_ready(self, room: RoomConfig, now: datetime, night: bool, *, wait_for_night: bool) -> bool:
+    def next_deadline(self) -> datetime | None:
+        gate = self.config.on_evidence.night_gate
+        return min(
+            (start + gate for ev in self.evals.values() for start in ev.night_gate_starts.values()),
+            default=None,
+        )
+
+    def _entry_ready(
+        self, room: RoomConfig, now: datetime, night: bool, *,
+        wait_for_night: bool, reread: bool,
+    ) -> bool:
         rs = self.state.rooms[room.id]
         gate_starts = self.evals[room.id].night_gate_starts
         policy = self.config.on_evidence
-        recent_pir = False
-        for sid in room.sensors:
-            cfg = self.config.sensors[sid]
-            pir_at = self.sensor_readings[sid].pir_at
-            if pir_at is not None and not (night and cfg.night_pir_ignore) and now - pir_at <= policy.agree_window:
-                recent_pir = True
-                break
+        pirs = [
+            self.sensor_readings[sid] for sid in room.sensors
+            if self.config.sensors[sid].pir and not (night and self.config.sensors[sid].night_pir_ignore)
+        ]
         ready = False
         for sid in room.sensors:
             cfg = self.config.sensors[sid]
@@ -226,20 +237,30 @@ class OccupancyManager:
             if radar is not True or (not cfg.track and sid in rs.static_distrusted):
                 gate_starts.pop(sid, None)
                 continue
-            agreement = (
-                (night and cfg.night_pir_ignore and cfg.track is not None)
-                or (recent_pir and reading.radar_at is not None
-                    and now - reading.radar_at <= policy.agree_window)
-            )
+            radar_at = reading.radar_at
+            agreement_at = None
+            if reread or (night and cfg.night_pir_ignore and cfg.track is not None):
+                agreement_at = now
+            elif radar_at is not None and now - radar_at <= policy.agree_window:
+                agreement_at = min(
+                    (max(radar_at, pir.pir_at) for pir in pirs
+                     if pir.pir_at is not None and (
+                         pir.pir is True or (
+                             pir.pir_cleared_at is not None
+                             and pir.pir_cleared_at >= radar_at - policy.agree_window
+                         )
+                     )),
+                    default=None,
+                )
             if not wait_for_night:
                 gate_starts.pop(sid, None)
-                ready |= agreement
+                ready |= agreement_at is not None
             else:
                 since = gate_starts.get(sid)
-                if since is not None and reading.radar_at is not None and reading.radar_at > since:
-                    gate_starts.pop(sid)
-                if agreement:
-                    gate_starts.setdefault(sid, now)
+                if reread or (since is not None and radar_at is not None and radar_at > since):
+                    gate_starts.pop(sid, None)
+                if agreement_at is not None:
+                    gate_starts.setdefault(sid, agreement_at)
                 since = gate_starts.get(sid)
                 ready |= since is not None and now - since >= policy.night_gate
         return ready
@@ -421,11 +442,12 @@ class OccupancyManager:
             robot_lit = old_occ == "robot" and any(current_levels.get(lt.id, 0) > 0 for lt in room.enabled_lights)
             entry_ready = self._entry_ready(
                 room, now, night, wait_for_night=night and not (restore or robot_lit),
+                reread=reread and old_occ == "vacant",
             )
         else:
             ev.night_gate_starts.clear()
         if reread and self.room_has_presence(room):
-            if old_occ == "vacant" and not rs.stuck_tripped:
+            if not night and old_occ == "vacant" and not rs.stuck_tripped:
                 entry_ready = True
             elif within_visit:
                 return events  # Reconcile against the saved occupancy.

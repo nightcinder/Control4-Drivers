@@ -5,10 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
-from time import sleep
 from typing import Any
 
 
@@ -20,6 +20,12 @@ def _iso_to_dt(raw: str | None) -> datetime | None:
     if raw is None:
         return None
     return datetime.fromisoformat(raw)
+
+
+def _finite_number(value: Any) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError("expected a finite number")
+    return float(value)
 
 
 @dataclass
@@ -90,13 +96,14 @@ class LastLevelCommand:
         st = _iso_to_dt(d["sent_time"])
         fe = _iso_to_dt(d["fade_end"])
         assert st is not None and fe is not None
+        fade_start = d.get("fade_plan_start_level")
         return cls(
-            start_level=float(d["start_level"]),
+            start_level=_finite_number(d["start_level"]),
             target=int(d["target"]),
             sent_time=st,
             fade_end=fe,
             transition_type=str(d["transition_type"]),
-            fade_plan_start_level=d.get("fade_plan_start_level"),
+            fade_plan_start_level=_finite_number(fade_start) if fade_start is not None else None,
         )
 
 
@@ -206,11 +213,14 @@ class RoomPersistedState:
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> RoomPersistedState:
         snap_raw = d.get("snapshot")
+        occupancy = d.get("occupancy", "vacant")
+        if occupancy not in ("vacant", "clearing", "people", "uncertain", "robot", "wake"):
+            raise ValueError("invalid room occupancy")
         return cls(
-            occupancy=str(d.get("occupancy", "vacant")),
+            occupancy=occupancy,
             since=_iso_to_dt(d.get("since")),
             last_people_time=_iso_to_dt(d.get("last_people_time")),
-            snapshot=VacancySnapshot.from_dict(snap_raw) if snap_raw else None,
+            snapshot=VacancySnapshot.from_dict(snap_raw) if snap_raw is not None else None,
             walk_in_level=(
                 int(d["walk_in_level"]) if d.get("walk_in_level") is not None else None
             ),
@@ -233,7 +243,7 @@ class RoomPersistedState:
             robot_present=bool(d.get("robot_present", d.get("occupancy") == "robot" and not d.get("robot_gone_time"))),
             robot_since=_iso_to_dt(d.get("robot_since")),
             lux_samples=[
-                (datetime.fromisoformat(at), float(lux), float(level))
+                (datetime.fromisoformat(at), _finite_number(lux), _finite_number(level))
                 for at, lux, level in d.get("lux_samples", [])
             ],
             static_since={
@@ -305,6 +315,11 @@ class PersistedState:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> PersistedState:
+        if not isinstance(d, dict):
+            raise ValueError("state must be a mapping")
+        for key in ("overrides", "last_level_cmds", "last_colour_cmds", "rooms", "house", "colour_holds"):
+            if key in d and not isinstance(d[key], dict):
+                raise ValueError(f"state {key} must be a mapping")
         return cls(
             overrides={
                 int(k): OverrideRecord.from_dict(v)
@@ -369,6 +384,7 @@ class PendingConfirm:
     retries: int = 0
     last_off_retry: datetime | None = None
     priority: bool = False
+    confirmed: bool = False
 
 
 @dataclass
@@ -390,19 +406,20 @@ class VolatileState:
     cmd_seq: int = 0
     pending_confirms: dict[int, PendingConfirm] = field(default_factory=dict)
     pending_colour_confirms: dict[int, PendingConfirm] = field(default_factory=dict)
+    latest_commands: dict[tuple[int, bool], PendingConfirm] = field(default_factory=dict)
+    off_retries: dict[int, tuple[datetime, str]] = field(default_factory=dict)
     kelvin_ranges: dict[int, tuple[int, int]] = field(default_factory=dict)
     pending_reconcile: set[int] = field(default_factory=set)
     unadopted_lights: set[int] = field(default_factory=set)
     startup_off_lights: set[int] = field(default_factory=set)
     not_responding: set[int] = field(default_factory=set)
+    refused_lights: dict[int, str] = field(default_factory=dict)
     drift_ticks: dict[int, datetime] = field(default_factory=dict)
     colour_drift_ticks: dict[int, datetime] = field(default_factory=dict)
     pending_re_on: dict[int, datetime] = field(default_factory=dict)
     scene_windows: dict[str, tuple[str, datetime]] = field(default_factory=dict)
     pending_lifx_second: dict[int, PendingLifxReport] = field(default_factory=dict)
     automation_enabled: bool = False
-    # Restart sensor-reread window tracking (30 s after restart until sensor reports)
-    restart_at: datetime | None = None
     rooms_awaiting_sensor_reread: set[str] = field(default_factory=set)
 
 
@@ -417,25 +434,21 @@ def save_state(path: str | Path, state: PersistedState) -> None:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
-        for attempt in range(20):
-            try:
-                os.replace(tmp_name, p)
-                break
-            except PermissionError:
-                if attempt == 19:
-                    raise
-                sleep(0.01)
+        os.replace(tmp_name, p)
     except Exception:
-        if os.path.exists(tmp_name):
+        try:
             os.unlink(tmp_name)
+        except OSError:
+            pass
         raise
 
 
 def load_state(path: str | Path) -> PersistedState:
     """Load persisted state from JSON file (returns empty state if missing)."""
     p = Path(path)
-    if not p.exists():
+    try:
+        with p.open("r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except FileNotFoundError:
         return PersistedState()
-    with p.open("r", encoding="utf-8") as fh:
-        raw = json.load(fh)
     return PersistedState.from_dict(raw)

@@ -12,12 +12,17 @@ from dls.config import HouseConfig, LightConfig, RoomConfig
 from dls.curve import evaluate_curve, resolve_time_expr, round_half_up
 from dls.daylight import DaylightTracker, own_light_lux
 from dls.feedback import (
+    active_scene,
     close_expired_scene_windows,
     handle_light_report,
     handle_scene_event,
     adopt_lifx_timeouts,
+    matches_kelvin,
+    matches_target,
     queue_snapshot,
     reconcile_light,
+    reported_target,
+    within_periodic_fade,
 )
 from dls.model import away_lamp_active, desired, desired_cct
 from dls.occupancy import OccupancyEvent, OccupancyManager
@@ -98,6 +103,18 @@ class AutomationEvent:
 
 
 @dataclass(frozen=True)
+class LinkDownEvent:
+    pass
+
+
+@dataclass(frozen=True)
+class AckEvent:
+    seq: int
+    ok: bool
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
 class SnapEvent:
     reports: list[LightReport]
     reconcile: bool = True
@@ -113,8 +130,26 @@ BrainEvent = Union[
     LightReportEvent,
     SceneEvent,
     AutomationEvent,
+    LinkDownEvent,
+    AckEvent,
     SnapEvent,
 ]
+
+
+@dataclass(frozen=True)
+class WriterEntry:
+    time: datetime
+    light_id: int
+    level: int | None
+    src: str
+    would: int | None = None
+
+
+def _state_error_reason(exc: Exception) -> str:
+    # OSError's full string contains local state and temporary file paths.
+    if isinstance(exc, OSError):
+        return exc.strerror or type(exc).__name__
+    return str(exc) or type(exc).__name__
 
 
 class Brain:
@@ -129,12 +164,23 @@ class Brain:
     ) -> None:
         self.config = config
         self.state_path = Path(state_path) if state_path is not None and not config.shadow else None
+        self._state_read_alert: str | None = None
+        self._state_write_alert: str | None = None
         if config.shadow:
             self.state = PersistedState()
         elif state is not None:
             self.state = state
         elif self.state_path is not None:
-            self.state = load_state(self.state_path)
+            try:
+                self.state = load_state(self.state_path)
+            except Exception as exc:
+                self._state_read_alert = f"state file unreadable: {_state_error_reason(exc)}"
+                try:
+                    if not self.state_path.is_dir():
+                        self.state_path.replace(self.state_path.with_suffix(self.state_path.suffix + ".bad"))
+                except OSError:
+                    pass
+                self.state = PersistedState()
         else:
             self.state = PersistedState()
 
@@ -150,13 +196,14 @@ class Brain:
             lid for lid, light in config.lights_by_id.items() if light.room_id in self._first_start_rooms
         }
         self.shadow_log: list[Command] = []
+        self.writer_log: list[WriterEntry] = []
+        self._unknown_writes: set[int] = set()
         self.snapshot_requested = False
         self._automation_walk_in: set[str] = set()
-        self._automation_reported = False
         self._has_snapshot = False
+        self._reconcile_next_snapshot = False
         self._started_at: datetime | None = restarted_at
         self.reread_sensors: set[str] = set()
-        self.alerts: list[str] = []
         self.sensor_rooms = tuple(rid for rid, room in config.rooms.items() if rid in owned_rooms and room.source == "sensor")
         self.assumed_rooms = tuple(rid for rid, room in config.rooms.items() if rid in owned_rooms and room.source == "assumed")
         self.daylight_rooms = tuple(
@@ -173,7 +220,6 @@ class Brain:
         for lid, ccmd in self.state.last_colour_cmds.items():
             self.volatile.colour_drift_ticks[lid] = ccmd.sent_time
         if restarted_at is not None and not config.shadow:
-            self.volatile.restart_at = restarted_at
             self.volatile.rooms_awaiting_sensor_reread = {
                 rid for rid in self.sensor_rooms
             }
@@ -182,6 +228,8 @@ class Brain:
         if restarted_at is not None:
             for rid in self.daylight_rooms:
                 self.daylight.prune(rid, restarted_at)
+                room_daylight = self.daylight.rooms[rid]
+                room_daylight.restart_warmup = not config.shadow and len(room_daylight.samples) < 3
         self.occupancy = OccupancyManager(config, self.state)
         self.sender = Sender(config, self.state, self.volatile)
         self._last_saved_snapshot: dict | None = None
@@ -203,10 +251,79 @@ class Brain:
 
     def save(self) -> None:
         if self.state_path is not None:
-            snap = self.state.to_dict()
-            if snap != self._last_saved_snapshot:
-                save_state(self.state_path, self.state)
-                self._last_saved_snapshot = snap
+            try:
+                snap = self.state.to_dict()
+                if self._state_write_alert is not None or snap != self._last_saved_snapshot:
+                    save_state(self.state_path, self.state)
+                    self._last_saved_snapshot = snap
+                    self._state_write_alert = None
+            except Exception as exc:
+                self._state_write_alert = f"state file write failed: {_state_error_reason(exc)}"
+
+    @property
+    def alerts(self) -> list[str]:
+        alerts = [
+            f"Room {rid} sensors unavailable" for rid in self.sensor_rooms if self.state.rooms[rid].degraded
+        ]
+        alerts.extend(alert for alert in (self._state_read_alert, self._state_write_alert) if alert is not None)
+        away = not self.occupancy.effectively_home()
+        for lid in sorted(self._unknown_writes):
+            room = self.config.rooms[self.config.lights_by_id[lid].room_id]
+            if away or (room.source == "sensor" and self.state.rooms[room.id].occupancy == "vacant"):
+                alerts.append(f"Light {lid} unknown writer")
+        return alerts
+
+    def next_deadline(self) -> datetime | None:
+        return self.occupancy.next_deadline()
+
+    def _automation_off(self) -> None:
+        self.sender.stop()
+        self.snapshot_requested = False
+        self._automation_walk_in.clear()
+
+    def _log_writer(self, report: LightReport, now: datetime, *, periodic: bool = False) -> None:
+        lid = report.light_id
+        if lid not in self.watched_lights:
+            return
+        light = self.config.lights_by_id[lid]
+        last = self.state.last_level_cmds.get(lid)
+        colour = self.state.last_colour_cmds.get(lid)
+        level = reported_target(report)
+        previous = self.volatile.latest_reports.get(lid)
+        previous_level = reported_target(previous) if previous is not None else None
+        colour_ours = colour is not None and matches_kelvin(report, colour.kelvin)
+        colour_differs = colour is not None and report.kelvin is not None and not colour_ours
+        level_ours = last is not None and matches_target(report, last.target)
+        would = None
+        scene = active_scene(light, now, self.volatile)
+        if scene is not None:
+            src = "scene"
+        elif self.config.shadow:
+            src = "dls"
+        elif (
+            (level_ours and not colour_differs)
+            or (last is None and colour_ours and level is not None and level == previous_level)
+            or (periodic and within_periodic_fade(report, self.state))
+        ):
+            src = "dls"
+        else:
+            src = "unknown"
+        if self.config.shadow and last is not None and level is not None and level != last.target:
+            would = last.target
+        self.writer_log.append(WriterEntry(now, lid, report.level, src, would))
+        if level is None or (previous is not None and report.reported_at < previous.reported_at):
+            return
+        if src != "unknown":
+            self._unknown_writes.discard(lid)
+        elif colour_differs or (previous is None and level != 0) or (
+            previous is not None and level != previous_level
+        ):
+            room = self.config.rooms[light.room_id]
+            vacant = room.source == "sensor" and self.state.rooms[room.id].occupancy == "vacant"
+            if vacant or not self.occupancy.effectively_home():
+                self._unknown_writes.add(lid)
+            else:
+                self._unknown_writes.discard(lid)
 
     def _local_now(self, now: datetime) -> datetime:
         tz = self.config.location.tz
@@ -292,16 +409,30 @@ class Brain:
             if isinstance(ev, AutomationEvent):
                 if ev.enabled and not self.volatile.automation_enabled:
                     self.snapshot_requested = True
-                    if self._automation_reported or self._has_snapshot:
-                        self._automation_walk_in.update(self.sensor_rooms)
+                    self._reconcile_next_snapshot = True
+                    self._automation_walk_in.update(self.sensor_rooms)
                 elif not ev.enabled:
-                    self.snapshot_requested = False
-                    self._automation_walk_in.clear()
-                    self.volatile.pending_confirms.clear()
-                    self.volatile.pending_colour_confirms.clear()
+                    self._automation_off()
+                    commands.clear()
                     scene_commands.clear()
                 self.volatile.automation_enabled = ev.enabled
-                self._automation_reported = True
+            elif isinstance(ev, LinkDownEvent):
+                self._automation_off()
+                self.volatile.latest_commands.clear()
+                self.volatile.pending_reconcile.clear()
+                self._reconcile_next_snapshot = True
+                commands.clear()
+                scene_commands.clear()
+            elif isinstance(ev, AckEvent):
+                if not ev.ok and ev.reason is not None:
+                    was_enabled = self.volatile.automation_enabled
+                    retry = self.sender.refuse(ev.seq, ev.reason, now)
+                    if retry is not None:
+                        commands.append(retry)
+                    if was_enabled and not self.volatile.automation_enabled:
+                        self._automation_off()
+                        commands.clear()
+                        scene_commands.clear()
             elif isinstance(ev, PhoneEvent):
                 self.occupancy.phone_states[ev.phone_id] = ev.home
             elif isinstance(ev, ArrivalTriggerEvent):
@@ -336,6 +467,7 @@ class Brain:
                 if ev.light_id in self.watched_lights and 0 < ev.min_k <= ev.max_k:
                     self.volatile.kelvin_ranges[ev.light_id] = (ev.min_k, ev.max_k)
             elif isinstance(ev, LightReportEvent):
+                self._log_writer(ev.report, now)
                 handle_light_report(ev.report, now, self.config, self.state, self.volatile)
             elif isinstance(ev, SceneEvent):
                 levels = handle_scene_event(
@@ -344,9 +476,16 @@ class Brain:
                 if self.volatile.automation_enabled or self.config.shadow:
                     scene_commands.extend(levels)
             elif isinstance(ev, SnapEvent):
-                if ev.reconcile:
+                if ev.reconcile or self._reconcile_next_snapshot:
                     self.snapshot_requested = False
                     self._has_snapshot = True
+                    self._reconcile_next_snapshot = False
+                    reported_ids = {report.light_id for report in ev.reports}
+                    for rid in tuple(self._automation_walk_in):
+                        if any(lt.id not in reported_ids for lt in self.config.rooms[rid].enabled_lights):
+                            self._automation_walk_in.discard(rid)
+                    for report in ev.reports:
+                        self._log_writer(report, now)
                     queue_snapshot(ev.reports, self.volatile, self.watched_lights)
                     if now - self._started_at < timedelta(seconds=30):
                         self.volatile.rooms_awaiting_sensor_reread.update(
@@ -354,6 +493,7 @@ class Brain:
                         )
                 else:
                     for report in ev.reports:
+                        self._log_writer(report, now, periodic=True)
                         handle_light_report(report, now, self.config, self.state, self.volatile, periodic=True)
 
         reread_rooms = set()
@@ -380,10 +520,6 @@ class Brain:
                 awaiting_reread=rid in self.volatile.rooms_awaiting_sensor_reread,
                 reread=rid in reread_rooms and not snapshot_valid(self.state.rooms[rid].snapshot, now),
             )
-        self.alerts = [
-            f"Room {rid} sensors unavailable" for rid in self.sensor_rooms
-            if self.state.rooms[rid].degraded
-        ]
 
         old_eff = self.occupancy.effectively_home()
         home_entered, home_exited, house_events = self.occupancy.update_house_presence(
@@ -449,7 +585,7 @@ class Brain:
     def _lux_level(self, room: RoomConfig, now: datetime, has_table: bool) -> float | None:
         levels = []
         for light in room.enabled_lights:
-            level = expected_level_at(light.id, now, self.state, self.volatile)
+            level = expected_level_at(light.id, now, self.state, self.volatile, shadow=self.config.shadow)
             last = self.state.last_level_cmds.get(light.id)
             report = self.volatile.latest_reports.get(light.id)
             if not has_table and (
@@ -517,7 +653,10 @@ class Brain:
 
         fac, _, _ = self.daylight.factor(room.id, now)
         commanded_lights: set[int] = set()
-        if room.id in self._automation_walk_in and known_occupancy:
+        if (
+            room.id in self._automation_walk_in and not self._reconcile_next_snapshot
+            and all(lt.id not in self.volatile.pending_reconcile for lt in room.enabled_lights)
+        ):
             self._automation_walk_in.discard(room.id)
             if rs.occupancy == "people" and all(
                 current_levels[lt.id] == 0 and lt.id not in self.state.overrides
@@ -642,6 +781,11 @@ class Brain:
                         if self._emit(commands, lt, 0, trans, now):
                             commanded_lights.add(lt.id)
 
+        # A new sensor entry is current evidence. Steady-state commands wait
+        # while the switch-on check still needs to reconcile earlier reports.
+        if room.id in self._automation_walk_in and self._reconcile_next_snapshot and self._has_snapshot:
+            return
+
         for lt in room.enabled_lights:
             due = self.volatile.pending_re_on.get(lt.id)
             if due is None or now < due:
@@ -722,9 +866,7 @@ class Brain:
                 else:
                     last_dt = self.volatile.drift_ticks.get(lt.id)
                     warming_up = (
-                        self.volatile.restart_at is not None and room.daylight is not None
-                        and profile.daylight and self.daylight.in_daylight_window(now)
-                        and len(self.daylight.rooms[room.id].samples) < 3
+                        self.daylight.rooms[room.id].restart_warmup and self.daylight.in_daylight_window(now)
                     )
                     if abs(tgt.level - curr) >= 1 and (
                         last_dt is None or (now - last_dt) >= DRIFT_INTERVAL
@@ -878,5 +1020,5 @@ class Brain:
             if last is not None and last.transition_type == transition and last.sent_time >= start:
                 baseline = last.fade_plan_start_level
             if baseline is None:
-                baseline = expected_level_at(light.id, now, self.state, self.volatile)
+                baseline = expected_level_at(light.id, now, self.state, self.volatile, shadow=self.config.shadow)
         self._emit(commands, light, level, transition, now, explicit_fade_ms=ms, fade_plan_start_level=baseline)

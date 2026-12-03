@@ -15,6 +15,7 @@
   <capabilities />
   <config>
     <script file="driver.lua" />
+    <documentation>ApplyScene sends the scene to the connected brain even when Automation is Off. ROOM and SCENE must each be a single token without whitespace or control characters. Invalid values set Last Error to "ApplyScene: invalid room or scene". When no brain is connected, the scene is dropped and Last Error shows "ApplyScene: no brain connected".</documentation>
     <properties>
       <property>
         <name>Driver Version</name>
