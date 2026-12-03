@@ -122,3 +122,39 @@ Result after adjudication, from `tools/dls-brain`,
 with no environment set: **98 passed, 0 failed** (72 judge_rt tests plus the new
 guard, arrival and session-end tests, and 26 builder tests). `check_public.py`
 over `tests/judge_rt`: 0 findings.
+
+## Adjudication 2 (builder round 4, 217e30a)
+
+Inputs: `STEP5-FABLE-REVIEW.md`, `STEP5-REPORT.md` "Round 4", the main run's
+rulings (all three behaviour changes intended). Before: 103 passed, 3 failed.
+
+| Item | Ruling | Judge change |
+|---|---|---|
+| Binary tracking alone is no longer motion (Fable 3) | Intended. | `test_rt07_mapping_one_field_per_event` and `test_rt07_watcher_hook_end_to_end` now require no `track=True` from tracking alone; a still tracked target must give `occupancy=True`. |
+| Rebuild after ten failures waits 30 s (Fable 6) | Intended. | `test_rt09_ten_failures_rebuild_the_brain` became `..._after_30s` (no rebuild in the first 3 s, old link closed, rebuild at 28-33 s, real time) plus `test_rt09_stop_interrupts_the_rebuild_wait` (stop returns within 5 s, no rebuild). |
+
+New judge tests (`test_rt_round4.py`, scripted ground truth):
+
+| Test | Covers |
+|---|---|
+| `test_r4_still_target_is_never_motion` | 3 min of LD2450 positions jittering +-20 mm: never `track=True`; presence still reported |
+| `test_r4_moving_target_is_motion_then_lapses` | a 0.4 m move gives motion within 2 s of the move; motion lapses after the window |
+| `test_r4_jump_between_slots_is_not_motion` | two still targets in different slots are not displacement |
+| `test_r4_still_target_reaches_the_stuck_static_guard` | adapter -> real `Brain` -> judge `FakeActuator`, 22:50 for 3 h: walk-in lights 331; a still target lets the stuck-static guard darken the room; a target moving 0.4 m every 30 s keeps it lit throughout (outcome read from the light model, not brain state) |
+| `test_r4_boot_change_waits_for_two_agreeing_snaps` | first start: one SNAP; after a new bootId with stable levels: two SNAPs about 1 s apart, then one reconcile SnapEvent, no alert |
+| `test_r4_boot_change_unstable_levels_cap_at_three_with_alert` | levels changed before every SNAP: three SNAPs, exactly one reconcile SnapEvent (the third), alert raised |
+| `test_r4_any_start_exception_keeps_the_legacy_feed[*]` | ImportError, missing `dls2rt.runtime`, ValueError, RuntimeError, OSError at DLS 2 start: `start_dls2()` returns None, no actuator connection, 8730 trace identical to 1.6.7 |
+| `test_r4_l_lines_per_minute_logged_each_minute` | runtime's own link against the fake actuator (60 s period scaled to 0.5 s by wrapping `asyncio.sleep` for that constant): a record every period, idle periods log 0, the counts sum to the L lines the actuator sent |
+
+Note for the owner: the still-target rule plus `evidence: [track]` means a
+night walk-in on the bar EPP now needs a target that moves 0.3 m within 60 s
+(in the judge's scenario the walk-in target moves 0.4 m every 10 s). That
+matches Fable 3's intent; the shadow week's `ld2450_target` lines should
+confirm a real walk-in meets it.
+
+`l_lines_per_minute` is counted only by the runtime's own link; a
+`link_factory` injected by tests gets no counter. Not a defect in production.
+
+No builder bug kept red. Result, from `tools/dls-brain`,
+`.venv\Scripts\python.exe -m pytest tests/judge_rt tests/rt -q -p no:cacheprovider`:
+**119 passed, 0 failed** (3 min 13 s).
