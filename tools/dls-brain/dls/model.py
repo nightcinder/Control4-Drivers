@@ -74,7 +74,7 @@ def wake_desired_level(
     if ramp_sec <= 0 or steps <= 0:
         return room.wake.level
     step_interval = ramp_sec / steps
-    # Step 1 starts at wake_start (06:15 -> 1, 06:17 -> 2, ..., 06:23 -> 5, 06:25 -> 6)
+    # Step 1 ends one interval after wake_start. The sender starts its fade up to 60 s before that mark.
     step_idx = min(steps, int(elapsed // step_interval) + 1)
     return step_idx
 

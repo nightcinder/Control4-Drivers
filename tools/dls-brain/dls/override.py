@@ -159,6 +159,22 @@ def is_in_hours(room: RoomConfig, now: datetime, config: HouseConfig) -> bool:
     return start_dt <= local_now < end_dt
 
 
+def end_fade_window(
+    room: RoomConfig, now: datetime, config: HouseConfig,
+) -> tuple[datetime, datetime] | None:
+    if room.hours is None:
+        return None
+    duration = config.profiles[room.profile].end_fade
+    local = now.astimezone(config.location.tz)
+    for day in (local.date(), local.date() - timedelta(days=1)):
+        start = resolve_time_expr(
+            room.hours[1], day, config.wake_workday, config.wake_weekend, location=config.location,
+        )
+        if start <= local < start + duration:
+            return start, start + duration
+    return None
+
+
 def record_override(
     light: LightConfig,
     level: int,
@@ -166,6 +182,8 @@ def record_override(
     now: datetime,
     config: HouseConfig,
     state: PersistedState,
+    *,
+    end_time: datetime | None = None,
 ) -> OverrideRecord:
     """Record or update an override for a light."""
     room = config.rooms[light.room_id]
@@ -175,6 +193,7 @@ def record_override(
         kind=kind,
         set_time=now,
         glide_baseline=1.0,
+        end_time=end_time,
     )
     state.overrides[light.id] = ov
     return ov
@@ -203,9 +222,11 @@ def expire_assumed_overrides(
     cleared: list[int] = []
     for lt in room.enabled_lights:
         ov = state.overrides.get(lt.id)
-        if ov is None or ov.kind == "hand_outside_hours":
+        if ov is None or ov.kind in ("hand_outside_hours", "end_fade_raise"):
             continue
-        if ov.kind == "wake_hand" and room.wake is not None:
+        if ov.kind == "end_fade_off":
+            expired = ov.end_time is not None and now >= ov.end_time
+        elif ov.kind == "wake_hand" and room.wake is not None:
             hold_until = datetime.combine(
                 ov.set_time.astimezone(config.location.tz).date(),
                 room.wake.hold_until, tzinfo=config.location.tz,

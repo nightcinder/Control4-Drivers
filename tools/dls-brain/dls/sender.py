@@ -159,9 +159,11 @@ class Sender:
 
     def current_known_kelvin(self, light_id: int) -> int | None:
         rep = self.volatile.latest_reports.get(light_id)
+        last = self.state.last_colour_cmds.get(light_id)
+        if self.config.shadow and last is not None and (rep is None or rep.reported_at < last.sent_time):
+            return last.kelvin
         if rep is not None and rep.kelvin is not None:
             return rep.kelvin
-        last = self.state.last_colour_cmds.get(light_id)
         if last is not None:
             return last.kelvin
         return None
@@ -177,17 +179,21 @@ class Sender:
         ov = self.state.overrides.get(light_id)
         if ov is not None and (last is None or last.sent_time < ov.set_time):
             return rep is not None and matches_target(rep, ov.level)
+        if self.config.shadow:
+            return rep is not None and rep.level is not None
         if last is None:
             return rep is None or rep.level is not None
         return rep is not None and rep.reported_at >= last.sent_time and matches_target(rep, last.target)
 
     def can_send(
         self, light: LightConfig, target: int, transition: str,
-        *, colour: bool = False, glide: bool = False,
+        *, colour: bool = False, glide: bool = False, now: datetime,
     ) -> bool:
         lid = light.id
         room = self.config.rooms[light.room_id]
-        if not self.volatile.automation_enabled or not light.enabled or not room.enabled or room.owner != "brain":
+        if not room.enabled or not light.enabled or (
+            not self.config.shadow and (not self.volatile.automation_enabled or room.owner != "brain")
+        ):
             return False
         if (
             room.id in self.volatile.rooms_awaiting_sensor_reread
@@ -197,7 +203,13 @@ class Sender:
         ):
             return False
         ov = self.state.overrides.get(lid)
-        if ov is not None and (colour or (not glide and transition not in ("scene", "grace_restore"))):
+        if colour and lid in self.state.colour_holds and now < self.state.colour_holds[lid].end_time:
+            return False
+        held_fade = (
+            ov is not None and ov.kind == "end_fade_raise" and transition == "hours_end"
+            and ov.end_time is not None and now >= ov.end_time
+        )
+        if ov is not None and (colour or (not glide and not held_fade and transition not in ("scene", "grace_restore"))):
             return False
         rep = self.volatile.latest_reports.get(lid)
         if rep is not None and rep.level is None and (colour or transition in BLIND_CHECK_TRANSITIONS):
@@ -222,9 +234,10 @@ class Sender:
         seq = self.volatile.cmd_seq
         self.state.last_colour_cmds[light_id] = LastColourCommand(kelvin=kelvin, sent_time=now)
         self.volatile.colour_drift_ticks[light_id] = now
-        self.volatile.pending_colour_confirms[light_id] = PendingConfirm(
-            seq, kelvin, True, kelvin, now, fade_ms, transition, priority=priority,
-        )
+        if not self.config.shadow:
+            self.volatile.pending_colour_confirms[light_id] = PendingConfirm(
+                seq, kelvin, True, kelvin, now, fade_ms, transition, priority=priority,
+            )
         return Command("CCT", seq, light_id, kelvin, fade_ms, transition, priority, now)
 
     def stepped_target(
@@ -235,12 +248,14 @@ class Sender:
         if current == target:
             return None
         last = self.state.last_level_cmds.get(light.id)
-        if last is not None and last.transition_type == transition:
+        if last is not None and last.transition_type == transition and last.sent_time >= start:
             start = max(start, last.fade_end)
-        if now < start:
+        if now < start or start >= end:
             return None
         slots = min(abs(target - current), max(1, math.ceil((end - start).total_seconds() / 60)))
-        step_end = start + (end - start) / slots
+        interval = (end - start) / slots
+        start += interval * min(slots - 1, (now - start) // interval)
+        step_end = min(end, start + interval)
         if now < step_end - timedelta(seconds=60):
             return None
         step, _ = stepped_fade_next_target(current, target, start, end)
@@ -308,12 +323,18 @@ class Sender:
         explicit_fade_ms: int | None = None,
         ignore_dead_band: bool = False,
         glide: bool = False,
+        fade_plan_start_level: float | None = None,
     ) -> list[Command]:
         """Emit CCT (if turning on from 0) + SET level command, respecting S4/S7/dead-band."""
-        if not self.can_send(light, target, transition, glide=glide):
+        if not self.can_send(light, target, transition, glide=glide, now=now):
             return []
 
         curr = self.current_known_level(light.id)
+        room_state = self.state.rooms[light.room_id]
+        if transition == "walk_in" and target < expected_level_at(light.id, now, self.state, self.volatile):
+            return []
+        if target == 0 and transition not in ("scene", "re_on") and room_state.occupancy in ("people", "clearing", "uncertain"):
+            return []
         if not ignore_dead_band and abs(target - curr) < 1:
             return []
 
@@ -327,7 +348,7 @@ class Sender:
         # A preface is allowed with the same readiness and lane as its SET.
         kelvin = self._colour_target(light.id, desired_cct_k)
         if curr == 0 and target > 0 and kelvin is not None and self.can_send(
-            light, target, transition, colour=True,
+            light, target, transition, colour=True, now=now,
         ):
             cmds.append(self._colour_command(light.id, kelvin, now, transition, priority, preface=True))
 
@@ -352,18 +373,14 @@ class Sender:
             sent_time=now,
             fade_end=now + timedelta(milliseconds=fade_ms),
             transition_type=transition,
+            fade_plan_start_level=fade_plan_start_level,
         )
         self.volatile.drift_ticks[light.id] = now
-        self.volatile.pending_confirms[light.id] = PendingConfirm(
-            seq=seq,
-            target=target,
-            is_cct=False,
-            kelvin=None,
-            sent_time=now,
-            fade_ms=fade_ms,
-            transition_type=transition,
-            priority=priority,
-        )
+        if not self.config.shadow:
+            self.volatile.pending_confirms[light.id] = PendingConfirm(
+                seq=seq, target=target, is_cct=False, kelvin=None, sent_time=now,
+                fade_ms=fade_ms, transition_type=transition, priority=priority,
+            )
         return cmds
 
     def send_colour_drift(
@@ -376,7 +393,7 @@ class Sender:
         lid = light.id
         target = self._colour_target(lid, target_kelvin)
         if (
-            target is None or not self.can_send(light, target, "drift", colour=True)
+            target is None or not self.can_send(light, target, "drift", colour=True, now=now)
             or not self.can_send_blind_checked(lid, "drift") or lid in self.volatile.pending_colour_confirms
             or self.current_known_level(lid) <= 0
         ):
@@ -393,7 +410,7 @@ class Sender:
             return []
         return [self._colour_command(lid, value, now, "drift", False)]
 
-    def _retry_allowed(self, light: LightConfig, pending: PendingConfirm) -> bool:
+    def _retry_allowed(self, light: LightConfig, pending: PendingConfirm, now: datetime) -> bool:
         lid = light.id
         rs = self.state.rooms[light.room_id]
         transition = pending.transition_type
@@ -403,6 +420,7 @@ class Sender:
         if not self.can_send(
             light, pending.target, transition, colour=pending.is_cct,
             glide=override is not None and transition == "drift",
+            now=now,
         ):
             return False
         if pending.is_cct:
@@ -415,6 +433,8 @@ class Sender:
             return override is not None and override.kind == "scene"
         if transition in ("robot_on", "people_to_robot"):
             return rs.occupancy == "robot"
+        if transition == "hours_end":
+            return rs.occupancy == "vacant"
         if pending.target == 0:
             return rs.occupancy == "vacant"
         if transition == "home_away_edge" and rs.occupancy == "vacant":
@@ -424,7 +444,7 @@ class Sender:
 
     def process_confirm_timeouts(self, now: datetime) -> list[Command]:
         """Retry the latest unconfirmed commands while their transition still applies."""
-        if not self.volatile.automation_enabled:
+        if not self.volatile.automation_enabled or self.config.shadow:
             return []
         commands: list[Command] = []
         for pending_by_light in (self.volatile.pending_confirms, self.volatile.pending_colour_confirms):
@@ -432,7 +452,7 @@ class Sender:
                 elapsed = now - pending.sent_time
                 if elapsed < CONFIRM_TIMEOUT:
                     continue
-                if not self._retry_allowed(self.config.lights_by_id[lid], pending):
+                if not self._retry_allowed(self.config.lights_by_id[lid], pending, now):
                     pending_by_light.pop(lid)
                     continue
                 if pending.retries == 0:

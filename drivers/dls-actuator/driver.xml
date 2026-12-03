@@ -1,12 +1,12 @@
 <devicedata>
-  <version>2</version>
+  <version>3</version>
   <manufacturer>Custom</manufacturer>
   <name>DLS Actuator</name>
-  <description>DLS Actuator version 0.2.0</description>
+  <description>DLS Actuator version 0.3.0</description>
   <model>DLS Actuator</model>
   <creator>Custom</creator>
   <created>12/02/2026 12:00 PM</created>
-  <modified>12/02/2026 08:15 PM</modified>
+  <modified>12/03/2026 02:35 AM</modified>
   <control>lua_gen</control>
   <controlmethod>other</controlmethod>
   <driver>DriverWorks</driver>
@@ -19,7 +19,7 @@
       <property>
         <name>Driver Version</name>
         <type>STRING</type>
-        <default>0.2.0</default>
+        <default>0.3.0</default>
         <readonly>true</readonly>
       </property>
       <property>

@@ -28,9 +28,10 @@ class OverrideRecord:
 
     level: int
     is_off: bool
-    kind: str  # "hand" | "scene" | "hand_outside_hours"
+    kind: str
     set_time: datetime
     glide_baseline: float = 1.0  # lowest g observed since baseline time b
+    end_time: datetime | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -39,6 +40,7 @@ class OverrideRecord:
             "kind": self.kind,
             "set_time": _dt_to_iso(self.set_time),
             "glide_baseline": self.glide_baseline,
+            "end_time": _dt_to_iso(self.end_time),
         }
 
     @classmethod
@@ -51,7 +53,15 @@ class OverrideRecord:
             kind=str(d["kind"]),
             set_time=dt,
             glide_baseline=float(d.get("glide_baseline", 1.0)),
+            end_time=_iso_to_dt(d.get("end_time")),
         )
+
+
+@dataclass
+class ColourHold:
+    kelvin: int
+    set_time: datetime
+    end_time: datetime
 
 
 @dataclass
@@ -63,6 +73,7 @@ class LastLevelCommand:
     sent_time: datetime
     fade_end: datetime
     transition_type: str
+    fade_plan_start_level: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,6 +82,7 @@ class LastLevelCommand:
             "sent_time": _dt_to_iso(self.sent_time),
             "fade_end": _dt_to_iso(self.fade_end),
             "transition_type": self.transition_type,
+            "fade_plan_start_level": self.fade_plan_start_level,
         }
 
     @classmethod
@@ -84,6 +96,7 @@ class LastLevelCommand:
             sent_time=st,
             fade_end=fe,
             transition_type=str(d["transition_type"]),
+            fade_plan_start_level=d.get("fade_plan_start_level"),
         )
 
 
@@ -161,6 +174,8 @@ class RoomPersistedState:
     robot_present: bool = False
     robot_since: datetime | None = None
     lux_samples: list[tuple[datetime, float, float]] = field(default_factory=list)
+    static_since: dict[str, datetime] = field(default_factory=dict)
+    static_distrusted: set[str] = field(default_factory=set)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -184,6 +199,8 @@ class RoomPersistedState:
             "robot_present": self.robot_present,
             "robot_since": _dt_to_iso(self.robot_since),
             "lux_samples": [(at.isoformat(), lux, level) for at, lux, level in self.lux_samples],
+            "static_since": {sensor: at.isoformat() for sensor, at in self.static_since.items()},
+            "static_distrusted": sorted(self.static_distrusted),
         }
 
     @classmethod
@@ -219,6 +236,10 @@ class RoomPersistedState:
                 (datetime.fromisoformat(at), float(lux), float(level))
                 for at, lux, level in d.get("lux_samples", [])
             ],
+            static_since={
+                sensor: datetime.fromisoformat(at) for sensor, at in d.get("static_since", {}).items()
+            },
+            static_distrusted=set(d.get("static_distrusted", [])),
         )
 
 
@@ -263,6 +284,7 @@ class PersistedState:
     last_colour_cmds: dict[int, LastColourCommand] = field(default_factory=dict)
     rooms: dict[str, RoomPersistedState] = field(default_factory=dict)
     house: HousePersistedState = field(default_factory=HousePersistedState)
+    colour_holds: dict[int, ColourHold] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -275,6 +297,10 @@ class PersistedState:
             },
             "rooms": {k: v.to_dict() for k, v in self.rooms.items()},
             "house": self.house.to_dict(),
+            "colour_holds": {
+                str(lid): [hold.kelvin, hold.set_time.isoformat(), hold.end_time.isoformat()]
+                for lid, hold in self.colour_holds.items()
+            },
         }
 
     @classmethod
@@ -297,6 +323,10 @@ class PersistedState:
                 for k, v in (d.get("rooms") or {}).items()
             },
             house=HousePersistedState.from_dict(d.get("house") or {}),
+            colour_holds={
+                int(lid): ColourHold(int(kelvin), datetime.fromisoformat(start), datetime.fromisoformat(end))
+                for lid, (kelvin, start, end) in (d.get("colour_holds") or {}).items()
+            },
         )
 
     def prune_unowned(self, owned_rooms: set[str], owned_lights: set[int]) -> None:
@@ -309,6 +339,7 @@ class PersistedState:
         self.last_colour_cmds = {
             k: v for k, v in self.last_colour_cmds.items() if k in owned_lights
         }
+        self.colour_holds = {k: v for k, v in self.colour_holds.items() if k in owned_lights}
 
 
 @dataclass
@@ -362,13 +393,14 @@ class VolatileState:
     kelvin_ranges: dict[int, tuple[int, int]] = field(default_factory=dict)
     pending_reconcile: set[int] = field(default_factory=set)
     unadopted_lights: set[int] = field(default_factory=set)
+    startup_off_lights: set[int] = field(default_factory=set)
     not_responding: set[int] = field(default_factory=set)
     drift_ticks: dict[int, datetime] = field(default_factory=dict)
     colour_drift_ticks: dict[int, datetime] = field(default_factory=dict)
     pending_re_on: dict[int, datetime] = field(default_factory=dict)
     scene_windows: dict[str, tuple[str, datetime]] = field(default_factory=dict)
     pending_lifx_second: dict[int, PendingLifxReport] = field(default_factory=dict)
-    automation_enabled: bool = True
+    automation_enabled: bool = False
     # Restart sensor-reread window tracking (30 s after restart until sensor reports)
     restart_at: datetime | None = None
     rooms_awaiting_sensor_reread: set[str] = field(default_factory=set)
