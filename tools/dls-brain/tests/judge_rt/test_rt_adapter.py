@@ -55,7 +55,8 @@ def test_rt07_mapping_one_field_per_event(cfg):
     assert ("laundry_ep1", {"pir": True}) in got
     assert ("bar_epp", {"occupancy": True}) in got
     assert ("bar_epp", {"pir": False}) in got
-    assert ("bar_epp", {"track": True}) in got
+    # Adjudication 2: binary tracking alone is not motion (the target must move, Fable item 3)
+    assert ("bar_epp", {"track": True}) not in got, "tracking without target movement must not be motion"
     assert all(len(only(e)) == 1 for e in evs), "inputs are never merged: one field per SensorEvent"
 
 
@@ -185,8 +186,11 @@ def test_rt07_watcher_hook_end_to_end(cfg, monkeypatch):
             assert await wait_until(lambda: any(isinstance(e, SensorEvent) and e.sensor_id == "laundry_ep1"
                                                 and e.pir is True for e in out), 1)
             assert w.state[("laundry-ep1.test", "mmwave")] is True, "old tracker state must still update"
-            assert any(isinstance(e, SensorEvent) and e.sensor_id == "bedroom_epp" and e.track is True for e in out), \
-                "a brain-only sensor (add_device) must reach the adapter"
+            # Adjudication 2: a still tracking target counts as presence, not motion
+            assert any(isinstance(e, SensorEvent) and e.sensor_id == "bedroom_epp" and e.occupancy is True
+                       for e in out), "a brain-only sensor (add_device) must reach the adapter"
+            assert not any(isinstance(e, SensorEvent) and e.sensor_id == "bedroom_epp" and e.track is True
+                           for e in out), "tracking without target movement must not be motion"
             n = len(out)
             dev.drop()
             assert await wait_until(lambda: any(isinstance(e, SensorLostEvent) for e in out[n:]), 2)

@@ -298,21 +298,51 @@ def test_rt09_step_exception_alerts_and_loop_runs_on(tmp_path):
     run(body())
 
 
-def test_rt09_ten_failures_rebuild_the_brain(tmp_path):
+def _ten_failures(rig):
+    async def go():
+        for _ in range(14):
+            rig.submit(PhoneEvent("judge", True))
+            await asyncio.sleep(0.06)
+    return go()
+
+
+def test_rt09_ten_failures_rebuild_the_brain_after_30s(tmp_path):
+    """Adjudication 2 (Fable item 6): after ten failed steps the brain is rebuilt after a 30 s wait,
+    not at once; the old link is closed for the wait."""
     cfgp = write_config(tmp_path, shadow=False)
     Brain = script_brain_class(raise_always=True)
 
     async def body():
         rig = await Rig(cfgp, tmp_path / "state.json", fake_link=True, brain_factory=Brain).start()
         try:
-            for _ in range(14):
-                rig.submit(PhoneEvent("judge", True))
-                await asyncio.sleep(0.06)
-            assert await wait_until(lambda: len(Brain.instances) >= 2, 3), \
-                "ten failed steps in a row must rebuild the brain"
+            await _ten_failures(rig)
+            t_fail = time.monotonic()
+            await asyncio.sleep(3.0)
+            assert len(Brain.instances) == 1, "rebuilt at once: the 30 s backoff is missing"
+            assert rig.links[0].stopped, "the old link must be closed during the rebuild wait"
+            assert await wait_until(lambda: len(Brain.instances) >= 2, 32), "no rebuild after the 30 s wait"
+            waited = time.monotonic() - t_fail
+            assert 28.0 <= waited <= 33.0, f"rebuild after {waited:.1f} s, want about 30 s"
             assert rig.task_error() is None
         finally:
             await rig.stop()
+
+    run(body(), timeout=60)
+
+
+def test_rt09_stop_interrupts_the_rebuild_wait(tmp_path):
+    cfgp = write_config(tmp_path, shadow=False)
+    Brain = script_brain_class(raise_always=True)
+
+    async def body():
+        rig = await Rig(cfgp, tmp_path / "state.json", fake_link=True, brain_factory=Brain).start()
+        await _ten_failures(rig)
+        await asyncio.sleep(1.0)
+        t0 = time.monotonic()
+        await asyncio.wait_for(rig.runtime.stop(), 6)
+        await asyncio.wait_for(rig.task, 6)
+        assert time.monotonic() - t0 <= 5.0, "shutdown must interrupt the 30 s rebuild wait"
+        assert len(Brain.instances) == 1, "no rebuild after a stop"
 
     run(body())
 

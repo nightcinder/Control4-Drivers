@@ -167,3 +167,19 @@ double-quoted).
   `ArrivalTriggerEvent` only while it is set.
 - Mailrise: a clearing message may wait for the 10-minute per-alert cooldown; `Runtime.alerts`
   and the Kuma `up` push still change at once.
+
+## Adjudication 2 changes (builder round 4, 217e30a)
+
+- `SensorAdapter(config, sensor_hosts, emit, *, monotonic=..., track_distance_m=0.3,
+  track_window_s=60)` and `on_tick(host)` (the watcher calls it once a second). LD2450 target
+  entities are `target_<1-3>_x`, `target_<1-3>_y` (unit `mm`, `cm` or `m`) and
+  `target_<1-3>_speed`. `track=True` only when one target slot moved more than
+  `track_distance_m` within `track_window_s`; a still tracked target is `occupancy=True`.
+- Actuator boot-id change: the reconcile `SnapEvent` is delivered only after two consecutive
+  complete SNAPs agree (about 1 s apart), or after the third SNAP with an alert naming the
+  unstable levels after reboot. A first start needs one SNAP.
+- After ten failed steps the runtime closes the link and rebuilds after 30 s; `stop()` cuts the
+  wait short.
+- `start_dls2()` returns `None` on any exception during DLS 2 start.
+- The runtime's own link (no `link_factory`) logs `l_lines_per_minute=<n>` on the `link` stream
+  every 60 s, idle minutes included.
