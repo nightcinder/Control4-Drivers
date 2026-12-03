@@ -55,3 +55,19 @@ Base commit `5186b61`.
 - From `tools/dls-brain`, `.venv\Scripts\python.exe -m pytest tests/judge_rt tests/rt -q -p no:cacheprovider` finished with **75 passed and 18 failed** under the default guard. The same command with `DLS2_SHADOW_ONLY=0` finished with **86 passed and 7 failed**. The explicit opt-out lets eleven more judge cases exercise live startup.
 - The seven judge failures with the opt-out assume the old behavior. One expects a 0.1 lx threshold, four expect `LinkDownEvent` before reconciliation, one expects a DLS 2 arrival event without a running runtime, and one expects an immediate Mailrise clear email. All **26 builder tests** passed in both runs. The dls-presence suite passed **79 tests and 9 subtests**.
 - The public-file scan, Python 3.12 syntax check and `git diff --check` passed. Both judge suites and the DLS core match the base commit. No Git writes were made. Dependency installation, Docker, live hardware and external service delivery remain untested. The shared memory MCP was unavailable.
+
+## Round 4
+
+Base commit `1dd40c5`. This round addresses Fable review items 1, 3–7.
+
+- `start_dls2()` catches startup exceptions, logs the error type, attempts a notification when configured, and returns `None`. If sensor attachment fails later in `room_sources()`, the legacy watcher starts with its original room configuration.
+- The shared ESPHome watcher supplies LD2450 target X, Y and speed to the adapter. The adapter samples positions once per second and requires displacement within the same target slot. `DLS2_TRACK_DISTANCE_M` defaults to `0.3` meters and `DLS2_TRACK_WINDOW_S` defaults to `60` seconds. A tracking signal without qualifying movement becomes static presence, including when target coordinates are unavailable. The `sensor` stream records positions in meters and speed in the reported unit at most once per target per 10 seconds.
+- After an observed actuator boot-ID change, reconciliation waits for two consecutive complete SNAPs to agree on all watched light levels. Retries are spaced one second apart. The third SNAP is used with an alert if stability has not been confirmed.
+- After ten consecutive failed steps, the runtime closes the old link and waits 30 seconds before rebuilding. Shutdown can interrupt the wait. The `link` stream logs `l_lines_per_minute` every 60 seconds, including idle intervals and reports received during WATCH and SNAP.
+
+### Verification
+
+- The requested `tests/judge_rt tests/rt` command passed 98 tests on base HEAD. Round 4 passed 103 and failed 3. `test_rt07_mapping_one_field_per_event` and `test_rt07_watcher_hook_end_to_end` expect binary tracking alone to emit motion. `test_rt09_ten_failures_rebuild_the_brain` expects a rebuild within three seconds. The Round 4 builder tests cover the requested movement requirement and 30-second delay.
+- All 34 runtime builder tests and all 85 dls-presence tests passed, including 9 dls-presence subtests. Fifteen focused regression cases failed against the base implementation and passed with Round 4. A real-core check confirmed that stationary LD2450 tracking reaches the existing stuck-static guard.
+- The public-file scan, Python 3.12 syntax check and `git diff --check` passed. Both judge suites and the DLS core match base HEAD. Changes are in the working tree. The shared memory MCP was unavailable.
+- Live ESPHome entity names and units, actuator reboot timing, external alert and Loki delivery, and Docker deployment remain untested.

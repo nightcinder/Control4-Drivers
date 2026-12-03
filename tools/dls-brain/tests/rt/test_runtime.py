@@ -3,6 +3,7 @@ from datetime import timedelta
 from pathlib import Path
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -213,5 +214,95 @@ def test_real_shadow_brain_drains_would_commands_without_sending(tmp_path):
         finally:
             await runtime.stop()
             await asyncio.wait_for(task, 2)
+
+    asyncio.run(run())
+
+
+def test_ten_failed_steps_close_the_link_and_wait_thirty_seconds_before_rebuild(tmp_path, monkeypatch):
+    monkeypatch.setenv("DLS2_SHADOW_ONLY", "0")
+
+    async def run():
+        links = []
+        attempts = 0
+        cooling_down, release, recovered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        real_wait_for = asyncio.wait_for
+
+        class FailingBrain(Brain):
+            def step(self, now, events):
+                nonlocal attempts
+                attempts += 1
+                if len(links) == 1:
+                    raise ValueError("simulated step fault")
+                recovered.set()
+                return super().step(now, events)
+
+        def make_link(**kwargs):
+            link = Link(**kwargs)
+            links.append(link)
+            return link
+
+        async def yield_step(_brain):
+            await asyncio.sleep(0)
+            return []
+
+        async def control_cooldown(awaitable, timeout):
+            if timeout != 30:
+                return await real_wait_for(awaitable, timeout)
+            awaitable.close()
+            cooling_down.set()
+            await release.wait()
+            raise TimeoutError
+
+        runtime = Runtime(HOUSE, tmp_path / "state.json", brain_factory=FailingBrain, link_factory=make_link)
+        monkeypatch.setattr(runtime, "_sleep_until_step", yield_step)
+        monkeypatch.setattr(asyncio, "wait_for", control_cooldown)
+        task = asyncio.create_task(runtime.run())
+        try:
+            await real_wait_for(cooling_down.wait(), 1)
+            assert attempts == 10 and len(links) == 1
+            assert links[0].closed.is_set() and runtime.link is None
+            release.set()
+            await real_wait_for(recovered.wait(), 1)
+            assert len(links) == 2
+        finally:
+            release.set()
+            runtime.request_stop()
+            await real_wait_for(task, 2)
+
+    asyncio.run(run())
+
+
+def test_wire_feedback_rate_logs_every_minute_and_resets(tmp_path, monkeypatch):
+    async def run():
+        sink = MemorySink()
+        runtime = Runtime(HOUSE, tmp_path / "state.json", sinks=sink)
+        runtime.config = SimpleNamespace(watched_light_ids=[10], shadow=True)
+        link = runtime._make_link()
+        link._reader = asyncio.StreamReader()
+        link._reader.feed_data(b"OK\nL 1 10 20 - - -\nL 2 10 20 - - -\nEND\n")
+        ticks = asyncio.Queue()
+        real_sleep = asyncio.sleep
+
+        async def next_minute(seconds):
+            assert seconds == 60
+            await ticks.get()
+
+        monkeypatch.setattr(asyncio, "sleep", next_minute)
+        worker = asyncio.create_task(runtime._report_feedback_rate())
+        try:
+            for _ in range(4):
+                await link._read()
+            assert not sink.records
+            ticks.put_nowait(None)
+            await real_sleep(0)
+            ticks.put_nowait(None)
+            await real_sleep(0)
+            assert [(r["labels"]["stream"], r["labels"]["mode"], r["line"]) for r in sink.records] == [
+                ("link", "shadow", "l_lines_per_minute=2"),
+                ("link", "shadow", "l_lines_per_minute=0"),
+            ]
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
 
     asyncio.run(run())

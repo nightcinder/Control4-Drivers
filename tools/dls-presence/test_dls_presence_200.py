@@ -8,6 +8,7 @@ import types
 from unittest.mock import Mock, patch
 
 import dls_presence as dp
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dls-brain"))
 
@@ -70,6 +71,48 @@ def test_live_config_rejection_leaves_legacy_presence_running(monkeypatch, capsy
     assert "requires shadow: true" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("stage", ["import", "from_env", "prepare", "start_thread", "attach_sensors"])
+def test_optional_runtime_startup_failures_leave_legacy_presence_running(stage, monkeypatch, capsys):
+    monkeypatch.setattr(dp, "_dls2", None)
+    monkeypatch.setenv("DLS2_ENABLE", "1")
+    monkeypatch.setattr(dp, "NOTIFY_TO", "alerts@example.test")
+    notify = Mock(side_effect=RuntimeError("notification failed"))
+    monkeypatch.setattr(dp, "notify", notify)
+    runtime = Mock()
+    from_env = Mock(return_value=runtime)
+    if stage == "import":
+        with patch.dict(sys.modules, {"dls2rt.runtime": None}):
+            assert dp.start_dls2() is None
+        error = "ModuleNotFoundError"
+    else:
+        failing = from_env if stage == "from_env" else getattr(runtime, stage)
+        failing.side_effect = ValueError("sensitive configuration detail")
+        with patch("dls2rt.runtime.Runtime.from_env", from_env):
+            assert dp.start_dls2(esp=Mock()) is None
+        error = "ValueError"
+    assert dp._dls2 is None
+    if stage in ("prepare", "start_thread", "attach_sensors"):
+        runtime.request_stop.assert_called_once_with()
+    message = f"DLS2 startup failed ({error})"
+    assert capsys.readouterr().out.strip() == message
+    notify.assert_called_once_with("DLS2 startup failed", message)
+
+
+def test_late_runtime_attach_failure_still_starts_legacy_watcher(monkeypatch):
+    runtime = Mock()
+    runtime.attach_sensors.side_effect = RuntimeError
+    monkeypatch.setattr(dp, "_dls2", runtime)
+    monkeypatch.setattr(dp, "_esp_watcher", None)
+    monkeypatch.setattr(dp, "NOTIFY_TO", "")
+    room = types.SimpleNamespace(esp=[{"host": "sensor.example", "entity": "occupancy"}], sources=[])
+    with patch.object(dp.EsphomeWatcher, "start") as start:
+        watcher, _ = dp.room_sources({"room": room})
+    start.assert_called_once_with()
+    assert set(watcher.devs) == {"sensor.example"}
+    runtime.request_stop.assert_called_once_with()
+    assert dp._dls2 is None
+
+
 def test_shared_esp_device_warns_on_key_mismatch_and_keeps_existing_key():
     logs = []
     host = "sensor.example"
@@ -87,18 +130,21 @@ def test_existing_esp_connection_feeds_tracker_and_adapter():
     binary = types.new_class("BinarySensorInfo")
     lux = types.new_class("SensorInfo")
     objects = []
-    for cls, key, oid, unit in [(binary, 1, "old", ""), (binary, 2, "new", ""), (lux, 3, "light", "lx")]:
+    for cls, key, oid, unit in [(binary, 1, "old", ""), (binary, 2, "new", ""), (lux, 3, "light", "lx"),
+                                (binary, 4, "tracking", ""), (lux, 5, "target_1_x", "mm"),
+                                (lux, 6, "target_1_y", "mm"), (lux, 7, "target_1_speed", "cm/s")]:
         entity = cls()
         entity.key, entity.object_id, entity.unit_of_measurement = key, oid, unit
         objects.append(entity)
     host = "sensor.example"
-    events, reads, clients = [], [], []
+    events, reads, clients, records = [], [], [], []
     watcher = dp.EsphomeWatcher({"room": [{"host": host, "entity": "old"}]}, log=lambda msg: None)
     config = types.SimpleNamespace(sensors={
-        "radar": SensorConfig("radar", "<host>", "new"),
+        "radar": SensorConfig("radar", "<host>", "new", track="tracking"),
         "bedroom": SensorConfig("bedroom", "<host>", "new"),
     })
-    adapter = SensorAdapter(config, {"radar": {"host": host}, "bedroom": {"host": "bedroom.example"}}, events.append)
+    adapter = SensorAdapter(config, {"radar": {"host": host}, "bedroom": {"host": "bedroom.example"}},
+                            events.append, log_target=lambda **fields: records.append(fields))
     adapter.attach(watcher)
     assert set(watcher.devs) == {host, "bedroom.example"}
 
@@ -115,9 +161,10 @@ def test_existing_esp_connection_feeds_tracker_and_adapter():
             return objects, []
 
         def subscribe_states(self, callback):
-            for key, value in [(1, True), (2, False), (3, 42.0)]:
+            for key, value in [(1, True), (2, False), (3, 42.0), (4, True), (5, 1500), (6, 2500), (7, 0)]:
                 callback(types.SimpleNamespace(key=key, state=value, missing_state=False))
             reads.append(watcher.readings())
+            self.is_connected = True
 
         async def disconnect(self):
             pass
@@ -134,7 +181,10 @@ def test_existing_esp_connection_feeds_tracker_and_adapter():
     assert clients == [host]
     assert reads == [{"room": (True, None)}]
     assert events == [SensorEvent("radar", occupancy=False), SensorEvent("radar", lux=42.0),
-                      SensorLostEvent("radar")]
+                      SensorEvent("radar", occupancy=True), SensorEvent("radar", track=False)]
+    assert records == [dict(sensor="radar", input="ld2450_target", target="1",
+                            x_m=1.5, y_m=2.5, speed=0, speed_unit="cm/s")]
+    assert set(watcher.lux) == {(host, "light")}
     assert "bedroom.example" not in "\n".join(watcher.metrics())
 
 
