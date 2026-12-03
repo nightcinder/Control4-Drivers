@@ -108,7 +108,8 @@ def test_SOL7a_F20_unchanged_lux_report_means_unchanged_not_missing(jcfg, tmp_pa
 def test_F19_lux_sensor_not_used_for_occupancy_is_read(jcfg, tmp_path):
     """A daylight sensor listed only in the daylight block is still read for lux."""
     def lux_only(d):
-        d["sensors"]["lux_only"] = {"host": "<lux_only_ip>", "entity": "illuminance"}
+        # spec v7 10: `entity` is refused; `presence` is the v6 name of the same input
+        d["sensors"]["lux_only"] = {"host": "<lux_only_ip>", "presence": "illuminance"}
         d["rooms"]["living_room"]["daylight"]["lux"] = "lux_only"
     cfg = A.judge_config(lux_only)
     r = rig_at(cfg, JUN20, "11:00", tmp_path, lux_mode="periodic10",

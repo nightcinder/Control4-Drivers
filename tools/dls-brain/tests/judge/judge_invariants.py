@@ -118,10 +118,57 @@ def _restart_shifted(rig: Any, a: datetime) -> datetime | None:
     return None
 
 
+GRACE_LOOKBACK_S = 180.0  # spec 5: vacancy snapshot lives 150 s; a little margin
+
+
+def _lit_recently(rig: Any, room_id: str, t0: datetime) -> bool:
+    """Ground truth for the grace-restore exception (spec 6, 8.1): some light of
+    the room really showed a level above 0 within GRACE_LOOKBACK_S before t0."""
+    cache = rig.__dict__.setdefault("_judge_lit_cache", {})
+    key = (room_id, t0)
+    if key not in cache:
+        lights = [lt.id for lt in rig.cfg.rooms[room_id].enabled_lights]
+        lit = False
+        for k in range(int(GRACE_LOOKBACK_S) + 1):
+            when = t0 - timedelta(seconds=k)
+            if any(rig.act.real_level(lid, when) > 0.5 for lid in lights):
+                lit = True
+                break
+        cache[key] = lit
+    return cache[key]
+
+
+def _night_gate_start(rig: Any, t0: datetime) -> datetime:
+    """Spec v7 8.1: the night gate for an entry at t0 starts at the entry, or at
+    the sensor re-read after a restart that covered the entry or interrupted the
+    gate wait (the gate is not saved; it starts fresh at the re-read)."""
+    gate = timedelta(seconds=_night_gate_s(rig))
+    start = t0
+    for down, back in sorted(getattr(rig, "restart_log", [])):
+        reread = back + timedelta(seconds=REREAD_AFTER_RESTART_S)
+        # `<=`: a restart at the very moment the gate ends goes first (the harness
+        # runs scripted events before the step of that instant), so the gate never
+        # completed and starts again at the re-read.
+        if down <= start + gate and reread > start:
+            start = reread
+    return start
+
+
+def _night_strict(rig: Any, room_id: str, t0: datetime) -> bool:
+    """Spec v7 14: inside the sensor night window the gate is enforced, except for
+    a grace restore (the room was lit just before the entry)."""
+    return _in_sensor_night(rig, t0) and not _lit_recently(rig, room_id, t0)
+
+
 def _entry_anchors(rig: Any, room_id: str, t0: datetime) -> list[datetime]:
-    """Moments a walk-in for the entry at t0 may answer: the entry itself, the end
-    of the v6 night gate when the entry is inside the sensor night window, and
-    each of those moved to the re-read after a restart that covered it."""
+    """Moments a walk-in for the entry at t0 may answer.
+
+    Night (spec v7): only the gate end, where the gate starts at the entry or at
+    the re-read after a restart that covered the entry or the gate wait.
+    Night with a grace restore: the entry or the gate end. Day: the entry, moved
+    to the re-read after a restart that covered it."""
+    if _night_strict(rig, room_id, t0):
+        return [_night_gate_start(rig, t0) + timedelta(seconds=_night_gate_s(rig))]
     anchors = [t0]
     if _in_sensor_night(rig, t0):
         anchors.append(t0 + timedelta(seconds=_night_gate_s(rig)))
@@ -145,11 +192,16 @@ def check_s1(rig: Any, points: list[tuple[str, datetime]] | None = None) -> list
     the room reaches the actuator within 1 s, the first within 300 ms. Zero
     commands is a failure.
 
-    Spec v6 night gate (8.1, owner decision 5): inside the sensor night window
-    the brain may instead wait for the sustained-presence gate (`night_gate`,
-    60 s); then the same 300 ms / 1 s bounds count from the end of the gate.
-    Either timing passes. A night visit that ends before the gate is over needs
-    no light at all. Outside the night window the round-2 rule is unchanged."""
+    Spec v7 night gate (8.1, 14, owner decision 5), enforced: inside the sensor
+    night window the light must wait for the sustained-presence gate
+    (`night_gate`, 60 s); the 300 ms / 1 s bounds count from the gate end. A
+    light delivered to the room between the entry and the gate end is a
+    failure, and a visit that ends before the gate end must stay dark. The gate
+    starts at the entry, or at the sensor re-read after a restart that covered
+    the entry or the gate wait. Exception: a grace restore (the room really
+    showed light within GRACE_LOOKBACK_S before the entry): then the entry or
+    the gate end both pass, as in round 3. Outside the night window the round-2
+    rule is unchanged."""
     out = []
     for room_id, t0 in (points if points is not None else rig.truth.s1_points):
         room = rig.cfg.rooms[room_id]
@@ -158,15 +210,23 @@ def check_s1(rig: Any, points: list[tuple[str, datetime]] | None = None) -> list
             continue
         anchors = _entry_anchors(rig, room_id, t0)
         night = _in_sensor_night(rig, t0)
-        if night:
-            tg = t0 + timedelta(seconds=_night_gate_s(rig))
+        if night and _night_strict(rig, room_id, t0):
+            tg = anchors[0]
+            early = sorted(d.time for d in rig.act.delivered
+                           if d.kind == "SET" and d.light_id in lights and d.value > 0 and t0 <= d.time < tg)
+            if early:
+                out.append(f"S1 {room_id} night entry {t0:%H:%M:%S}: light at {early[0]:%H:%M:%S.%f} before "
+                           f"the night gate end {tg:%H:%M:%S} (spec v7 8.1)")
+                continue
             left = rig.truth.left_after(room_id, t0)
             if left is not None and left <= tg:
-                # visit shorter than the gate: lighting at once or not at all both pass
-                got, missing = _s1_at(rig, lights, t0)
-                if got and (missing or min(got.values()) > t0 + timedelta(milliseconds=300)):
-                    out.append(f"S1 {room_id} night entry {t0:%H:%M:%S}: partial or late light at entry "
-                               f"(visit shorter than the night gate)")
+                # visit shorter than the gate: must stay dark (checked just above, up to the gate end)
+                late = sorted(d.time for d in rig.act.delivered
+                              if d.kind == "SET" and d.light_id in lights and d.value > 0
+                              and tg <= d.time <= tg + timedelta(seconds=1))
+                if late:
+                    out.append(f"S1 {room_id} night entry {t0:%H:%M:%S}: a visit shorter than the night gate "
+                               f"was lit at {late[0]:%H:%M:%S.%f}")
                 continue
         errs = []
         for a in anchors:
@@ -227,18 +287,34 @@ def _walk_in_moment_near(rig: Any, room_id: str, t: datetime, window_s: float) -
     covered the entry or the gate end; see _entry_anchors)."""
     w = timedelta(seconds=window_s)
     for t0 in rig.truth.entries(room_id):
-        for a in _entry_anchors(rig, room_id, t0)[1:]:
+        for a in _entry_anchors(rig, room_id, t0):
             if a <= t <= a + w:
                 return True
     return False
 
 
+def _hand_or_scene_near(rig: Any, room_id: str, t: datetime, window_s: float) -> bool:
+    """A scripted hand or scene in this room shortly before t."""
+    w = timedelta(seconds=window_s)
+    for rec in rig.truth.hands:
+        if _room_of(rig, rec[1]).id == room_id and rec[0] <= t <= rec[0] + w:
+            return True
+    return _scene_request(rig, room_id, t, window_s)
+
+
+def _entry_near(rig: Any, room_id: str, t: datetime, window_s: float) -> bool:
+    w = timedelta(seconds=window_s)
+    return any(t0 <= t <= t0 + w for t0 in rig.truth.entries(room_id))
+
+
 def check_s3(rig: Any) -> list[str]:
     """Automatic changes while a person is present: at most one drift step per
-    30 s per light. Commands within 3 s of a scripted cause in the room (entry,
-    hand, scene) are not automatic and are skipped; so are commands within 3 s
-    of the delayed walk-in moments spec v6 allows (night-gate end, re-read after
-    a restart that covered the entry)."""
+    30 s per light. Commands within 3 s of a scripted hand or scene in the room
+    are not automatic and are skipped. Spec v7 (T2): a command within 3 s of a
+    scripted entry in the room, or of a delayed walk-in moment the spec allows
+    (night-gate end, re-read after a restart), is skipped only if it is a raise
+    (a SET above the light's real level): a walk-in raises; nothing about an
+    entry excuses a drop."""
     out = []
     last: dict[int, Any] = {}
     for em in rig.emitted:
@@ -249,12 +325,16 @@ def check_s3(rig: Any) -> list[str]:
         if not rig.truth.person_in(room.id, em.time):
             last.pop(c.light_id, None)
             continue
-        if _script_event_near(rig, room.id, em.time, 3.0) or _walk_in_moment_near(rig, room.id, em.time, 3.0):
-            last.pop(c.light_id, None)
-            continue
         real = _hist_level(rig, em)
         if real < 0:
             real = rig.act.real_level(c.light_id, em.time)
+        if _hand_or_scene_near(rig, room.id, em.time, 3.0):
+            last.pop(c.light_id, None)
+            continue
+        if c.value > real + EPS and (_entry_near(rig, room.id, em.time, 3.0)
+                                     or _walk_in_moment_near(rig, room.id, em.time, 3.0)):
+            last.pop(c.light_id, None)
+            continue
         delta = abs(c.value - real)
         if delta > drift_cap(real) + 0.5:
             out.append(f"S3 step {real:.1f}->{c.value} > {drift_cap(real)}: {_fmt(em)}")

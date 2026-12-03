@@ -129,3 +129,65 @@ Not yet in the harness (open for a v6 brain): the config file
 `static_range_m`); the judge reads it as is. The v6 sensor keys (`presence`,
 `evidence`, `on_evidence`) are not exercised: R3-08 uses the v5 key names,
 which carry the same inputs.
+
+## Round 4 (spec v7, `test_judge_r4.py`)
+
+New interfaces. Status is on HEAD e6beb1e. As before, a missing interface
+falls back so the test fails on behaviour, and the fallback is printed at the
+end of the run.
+
+| Interface | Use | Status on e6beb1e |
+|---|---|---|
+| `dls.brain.AckEvent(seq: int, ok: bool, reason: str \| None)` | an `OK <seq>` (`ok=True`, `reason=None`) or `ERR <seq> <reason>` line (spec v7 9.1, M5). `reason` is one of `RANGE`, `LIGHT`, `BUSY`, `REPLACED`, `OFF` | **missing**; fallback: answers not delivered |
+| `dls.brain.LinkDownEvent()` | the actuator session ended (spec v7 9.1, M4) | **missing**; fallback: nothing delivered |
+| `SnapEvent(reports, reconcile=False)` | a periodic SNAP (ordinary reports, 9.1). The first SNAP of each session stays `reconcile=True` (the default) | present |
+| `brain.next_deadline` (a datetime or None, or a method with no arguments returning one) | the next moment the core must be stepped without a new event; at least every pending night-gate end (spec v7 8.1, 13 step 3). The harness steps the brain at that moment, as the runtime does | **missing**; fallback: 1 s tick and events only |
+| `brain.writer_log` | spec v7 9.5: one entry per light report, an object or dict with `time, light_id, level, src` (`dls`, `scene`, `unknown`) and optionally `would` (the would-be level of a shadow difference) | **missing**; fallback: empty list |
+| `brain.alerts` (and `brain.sender.alerts`, `brain.config.alerts`) | spec v7 13 step 3: the conditions active **now**. An alert disappears when its condition ends (`Light <id> not responding` when the light next confirms a command; the state-file alerts after a good write) | present, but alerts never clear |
+| `Brain.from_state_file(...)` with a corrupt file | spec v7 5: no exception; alert naming the state file; first-start rules | raises `JSONDecodeError` |
+| `Brain.step` / `Brain.save` with an unwritable state path | spec v7 5: no exception, no `sleep` in any `dls.*` module | sleeps, then raises |
+| `config.alerts` for a refused scene group | spec v7 10: a scene group key with a space is refused alone, with an alert naming it | accepted |
+| sensor key `entity` | spec v7 10: refused (unknown key) | accepted |
+| `tools/build_c4z.py` `PACKAGE_NAMES["dls-actuator"]` | spec 11 | missing |
+
+Harness additions (no effect on earlier tests unless noted):
+
+- `Rig(..., acks=True)`: the fake actuator's `OK`/`ERR` answers are delivered
+  as `AckEvent`s, in the same instant as the device acts (or refuses). The
+  fake answers `ERR OFF` (Automation off), `ERR REPLACED` (a newer command
+  replaced a queued one), `ERR LIGHT`/`ERR RANGE` (as before, now answered),
+  `ERR BUSY` (`FakeActuator.busy_next(light, count)`), and `OK` (delivered, or
+  lost on the way by `ignore_commands`). Default `False`: earlier tests get no
+  answers, as before.
+- `Rig(..., periodic_snap_s=60)`: a non-reconcile SNAP of the real light state
+  every that many seconds while the link is up.
+- `Rig.link_down(when)`: the session ends with the brain still running; the
+  actuator drops its queues and sends nothing; the brain gets `LinkDownEvent`;
+  commands it emits meanwhile are recorded in `emitted` and lost.
+  `Rig.link_up(when, snap_delay_s=0.2)`: the `A` line (the actuator's own
+  switch) at `when`, the reconcile SNAP and `R` lines `snap_delay_s` later.
+- `Rig.actuator_switch(when, on)`: the actuator's own switch changes with no
+  `A` line to the brain (lost line, or link down).
+- `Rig.dls_write(when, light, level, fade_ms=2000)`: the old DLS writes a light
+  (shadow mode). Not a hand, not a scene: not in `truth.hands`.
+- The harness steps the brain at `next_deadline` (all tests; a brain without
+  it is stepped as before).
+- `judge_adapter.judge_config_house(mutate=None, top=None)`: the shipped
+  `config/house.yaml` as is (great room: `bar_epp` only), every room
+  `owner: brain`, no fallback.
+
+Judge changes (affect earlier tests too, spec v7 14):
+
+- `check_s1` enforces the night gate: inside the sensor night window a light
+  delivered before the gate end is a failure, and a visit shorter than the
+  gate must stay dark. The gate starts at the entry, or at the sensor re-read
+  (`back + 1 s`) after a restart that covered the entry or the gate wait.
+  Exception: a grace restore (the room really showed light within 180 s
+  before the entry): the round-3 rule (entry or gate end) applies.
+- `check_s3`: commands within 3 s of a scripted entry or of an allowed walk-in
+  moment are exempt only if they are raises (`SET` above the real level).
+  Hands and scenes keep the 3 s exemption for any command.
+- `test_judge_r3.py` R3-01: the hand-on-478 check is removed (spec v7 9.5: a
+  hand in shadow is `src=dls`). R4-14 checks the in-memory scene hold.
+- `test_judge_faults.py` F19: the lux-only test sensor uses `presence:`
+  instead of the refused `entity:`.

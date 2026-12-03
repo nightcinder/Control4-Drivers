@@ -127,12 +127,20 @@ class Rig:
         initial_sensors: dict[str, dict[str, Any]] | None = None,
         send_ranges: bool = True,
         automation: bool | None = True,
+        acks: bool = False,
+        periodic_snap_s: float | None = None,
     ) -> None:
         """``automation``: the `A on|off` line the actuator sends right after
         AUTH (spec 9.1), at first start and after every restart. True (default)
         sends `A on`, as the round-2 runs assumed; None sends no `A` line at all
-        (round 3: the brain must then stay silent, spec v6 9.4)."""
+        (round 3: the brain must then stay silent, spec v6 9.4).
+
+        Round 4 (spec v7): ``acks=True`` delivers the fake actuator's `OK <seq>` /
+        `ERR <seq> <reason>` answers as `AckEvent`s (9.1, M5).
+        ``periodic_snap_s`` sends a non-reconcile SNAP of the real light state
+        every that many seconds while the link is up (9.1, "Two kinds of SNAP")."""
         self.automation = automation
+        self.acks_on = acks
         self.cfg = config
         self.base = start.date()
         self.start = start
@@ -179,7 +187,31 @@ class Rig:
             ev += A.range_events(self.act.range_lines())
         ev += [A.phone_event(p, h) for p, h in self.phones.items()]
         ev += self._all_sensor_events()
+        self._deadline = None
+        self.link_log: list[tuple[datetime, datetime | None]] = []  # (down, up) of link drops (round 4)
+        self.dls_writes: list[tuple[datetime, int, int]] = []
+        if periodic_snap_s:
+            self._sched_periodic_snap(start + timedelta(seconds=periodic_snap_s), float(periodic_snap_s))
         self._step(start, ev)
+
+    def _sched_periodic_snap(self, when: datetime, every: float) -> None:
+        def fn() -> list[Any]:
+            self._sched_periodic_snap(self.now + timedelta(seconds=every), every)
+            if not self.act.connected or not self.brain_up:
+                return []
+            return [A.periodic_snap_event(self.act.snapshot(self.now))]
+        self._sched(when, fn)
+
+    def _ack_events(self, now: datetime) -> list[Any]:
+        due = self.act.pop_acks(now)
+        if not self.acks_on:
+            return []
+        out = []
+        for _t, seq, ok, reason in due:
+            ev = A.ack_event(seq, ok, reason)
+            if ev is not None:
+                out.append(ev)
+        return out
 
     def _a_line(self) -> list[Any]:
         """The `A on|off` line the actuator sends after AUTH (none if automation is None)."""
@@ -354,6 +386,69 @@ class Rig:
             return [ev] if ev is not None else []
         self._sched(when, fn)
 
+    # ----------------------------------------------------------- round 4 (spec v7)
+    def link_down(self, when) -> None:
+        """The actuator session ends while the brain keeps running (spec v7 9.1,
+        M4): the actuator drops its queues without an answer, sends nothing, and
+        the link gives the brain a `LinkDownEvent`. Commands the brain emits
+        while the link is down are recorded in `emitted` but lost."""
+        tt = self.t(when)
+
+        def fn() -> list[Any]:
+            self.act.connected = False
+            self.act.prio.clear()
+            self.act.normal.clear()
+            self.act.outbox.clear()
+            self.act.acks.clear()
+            self.link_log.append((self.now, None))
+            ev = A.link_down_event()
+            return [ev] if ev is not None else []
+        self._sched(tt, fn)
+
+    def link_up(self, when, snap_delay_s: float = 0.2) -> None:
+        """A new session: `AUTH`, the actuator's `A` line (its own switch state) at
+        `when`, then the reconcile SNAP and R lines `snap_delay_s` later, as the
+        real link does (`A` right after `AUTH`, SNAP after `WATCH`)."""
+        tt = self.t(when)
+
+        def fn() -> list[Any]:
+            self.act.connected = True
+            if self.link_log and self.link_log[-1][1] is None:
+                self.link_log[-1] = (self.link_log[-1][0], self.now)
+            self.automation = self.act.automation
+            ev = A.automation_event(bool(self.act.automation))
+            return [ev] if ev is not None else []
+
+        def snap() -> list[Any]:
+            if not self.act.connected:
+                return []
+            lev = [A.snap_event(self.act.snapshot(self.now))]
+            if self.send_ranges:
+                lev += A.range_events(self.act.range_lines())
+            return lev
+        self._sched(tt, fn)
+        self._sched(tt + timedelta(seconds=snap_delay_s), snap)
+
+    def actuator_switch(self, when, on: bool) -> None:
+        """The actuator's own Automation switch changes without an `A` line reaching
+        the brain (link down, or the line lost): the actuator alone follows."""
+        def fn() -> list[Any]:
+            self.act.automation = on
+            return []
+        self._sched(when, fn)
+
+    def dls_write(self, when, light: int, level: int, fade_ms: int = 2000) -> None:
+        """The old DLS driver writes a light (shadow mode, spec 13 step 5). Not a
+        hand and not a scene: it is not added to `truth.hands`. The light reports
+        as it would for any writer."""
+        tt = self.t(when)
+        self.dls_writes.append((tt, light, level))
+
+        def fn() -> list[Any]:
+            self.act.hand(light, level, self.now, fade_ms=fade_ms, writer="dls")
+            return []
+        self._sched(tt, fn)
+
     def hand_colour(self, when, light: int, kelvin: int) -> None:
         """A person changes a LIFX lamp's colour in its app (spec v6 colour hold)."""
         tt = self.t(when)
@@ -429,9 +524,12 @@ class Rig:
                 self.act.submit(c, now)
             self.act.run_until(now)
             reps = self.act.pop_reports(now)
-            if not reps:
-                return
-            cmds = A.step(self.brain, now, [A.report_event(r) for r in reps])
+            acks = self._ack_events(now)
+            if not reps and not acks:
+                break
+            cmds = A.step(self.brain, now, acks + [A.report_event(r) for r in reps])
+        nd = A.next_deadline(self.brain)
+        self._deadline = nd if nd is not None and nd > now else None
 
     def run_until(self, end) -> None:
         end = self.t(end)
@@ -446,6 +544,9 @@ class Rig:
             rp = self.act.next_report_time()
             if rp is not None:
                 cands.append(max(rp, self.now))
+            dl = self._deadline if self.brain_up else None
+            if dl is not None and dl > self.now:
+                cands.append(dl)
             t = min(cands)
             if t > end:
                 self.now = end
@@ -465,8 +566,10 @@ class Rig:
             if is_tick and self.brain_up:
                 events.extend(self._lux_events(t))
             reps = self.act.pop_reports(t) if self.brain_up else []
+            events.extend(self._ack_events(t) if self.brain_up else [])
             events.extend(A.report_event(r) for r in reps)
-            if is_tick or events:
+            is_deadline = dl is not None and t == dl
+            if is_tick or events or is_deadline:
                 self._step(t, events)
 
     # ----------------------------------------------------------- queries

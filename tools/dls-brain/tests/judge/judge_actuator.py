@@ -134,6 +134,26 @@ class FakeActuator:
         # off the actuator refuses SET/CCT (result AUTO_OFF, kept in `refused`).
         # Default on, so the round-2 tests are unchanged.
         self.automation = True
+        # Round 4 (spec v7 9.1, M5): every command is answered `OK <seq>` or
+        # `ERR <seq> <reason>`. The answers are always recorded here; the Rig
+        # delivers them to the brain only with Rig(acks=True).
+        self.acks: list[tuple[datetime, int, bool, str | None]] = []
+        # light_id -> count: the next `count` device commands to the light are
+        # answered ERR BUSY and do not act (no report).
+        self.busy_count: dict[int, int] = {}
+
+    def busy_next(self, light_id: int, count: int = 1) -> None:
+        """Round 4: the next `count` commands to the light are refused ERR BUSY."""
+        self.busy_count[light_id] = self.busy_count.get(light_id, 0) + count
+
+    def _ack(self, when: datetime, seq: int, ok: bool, reason: str | None = None) -> None:
+        if self.connected:
+            self.acks.append((when, int(seq), ok, reason))
+
+    def pop_acks(self, now: datetime) -> list[tuple[datetime, int, bool, str | None]]:
+        due = [a for a in self.acks if a[0] <= now]
+        self.acks = [a for a in self.acks if a[0] > now]
+        return due
 
     # ------------------------------------------------------------------ setup
     def set_level(self, light_id: int, level: int, writer: str = "init") -> None:
@@ -231,6 +251,7 @@ class FakeActuator:
                 Delivered(now, now, cmd.kind, cmd.light_id, int(cmd.value), int(cmd.fade_ms),
                           bool(cmd.priority), str(cmd.transition), int(cmd.seq), -1.0, "AUTO_OFF")
             )
+            self._ack(now, cmd.seq, False, "OFF")
             return
         for q in (self.prio, self.normal):
             for i, (sub, old) in enumerate(list(q)):
@@ -240,6 +261,7 @@ class FakeActuator:
                         Delivered(now, sub, old.kind, old.light_id, old.value, old.fade_ms,
                                   old.priority, old.transition, old.seq, -1.0, "REPLACED")
                     )
+                    self._ack(now, old.seq, False, "REPLACED")
                     break
         (self.prio if cmd.priority else self.normal).append((now, cmd))
 
@@ -273,31 +295,44 @@ class FakeActuator:
         if lt is None:
             d.result = "LIGHT"
             self.refused.append(d)
+            self._ack(t, cmd.seq, False, "LIGHT")
             return
         ms = min(60000, max(0, int(cmd.fade_ms)))
+        if self.busy_count.get(cmd.light_id, 0) > 0:
+            self.busy_count[cmd.light_id] -= 1
+            d.result = "BUSY"
+            self.refused.append(d)
+            self._ack(t, cmd.seq, False, "BUSY")
+            return
         key = (cmd.light_id, cmd.kind)
         if self.ignore_count.get(key, 0) > 0:
             self.ignore_count[key] -= 1
             self.ignored.append(d)
+            self._ack(t, cmd.seq, True, None)  # answered OK, lost on the way to the device
             return
         if cmd.kind == "CCT":
             if lt.kind != "lifx":
                 d.result = "LIGHT"
                 self.refused.append(d)
+                self._ack(t, cmd.seq, False, "LIGHT")
                 return
             if lt.krange is not None and not (lt.krange[0] <= cmd.value <= lt.krange[1]):
                 d.result = "RANGE"
                 self.refused.append(d)
+                self._ack(t, cmd.seq, False, "RANGE")
                 return
             self.delivered.append(d)
+            self._ack(t, cmd.seq, True, None)
             lt.kelvin = int(cmd.value)
             self._emit(self.report_for(lt, t), t)
             return
         if not (0 <= cmd.value <= 100):
             d.result = "RANGE"
             self.refused.append(d)
+            self._ack(t, cmd.seq, False, "RANGE")
             return
         self.delivered.append(d)
+        self._ack(t, cmd.seq, True, None)
         lt.start_level = lt.level_at(t)
         lt.target = int(cmd.value)
         lt.t0 = t

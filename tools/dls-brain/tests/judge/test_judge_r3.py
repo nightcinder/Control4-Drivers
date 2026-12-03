@@ -63,15 +63,17 @@ def _fmt(em) -> str:
 def test_R3_01_shadow_mode_computes_dls_rooms_sends_nothing_saves_nothing(tmp_path):
     """Spec v6 13 step 5 / 9.6: with `shadow: true` and every room owned by DLS
     (no `owner` key), the brain watches and computes every room, sends no SET or
-    CCT, keeps overrides in memory (a hand on 478 stops its would-be commands)
-    and never writes the state file, not even at a restart."""
+    CCT and never writes the state file, not even at a restart.
+
+    Amended for spec v7 (round 4, M1): the round-3 check that a hand on 478
+    stops its would-be commands is removed. In shadow a report is `src=dls` and
+    never an override (9.5); the in-memory scene hold is checked by R4_14."""
     def all_dls(d):
         for room in d["rooms"].values():
             room.pop("owner", None)
     cfg = A.judge_config_v6(all_dls, top={"shadow": True})
     r = rig_at(cfg, DEC2, "18:50", tmp_path)
     r.person("living_room", "19:00", "21:40", s1=False)
-    r.hand("19:10", 478, 80)
     safe_run(r, "21:30")
     problems: list[str] = []
     if r.emitted:
@@ -82,9 +84,6 @@ def test_R3_01_shadow_mode_computes_dls_rooms_sends_nothing_saves_nothing(tmp_pa
     missing = sorted(set(LIVING) - walk)
     if missing:
         problems.append(f"no would-be walk-in for {missing} at 19:00 (shadow log: {len(log)} entries)")
-    after_hand = [e for e in log if e[1] == 478 and e[0] is not None and e[0] >= r.t("19:10:03")]
-    if after_hand:
-        problems.append(f"would-be command to 478 after the hand at 19:10 (override not kept): {after_hand[0]}")
     if r.state_path.exists():
         problems.append("state file written in shadow mode before any restart")
     r.restart("21:31")

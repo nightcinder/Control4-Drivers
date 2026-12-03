@@ -237,6 +237,87 @@ def shadow_log(brain: Brain) -> list[tuple[Any, int, str, int, str]]:
     return out
 
 
+# --------------------------------------------------------------------- round 4
+def judge_config_house(mutate=None, top: dict[str, Any] | None = None) -> HouseConfig:
+    """Round 4 (T4): the shipped `config/house.yaml` as it is - the great room has
+    only `bar_epp` (no test copy `tv_epp`) - with `owner: brain` on every room.
+    ``mutate(data)`` may edit the raw dict first; ``top`` adds top-level keys.
+    The v6 room keys are already in house.yaml. No fallback: a loader that
+    refuses the shipped file fails the test."""
+    with HOUSE_YAML.open("r", encoding="utf-8") as fh:
+        data = yaml.safe_load(fh)
+    for room in data["rooms"].values():
+        room.setdefault("owner", "brain")
+    if mutate is not None:
+        mutate(data)
+    data.update(top or {})
+    return load_config_dict(data)
+
+
+def periodic_snap_event(reports: list[Any]) -> Any:
+    """INTERFACE (spec 9.1): a SNAP that is not the first of its session is a set
+    of ordinary reports: SnapEvent(reports, reconcile=False)."""
+    try:
+        return SnapEvent(reports, reconcile=False)
+    except TypeError:
+        _note("SnapEvent has no `reconcile` field: periodic SNAP sent as reconcile")
+        return SnapEvent(reports)
+
+
+def ack_event(seq: int, ok: bool, reason: str | None) -> Any:
+    """INTERFACE (spec v7 9.1, M5): dls.brain.AckEvent(seq, ok, reason) carries an
+    `OK <seq>` (ok=True, reason=None) or `ERR <seq> <reason>` line. Missing:
+    None (the answer is not delivered) and a note."""
+    cls = getattr(brain_mod, "AckEvent", None)
+    if cls is None:
+        _note("dls.brain.AckEvent missing: OK/ERR answers not delivered")
+        return None
+    return cls(seq=seq, ok=ok, reason=reason)
+
+
+def link_down_event() -> Any:
+    """INTERFACE (spec v7 9.1, M4): dls.brain.LinkDownEvent() - the actuator
+    session has ended. Missing: None (nothing delivered) and a note."""
+    cls = getattr(brain_mod, "LinkDownEvent", None)
+    if cls is None:
+        _note("dls.brain.LinkDownEvent missing: session end not delivered")
+        return None
+    return cls()
+
+
+def next_deadline(brain: Brain) -> Any:
+    """INTERFACE (spec v7 8.1, 13 step 3): ``brain.next_deadline`` - a datetime
+    (or None), or a method returning one - the next moment the core must be
+    stepped without a new event (at least every pending night-gate end). The
+    harness steps the brain then, as the runtime does. Missing: None."""
+    nd = getattr(brain, "next_deadline", None)
+    if nd is None:
+        _note("brain.next_deadline missing: brain stepped on the 1 s tick and events only")
+        return None
+    if callable(nd):
+        try:
+            return nd()
+        except TypeError:
+            return None
+    return nd
+
+
+def writer_log(brain: Brain) -> list[tuple[Any, int, Any, str]]:
+    """INTERFACE (spec v7 9.5): ``brain.writer_log`` - one entry per light report:
+    an object or dict with ``time, light_id, level, src`` (`dls`, `scene` or
+    `unknown`), optionally ``would``. Returned as (time, light_id, level, src).
+    Missing: empty list and a note."""
+    log = getattr(brain, "writer_log", None)
+    if log is None:
+        _note("brain.writer_log missing: no writer lines visible")
+        return []
+    out = []
+    for e in log:
+        g = (lambda k, d=None: e.get(k, d)) if isinstance(e, dict) else (lambda k, d=None: getattr(e, k, d))
+        out.append((g("time"), int(g("light_id")), g("level"), str(g("src", ""))))
+    return out
+
+
 # --------------------------------------------------------------------- outputs
 def brain_alerts(brain: Brain) -> list[str]:
     """INTERFACE: alerts raised by the brain, as strings, readable from any of

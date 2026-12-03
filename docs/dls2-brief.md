@@ -1,10 +1,17 @@
 # DLS 2 — rewrite specification
 
-Status: version 6, 2026-12-03. Round 2 (commit 85715c4) fixed the brain
-against an independent judge suite written from version 5. That judge found ten
-places where version 5 was ambiguous, the live sensor tests of 2026-12-02
-changed what the sensors can be trusted for, and the owner settled four more
-questions. Version 6 folds all of that in. Version 5 is in git history.
+Status: version 7, 2026-12-03. Round 3 (commit 87bc34f) built the brain core
+and the actuator 0.3.0 to version 6. The final review of round 3
+(`tools/dls-brain/FINAL-R3-REVIEW.md`, commit e6beb1e) found six majors and a
+set of minors, mostly at the edges of the core: shadow mode, the link, and
+restarts. Version 7 settles them as engineering rulings. No owner decision
+changes. Version 6 is in git history.
+
+Earlier: round 2 (commit 85715c4) fixed the brain against an independent judge
+suite written from version 5. That judge found ten places where version 5 was
+ambiguous, the live sensor tests of 2026-12-02 changed what the sensors can be
+trusted for, and the owner settled four more questions. Version 6 folded all
+of that in.
 
 Stage 1 was built from version 4: the brain's decision core with a four-day
 simulator (commit b712431) and the actuator driver 0.1.0. Four independent
@@ -12,6 +19,61 @@ reviews blocked the brain and cleared the actuator only for a connection-only
 test. Version 5 closed the rules behind those faults and rewrote section 14 so
 tests judge against the scenario script. Versions 1 to 4 and their three prose
 audits are in git history.
+
+### v7 changes
+
+Engineering rulings on the round-3 final review. The owner decisions of
+section 16 stay exactly as they are: Automation starts Off; a room's owner
+defaults to `dls`; a colour changed by hand is held to the next morning; a hand
+raise during an end fade stays in a bedroom and holds 1 h then fades in a
+shared room; night lights-on waits for 60 s of sustained presence.
+
+- **M1, shadow and DLS's own writes** (9.5, 13 step 5). In shadow mode no
+  light report creates a level override or a colour hold. Every report is
+  written to the writer log as `src=dls` (or `src=scene` inside a scene
+  window), and a report that differs from the would-be state is also logged
+  as a difference. Scene overrides from `S` lines are still kept in memory.
+- **M2, scenes in shadow** (9.1, 11, 13 step 5). The actuator's `ApplyScene`
+  is called from the same keypad events as DLS's (one added call per keypad
+  event, set up before shadow starts). The actuator sends `S` lines whenever a
+  brain is connected, whatever the Automation switch says. The Loki stream of
+  the old driver is not used as a scene feed.
+- **M3, PIR agreement** (8.1). A PIR agrees with a radar onset if the PIR is
+  true at any moment within `agree_window` of that onset, including a PIR that
+  was already high before it. A PIR that fell more than `agree_window` before
+  the onset does not agree. The radar side stays onset-only (ghost guard).
+- **M4, link down** (9.1, 9.4). A new core event `LinkDown` makes Automation
+  effectively off at once, drops pending confirms and retries, and makes the
+  next `SNAP` a reconcile snapshot. The runtime sends it on every session end.
+- **M5, `OK` and `ERR` replies** (9.1). A new core event `Ack(seq, ok,
+  reason)`. `ERR BUSY` is retried once at once; `ERR LIGHT`, `ERR RANGE` and a
+  second `BUSY` reset the light's last command to "ours at the latest reported
+  level" and alert; `ERR REPLACED` changes nothing; `ERR OFF` is handled as
+  `A off`.
+- **M6, walk-in on `A on`** (9.4). The walk-in for an occupied dark room is
+  judged only after the reconcile `SNAP` of that session has been processed.
+- **Restart during the night gate** (5, 8.1). The gate is not saved. Inside
+  the sensor night window, the re-read after a restart never lights a dark
+  room at once: a radar signal at the re-read starts the gate fresh at that
+  moment.
+- **Gate deadline** (8.1, 13 step 3). The core reports its next deadline
+  (`next_deadline`); the runtime steps the core at that moment as well as on
+  its 1 s tick, so the night walk-in meets S1's 300 ms from the gate end.
+- **State file faults** (5). A failed write never raises out of the core and
+  never sleeps: alert, keep the state dirty, try again at the next write. An
+  unreadable or corrupt state file at start: alert, move it aside, and use
+  the first-start rules for every room.
+- **Alerts** (13 step 3). `alerts` is the set of conditions active now; an
+  alert clears when its condition ends (a light that confirms a command again
+  is no longer "not responding"). The runtime notifies on each appearance and
+  each clearing.
+- **Minors.** The sensor key `entity` is refused (10). `PACKAGE_NAMES` in
+  `tools/build_c4z.py` has a `dls-actuator` entry (11). The restart warm-up
+  of the daylight factor ends once the room has 3 samples (4.2). Scene group
+  keys and scene names are single tokens (10); the actuator keeps refusing
+  tokens with spaces and documents that a scene pressed while no brain is
+  connected is dropped (11).
+- **Tests**: section 14 lists the round-4 judge items (`test_judge_r4.py`).
 
 ### v6 changes
 
@@ -228,7 +290,10 @@ factor   = clamp((bright - estimate) / (bright - dark), 0, 1)
   older than 5 minutes are dropped. After a restart, until the buffer again
   holds 3 samples, the daylight factor may raise a light but may not cause
   any decrease, whatever its source. A restart during a storm therefore never
-  dims the room.
+  dims the room. (v7) This restart warm-up ends for a room the first time its
+  buffer holds 3 samples after the restart. A later dropout of the lux sensor
+  is not a restart: it follows the fallback rule above, and the no-decrease
+  rule does not apply to it.
 - **Daylight never switches a light off under a person.** In a room that is
   `people`, `clearing` or `uncertain`, a factor of 0 lowers lights that are on to `min_on` and holds
   them there. They go off when the room empties. At a few percent in full
@@ -282,6 +347,22 @@ every row below is safe to lose for that long, because a restart reconciles
 against the real lights (9.3). In shadow mode the file is never written or
 read (section 13, step 5).
 
+**When the file cannot be written or read** (v7). Neither fault may stop the
+brain.
+
+- A failed write (disk full, permission, a directory in the way, any
+  exception) is caught inside the brain. The brain raises one alert
+  (`state file write failed: <reason>`), keeps the state marked dirty and
+  tries again at the next write moment (60 s later). The alert clears on the
+  next good write. The decision core never sleeps or waits on the file; a
+  write that needs a retry is retried at the next write moment, not in a loop.
+- A state file that exists but cannot be read or parsed (bad JSON, a value of
+  the wrong type, a missing required key) at start: the brain raises an alert
+  (`state file unreadable: <reason>`), renames the file aside to
+  `dls-state.json.bad` (replacing an older `.bad`; if the rename fails it is
+  left in place), and starts as a **first start** for every room (9.3). It
+  never crash-loops on a bad file.
+
 | State | Purpose | Persisted | After a brain restart |
 |---|---|---|---|
 | Override per light: level or off, kind (hand, scene, hand-on outside hours, end-fade raise), set time, glide baseline, and for an end-fade raise its end time (none for `stay`) | S4, night glide, end-fade raise (6) | yes | Kept exactly as saved. Reconcile does not touch an overridden light |
@@ -291,7 +372,7 @@ read (section 13, step 5).
 | Occupancy per room: vacant / clearing / people / uncertain / robot / wake, since when, the off delay chosen on entering `clearing`, and when `people` was last true | gating, off delay, effectively Home | yes | Sensor rooms re-read their sensors within 30 s; until then no on or off is sent to that room and reconcile fades nothing there |
 | Stuck timer per sensor room: time motion evidence was last fresh, and whether the stuck rule has tripped this visit | stuck rule (8.1) | yes | Kept. The timer keeps counting from the saved time |
 | Static-only timer per sensor: since when presence has been held with no PIR or tracking from that sensor, and whether it is distrusted | stuck-static guard (8.1) | yes | Kept. Counts on from the saved time |
-| On-evidence per sensor room: time of the last PIR and of the last presence signal (for the agreement window), and the start of the night sustained-presence gate | lights-on rule (8.1) | no | Restarts from zero. The re-read after a restart is not an entry: a room whose sensors show presence at the re-read keeps its saved occupancy (8.1) |
+| On-evidence per sensor room: time of the last PIR and of the last presence signal (for the agreement window), and the start of the night sustained-presence gate | lights-on rule (8.1) | no | Restarts from zero. The re-read after a restart is not an entry: a room whose sensors show presence at the re-read keeps its saved occupancy (8.1). (v7) Exception inside the sensor night window: a room saved `vacant` does not become `people` at the re-read; a radar signal at the re-read starts the night gate fresh at that moment (8.1) |
 | Vacancy snapshot per room: time, levels, overrides, curve level | grace restore | yes, 150 s life | Used if still within grace |
 | Walk-in level per room (`fixed_while_occupied`) | level stays put for the visit; re-on level | yes | Kept while the visit lasts |
 | Robot presence per room: in the room or not, since when | robot light | yes | Kept until the Roborock bridge is re-read at start (below) |
@@ -306,7 +387,8 @@ read (section 13, step 5).
 | Kelvin range per colour lamp | colour clamp | no | Rebuilt from the `R` lines after `WATCH`; no colour command until known |
 | Inputs: sensor readings, phone states, robot state | everything above | no (robot presence is also saved, above) | Re-read from their sources at start: ESPHome sensors on connect, phones from UniFi and Life360, the robot from the Roborock bridge. Until a source answers, its saved state stands and its rooms get no on or off |
 | Link and sender bookkeeping: boot id, event number, command sequence numbers, retry count, off-retry timer, pending colour confirm, drift tick per light (re-derived from the saved last command's sent time), pending re-on, 5 s scene window, pending LIFX second report and its 2 s timer | transport | no | Reset on connect, followed by a snapshot. A pending re-on is re-derived: a `hand: level` room that is occupied with its light off gets the re-on again |
-| Automation switch as last reported by `A` | 9.4 | no | Off at every start, until the first `A on` arrives |
+| Automation switch as last reported by `A` | 9.4 | no | Off at every start, until the first `A on` arrives. (v7) Also off from every `LinkDown` and every `ERR <seq> OFF` until the next `A on` |
+| Pending `A on` walk-in per sensor room | 9.4 | no | Set by `A on`; kept until the reconcile `SNAP` of the same session has been processed, then judged once (v7, M6). Dropped by `A off` and `LinkDown` |
 | Light not-responding flag | alerting | no | Re-detected |
 
 Wake ramps, curve glides and stepped fades are functions of the clock: after a
@@ -546,15 +628,47 @@ seen through a doorway; presence without PIR is a ghost or a static echo. S1's
 ignore`, inside the sensor night window, tracking alone is the on-evidence
 (tracking does not see the cats).
 
+(v7, M3) "Within `agree_window`" is judged on the PIR's level, and on the
+radar's onset:
+
+- The **radar** side is its onset (false to true). A radar signal that has
+  been true for longer than `agree_window` when the PIR fires never agrees
+  (ghost guard, unchanged).
+- The **PIR** side counts if the PIR is true at any moment in the window
+  around the radar onset `r`: true at `r`, or true at any moment from
+  `r - agree_window` on (it fell no more than `agree_window` before `r`), or
+  rising no later than `r + agree_window`. A PIR that is held high by its
+  ESPHome hold time when the radar rises therefore agrees at the radar onset.
+  A PIR that fell more than `agree_window` before the onset does not agree.
+- The on-evidence moment, from which S1 counts, is the later of the radar
+  onset and the moment the PIR condition is first met.
+
 **Night lights-on waits 60 s** (owner decision 5). Inside the sensor night
 window, the on-evidence must also last: the radar signal must stay true for
 `night_gate` (default 60 s) before the room becomes `people`. Until then the
 room stays `vacant` and dark; if the radar signal drops, the gate starts
 again. The gate does not apply to a grace restore (the person was there a
-moment ago) or to the re-read after a restart: a room whose sensors show
-presence at that re-read keeps its saved occupancy, and one saved `vacant`
-becomes `people` at once (someone came in while the brain was away; the walk-in
-follows by section 9.3).
+moment ago). Outside the sensor night window, the re-read after a restart is
+not gated either: a room whose sensors show presence at that re-read keeps its
+saved occupancy, and one saved `vacant` becomes `people` at once (someone came
+in while the brain was away; the walk-in follows by section 9.3).
+
+(v7) **The gate and restarts.** The gate is not saved (section 5); a restart
+starts it fresh. Inside the sensor night window, a room saved `vacant` whose
+radar signal is true at the re-read does not become `people` at once: the gate
+starts at the re-read moment, needing no PIR (the person may have come in
+while the brain was away), and the room becomes `people` once the radar signal
+has stayed true for `night_gate` from there. A restart during a gate wait
+therefore delays the light by up to the time already waited; it never lights
+the room early. A room saved `people`, `clearing` or `uncertain` keeps its
+occupancy at the re-read as before (it is lit; the gate is only for a dark
+room). A link drop without a brain restart (`LinkDown`, 9.1) does not touch a
+running gate.
+
+(v7) **Gate deadline.** The gate ends at an exact moment (`night_gate` after
+its start), not on a tick. The core reports the earliest pending gate end as
+`next_deadline` (section 13, step 3), and the runtime steps the core at that
+moment, so the walk-in leaves within S1's 300 ms of the gate end.
 
 **Keeping the lights on: either signal.** Once a room is `people`, any PIR
 that counts (not a `night_pir: ignore` PIR at night) or any trusted presence
@@ -820,6 +934,49 @@ A <on|off>                                                     the Automation sw
   like a spontaneous `L` line, and never by the reconcile table. The brain
   knows which kind it sent; the decision core receives the kind with the
   snapshot.
+- **`S` lines and the Automation switch** (v7). An `S` line is a report, not a
+  command: the actuator sends it whenever a brain is connected, whether
+  Automation is on or off. A scene pressed while no brain is connected is
+  dropped (Last Error says so); the reports of the lights it moved reach the
+  brain through the reconcile `SNAP` of the next session (9.3). `<room>` and
+  `<scene>` are single tokens: no spaces or control characters. The actuator
+  refuses other values (unchanged); the config refuses scene group keys and
+  scene names that are not single tokens (section 10).
+
+**Session end: `LinkDown`** (v7, M4). The link tells the decision core that a
+session has ended with a `LinkDown` event: on socket close, on a `PONG`
+timeout, on a refused `AUTH`, and on any other reason the link stops
+talking to the actuator. The core does not rely on the runtime to do more.
+On `LinkDown` the core:
+
+- treats Automation as off at once (as `A off`): the sender sends nothing, on
+  every path, until the next `A on` (9.4);
+- drops every pending confirm, retry, off retry and colour confirm (the
+  actuator has dropped its queue without an answer, 9.1 "Sessions"), and
+  records no new last command, because none is sent;
+- drops any pending `A on` walk-in (9.4);
+- marks the next `SNAP` as the reconcile snapshot of the new session (9.3).
+
+Inputs (sensors, phones, the robot) and timers, the night gate included, run
+on unchanged while the link is down. The next session begins as every session
+does: `AUTH`, the actuator's `A` line, `WATCH`, then the reconcile `SNAP`.
+
+**Command answers: `Ack`** (v7, M5). The link passes every `OK <seq>` and
+`ERR <seq> <reason>` to the core as `Ack(seq, ok, reason)`. An answer for a
+seq the core no longer tracks (an older command to that light, or one sent in
+an earlier session) is ignored. For the light's latest command:
+
+| Answer | Then |
+|---|---|
+| `OK <seq>` | Nothing more. `OK` means "sent to the device"; the confirm still comes from the report (7). |
+| `ERR <seq> REPLACED` | Nothing. A newer command to that light is queued and is now the last command. |
+| `ERR <seq> BUSY` | Retried once at once, as a confirm retry (7): same lane, fade = the time left of the original fade, at least 1 s. A second `BUSY` for the retry is handled as `LIGHT` below. |
+| `ERR <seq> LIGHT` or `RANGE` | The command never reached the light. Its last level command (or last colour command, for a `CCT`) becomes **ours at the latest reported level**: start and target = the latest reported level (LIFX: its reported target), sent now, no fade. With no report yet, the last command is removed. The pending confirm is dropped. Alert `Light <id> refused <reason>`, cleared when the light next confirms a command. |
+| `ERR <seq> OFF` | Handled exactly as `A off` (9.4), and the refused command is reset as in the row above (no alert). Automation stays off until the next `A on`. |
+
+The reset in the `LIGHT`/`RANGE`/`OFF` rows is what keeps a refused command
+from becoming a hand: the next report (a periodic `SNAP` included) is compared
+with the level the light really has, so it is ours, not a hand (9.2).
 
 ### 9.2 Ours or a hand
 
@@ -929,6 +1086,16 @@ on purpose.
   to the present situation. An occupied sensor room whose lights are all off
   and not held gets a walk-in (a person sitting in the dark is lit the way a
   person entering is). The brain sends a `SNAP` when `A on` arrives.
+- **(v7, M6) The `A on` walk-in waits for the reconcile `SNAP`.** "Lights all
+  off and not held" is judged on the reports of the reconcile `SNAP` of the
+  same session, after that `SNAP` has gone through 9.3, never on reports from
+  before it. Until then the room's walk-in stays pending; it is judged once.
+  On a reconnect where a hand turned a light on during the gap, the `SNAP`
+  shows it, 9.3 makes it a hand override, and no walk-in is sent. `A off` and
+  `LinkDown` drop a pending `A on` walk-in.
+- **(v7) Other ways Automation goes off.** `LinkDown` (9.1) and `ERR <seq>
+  OFF` (9.1) put the brain in the same state as `A off`: nothing is sent
+  until the next `A on`, which is handled as above.
 
 Navigator reaches the switch through Composer programming that calls the two
 commands; the actuator has no Navigator tile of its own.
@@ -942,6 +1109,21 @@ command), `src=scene` (a report the scene rules of 9.2 assign to a scene) or
 programming, voice, the app, another driver). An `unknown` write raises an
 alert only when it lands in a `vacant` sensor room or while the house is Away;
 elsewhere it is an ordinary hand and is only logged.
+
+(v7) The decision core writes these lines to `writer_log` (time, light id,
+level, `src`, and for a difference the would-be level); the runtime ships them
+to Loki. **In shadow mode** (13, step 5) DLS is the writer of every light, so:
+
+- every report outside a scene window is `src=dls`, never `src=unknown`, and
+  raises no alert;
+- no report creates a level override or a colour hold (a DLS write is not a
+  hand). A report that differs from the brain's would-be state for that light
+  is also logged as a difference (`would=<level>`), for the shadow review;
+- a report inside a scene window is `src=scene`, and the scene override is
+  kept in memory as usual, so the would-be log respects scene holds;
+- a real hand in shadow is logged as `src=dls` too: in shadow the brain cannot
+  tell a hand from DLS. The shadow review explains such differences; nothing
+  depends on telling them apart before cutover.
 
 Rule: no Composer program may write a light that DLS 2 owns. The brain cannot
 see Composer programming, so its load check cannot enforce this; it is a
@@ -1076,6 +1258,16 @@ on_evidence: { agree_window: 5s, night_gate: 60s }
   keep-on and on-evidence. `static_trust` (default: stuck time plus
   `uncertain_off`) sets the stuck-static guard. `static_range_m` is removed:
   static ranges are set in ESPHome only, never by the brain.
+- (v7) The version 5 key `entity` is no longer accepted: it is an unknown key
+  like any other. A sensor that uses it is refused, and so are the rooms that
+  list that sensor (for occupancy, `daylight:` or `robot:`); the other rooms
+  run.
+- (v7) **Scene keys are single tokens.** A scene group key (the ROOM the
+  keypad programming sends) and a scene name may not contain spaces or
+  control characters, because they travel as single tokens in the `S` line
+  (9.1). A scene group that breaks this is refused with an alert naming it;
+  the rest of the config runs. `dls_key` may contain spaces (`Guest Bedroom`):
+  it is used only on the 8730 feed to DLS, never in an `S` line.
 - `on_evidence`: `agree_window` (default 5 s) and `night_gate` (default 60 s),
   section 8.1.
 - `bedroom_epp` is read by the adapter and logged; no room uses it yet
@@ -1110,6 +1302,14 @@ Each cost a night to learn. Line numbers are in
 - `OnDriverInit` adds variables once per load; `OnDriverDestroyed` cancels timers and destroys the server.
 - Timers: `C4:SetTimer(ms, fn, repeating)`, callbacks in `pcall`.
 - Packaging: `docs/composer-update-notes.md`, `tools/check_c4z.py`, `tools/build_c4z.py`. Command descriptions use NAME and PARAMn once each. Add `dls-actuator` to the package-name list (`PACKAGE_NAMES`) in `tools/build_c4z.py`. "Brain Token" is a password property (`<password>true</password>`).
+- **`ApplyScene`** (v7). Sends `S <n> <room> <scene>` whenever a brain is
+  connected, whatever the Automation switch says (an `S` line is a report,
+  9.1). Room and scene must be single tokens; a value with a space or a
+  control character is refused with Last Error (`invalid room or scene`), as
+  0.3.0 does. With no brain connected the scene is dropped with Last Error
+  (`no brain connected`). Both are documented in the driver's documentation
+  text. During shadow mode the keypad events call the actuator's `ApplyScene`
+  as well as DLS's (13, step 5).
 - Keep `HEARTBEAT`, `LAST_ERROR` and the Loki version beacon. `LAST_ON_EDGE`, `LAST_OFF_EDGE` and `OFF_RAMP_DONE` describe edges that no longer exist; the watch-list checks that read them move to the brain's log.
 - **Loki.** The actuator's stream uses its own label, `driver="dls-actuator"`, and its own beacon text (`dls-actuator loaded version ...`), so it never mixes with the old DLS stream while both run. Error writes (Last Error, `LAST_ERROR`, Loki) are deduplicated for 60 s, as in the old driver, and keep the error text.
 
@@ -1135,8 +1335,9 @@ a long glide down through the evening, near-dark nights.
 1. Remaining checks in section 15.
 2. Actuator driver with a c4sim suite for the protocol, queue and load safety. The suite runs under Lua 5.1 as well as 5.4 whenever a Lua 5.1 interpreter is available, because 5.1 is the controller's version.
 3. Brain. Split the single file into: sources, occupancy (existing tracker, changed only as section 8.1 says), model (`desired`), sender (section 7), link (section 9), state, config. The YAML replaces the presence `rooms.json` at this step.
+   (v7) The **runtime** around the pure core: it steps the core on every event, on a 1 s tick, and at the core's `next_deadline` (the earliest moment the core must act without a new event; at least every pending night-gate end, 8.1); it turns every session end into `LinkDown` and every `OK`/`ERR` into `Ack` (9.1); it calls `save()` on SIGTERM (never in shadow); it catches any exception from one step, logs it, alerts and carries on with the next step; and it notifies Uptime Kuma when an entry appears in or leaves the core's `alerts` (the set of conditions active now, 5 and 9.1). The core itself never sleeps, never blocks on a file and never raises on a state-file fault (5).
 4. **The old feed stays alive.** DLS still needs occupancy and Home/Away on port 8730 for every room it owns. Each room has an owner, `dls` (the default) or `brain`; the brain sends no light command to a DLS-owned room, and keeps sending `OCC` (using `dls_key`) for DLS-owned rooms and `PRESENCE` until DLS is retired.
-5. **Shadow mode** (`shadow: true`), all rooms owned by DLS. The brain connects, watches every light of every room, **including rooms owned by `dls`**, and computes every room as if it owned it, but its sender sends no `SET` or `CCT` on any path. Each command it would have sent goes to a would-be log instead (light, kind, value, fade, priority, transition, time) and is treated as sent for its own bookkeeping (last command, expected level), so the next decision follows on from it. Overrides are kept in memory only, because in shadow every DLS command looks like a hand. The state file is never read or written in shadow mode: no save on a change, none on shutdown, none at a restart, and a restart starts from nothing. It logs, per decision: room, occupancy, target, actual level, the command it would have sent and its transition type. Pass criteria over at least one evening, night and morning: no would-be command breaks S2, S3 or S7; every difference from what DLS did is listed and explained; the daylight estimate is recorded for threshold setting. `OCC` and `PRESENCE` to DLS on port 8730 continue as in step 4.
+5. **Shadow mode** (`shadow: true`), all rooms owned by DLS. The brain connects, watches every light of every room, **including rooms owned by `dls`**, and computes every room as if it owned it, but its sender sends no `SET` or `CCT` on any path. Each command it would have sent goes to a would-be log instead (light, kind, value, fade, priority, transition, time) and is treated as sent for its own bookkeeping (last command, expected level), so the next decision follows on from it. (v7, M1) No light report creates a level override or a colour hold in shadow: DLS writes the lights, and a DLS write is not a hand. Every report is logged as `src=dls` (or `src=scene` inside a scene window), with the would-be level where they differ (9.5). Scene overrides, from `S` lines, are kept in memory only. (v7, M2) The scenes reach the brain because, before shadow starts, each keypad event that calls DLS's `ApplyScene` (keypad 329, events 201-204) also calls the actuator's `ApplyScene` with the same ROOM and SCENE; the actuator sends the `S` line whatever its Automation switch says (9.1). This is an added call, owner-approved like every programming change; it does nothing while the brain only logs, and at cutover (step 6.4) the DLS call is removed and the actuator call stays. The state file is never read or written in shadow mode: no save on a change, none on shutdown, none at a restart, and a restart starts from nothing. It logs, per decision: room, occupancy, target, actual level, the command it would have sent and its transition type. Pass criteria over at least one evening, night and morning: no would-be command breaks S2, S3 or S7; every difference from what DLS did is listed and explained; the daylight estimate is recorded for threshold setting. `OCC` and `PRESENCE` to DLS on port 8730 continue as in step 4.
 6. **Cutover, one room at a time**: Laundry, Upstairs, lamps, Living Room. For each room, in this order:
    1. Room `enabled: false` in the YAML.
    2. Remove the room's lights from the DLS Rooms JSON (and its wake block for Upstairs).
@@ -1170,6 +1371,16 @@ brain against its own state. These rules apply to every test below.
   the two agreeing signals (8.1); inside the sensor night window it is the end
   of the 60 s gate. A scripted person sets PIR and radar together, so outside
   the night window the two moments coincide.
+  (v7) Inside the night window the gate is enforced, not only allowed: a
+  light in that room before the end of the gate is a failure, and a visit
+  shorter than the gate must stay dark. The exceptions are a grace restore
+  (the room was lit within the grace time before the entry) and a restart:
+  a restart that covers the entry or the gate wait moves the gate to start at
+  the sensor re-read after the restart (8.1).
+- **S3 exemption** (v7). Commands within 3 s of a scripted entry, or of a
+  walk-in moment the spec allows (gate end, re-read after a restart), are
+  exempt from S3 only when they are raises (`SET` above the real level) in the
+  room of that entry. Hands and scenes keep their 3 s exemption.
 - **S2.** Judged against scripted presence, using the levels the lights
   actually reach (fade start, target and timing), not the sent targets. In
   any 30 s the real level may fall by at most `min(4, max(1, floor(level x
@@ -1281,6 +1492,37 @@ brain against its own state. These rules apply to every test below.
   either the entry or the end of the gate, and needs none for a visit shorter
   than the gate (JUDGE-R3-REPORT.md).
 - **Actuator, version 6:** `SET`/`CCT` while Automation is off answer `ERR <seq> OFF` and never reach a device (c4sim suite).
+- **Round-4 judge items** (version 7; `tests/judge/test_judge_r4.py`, mapped
+  in `tests/judge/JUDGE-R4-REPORT.md`; actuator items in
+  `tools/c4sim/tests/dls_actuator_r4_test.lua`). The harness gains: `OK`/`ERR`
+  answers from the fake actuator (`Rig(acks=True)`), a periodic non-reconcile
+  `SNAP` (`Rig(periodic_snap_s=60)`), a link drop and reconnect without a
+  brain restart (`Rig.link_down`, `Rig.link_up`), writes by the old DLS that
+  are not hands (`Rig.dls_write`), stepping at the core's `next_deadline`, and
+  the shipped great-room layout (bar EPP only) as a judge config.
+  1. Night gate enforced: no light before the gate end; a pass shorter than the gate stays dark (T1).
+  2. Night gate restarts when the radar drops.
+  3. A restart during the night gate wait does not light the room early.
+  4. The night walk-in leaves within 300 ms of a gate end that falls between ticks.
+  5. PIR held high, radar rising more than `agree_window` later, lights the room (M3); a PIR that fell earlier does not; a radar onset long before the PIR does not.
+  6. Stuck-static guard: a latched presence on one of two sensors does not hold the room lit (`static_trust`).
+  7. Evidence policy for a sensor without tracking: its PIR keeps a still person lit at night.
+  8. Optional outdoor lux: a walk-in without room lux uses the station, not the sun.
+  9. `LinkDown`: nothing is sent while the link is down, and nothing the brain computed during the gap is read as a hand after the reconnect (M4).
+  10. `ERR OFF` is handled as `A off` (M5).
+  11. `ERR BUSY` twice: the refused command is not read as a hand by the next periodic `SNAP` (M5).
+  12. `A on` walk-in after a reconnect waits for the reconcile `SNAP`: a hand made during the gap is kept; a dark room is still lit (M6).
+  13. Shadow: DLS's own writes are `src=dls` and are not overrides; the would-be log keeps following the curve (M1).
+  14. Shadow: a scene creates scene overrides in memory; the would-be log respects them (M2).
+  15. A state file that cannot be written or read does not crash the brain; a bad file gives an alert and first-start rules.
+  16. A "not responding" alert clears when the light responds again.
+  17. Config: `entity` refused; scene keys with spaces refused; `PACKAGE_NAMES` has `dls-actuator`.
+  18. The four scripted days pass S1-S4 and S7 on the shipped great-room layout (T4).
+  19. S3 exemption narrowed to raises in the room of the entry (T2, judge self-test).
+
+  R3-01 is amended for v7: its check that a hand on 478 stops the would-be
+  commands is removed (a hand in shadow is `src=dls`, 9.5); item 14 checks the
+  in-memory scene hold instead.
 - **Logs and reports come from the committed code.** Scenario logs and build reports are regenerated from the commit under review, and every report states the commit it describes. A log older than the commit is not evidence.
 - The 26 existing presence tests stay. The 41 DLS simulator suites retire with DLS; the incidents they encode were replayed through this design in the audit, and each one that could still happen has a rule here (confirm and retry, check before write, degraded sensors, robot latch, hand scope, grace across a curve change).
 
@@ -1376,6 +1618,8 @@ Rulings on the round-2 judge's ten questions (2026-12-03) are written into the s
 17. **FP300 rooms have only PIR as motion evidence.** With `night_pir: ignore` they would have none at night and a still person would go dark after 70 minutes (risk 9). The default is to keep their PIR at night; the cats can then hold such a room lit, and could light it too if the FP300's presence sees them (no tracking to tell them apart). A cat test on the first FP300 decides.
 18. **Up to 60 s of state can be lost in a crash** (section 5). Reconcile against the real lights covers it; the cost is at most a hand from the last minute being re-detected as a hand at reconcile.
 19. **A colour set by hand stays all evening** (owner decision 8), even if the lamp is later turned off and on again; it clears at the next wake time.
+20. **Shadow mode cannot see hands** (v7). In shadow every report is `src=dls`, so after a real hand the would-be log keeps following the curve where the brain, in charge, would have held the light. Each such difference shows in the shadow review as a would-be command after a report nobody explained by DLS; the review explains it from the owner's memory of the evening. Scenes are seen (M2), hands are not.
+21. **A restart during the night gate costs up to one more gate** (v7). The gate starts again at the re-read, so a person who came in 50 s before a restart waits up to 110 s for the light. Restarts at night are rare; lighting early would break owner decision 5.
 
 ## 19. Research used
 
