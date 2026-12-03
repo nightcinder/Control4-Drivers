@@ -39,11 +39,13 @@ class Runtime:
     """The injected link factory receives watch_ids, on_event and shadow by keyword."""
 
     def __init__(self, config_path, state_path, *, link_factory=None, sinks=(), clock=None,
-                 brain_factory=Brain, sensor_hosts=None, kuma=None, notify=None):
+                 brain_factory=Brain, sensor_hosts=None, kuma=None, notify=None,
+                 track_distance_m=0.3, track_window_s=60):
         self.config_path, self.state_path = config_path, Path(state_path)
         self.link_factory, self.clock, self.brain_factory = link_factory, clock or Clock(), brain_factory
         self.sinks = tuple(sinks) if isinstance(sinks, (list, tuple)) else (sinks,)
         self.sensor_hosts = sensor_hosts
+        self.track_distance_m, self.track_window_s = track_distance_m, track_window_s
         self.kuma = kuma
         self.mail = Mailrise(notify, monotonic=self.clock.monotonic) if notify else None
         self.config = self.adapter = self.robot = self.link = None
@@ -57,6 +59,7 @@ class Runtime:
         self._started = self.clock.monotonic()
         self._last_step = None
         self._prepared = False
+        self._feedback_lines = 0
 
     @classmethod
     def from_env(cls, notify):
@@ -69,6 +72,8 @@ class Runtime:
             sensor_hosts=os.environ.get("DLS2_SENSOR_HOSTS", ""),
             kuma=KumaPush(os.environ.get("DLS2_KUMA_PUSH_URL")),
             notify=notify,
+            track_distance_m=float(os.environ.get("DLS2_TRACK_DISTANCE_M", "0.3")),
+            track_window_s=float(os.environ.get("DLS2_TRACK_WINDOW_S", "60")),
         )
 
     def prepare(self):
@@ -96,7 +101,11 @@ class Runtime:
             except ValueError as exc:
                 self.set_alert(str(exc), True)
                 hosts = {}
-            self.adapter = SensorAdapter(self.config, hosts, self.submit, alert=self.set_alert)
+            self.adapter = SensorAdapter(
+                self.config, hosts, self.submit, alert=self.set_alert, log_target=self._log_target,
+                monotonic=self.clock.monotonic, track_distance_m=self.track_distance_m,
+                track_window_s=self.track_window_s,
+            )
         self.robot = RobotAdapter(self.config, self.submit)
 
     def attach_sensors(self, watcher):
@@ -165,6 +174,21 @@ class Runtime:
         LOG.log(level, "%s: %s", stream, message)
         self._emit(stream, self.clock.now(), message)
 
+    def _log_target(self, **fields):
+        with self._lock:
+            if self._loop is not None:
+                self._loop.call_soon_threadsafe(self._emit, "sensor", self.clock.now(), logfmt(**fields))
+
+    def _count_feedback(self, direction, line):
+        if direction == "received" and line.startswith("L "):
+            self._feedback_lines += 1
+
+    async def _report_feedback_rate(self):
+        while True:
+            await asyncio.sleep(60)
+            count, self._feedback_lines = self._feedback_lines, 0
+            self._log("link", logfmt(l_lines_per_minute=count))
+
     def _publish(self, brain=None):
         with self._lock:
             alerts = self._source_alerts | self._run_alerts
@@ -193,7 +217,7 @@ class Runtime:
             int(os.environ.get("DLS2_ACTUATOR_PORT") or "8732"),
             os.environ.get("DLS2_TOKEN", ""),
             **options, on_alert=lambda *_: self._enqueue(None),
-            log=lambda message: self._log("link", message), now=self.clock.now,
+            log=lambda message: self._log("link", message), trace=self._count_feedback, now=self.clock.now,
         )
 
     def _make_brain(self):
@@ -248,7 +272,7 @@ class Runtime:
                     logger.step(brain, now, sampled=False)
                     self._publish(brain)
                     if failures >= 10:
-                        self._log("runtime", "Rebuilding the brain after ten failed steps")
+                        self._log("runtime", "Rebuilding the brain in 30 s after ten failed steps")
                         return
                 else:
                     self._last_step = self.clock.monotonic()
@@ -294,6 +318,9 @@ class Runtime:
                 ))
             if self.config is None:
                 await self._stop.wait()
+            else:
+                self._feedback_lines = 0
+                workers.append(asyncio.create_task(self._report_feedback_rate()))
             while self.config is not None and not self._stop.is_set():
                 try:
                     await self._run_brain()
@@ -301,6 +328,7 @@ class Runtime:
                     self._log("runtime", traceback.format_exc(), logging.ERROR)
                     self._run_alerts.add("DLS2 runtime crashed")
                     self._publish()
+                if not self._stop.is_set():
                     try:
                         await asyncio.wait_for(self._stop.wait(), 30)
                     except TimeoutError:

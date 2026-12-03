@@ -2,11 +2,86 @@ import asyncio
 from datetime import UTC, datetime
 from secrets import token_urlsafe
 
+import pytest
+
 from dls.brain import AckEvent, AutomationEvent, LinkDownEvent, RangeEvent, SceneEvent, SnapEvent
 from dls.sender import Command
-from dls2rt.link import ActuatorLink, ActuatorMonitor, LinkTimings, parse_line, watch_lines
+from dls2rt.link import ActuatorLink, ActuatorMonitor, LinkTimings, UNSTABLE_LEVELS, parse_line, watch_lines
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("reboot_levels,unstable", [
+    ([(25, 50), (25, 50)], False),
+    ([(25, 0), (25, 50), (25, 50)], False),
+    ([(25, None), (25, None), (25, 50)], True),
+])
+def test_reboot_reconciles_only_after_matching_complete_levels_or_three_tries(reboot_levels, unstable):
+    async def run():
+        connection = 0
+        snapshots = []
+        published = asyncio.Queue()
+        wire_count = 0
+        events = []
+
+        def on_event(event):
+            events.append(event)
+            if isinstance(event, SnapEvent):
+                published.put_nowait((wire_count, event))
+
+        async def peer(reader, writer):
+            nonlocal connection, wire_count
+            connection += 1
+            initial = connection == 1
+            levels = iter([(40, 45)] if initial else reboot_levels)
+            sequence = 0
+            try:
+                async for raw in reader:
+                    line = raw.decode().strip()
+                    if line.startswith("AUTH "):
+                        writer.write(f"OK 1 boot-{connection}\nA on\n".encode())
+                    elif line.startswith("WATCH "):
+                        writer.write(b"L 1 10 0 - - -\nOK\n")
+                        sequence = 1
+                    elif line == "SNAP":
+                        for lid, level in zip((10, 11), next(levels)):
+                            if level is not None:
+                                sequence += 1
+                                writer.write(f"L {sequence} {lid} {level} - - -\n".encode())
+                        wire_count += 1
+                        snapshots.append(asyncio.get_running_loop().time())
+                        writer.write(b"END\n")
+                        if initial:
+                            await writer.drain()
+                            return
+                    elif line == "PING":
+                        writer.write(b"PONG on\n")
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async with await asyncio.start_server(peer, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            link = ActuatorLink("127.0.0.1", port, token_urlsafe(), watch_ids=[10, 11], on_event=on_event,
+                                shadow=True, timings=LinkTimings(backoff_s=(0.01,)))
+            task = asyncio.create_task(link.run())
+            try:
+                first_count, first = await asyncio.wait_for(published.get(), 1)
+                final_count, final = await asyncio.wait_for(published.get(), 5)
+                assert first_count == 1 and first.reconcile
+                assert final_count == 1 + len(reboot_levels) and final.reconcile
+                assert [report.level for report in final.reports] == list(reboot_levels[-1])
+                assert (UNSTABLE_LEVELS in link.alerts) is unstable
+                assert all(new - old >= 0.9 for old, new in zip(snapshots[1:], snapshots[2:]))
+                assert [type(ev) for ev in events[events.index(first):]] == [
+                    SnapEvent, LinkDownEvent, AutomationEvent, SnapEvent,
+                ]
+            finally:
+                await link.stop()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
 
 
 def test_parser_and_watch_limits():

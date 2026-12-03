@@ -17,6 +17,7 @@ UNREACHABLE = "DLS2 actuator unreachable"
 AUTH_REFUSED = "actuator refused AUTH"
 WATCH_REFUSED = "actuator refused WATCH"
 SHADOW_COMMAND = "DLS2 shadow blocked an actuator command"
+UNSTABLE_LEVELS = "DLS2 actuator levels did not stabilize after reboot"
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,7 @@ class ActuatorMonitor:
         self._writer = None
         self._task = None
         self._boot = self._number = None
+        self._check_boot_levels = False
         self._ready_since = None
         self._outage_timer = None
         self._automation = None
@@ -208,7 +210,10 @@ class ActuatorMonitor:
             if automation not in ("A on", "A off"):
                 raise ProtocolError("missing initial Automation state")
         if boot != self._boot:
+            self._check_boot_levels = self._boot is not None
             self._boot, self._number = boot, None
+        self._boot_snap_count = 0
+        self._boot_levels = None
         self.log(f"Actuator session started: version={version} boot={boot}")
         self._automation = None
         self._commands_refused = False
@@ -260,6 +265,21 @@ class ActuatorMonitor:
         while True:
             self._dispatch(await self._read())
 
+    def _boot_levels_ready(self, reports):
+        self._boot_snap_count += 1
+        levels = {lid: reports[lid].level for lid in self.watched_light_ids
+                  if lid in reports and reports[lid].level is not None}
+        complete = all(lid in levels for lid in self.watched_light_ids)
+        stable = complete and levels == self._boot_levels
+        if stable or self._boot_snap_count >= 3:
+            self._set_alert(UNSTABLE_LEVELS, not stable)
+            self._check_boot_levels = False
+            return True
+        self._boot_levels = levels if complete else None
+        self._snap_at = asyncio.get_running_loop().time() + 1
+        self._wake_timer.set()
+        return False
+
     def _dispatch(self, line):
         if line == "ERR AUTH":
             self._set_alert(AUTH_REFUSED, True)
@@ -268,6 +288,8 @@ class ActuatorMonitor:
             reconcile, reports, ranges = self._snapshot
             self._snapshot = None
             if reconcile:
+                if self._check_boot_levels and not self._boot_levels_ready(reports):
+                    return
                 self.state = "up"
                 self._ready_since = asyncio.get_running_loop().time()
                 self._outage_timer.cancel()
@@ -301,7 +323,8 @@ class ActuatorMonitor:
                 # The core stops on the ACK. Keep the last wire A value so a later
                 # PONG only represents a genuinely missed change.
                 self._commands_refused = True
-            self.on_event(event)
+            if not self._check_boot_levels or not isinstance(event, (LightReportEvent, RangeEvent)):
+                self.on_event(event)
         elif line == "ERR":
             self.log("Actuator sent an unsolicited ERR")
         else:
@@ -325,7 +348,10 @@ class ActuatorMonitor:
                 self._ping_at = now + self.timings.ping_s
                 self._pong_due = now + self.timings.pong_timeout_s
             if self._snapshot is None and now >= self._snap_at:
-                self.request_snap()
+                if self.state == "reconciling":
+                    self._start_snap(reconcile=True)
+                else:
+                    self.request_snap()
             due = min(self._ping_at if self._pong_due is None else self._pong_due,
                       self._snap_at if self._snapshot is None else self._snap_due)
             self._wake_timer.clear()
@@ -337,9 +363,9 @@ class ActuatorMonitor:
 
 class ActuatorLink(ActuatorMonitor):
     def __init__(self, host, port, token, *, watch_ids, timings=LinkTimings(), on_event, shadow,
-                 log=None, on_alert=lambda message, active: None, now=lambda: datetime.now(UTC)):
+                 log=None, on_alert=lambda message, active: None, trace=None, now=lambda: datetime.now(UTC)):
         super().__init__(host, port, token, watched_light_ids=watch_ids, timings=timings,
-                         on_event=on_event, log=log, on_alert=on_alert, now=now)
+                         on_event=on_event, log=log, on_alert=on_alert, trace=trace, now=now)
         self.shadow = shadow
 
     def send(self, commands):

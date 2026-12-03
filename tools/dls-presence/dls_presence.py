@@ -40,6 +40,7 @@ Env:  PROM_URL (default http://localhost:9090)  EA1_HOST  EA1_PORT (8730)  DLS_T
                   dls_presence_sensor_up{sensor}, dls_presence_home. Unknown values are left out.
 """
 import csv, json, math, os, re, smtplib, socket, sys, threading, time, urllib.parse, urllib.request
+from contextlib import suppress
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -1110,9 +1111,13 @@ class EsphomeWatcher:
                     self.log(f"esp {host}: no binary_sensor {sorted(missing)}; device has {have}")
                     missing_reason = f"esp:{host} missing binary_sensor: {', '.join(sorted(missing))}"
 
-                # v1.6.0: illuminance sensors (unit lx) are read too, only for the Prometheus /metrics endpoint
-                lux_keys = {e.key: e.object_id for e in entities
-                            if type(e).__name__ == "SensorInfo" and getattr(e, "unit_of_measurement", "") == "lx"}
+                # Legacy metrics use illuminance. Runtime listeners also receive numeric radar readings.
+                numeric = {}
+                for entity in entities:
+                    if type(entity).__name__ == "SensorInfo":
+                        unit = getattr(entity, "unit_of_measurement", "") or ""
+                        if unit == "lx" or self.listeners:
+                            numeric[entity.key] = (entity.object_id, unit)
 
                 # The native API can deliver initial states before subscribe returns.
                 # Keep legacy updates immediate and defer listener states until on_up.
@@ -1120,7 +1125,7 @@ class EsphomeWatcher:
 
                 def tell_state(oid, value, unit):
                     self._tell("on_state", host, oid, value, unit)
-                    if value is None:
+                    if value is None and unit in (None, "lx"):
                         self._tell("on_missing", host, oid)
 
                 def listener_state(oid, value, unit):
@@ -1129,17 +1134,17 @@ class EsphomeWatcher:
                     else:
                         initial_states.append((oid, value, unit))
 
-                def on_state(st, keys=keys, lux_keys=lux_keys, binary=binary):
+                def on_state(st, keys=keys, numeric=numeric, binary=binary):
                     k = getattr(st, "key", None)
-                    loid = lux_keys.get(k)
-                    if loid is not None:
+                    if k in numeric:
+                        oid, unit = numeric[k]
                         v = getattr(st, "state", None)
                         ok = not getattr(st, "missing_state", False) and isinstance(v, (int, float)) and math.isfinite(v)
                         val = float(v) if ok else None
-                        if legacy:
+                        if legacy and unit == "lx":
                             with self.lock:
-                                self.lux[(host, loid)] = val
-                        listener_state(loid, val, "lx")
+                                self.lux[(host, oid)] = val
+                        listener_state(oid, val, unit)
                         return
                     oid = keys.get(k)
                     val = None if getattr(st, "missing_state", False) else bool(getattr(st, "state", False))
@@ -1153,19 +1158,23 @@ class EsphomeWatcher:
                     with self.lock:
                         for oid in dev["objs"]:
                             self.state.setdefault((host, oid), None)
-                        for loid in lux_keys.values():
-                            self.lux.setdefault((host, loid), None)
+                        for oid, unit in numeric.values():
+                            if unit == "lx":
+                                self.lux.setdefault((host, oid), None)
                         self.up[host] = True
                 res = cli.subscribe_states(on_state)
                 if asyncio.iscoroutine(res):
                     await res
                 self._tell("on_up", host)
-                self._tell("on_entities", host, set(binary.values()), set(lux_keys.values()))
+                self._tell("on_entities", host, set(binary.values()),
+                           {oid for oid, unit in numeric.values() if unit == "lx"})
                 for state in initial_states:
                     tell_state(*state)
                 initial_states = None
                 delay = 5
                 while cli.is_connected:
+                    if self.listeners:
+                        self._tell("on_tick", host)
                     if legacy:
                         set_health(f"esp:{host}", not missing, 60, reason=missing_reason)
                     if dev.get("apply") and self._take_static_reset(host):   # v1.6.7: night rule hit a latched static target
@@ -1495,11 +1504,18 @@ def presence_loop(poller):
 
 
 def room_sources(rooms):
-    global _esp_watcher
+    global _esp_watcher, _dls2
     esp_rooms = {k: c.esp for k, c in rooms.items() if c.esp}
     esp = EsphomeWatcher(esp_rooms, log=print) if esp_rooms or _dls2 is not None else None
     if _dls2 is not None:
-        _dls2.attach_sensors(esp)
+        try:
+            _dls2.attach_sensors(esp)
+        except Exception as exc:
+            _dls2_start_failure(f"sensor setup: {type(exc).__name__}")
+            with suppress(Exception):
+                _dls2.request_stop()
+            _dls2 = None
+            esp = EsphomeWatcher(esp_rooms, log=print) if esp_rooms else None
     if esp is not None and esp.devs:
         esp.start()
     _esp_watcher = esp if esp_rooms else None
@@ -1619,22 +1635,38 @@ class Dls2Handle:
             _dls2 = None
 
 
+def _dls2_start_failure(detail):
+    message = f"DLS2 startup failed ({detail})"
+    with suppress(Exception):
+        print(message, flush=True)
+    if NOTIFY_TO:
+        with suppress(Exception):
+            notify("DLS2 startup failed", message)
+
+
 def start_dls2(esp=None, robot=None):
     global _dls2
     if os.environ.get("DLS2_ENABLE") != "1":
         return None
-    from dls2rt.runtime import Runtime, ShadowRequiredError
-
-    runtime = Runtime.from_env(notify if NOTIFY_TO else None)
+    runtime = None
     try:
-        runtime.prepare()
-    except ShadowRequiredError as exc:
-        print(str(exc), flush=True)
-        return None
+        from dls2rt.runtime import Runtime, ShadowRequiredError
 
-    if esp is not None:
-        runtime.attach_sensors(esp)
-    handle = Dls2Handle(runtime, runtime.start_thread())
+        runtime = Runtime.from_env(notify if NOTIFY_TO else None)
+        try:
+            runtime.prepare()
+        except ShadowRequiredError as exc:
+            _dls2_start_failure(str(exc))
+            return None
+        handle = Dls2Handle(runtime, runtime.start_thread())
+        if esp is not None:
+            runtime.attach_sensors(esp)
+    except Exception as exc:
+        _dls2_start_failure(type(exc).__name__)
+        if runtime is not None:
+            with suppress(Exception):
+                runtime.request_stop()
+        return None
     _dls2 = runtime
     return handle
 
