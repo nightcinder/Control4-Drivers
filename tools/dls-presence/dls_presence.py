@@ -1083,7 +1083,7 @@ class EsphomeWatcher:
             cli = None
             failed = False
             try:
-                cli = aioesphomeapi.APIClient(host, self.port, "", noise_psk=dev["key"] or None)
+                cli = aioesphomeapi.APIClient(host, self.port, "", noise_psk=dev["key"] or None, timezone=os.environ.get("TZ") or None)
                 await cli.connect(login=True)
                 entities, _services = await cli.list_entities_services()
                 binary = {e.key: e.object_id for e in entities if type(e).__name__ == "BinarySensorInfo"}
@@ -1571,7 +1571,7 @@ def esp_check():
     async def one(name, d):
         import aioesphomeapi
         host = d["host"]
-        cli = aioesphomeapi.APIClient(host, ESPHOME_PORT, "", noise_psk=d.get("key") or None)
+        cli = aioesphomeapi.APIClient(host, ESPHOME_PORT, "", noise_psk=d.get("key") or None, timezone=os.environ.get("TZ") or None)
         states = {}
         try:
             await cli.connect(login=True)
