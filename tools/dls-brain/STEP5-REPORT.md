@@ -38,3 +38,20 @@ No runtime judge assertion was found to contradict the spec. The legacy HTTP gol
 From `tools/dls-brain`, `.venv\Scripts\python.exe -m pytest tests/judge_rt tests/rt -q -p no:cacheprovider` passed **85 tests** in 136.22 seconds. That includes all 67 runtime judge tests and 18 builder tests. `PYTEST_ADDOPTS` pointed pytest to a temporary directory under `.venv` because the default Windows temp location denied access.
 
 The core judge suite passed 131 tests. The dls-presence suite passed 75 tests and 9 subtests. The public-file scan found zero findings. `git diff --check` and the Python 3.12 syntax check passed. Both judge suites and the DLS core match `bdf1052`. No Git writes were made. Live hardware, Docker and external service delivery remain untested. The shared memory MCP was unavailable.
+
+## Round 3
+
+Base commit `5186b61`.
+
+- DLS 2 requires `shadow: true` by default and with `DLS2_SHADOW_ONLY=1`. Only `DLS2_SHADOW_ONLY=0` permits a live configuration. A rejected configuration stops DLS 2 startup before sensor attachment, brain creation or actuator connection. Legacy presence continues running.
+- `/health` reports DLS 2 step age, staleness and link state under `sources.dls2`. The HTTP status follows legacy source freshness. `/arrival` imports and submits the DLS 2 event only when the runtime is present.
+- Loki drops batches rejected with HTTP 4xx except 429. HTTP 429, server errors and transport failures keep batches eligible for retry. New records that arrive during a push stay buffered. Mailrise sends at most one message per alert per ten minutes, including clears. The cooldown applies only to Mailrise delivery.
+- The runtime waits at least 10 ms on a past deadline when the input queue is empty. The actuator link publishes initial Automation state with the completed reconciliation snapshot and emits link-down only for sessions that reached that point.
+- The shared ESPHome watcher warns when a supplied key differs from an existing key and retains the existing key. The lux threshold is 1 lx from the last emitted reading. Robot forwarding uses the existing poller wiring in `room_sources()`.
+- The dependency list pins `aioesphomeapi==46.33.0`. The Dockerfile is marked unused. The live deployment runs `python:3.12-slim` as root with an `/app` bind mount and loads its environment through the host wrapper.
+
+### Verification
+
+- From `tools/dls-brain`, `.venv\Scripts\python.exe -m pytest tests/judge_rt tests/rt -q -p no:cacheprovider` finished with **75 passed and 18 failed** under the default guard. The same command with `DLS2_SHADOW_ONLY=0` finished with **86 passed and 7 failed**. The explicit opt-out lets eleven more judge cases exercise live startup.
+- The seven judge failures with the opt-out assume the old behavior. One expects a 0.1 lx threshold, four expect `LinkDownEvent` before reconciliation, one expects a DLS 2 arrival event without a running runtime, and one expects an immediate Mailrise clear email. All **26 builder tests** passed in both runs. The dls-presence suite passed **79 tests and 9 subtests**.
+- The public-file scan, Python 3.12 syntax check and `git diff --check` passed. Both judge suites and the DLS core match the base commit. No Git writes were made. Dependency installation, Docker, live hardware and external service delivery remain untested. The shared memory MCP was unavailable.

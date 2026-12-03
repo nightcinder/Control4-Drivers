@@ -27,22 +27,23 @@ def test_independent_readings_lux_threshold_and_reconnect():
     adapter, events, _ = make_adapter()
     for oid, value, unit in [
         ("presence", True, None), ("pir", False, None), ("track", True, None),
-        ("ignored", True, None), ("light", 20.0, "lx"), ("light", 20.09, "lx"),
-        ("light", 20.1, "lx"),
+        ("ignored", True, None), ("light", 20.0, "lx"), ("light", 20.1, "lx"),
+        ("light", 20.99, "lx"), ("light", 21.0, "lx"), ("light", 20.0, "lx"),
     ]:
         adapter.on_state("sensor.example", oid, value, unit)
     assert events == [
         SensorEvent("radar", occupancy=True), SensorEvent("radar", pir=False),
-        SensorEvent("radar", track=True), SensorEvent("radar", lux=20.0), SensorEvent("radar", lux=20.1),
+        SensorEvent("radar", track=True), SensorEvent("radar", lux=20.0),
+        SensorEvent("radar", lux=21.0), SensorEvent("radar", lux=20.0),
     ]
     adapter.on_down("sensor.example")
     adapter.on_down("sensor.example")
     adapter.on_up("sensor.example")
     for oid, value, unit in [
-        ("presence", True, None), ("pir", False, None), ("track", True, None), ("light", 20.1, "lx"),
+        ("presence", True, None), ("pir", False, None), ("track", True, None), ("light", 20.0, "lx"),
     ]:
         adapter.on_state("sensor.example", oid, value, unit)
-    assert events[-5:] == [SensorLostEvent("radar"), *events[:3], SensorEvent("radar", lux=20.1)]
+    assert events[-5:] == [SensorLostEvent("radar"), *events[:3], SensorEvent("radar", lux=20.0)]
 
 
 def test_missing_input_replays_other_inputs_when_it_recovers():

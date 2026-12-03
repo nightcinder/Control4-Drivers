@@ -518,9 +518,10 @@ class _FreshHandler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path in ("/health", "/freshness"):
             srcs = freshness()
-            if path == "/health" and _dls2 is not None:
-                srcs["dls2"] = _dls2.health()
             stale = any(s["stale"] for s in srcs.values())
+            runtime = _dls2
+            if path == "/health" and runtime is not None:
+                srcs["dls2"] = runtime.health()
             self._json(503 if stale else 200, {"ok": not stale, "sources": srcs})
             return
         if path == "/state":
@@ -565,12 +566,9 @@ class _FreshHandler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}") if n else {}
         except Exception:
             body = {}
-        try:
+        if _dls2 is not None:
             from dls.brain import ArrivalTriggerEvent
-        except ModuleNotFoundError as exc:
-            if exc.name not in ("dls", "dls.brain"):
-                raise
-        else:
+
             dls2_submit(ArrivalTriggerEvent())
         if _last_state == "HOME":
             record("trigger", source=self.client_address[0], value="noop", detail=json.dumps(body))
@@ -996,6 +994,8 @@ class EsphomeWatcher:
         device = self.devs.setdefault(host, {"key": key, "objs": set(), "runtime_only": True})
         if not device["key"]:
             device["key"] = key
+        elif device["key"] != key:
+            self.log("ESPHome warning: key mismatch for an existing device; keeping the existing key")
 
     def _tell(self, method, *args):
         for listener in self.listeners:
@@ -1623,23 +1623,17 @@ def start_dls2(esp=None, robot=None):
     global _dls2
     if os.environ.get("DLS2_ENABLE") != "1":
         return None
-    from dls2rt.runtime import Runtime
+    from dls2rt.runtime import Runtime, ShadowRequiredError
 
     runtime = Runtime.from_env(notify if NOTIFY_TO else None)
-    runtime.prepare()
+    try:
+        runtime.prepare()
+    except ShadowRequiredError as exc:
+        print(str(exc), flush=True)
+        return None
 
     if esp is not None:
         runtime.attach_sensors(esp)
-    if robot is not None and runtime.robot and runtime.robot.rooms:
-        previous = robot.on_poll
-
-        def update():
-            if previous is not None:
-                previous()
-            now = time.time()
-            runtime.robot.update(lambda name: robot.robot.room_value(now, (name,)))
-
-        robot.on_poll = update
     handle = Dls2Handle(runtime, runtime.start_thread())
     _dls2 = runtime
     return handle

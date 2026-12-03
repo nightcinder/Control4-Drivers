@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 import json
 import logging
 
-from .alerts import http_request
+from .alerts import HTTPStatusError, http_request
 
 LOG = logging.getLogger(__name__)
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -64,13 +64,19 @@ class LokiSink:
              "values": [[str(at), line] for at, line in sorted(values, key=lambda item: item[0])]}
             for labels, values in streams.items()
         ]}
+        rejected = False
         try:
             await self.http("POST", self.url, json=body)
         except Exception as exc:
-            LOG.warning("Loki push failed: %s (dropped %d)", type(exc).__name__, self.dropped)
-        else:
-            while self.buffer and self.buffer[0][0] <= last_seq:
-                self.buffer.popleft()
+            if not isinstance(exc, HTTPStatusError) or not 400 <= exc.status < 500 or exc.status == 429:
+                LOG.warning("Loki push failed: %s (dropped %d)", type(exc).__name__, self.dropped)
+                return
+            rejected = True
+            LOG.warning("Loki rejected batch with HTTP %d", exc.status)
+        while self.buffer and self.buffer[0][0] <= last_seq:
+            self.buffer.popleft()
+            if rejected:
+                self.dropped += 1
 
     async def run(self):
         while True:

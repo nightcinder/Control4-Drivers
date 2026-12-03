@@ -138,7 +138,7 @@ class SensorAdapter(SensorSource):
             updated = {}
             for name in fields:
                 old = device.values.get(name)
-                if old is None or (name == "lux" and round(abs(value - old), 9) >= 0.1) or (
+                if old is None or (name == "lux" and round(abs(value - old), 9) >= 1) or (
                     name != "lux" and value != old
                 ):
                     device.values[name] = updated[name] = value

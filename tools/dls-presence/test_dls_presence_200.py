@@ -1,4 +1,5 @@
 import asyncio
+import builtins
 import io
 from pathlib import Path
 import signal
@@ -27,12 +28,16 @@ def test_runtime_is_loaded_only_for_exact_opt_in(monkeypatch):
     monkeypatch.setenv("DLS2_ENABLE", "1")
     runtime = Mock()
     factory = Mock(return_value=runtime)
+    robot = Mock()
+    on_poll = robot.on_poll
     with patch("dls2rt.runtime.Runtime.from_env", factory):
-        handle = dp.start_dls2()
+        handle = dp.start_dls2(robot=robot)
         assert handle.runtime is runtime
         assert handle.thread is runtime.start_thread.return_value
         runtime.prepare.assert_called_once_with()
         runtime.start_thread.assert_called_once_with()
+        assert robot.on_poll is on_poll
+        assert not robot.mock_calls
     monkeypatch.setattr(dp, "TOKEN", object())
     monkeypatch.setattr(dp, "HOST", "actuator.example")
     monkeypatch.setattr(dp, "start_dls2", lambda: handle)
@@ -50,6 +55,32 @@ def test_runtime_is_loaded_only_for_exact_opt_in(monkeypatch):
         runtime.request_stop.assert_called_once_with()
         handle.thread.join.assert_called_once_with(timeout=5)
         assert dp._dls2 is None
+
+
+def test_live_config_rejection_leaves_legacy_presence_running(monkeypatch, capsys):
+    monkeypatch.setattr(dp, "_dls2", None)
+    monkeypatch.setenv("DLS2_ENABLE", "1")
+    monkeypatch.delenv("DLS2_SHADOW_ONLY", raising=False)
+    house = Path(__file__).resolve().parents[1] / "dls-brain" / "config" / "house.yaml"
+    monkeypatch.setenv("DLS2_CONFIG", str(house))
+    with patch("dls2rt.runtime.Runtime.start_thread") as start_thread:
+        assert dp.start_dls2() is None
+        start_thread.assert_not_called()
+    assert dp._dls2 is None
+    assert "requires shadow: true" in capsys.readouterr().out
+
+
+def test_shared_esp_device_warns_on_key_mismatch_and_keeps_existing_key():
+    logs = []
+    host = "sensor.example"
+    legacy_key, proposed_key = "test-existing", "test-proposed"
+    watcher = dp.EsphomeWatcher({"room": [{"host": host, "entity": "old", "key": legacy_key}]}, log=logs.append)
+    watcher.add_device(host, legacy_key)
+    assert logs == []
+    watcher.add_device(host, proposed_key)
+    assert len(logs) == 1 and "key mismatch" in logs[0]
+    assert legacy_key not in logs[0] and proposed_key not in logs[0]
+    assert watcher.devs == {host: {"key": legacy_key, "objs": {"old"}}}
 
 
 def test_existing_esp_connection_feeds_tracker_and_adapter():
@@ -124,7 +155,13 @@ def test_health_uses_step_age_and_arrival_preserves_legacy_answer(monkeypatch):
     handler._json.assert_called_with(200, {"ok": True, "sources": {"dls2": health}})
     health.update(last_step_age_s=31, stale=True)
     handler.do_GET()
-    handler._json.assert_called_with(503, {"ok": False, "sources": {"dls2": health}})
+    handler._json.assert_called_with(200, {"ok": True, "sources": {"dls2": health}})
+    monkeypatch.setattr(dp, "freshness", lambda: {"unifi": {"stale": True}})
+    handler.do_GET()
+    handler._json.assert_called_with(503, {"ok": False, "sources": {"unifi": {"stale": True}, "dls2": health}})
+    handler.path = "/freshness"
+    handler.do_GET()
+    handler._json.assert_called_with(503, {"ok": False, "sources": {"unifi": {"stale": True}}})
 
     handler.path = "/arrival"
     handler._token_ok = lambda: False
@@ -138,3 +175,32 @@ def test_health_uses_step_age_and_arrival_preserves_legacy_answer(monkeypatch):
     handler.do_POST()
     runtime.submit.assert_called_once_with(ArrivalTriggerEvent())
     handler._json.assert_called_with(200, {"ok": True, "action": "noop", "state": "HOME"})
+
+
+def test_arrival_does_not_import_dls_code_with_runtime_off(monkeypatch):
+    handler = object.__new__(dp._FreshHandler)
+    handler._json = Mock()
+    handler.path = "/arrival"
+    handler._token_ok = lambda: True
+    handler.headers, handler.rfile, handler.client_address = {}, io.BytesIO(), ("localhost", 0)
+    monkeypatch.setattr(dp, "_last_state", "HOME")
+    monkeypatch.setattr(dp, "_dls2", None)
+    monkeypatch.setattr(dp, "record", Mock())
+    original_import = builtins.__import__
+
+    def check_import(name, *args, **kwargs):
+        assert name.partition(".")[0] not in {"dls", "dls2rt"}
+        return original_import(name, *args, **kwargs)
+
+    with patch.object(builtins, "__import__", check_import):
+        handler.do_POST()
+    handler._json.assert_called_once_with(200, {"ok": True, "action": "noop", "state": "HOME"})
+
+
+def test_live_deploy_dependency_pin_and_unused_dockerfile():
+    directory = Path(__file__).resolve().parent
+    requirements = (directory / "requirements.txt").read_text().splitlines()
+    assert [line for line in requirements if line.startswith("aioesphomeapi")] == ["aioesphomeapi==46.33.0"]
+    dockerfile = (directory / "Dockerfile").read_text().splitlines()
+    assert dockerfile[0].startswith("# Unused by the live deploy")
+    assert "FROM python:3.12-slim" in dockerfile
