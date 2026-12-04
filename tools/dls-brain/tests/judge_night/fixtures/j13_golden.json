@@ -1,0 +1,166 @@
+{
+  "t0_epoch": 1796212800.0,
+  "host": "laundry-ep1.test",
+  "token": "judge-night-token",
+  "script": [
+    {
+      "dt": 0.0,
+      "changes": [],
+      "phase": "init"
+    },
+    {
+      "dt": 10.0,
+      "changes": [
+        [
+          "pir",
+          true
+        ]
+      ],
+      "phase": "hallway_pir_no_radar"
+    },
+    {
+      "dt": 12.0,
+      "changes": [],
+      "phase": "hallway_pir_no_radar"
+    },
+    {
+      "dt": 20.0,
+      "changes": [
+        [
+          "pir",
+          false
+        ]
+      ],
+      "phase": "hallway_pir_cleared"
+    },
+    {
+      "dt": 25.0,
+      "changes": [],
+      "phase": "hallway_pir_cleared"
+    },
+    {
+      "dt": 40.0,
+      "changes": [
+        [
+          "mmwave",
+          true
+        ],
+        [
+          "pir",
+          true
+        ]
+      ],
+      "phase": "radar_and_pir_together"
+    },
+    {
+      "dt": 42.0,
+      "changes": [],
+      "phase": "radar_and_pir_together"
+    },
+    {
+      "dt": 60.0,
+      "changes": [
+        [
+          "pir",
+          false
+        ]
+      ],
+      "phase": "radar_holds_after_pir_falls"
+    },
+    {
+      "dt": 70.0,
+      "changes": [],
+      "phase": "radar_holds_after_pir_falls"
+    },
+    {
+      "dt": 100.0,
+      "changes": [
+        [
+          "mmwave",
+          false
+        ]
+      ],
+      "phase": "both_clearing"
+    },
+    {
+      "dt": 105.0,
+      "changes": [],
+      "phase": "both_clearing"
+    },
+    {
+      "dt": 130.0,
+      "changes": [],
+      "phase": "post_clear_steady"
+    }
+  ],
+  "lines": [
+    [
+      0.0,
+      "PRESENCE HOME judge-night-token"
+    ],
+    [
+      0.0,
+      "HELLO <boot> 1 judge-night-token"
+    ],
+    [
+      0.0,
+      "OCC Laundry 0 clear judge-night-token"
+    ],
+    [
+      40.0,
+      "OCC Laundry 1 esp judge-night-token"
+    ],
+    [
+      60.0,
+      "PRESENCE HOME judge-night-token"
+    ],
+    [
+      60.0,
+      "HELLO <boot> 1 judge-night-token"
+    ],
+    [
+      60.0,
+      "OCC Laundry 1 esp judge-night-token"
+    ],
+    [
+      100.0,
+      "OCC Laundry 0 clear judge-night-token"
+    ],
+    [
+      130.0,
+      "PRESENCE HOME judge-night-token"
+    ],
+    [
+      130.0,
+      "HELLO <boot> 1 judge-night-token"
+    ],
+    [
+      130.0,
+      "OCC Laundry 0 clear judge-night-token"
+    ]
+  ],
+  "occ_lines": [
+    [
+      0.0,
+      "OCC Laundry 0 clear judge-night-token"
+    ],
+    [
+      40.0,
+      "OCC Laundry 1 esp judge-night-token"
+    ],
+    [
+      60.0,
+      "OCC Laundry 1 esp judge-night-token"
+    ],
+    [
+      100.0,
+      "OCC Laundry 0 clear judge-night-token"
+    ],
+    [
+      130.0,
+      "OCC Laundry 0 clear judge-night-token"
+    ]
+  ],
+  "notes": [],
+  "source": "legacy_ref/dls_presence_current.py (VERSION 2.0.1)"
+}
