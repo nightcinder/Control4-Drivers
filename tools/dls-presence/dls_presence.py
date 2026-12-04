@@ -44,7 +44,7 @@ from contextlib import suppress
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 _dls2 = None
 # was 1.6.1:  # v1.6.1: UniFi with no client series is unknown (None), not away; _last_ok only on data
 PROM = os.environ.get("PROM_URL", "http://localhost:9090").rstrip("/")
@@ -77,6 +77,13 @@ OCC_REPEAT_SEC = float(os.environ.get("OCC_REPEAT_SEC", "60"))
 STUCK_ON_MIN = float(os.environ.get("STUCK_ON_MIN", "240"))
 SRC_UNKNOWN_SEC = float(os.environ.get("SRC_UNKNOWN_SEC", "180"))
 RESTORE_HOLD_SEC = 60.0  # v1.6.7: sustained motion needed to restore a night-rule trip; rooms.json "restoreHoldSec"
+# v2.0.1: inside the night window tracking_presence only counts as motion evidence while a tracked target moves.
+# On 2026-12-02/03 the Bar EPP tracked a stationary ghost (x~1.5 m, y~2.4 m, |speed|<=0.2) from 23:07 to 07:27;
+# that held tracking_presence True all night, kept resetting the night stuck timer, and the rule never tripped.
+TRACK_MOVE_MM = 500.0    # median target position must shift this far to count as movement; rooms.json "trackMoveMm", 0 = off
+TRACK_MEDIAN_SEC = 5.0   # median window that rejects single-sample radar jumps
+TRACK_MOVE_SEC = 20.0    # tracking stays motion evidence this long after the last movement
+TARGET_RE = re.compile(r"^target_(\d+)_(x|y|active)$")
 ESPHOME_PORT = int(os.environ.get("ESPHOME_PORT", "6053"))
 ROBOT_URL = os.environ.get("ROBOT_URL", "").strip()
 ROBOT_POLL = float(os.environ.get("ROBOT_POLL_SEC", "15"))
@@ -955,6 +962,66 @@ class RobotWatcher:
             self.sleep(wait)
 
 
+class TargetMotion:
+    """v2.0.1: movement detector for one EPP's tracked targets (target_N_x / target_N_y in mm, target_N_active).
+
+    A target "moves" when the median of its positions over the last median_sec seconds drifts at least move_mm
+    from its anchor (the median where it last moved or first appeared). A target that only jitters in place
+    (a radar ghost, or a person sitting still) never moves. Position (0, 0) or target_N_active False ends a target.
+    """
+    MIN_SAMPLES = 5   # x and y each add a sample, so about 3 radar frames
+
+    def __init__(self, move_mm=TRACK_MOVE_MM, median_sec=TRACK_MEDIAN_SEC):
+        self.move_mm = float(move_mm)
+        self.median_sec = float(median_sec)
+        self.targets = {}      # n -> {"x", "y", "samples": [(t, x, y)], "anchor": (x, y) | None}
+        self.moved_at = None   # last time any target moved
+        self.seen = False      # True once any target position arrived since the last reset
+        self.capable = True    # False when the device has no target_N_x/y sensors (gate falls back to raw tracking)
+
+    def reset(self):
+        self.targets.clear()
+        self.moved_at = None
+        self.seen = False
+
+    def feed(self, oid, value, now):
+        m = TARGET_RE.match(oid or "")
+        if not m:
+            return
+        n, axis = m.group(1), m.group(2)
+        if axis == "active":
+            if value is False:
+                self.targets.pop(n, None)
+            return
+        if value is None or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return
+        t = self.targets.setdefault(n, {"x": None, "y": None, "samples": [], "anchor": None})
+        t[axis] = float(value)
+        if t["x"] is None or t["y"] is None:
+            return
+        if t["x"] == 0 and t["y"] == 0:   # the EPP parks an inactive target at (0, 0)
+            self.targets.pop(n, None)
+            return
+        self.seen = True
+        s = t["samples"]
+        s.append((now, t["x"], t["y"]))
+        while s and now - s[0][0] > self.median_sec:
+            s.pop(0)
+        if len(s) < self.MIN_SAMPLES:   # a lone first sample may be a radar jump; wait for a real median
+            return
+        xs = sorted(p[1] for p in s)
+        ys = sorted(p[2] for p in s)
+        med = (xs[len(xs) // 2], ys[len(ys) // 2])
+        if t["anchor"] is None:
+            t["anchor"] = med
+        elif math.hypot(med[0] - t["anchor"][0], med[1] - t["anchor"][1]) >= self.move_mm:
+            t["anchor"] = med
+            self.moved_at = now
+
+    def moving(self, now, hold=TRACK_MOVE_SEC):
+        return self.moved_at is not None and now - self.moved_at <= hold
+
+
 class EsphomeWatcher:
     """One asyncio thread per ESPHome device (native API, push). Lost connection = None (unknown)."""
 
@@ -970,6 +1037,7 @@ class EsphomeWatcher:
         self.room_static = {}  # v1.6.7: roomKey -> [host] devices with applyStatic, for the night static reset
         self.static_pending = set()  # v1.6.7: hosts asked to re-write their static numbers and press apply
         self.devs = {}       # host -> {"key": str, "objs": set}
+        self.motion = {}     # v2.0.1: host -> TargetMotion for devices with a "track" entity (night tracking gate)
         self.listeners = []
         for key, devs in room_esp.items():
             self.room_devs[key] = []
@@ -990,6 +1058,12 @@ class EsphomeWatcher:
                 if d.get("track"):
                     dev["objs"].add(d["track"])
                     self.room_tracks.setdefault(key, []).append((host, d["track"]))
+                    move = d.get("trackMoveMm", TRACK_MOVE_MM)   # v2.0.1: 0 = raw tracking at night (old rule)
+                    if not isinstance(move, (int, float)) or isinstance(move, bool) or move < 0:
+                        self.log(f"rooms: {key}.esp {host} trackMoveMm invalid, using default")
+                        move = TRACK_MOVE_MM
+                    if move > 0 and host not in self.motion:
+                        self.motion[host] = TargetMotion(move)
 
     def add_device(self, host, key=""):
         device = self.devs.setdefault(host, {"key": key, "objs": set(), "runtime_only": True})
@@ -1022,6 +1096,16 @@ class EsphomeWatcher:
                 if h == host:
                     self.lux[(h, oid)] = None
             self.up[host] = False
+            if host in self.motion:
+                self.motion[host].reset()   # v2.0.1: positions from a dead connection say nothing about movement
+
+    def feed_target(self, host, oid, value, now=None):
+        """v2.0.1: target_N_x / target_N_y / target_N_active from a tracked device into its movement detector."""
+        tm = self.motion.get(host)
+        if tm is None:
+            return
+        with self.lock:
+            tm.feed(oid, value, time.time() if now is None else now)
 
     def request_static_reset(self, key):
         """v1.6.7: re-write a room's static ranges and press its static apply buttons. Used when the night rule
@@ -1113,11 +1197,19 @@ class EsphomeWatcher:
 
                 # Legacy metrics use illuminance. Runtime listeners also receive numeric radar readings.
                 numeric = {}
+                tracked = legacy and host in self.motion   # v2.0.1: target positions feed the night tracking gate
                 for entity in entities:
                     if type(entity).__name__ == "SensorInfo":
                         unit = getattr(entity, "unit_of_measurement", "") or ""
-                        if unit == "lx" or self.listeners:
+                        if unit == "lx" or self.listeners or (tracked and TARGET_RE.match(entity.object_id or "")):
                             numeric[entity.key] = (entity.object_id, unit)
+                if tracked:
+                    capable = any(TARGET_RE.match(oid or "") for oid, _u in numeric.values())
+                    with self.lock:
+                        self.motion[host].reset()
+                        self.motion[host].capable = capable
+                    if not capable:
+                        self.log(f"esp {host}: no target_N_x/y sensors; night tracking counts without the movement check")
 
                 # The native API can deliver initial states before subscribe returns.
                 # Keep legacy updates immediate and defer listener states until on_up.
@@ -1144,10 +1236,14 @@ class EsphomeWatcher:
                         if legacy and unit == "lx":
                             with self.lock:
                                 self.lux[(host, oid)] = val
+                        if tracked and TARGET_RE.match(oid or ""):
+                            self.feed_target(host, oid, val)   # v2.0.1
                         listener_state(oid, val, unit)
                         return
                     oid = keys.get(k)
                     val = None if getattr(st, "missing_state", False) else bool(getattr(st, "state", False))
+                    if tracked and k in binary and TARGET_RE.match(binary[k] or ""):
+                        self.feed_target(host, binary[k], val)   # v2.0.1: target_N_active False ends a target
                     if oid is not None:
                         with self.lock:
                             self.state[(host, oid)] = val
@@ -1202,11 +1298,23 @@ class EsphomeWatcher:
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 60)
 
-    def readings(self, night_keys=None):
+    def readings(self, night_keys=None, now=None):
         """{roomKey: (esp, pir)}: any device True = True; all unknown = None; else False.
         v1.6.5: night_keys (rooms inside their night window) loses the PIR of "nightPir": false devices as motion
-        evidence; their tracking_presence still counts. Default None keeps the daytime rule."""
+        evidence; their tracking_presence still counts. Default None keeps the daytime rule.
+        v2.0.1: in night_keys, tracking_presence counts only while a tracked target has moved in the last
+        TRACK_MOVE_SEC seconds (TargetMotion); a stationary tracked target reads False, like static presence."""
         night_keys = frozenset(night_keys or ())
+        now = time.time() if now is None else now
+
+        def track_val(h, t, gated):
+            v = self.state.get((h, t))
+            tm = self.motion.get(h)
+            # no position seen since connect = nothing to judge; keep the raw tracking value
+            if v is True and gated and tm is not None and tm.capable and tm.seen and not tm.moving(now):
+                return False
+            return v
+
         def combine(vals):
             if any(v is True for v in vals):
                 return True
@@ -1221,7 +1329,7 @@ class EsphomeWatcher:
                 gated = key in night_keys
                 pir_vals = [self.state.get((h, p)) for h, _e, p in devs
                             if p and not (gated and (key, h) in self.night_pir)]
-                pir_vals += [self.state.get(t) for t in self.room_tracks.get(key, [])]   # v1.6.2
+                pir_vals += [track_val(h, t, gated) for h, t in self.room_tracks.get(key, [])]   # v1.6.2, v2.0.1
                 out[key] = (esp, combine(pir_vals))
         return out
 
@@ -1322,7 +1430,7 @@ class Poller:
         readings = {}
         if self.esp is not None:
             night_keys = {k for k, tr in self.trackers.items() if in_night(tr.cfg, now)}   # v1.6.5
-            readings = self.esp.readings(night_keys)
+            readings = self.esp.readings(night_keys, now)
             for k in sorted(night_keys):
                 hosts = sorted(h for kk, h in self.esp.night_pir if kk == k)
                 if hosts and self._gate_logged.get(k) is not True:

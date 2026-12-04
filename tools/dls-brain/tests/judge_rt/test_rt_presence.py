@@ -77,7 +77,7 @@ def dls2_env(monkeypatch, tmp_path, port, enable):
 
 def test_rt12_version_is_2_0_0(monkeypatch):
     dp = presence(monkeypatch, None)
-    assert dp.VERSION == "2.0.0", dp.VERSION
+    assert dp.VERSION == "2.0.1", dp.VERSION
 
 
 @pytest.mark.parametrize("enable", VARIANTS)
