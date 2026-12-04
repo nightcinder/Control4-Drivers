@@ -461,6 +461,8 @@ class Sender:
             return rs.occupancy == "robot"
         if transition == "hours_end":
             return rs.occupancy == "vacant"
+        if transition == "wake" and self.config.rooms[light.room_id].source == "sensor":
+            return rs.occupancy == "vacant"
         if pending.target == 0:
             return rs.occupancy == "vacant"
         if transition == "home_away_edge" and rs.occupancy == "vacant":

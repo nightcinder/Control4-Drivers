@@ -24,9 +24,9 @@ from dls.feedback import (
     reported_target,
     within_periodic_fade,
 )
-from dls.model import away_lamp_active, desired, desired_cct
+from dls.model import away_lamp_active, desired, desired_cct, wake_desired_level
 from dls.occupancy import OccupancyEvent, OccupancyManager
-from dls.override import end_fade_window, night_glide_target, snapshot_valid
+from dls.override import clear_room_overrides, end_fade_window, night_glide_target, snapshot_valid
 from dls.sender import (
     DRIFT_INTERVAL,
     Command,
@@ -46,6 +46,9 @@ from dls.state import (
 
 LOGGER = logging.getLogger(__name__)
 SAVE_INTERVAL = timedelta(minutes=1)
+WAKE_QUIET = timedelta(minutes=15)
+WAKE_FADE = timedelta(minutes=5)
+WAKE_LATE_START = timedelta(hours=1)
 
 
 @dataclass(frozen=True)
@@ -537,6 +540,11 @@ class Brain:
                 if tgt.level > 0:
                     self._emit(commands, lt, tgt.level, "arrival", now)
 
+        for rid in self.sensor_rooms:
+            room = self.config.rooms[rid]
+            if room.wake is not None and rid not in self.volatile.rooms_awaiting_sensor_reread:
+                self._step_sensor_wake(room, now, local_now, commands, new_eff)
+
         for rid in self.assumed_rooms:
             room = self.config.rooms[rid]
             self._reconcile_room(room, now, commands, effectively_home=new_eff)
@@ -774,10 +782,23 @@ class Brain:
             elif oev.new_state == "vacant":
                 self.daylight.reset_on_from_off(room.id)
                 trans = "robot_off" if oev.old_state == "robot" else "vacancy"
+                session = self._sensor_wake_session(
+                    room, now, now.astimezone(self.config.location.tz),
+                    self.occupancy.effectively_home(),
+                )
                 for lt in room.enabled_lights:
                     self.volatile.unadopted_lights.discard(lt.id)
                     self.volatile.startup_off_lights.discard(lt.id)
-                    if self.sender.current_known_level(lt.id) > 0:
+                    curr = self.sender.current_known_level(lt.id)
+                    if session is not None:
+                        # Wake session open: vacancy settles at the wake level, not off.
+                        tgt = min(
+                            wake_desired_level(room, now, session[0], self.config),
+                            lt.max_level, profile.max_level,
+                        )
+                        if curr > tgt and self._emit(commands, lt, tgt, trans, now):
+                            commanded_lights.add(lt.id)
+                    elif curr > 0:
                         if self._emit(commands, lt, 0, trans, now):
                             commanded_lights.add(lt.id)
 
@@ -876,6 +897,88 @@ class Brain:
                             self._emit(commands, lt, step_lvl, "drift", now)
                     if (kelvin := self._desired_colour(lt, now)) is not None:
                         commands.extend(self.sender.send_colour_drift(lt, kelvin, now))
+
+    def _sensor_wake_session(
+        self, room: RoomConfig, now: datetime, local_now: datetime, eff_home: bool,
+    ) -> tuple[datetime, datetime] | None:
+        """(ramp start, wake time) while a sensor-room wake session is open (spec 8.3 v8)."""
+        if room.wake is None or room.source != "sensor" or not eff_home:
+            return None
+        _, start, _ = self.occupancy.wake_window(room, now)
+        if start is None:
+            return None
+        rs = self.state.rooms[room.id]
+        today = local_now.date().isoformat()
+        wake_dt = start + room.wake.ramp
+        if rs.wake_ended_day == today or now < start:
+            return None
+        if rs.wake_session_day != today:
+            if now >= wake_dt + WAKE_LATE_START:
+                return None
+            rs.wake_session_day = today
+        return start, wake_dt
+
+    def _step_sensor_wake(
+        self, room: RoomConfig, now: datetime, local_now: datetime,
+        commands: list[Command], eff_home: bool,
+    ) -> None:
+        assert room.wake is not None
+        rs = self.state.rooms[room.id]
+        today = local_now.date().isoformat()
+        vacant = rs.occupancy == "vacant"
+
+        if rs.wake_early_end_start is not None:
+            fade_start = rs.wake_early_end_start
+            if not vacant or now >= fade_start + WAKE_FADE:
+                rs.wake_early_end_start = None
+                rs.wake_early_end_level = None
+            else:
+                self._send_room_fade(room, now, "wake", fade_start, fade_start + WAKE_FADE, commands)
+            return
+
+        session = self._sensor_wake_session(room, now, local_now, eff_home)
+        if session is None:
+            rs.wake_quiet_since = None
+            if not eff_home and rs.wake_session_day == today and rs.wake_ended_day != today:
+                # Away ends the session (spec 8.3): early-end fade if the room is quiet and lit.
+                self._end_sensor_wake(room, now, now, today, commands)
+            return
+
+        start, wake_dt = session
+        if now >= wake_dt and vacant:
+            if rs.wake_quiet_since is None:
+                rs.wake_quiet_since = max(wake_dt, rs.since) if rs.since is not None else wake_dt
+            expiry = rs.wake_quiet_since + WAKE_QUIET
+            if now >= expiry:
+                clear_room_overrides(room, self.state)
+                self._end_sensor_wake(room, now, expiry, today, commands)
+                return
+        else:
+            rs.wake_quiet_since = None
+
+        if vacant:
+            for lt in room.enabled_lights:
+                if lt.id in self.state.overrides:
+                    continue
+                step = self.sender.wake_target(lt, now, start, room.wake.ramp, room.wake.level)
+                if step is not None:
+                    level, ms = step
+                    self._emit(commands, lt, level, "wake", now, explicit_fade_ms=ms)
+
+    def _end_sensor_wake(
+        self, room: RoomConfig, now: datetime, fade_start: datetime, today: str,
+        commands: list[Command],
+    ) -> None:
+        rs = self.state.rooms[room.id]
+        rs.wake_ended_day = today
+        rs.wake_quiet_since = None
+        if rs.occupancy != "vacant":
+            return
+        curr = max((self.sender.current_known_level(lt.id) for lt in room.enabled_lights), default=0)
+        if curr > 0:
+            rs.wake_early_end_start = fade_start
+            rs.wake_early_end_level = curr
+            self._send_room_fade(room, now, "wake", fade_start, fade_start + WAKE_FADE, commands)
 
     def _step_assumed_room(
         self,
