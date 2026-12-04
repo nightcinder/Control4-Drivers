@@ -546,10 +546,10 @@ Replay fixtures: trimmed, secret-free extracts of `greatroom-capture.csv` (12-02
 
 Answered on 2026-12-04 and removed: people enter from anywhere (no entry zones); PIR is required to turn an `xy` room on; no time caps on still people.
 
-1. M1 (old aim: about 1.1 m left of and 1.1 m out from the bar cabinet): is that a cat path or bowl, or a place people walk? It decides whether an optional mask there would ever make sense.
-2. M2 (old aim: about 1.5 m right and 2.4 m out, the 22.5 h target spot): is there a seat there? A seat near a ghost spot makes risk (b2) adoption more likely.
+1. M1 (old aim: about 1.1 m left of and 1.1 m out from the bar cabinet): owner has no knowledge of it. From the room photos it is next to the cat perch beside the bar, so its short, PIR-less births are treated as cats. No mask is configured for it.
+2. M2 (old aim: about 1.5 m right and 2.4 m out, the 22.5 h target spot): no seat there (open floor). A person is not expected to sit at that spot, so a stationary no-PIR target there is not a person.
 3. Bedroom far end (5-6 m from the shelf): is it a bathroom or closet door? It decides how moving track ends there read, and what the future adjacent-room handoff (C-3) must cover.
-4. Laundry: keep the `mmwave` rising edge as an on path (today's behaviour), or make the laundry PIR-only like the `xy` rooms?
+4. Laundry: out of scope for this spec. Owner: the laundry sensor is slow and inaccurate and needs its own rework, with no fix chosen yet. The `mmwave` rising edge stays as an on path, unchanged, until that rework.
 5. Could not close without a timer, risk (a): a person who leaves unseen after going still keeps the room lit until the next seen exit (about 14 h worst case observed). Accept that, or allow an anchor expiry in some case (for example only when nobody is home)?
 6. Could not close without a timer, risk (b2): a ghost that gains trust from a real visit holds while it lives (up to 22.5 h observed). Accept that, or allow a cap on a stationary trusted track with no PIR (which could drop a still person)?
 7. Could not close without a timer, risk (b1): a static latch that starts during a real visit holds after the person leaves (about 8.5 h observed). Accept that, or allow a cap on holds that rest on static alone (no track, no anchor)?
