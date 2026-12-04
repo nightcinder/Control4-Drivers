@@ -103,7 +103,7 @@ Declared in config and checked on every connect. Never inferred.
 | Class | Sensors | Required entities | On path | Hold entities |
 |-------|---------|-------------------|---------|---------------|
 | `xy` | EPP (`bar_epp`, `bedroom_epp`) | PIR + presence entity | PIR rise only | PIR, presence entity |
-| `nopos` | EP1 (`laundry_ep1`), future FP300 | PIR + presence entity | PIR rise; presence rise from clear (laundry as today) | PIR, presence entity |
+| `nopos` | EP1 (`laundry_ep1`), future FP300 | PIR + presence entity | PIR rise; presence rise from clear (laundry excluded, see section 5) | PIR, presence entity |
 | `nopos-nopir` | future presence-only sensor | presence entity | presence rise from clear (G4: lights on, ghost cost accepted) | presence entity |
 
 The class name `xy` is kept for continuity. It now means "PIR-only on".
@@ -162,7 +162,7 @@ An on-edge is emitted inside the input callback that caused it. Never deferred t
 | # | Evidence | Rooms | Day | Night |
 |---|----------|-------|-----|-------|
 | ON-1 | PIR rising edge (False to True) | all | on | on |
-| ON-2 | presence rising edge from clear | `nopos`, `nopos-nopir` only (laundry as today) | on | on |
+| ON-2 | presence rising edge from clear | `nopos`, `nopos-nopir` only (laundry excluded) | on | on |
 
 Never an on in an `xy` room, at any hour:
 
@@ -217,7 +217,7 @@ Legacy: the Poller evaluates on the ESPHome callback (set `_wake`), not on the n
 |------|----------------|------------------------|------|-------|
 | living_room / LivingRoom | `bar_epp` (xy) | PIR rise | PIR or `occupancy` | ghosts and latches are tuning (Appendix A) |
 | upstairs (bedroom), once mapped | `bedroom_epp` (xy) | PIR rise | PIR or `occupancy` | sleeper gaps are tuning (2.5) |
-| laundry | `laundry_ep1` (nopos) | PIR rise; `mmwave` rise from clear | PIR or `mmwave` | out of scope; on paths as today |
+| laundry | `laundry_ep1` (nopos) | unchanged by v3: today's rules stay (radar and PIR must agree, because the EP1 PIR is barely adjustable and sees into the hallway) | unchanged | out of scope until the laundry sensor rework |
 | future FP300 room | FP300 (nopos) | PIR rise; presence rise | PIR or presence | |
 | presence-only room | `nopos-nopir` | presence rise | presence | G4 |
 
@@ -330,7 +330,7 @@ Replay fixtures: trimmed, secret-free extracts of `greatroom-capture.csv` (12-02
 | J10 | `link_drop_while_lit` | lit room; link drops for 10 min; separately `occupancy` goes unknown | stays occupied (`link_down` / `unknown`); consumer degraded timings as today; on link up, release only if both are False |
 | J11 | `link_down_vacant_and_missing_entity` | link down at night, vacant; an EPP connects without `occupancy`; scrape metrics 100 times | no on; `presence_sensor_down` alert; PIR-only on and hold with one `presence_capability_missing` log line; `tracking_presence` never holds |
 | J12 | `dst_and_midnight` | a lit room across a DST fall-back and 23:59 → 00:00; vacant room with a latched `occupancy` across 06:59 → 07:01 and 22:59 → 23:01 | no edge at any of these times |
-| J13 | `laundry_unchanged` | laundry `mmwave` rise with no PIR; a PIR rise | both on ≤ 0.5 s, as today; release when PIR and `mmwave` are both False |
+| J13 | `laundry_unchanged` | laundry inputs: a hallway PIR rise with no radar; radar and PIR together; both clearing | identical outputs to the current build for the same inputs (golden comparison); the v3 PIR-only rule is not applied to laundry |
 | J14 | `removed_keys_rejected` | a config carrying each key in 3.4, one at a time | the loader fails with an error naming the key |
 | J15 | `dls1_dls2_parity` | the full 12-02 20:14 → 12-04 08:04 replay through both consumers | identical on/release edge sequences per room |
 | J16 | `dls2_restart_keeps_lit` | DLS 2 restarts while living is lit with `occupancy` True; a second case while vacant with `occupancy` True | case 1 stays occupied; case 2 stays vacant |
