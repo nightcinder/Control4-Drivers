@@ -777,17 +777,18 @@ class RoomTracker:
         was_tripped, untrip = self.tripped, False
         night = in_night(self.cfg, now)   # v1.6.7: needed before the evidence block
         hold = self.cfg.restore_hold
+        night_trip = self.tripped and self.tripped_night
         if esp is True and self.last_esp is not True:
             self.on_since = now
         if esp is not True:
             self.on_since = None
-        if esp is False:
+        if esp is False and not night_trip:
             self.tripped = self.tripped_night = False
             self.restore_since = None
-        # v1.6.7: after the night rule forced 0, only sustained motion restores the room. One transient tracking
-        # or PIR edge used to unlatch the night trip; the Bar EPP throws those edges in an empty room.
-        if self.tripped and self.tripped_night and hold > 0:
-            if pir is True:
+        # The static reset can briefly clear occupancy. Keep the night trip latched
+        # until occupancy returns with sustained, night-qualified motion.
+        if night_trip:
+            if esp is True and pir is True:
                 if self.restore_since is None:
                     self.restore_since = now
                 if now - self.restore_since >= hold:
@@ -795,14 +796,16 @@ class RoomTracker:
                     self.evidence, untrip = now, was_tripped
             else:
                 self.restore_since = None
-        # other evidence (PIR rising edge, any robot edge in this room) restores a stuck sensor and resets the stuck timer
+        # A PIR rising edge still restores a daytime trip.
         elif pir is True and self.last_pir is not True:
             self.evidence, self.tripped = now, False
             untrip = was_tripped   # v1.6.3: a stuck sensor was restored by a motion/tracking rising edge
         elif pir is True and night:
             self.evidence = now   # v1.6.2: at night, ongoing motion/tracking keeps the stuck timer reset
         if robot is not None and self.last_robot is not None and robot != self.last_robot:
-            self.evidence, self.tripped = now, False
+            self.evidence = now
+            if not night_trip:
+                self.tripped = False
         self.last_esp = esp
         if pir is not None:
             self.last_pir = pir
@@ -969,20 +972,17 @@ class TargetMotion:
     from its anchor (the median where it last moved or first appeared). A target that only jitters in place
     (a radar ghost, or a person sitting still) never moves. Position (0, 0) or target_N_active False ends a target.
     """
-    MIN_SAMPLES = 5   # x and y each add a sample, so about 3 radar frames
+    MIN_SAMPLES = 3   # complete radar position pairs
 
     def __init__(self, move_mm=TRACK_MOVE_MM, median_sec=TRACK_MEDIAN_SEC):
         self.move_mm = float(move_mm)
         self.median_sec = float(median_sec)
-        self.targets = {}      # n -> {"x", "y", "samples": [(t, x, y)], "anchor": (x, y) | None}
-        self.moved_at = None   # last time any target moved
-        self.seen = False      # True once any target position arrived since the last reset
-        self.capable = True    # False when the device has no target_N_x/y sensors (gate falls back to raw tracking)
+        self.targets = {}
+        self.inactive = set()
 
     def reset(self):
         self.targets.clear()
-        self.moved_at = None
-        self.seen = False
+        self.inactive.clear()
 
     def feed(self, oid, value, now):
         m = TARGET_RE.match(oid or "")
@@ -991,20 +991,34 @@ class TargetMotion:
         n, axis = m.group(1), m.group(2)
         if axis == "active":
             if value is False:
+                self.inactive.add(n)
                 self.targets.pop(n, None)
+            elif value is True:
+                self.inactive.discard(n)
+            return
+        if n in self.inactive:
             return
         if value is None or not isinstance(value, (int, float)) or not math.isfinite(value):
-            return
-        t = self.targets.setdefault(n, {"x": None, "y": None, "samples": [], "anchor": None})
-        t[axis] = float(value)
-        if t["x"] is None or t["y"] is None:
-            return
-        if t["x"] == 0 and t["y"] == 0:   # the EPP parks an inactive target at (0, 0)
             self.targets.pop(n, None)
             return
-        self.seen = True
+        t = self.targets.setdefault(n, {"pending": {}, "samples": [], "anchor": None, "moved_at": None})
+        pending = t["pending"]
+        pending[axis] = (now, float(value))
+        other = "y" if axis == "x" else "x"
+        if other not in pending:
+            return
+        if now - pending[other][0] > self.median_sec:
+            del pending[other]
+            return
+        x, y = pending["x"][1], pending["y"][1]
+        pending.clear()
+        if x == 0 and y == 0:   # the EPP parks an inactive target at (0, 0)
+            self.targets.pop(n, None)
+            return
         s = t["samples"]
-        s.append((now, t["x"], t["y"]))
+        if s and now - s[-1][0] > TRACK_MOVE_SEC:
+            t["anchor"] = t["moved_at"] = None
+        s.append((now, x, y))
         while s and now - s[0][0] > self.median_sec:
             s.pop(0)
         if len(s) < self.MIN_SAMPLES:   # a lone first sample may be a radar jump; wait for a real median
@@ -1016,10 +1030,14 @@ class TargetMotion:
             t["anchor"] = med
         elif math.hypot(med[0] - t["anchor"][0], med[1] - t["anchor"][1]) >= self.move_mm:
             t["anchor"] = med
-            self.moved_at = now
+            t["moved_at"] = now
 
-    def moving(self, now, hold=TRACK_MOVE_SEC):
-        return self.moved_at is not None and now - self.moved_at <= hold
+    def has_position(self, now):
+        return any(t["samples"] and now - t["samples"][-1][0] <= TRACK_MOVE_SEC for t in self.targets.values())
+
+    def moving(self, now):
+        return any(t["moved_at"] is not None and now - t["moved_at"] <= TRACK_MOVE_SEC
+                   for t in self.targets.values())
 
 
 class EsphomeWatcher:
@@ -1032,12 +1050,14 @@ class EsphomeWatcher:
         self.lux = {}        # v1.6.0: (host, object_id) -> float lux / None (sensors with unit "lx"), for /metrics only
         self.up = {}         # v1.6.0: host -> True while the native API connection is up
         self.room_devs = {}  # roomKey -> [(host, entity, pir)]
-        self.room_tracks = {}  # v1.6.2: roomKey -> [(host, track entity)], combined with PIR as motion evidence
+        self.room_tracks = {}  # roomKey -> [(host, track entity, movement threshold)]
         self.night_pir = set()  # v1.6.5: {(roomKey, host)} devices whose PIR is not motion evidence at night
         self.room_static = {}  # v1.6.7: roomKey -> [host] devices with applyStatic, for the night static reset
         self.static_pending = set()  # v1.6.7: hosts asked to re-write their static numbers and press apply
         self.devs = {}       # host -> {"key": str, "objs": set}
-        self.motion = {}     # v2.0.1: host -> TargetMotion for devices with a "track" entity (night tracking gate)
+        self.motion = {}     # host -> {positive threshold: TargetMotion}
+        self.position_slots = {}  # host -> target slots with both numeric axes in discovery
+        self.missing_positions = set()
         self.listeners = []
         for key, devs in room_esp.items():
             self.room_devs[key] = []
@@ -1057,13 +1077,15 @@ class EsphomeWatcher:
                     dev["objs"].add(d["pir"])
                 if d.get("track"):
                     dev["objs"].add(d["track"])
-                    self.room_tracks.setdefault(key, []).append((host, d["track"]))
                     move = d.get("trackMoveMm", TRACK_MOVE_MM)   # v2.0.1: 0 = raw tracking at night (old rule)
-                    if not isinstance(move, (int, float)) or isinstance(move, bool) or move < 0:
+                    if not isinstance(move, (int, float)) or isinstance(move, bool) or not math.isfinite(move) or move < 0:
                         self.log(f"rooms: {key}.esp {host} trackMoveMm invalid, using default")
                         move = TRACK_MOVE_MM
-                    if move > 0 and host not in self.motion:
-                        self.motion[host] = TargetMotion(move)
+                    self.room_tracks.setdefault(key, []).append((host, d["track"], move))
+                    if move > 0:
+                        detectors = self.motion.setdefault(host, {})
+                        if move not in detectors:
+                            detectors[move] = TargetMotion(move)
 
     def add_device(self, host, key=""):
         device = self.devs.setdefault(host, {"key": key, "objs": set(), "runtime_only": True})
@@ -1096,16 +1118,20 @@ class EsphomeWatcher:
                 if h == host:
                     self.lux[(h, oid)] = None
             self.up[host] = False
-            if host in self.motion:
-                self.motion[host].reset()   # v2.0.1: positions from a dead connection say nothing about movement
+            self.position_slots.pop(host, None)
+            for tm in self.motion.get(host, {}).values():
+                tm.reset()
 
     def feed_target(self, host, oid, value, now=None):
         """v2.0.1: target_N_x / target_N_y / target_N_active from a tracked device into its movement detector."""
-        tm = self.motion.get(host)
-        if tm is None:
+        m = TARGET_RE.match(oid or "")
+        if not m:
             return
         with self.lock:
-            tm.feed(oid, value, time.time() if now is None else now)
+            if m.group(1) in self.position_slots.get(host, ()):
+                now = time.time() if now is None else now
+                for tm in self.motion[host].values():
+                    tm.feed(oid, value, now)
 
     def request_static_reset(self, key):
         """v1.6.7: re-write a room's static ranges and press its static apply buttons. Used when the night rule
@@ -1204,12 +1230,16 @@ class EsphomeWatcher:
                         if unit == "lx" or self.listeners or (tracked and TARGET_RE.match(entity.object_id or "")):
                             numeric[entity.key] = (entity.object_id, unit)
                 if tracked:
-                    capable = any(TARGET_RE.match(oid or "") for oid, _u in numeric.values())
+                    axes = {"x": set(), "y": set()}
+                    for oid, _unit in numeric.values():
+                        match = TARGET_RE.match(oid or "")
+                        if match and match.group(2) in axes:
+                            axes[match.group(2)].add(match.group(1))
+                    slots = axes["x"] & axes["y"]
                     with self.lock:
-                        self.motion[host].reset()
-                        self.motion[host].capable = capable
-                    if not capable:
-                        self.log(f"esp {host}: no target_N_x/y sensors; night tracking counts without the movement check")
+                        self.position_slots[host] = slots
+                    if not slots:
+                        self.log(f"esp {host}: no matching target_N_x/y sensor pair; night tracking is suppressed")
 
                 # The native API can deliver initial states before subscribe returns.
                 # Keep legacy updates immediate and defer listener states until on_up.
@@ -1300,19 +1330,19 @@ class EsphomeWatcher:
 
     def readings(self, night_keys=None, now=None):
         """{roomKey: (esp, pir)}: any device True = True; all unknown = None; else False.
-        v1.6.5: night_keys (rooms inside their night window) loses the PIR of "nightPir": false devices as motion
-        evidence; their tracking_presence still counts. Default None keeps the daytime rule.
-        v2.0.1: in night_keys, tracking_presence counts only while a tracked target has moved in the last
-        TRACK_MOVE_SEC seconds (TargetMotion); a stationary tracked target reads False, like static presence."""
+        For rooms in night_keys, ignore PIR from "nightPir": false devices and require
+        recent target movement for tracking unless "trackMoveMm" is zero."""
         night_keys = frozenset(night_keys or ())
         now = time.time() if now is None else now
+        missing = set()
 
-        def track_val(h, t, gated):
+        def track_val(h, t, move, gated):
             v = self.state.get((h, t))
-            tm = self.motion.get(h)
-            # no position seen since connect = nothing to judge; keep the raw tracking value
-            if v is True and gated and tm is not None and tm.capable and tm.seen and not tm.moving(now):
-                return False
+            if v is True and gated and move > 0:
+                tm = self.motion[h][move]
+                if self.position_slots.get(h) and not tm.has_position(now):
+                    missing.add(h)
+                return tm.moving(now)
             return v
 
         def combine(vals):
@@ -1329,8 +1359,12 @@ class EsphomeWatcher:
                 gated = key in night_keys
                 pir_vals = [self.state.get((h, p)) for h, _e, p in devs
                             if p and not (gated and (key, h) in self.night_pir)]
-                pir_vals += [track_val(h, t, gated) for h, t in self.room_tracks.get(key, [])]   # v1.6.2, v2.0.1
+                pir_vals += [track_val(h, t, move, gated) for h, t, move in self.room_tracks.get(key, ())]
                 out[key] = (esp, combine(pir_vals))
+            newly_missing = missing - self.missing_positions
+            self.missing_positions = missing
+        for host in sorted(newly_missing):
+            self.log(f"esp {host}: tracking is on with no usable target position for night motion")
         return out
 
     def metrics(self):
@@ -1430,7 +1464,8 @@ class Poller:
         readings = {}
         if self.esp is not None:
             night_keys = {k for k, tr in self.trackers.items() if in_night(tr.cfg, now)}   # v1.6.5
-            readings = self.esp.readings(night_keys, now)
+            restoring = {k for k, tr in self.trackers.items() if tr.tripped_night}
+            readings = self.esp.readings(night_keys | restoring, now)
             for k in sorted(night_keys):
                 hosts = sorted(h for kk, h in self.esp.night_pir if kk == k)
                 if hosts and self._gate_logged.get(k) is not True:
@@ -1463,11 +1498,11 @@ class Poller:
                 self.notify("DLS presence: sensor stuck on",
                             f"{key}: occupancy sensor read 1 for {cfg.stuck_min:g} min with no PIR motion or other "
                             "activity. Treated as vacant until it reads 0 again or motion is seen.")
-            if r.get("untrip") and r.get("night") and self.esp is not None:   # v1.6.3: diagnostics only
+            if self.esp is not None and r.get("untrip") and (r.get("night") or key in restoring):
                 with self.esp.lock:
                     pirs = {f"{h}:{p}": self.esp.state.get((h, p)) for h, _e, p in self.esp.room_devs.get(key, []) if p}
-                    trks = {f"{t[0]}:{t[1]}": self.esp.state.get(t) for t in self.esp.room_tracks.get(key, [])}
-                self.log(f"{key}: night stuck sensor restored by motion edge; pir={pirs} tracking={trks}")
+                    trks = {f"{h}:{t}": self.esp.state.get((h, t)) for h, t, _move in self.esp.room_tracks.get(key, [])}
+                self.log(f"{key}: stuck sensor restored by qualified motion; pir={pirs} tracking={trks}")
             cur[key] = (r["state"], r["src"])
         return cur
 
