@@ -173,6 +173,10 @@ class RoomPersistedState:
     arrival_end_time: datetime | None = None
     wake_early_end_start: datetime | None = None
     wake_early_end_level: int | None = None
+    # Sensor-room wake session (spec 8.3 v8): local dates (ISO) and quiet start.
+    wake_session_day: str | None = None
+    wake_ended_day: str | None = None
+    wake_quiet_since: datetime | None = None
     degraded: bool = False
     degraded_since: datetime | None = None
     clearing_delay: timedelta | None = None
@@ -196,6 +200,9 @@ class RoomPersistedState:
             "arrival_end_time": _dt_to_iso(self.arrival_end_time),
             "wake_early_end_start": _dt_to_iso(self.wake_early_end_start),
             "wake_early_end_level": self.wake_early_end_level,
+            "wake_session_day": self.wake_session_day,
+            "wake_ended_day": self.wake_ended_day,
+            "wake_quiet_since": _dt_to_iso(self.wake_quiet_since),
             "degraded": self.degraded,
             "degraded_since": _dt_to_iso(self.degraded_since),
             "clearing_delay": (
@@ -233,6 +240,9 @@ class RoomPersistedState:
                 if d.get("wake_early_end_level") is not None
                 else None
             ),
+            wake_session_day=d.get("wake_session_day"),
+            wake_ended_day=d.get("wake_ended_day"),
+            wake_quiet_since=_iso_to_dt(d.get("wake_quiet_since")),
             degraded=bool(d.get("degraded", False)),
             degraded_since=_iso_to_dt(d.get("degraded_since")),
             clearing_delay=(
