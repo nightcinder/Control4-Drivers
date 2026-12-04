@@ -435,7 +435,7 @@ class NightPirGateCases(unittest.TestCase):
         return dp.EsphomeWatcher({"LivingRoom": [
             {"host": "a", "key": "", "entity": "occupancy", "pir": "motion"},
             {"host": "b", "key": "", "entity": "occupancy", "pir": "motion",
-             "track": "tracking_presence", "nightPir": False},
+             "track": "tracking_presence", "nightPir": False, "trackMoveMm": 0},
         ]}, log=lambda *_: None)
 
     def test_pir_gated_only_at_night(self):
@@ -446,7 +446,7 @@ class NightPirGateCases(unittest.TestCase):
         self.assertEqual(w.readings()["LivingRoom"][1], True)              # daytime: PIR counts
         self.assertEqual(w.readings({"LivingRoom"})["LivingRoom"][1], False)  # night: b's PIR dropped
 
-    def test_tracking_still_counts_at_night(self):
+    def test_tracking_still_counts_at_night_when_movement_check_is_disabled(self):
         w = self._watcher()
         w.state[("a", "motion")] = False
         w.state[("b", "motion")] = True
