@@ -37,7 +37,7 @@ class FakeEsp:
     def set(self, key, esp, pir=None):
         self.r[key] = (esp, pir)
 
-    def readings(self, night_keys=None):
+    def readings(self, night_keys=None, now=None):
         return dict(self.r)
 
     def request_static_reset(self, key):
