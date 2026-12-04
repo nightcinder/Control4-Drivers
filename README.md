@@ -1,7 +1,5 @@
 # Control4-Drivers
 
-Unofficial Control4 DriverWorks drivers for smart home devices without official Control4 support, reverse-engineered from public protocol documentation and community integrations (Home Assistant, Hubitat, openHAB). Built and tested with a licensed Control4 EA-1 controller (OS 3.4.x) running Composer Pro.
-
 Each driver is Lua source (`.lua`) plus a Composer definition (`.xml`) in its own folder under `drivers/`, with icons in `www/`. Ready-to-import `.c4z` packages are committed in `c4z/`. Rebuild them with `tools/build_c4z.py` (see [Building](#building)).
 
 Not affiliated with Control4 or the respective device manufacturers. All drivers are free and open source. None need a paid driver or a cloud subscription from a third party.
