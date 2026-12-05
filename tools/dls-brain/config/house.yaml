@@ -96,7 +96,8 @@ sensors:
 # Curtains (spec 7.6, OR17, OR19): keyed by the curtain's Control4 name. Openness is sent as the Control4 level, 1:1
 # (no open_level / closed_level). PLACEHOLDERS: the port task copies facing_deg, open_at, close_at, glare_threshold
 # and glare_position from the live DLS 1 Rooms JSON. Times are HH:MM or sunrise/sunset +- minutes. Curtain
-# Automation is a separate switch and stays Off until go-live.
+# Automation is a separate switch and stays Off until go-live. `id` is the curtain's Control4 device id, used only
+# on the actuator wire (spec 7.7, CWATCH / CUR / CL); a curtain without one is not wired. Port task: add both ids.
 curtains:
   Den West: { facing_deg: 270, open_at: "sunrise+15", close_at: "sunset+30", glare_threshold: 0.35, glare_position: 25 }
   Lounge:   { facing_deg: 270, open_at: "sunrise+15", close_at: "sunset+30", glare_threshold: 0.35, glare_position: 25 }

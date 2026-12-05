@@ -117,7 +117,7 @@ _REMOVED_LIGHT = _REMOVED_KEYS | {"enabled"}
 _OUTDOOR_ESTIMATE_KEYS = {"dark", "bright"}
 # v4.3 (OR19): a curtain's openness is the Control4 level, 1:1. The level mapping keys are refused.
 _REMOVED_CURTAIN = {"open_level", "closed_level"}
-_CURTAIN_KEYS = {"facing_deg", "open_at", "close_at", "glare_threshold", "glare_position"}
+_CURTAIN_KEYS = {"id", "facing_deg", "open_at", "close_at", "glare_threshold", "glare_position"}
 CURTAIN_DEFAULTS = {"open_at": "sunrise+15", "close_at": "sunset+30", "glare_threshold": 0.35, "glare_position": 25}
 
 
@@ -265,6 +265,7 @@ class CurtainConfig:
     close_at: str = CURTAIN_DEFAULTS["close_at"]
     glare_threshold: float = CURTAIN_DEFAULTS["glare_threshold"]
     glare_position: int = CURTAIN_DEFAULTS["glare_position"]
+    id: int | None = None  # the Control4 device id, used only on the actuator wire (spec 7.7); None: not wired
 
 
 @dataclass(frozen=True)
@@ -306,6 +307,11 @@ class HouseConfig:
             for lt in room.lights:
                 out[lt.id] = lt
         return out
+
+    @property
+    def curtain_ids(self) -> dict[int, str]:
+        """Wired curtains: Control4 device id -> curtain name (spec 7.7). A curtain without an `id` is not wired."""
+        return {cfg.id: name for name, cfg in self.curtains.items() if cfg.id is not None}
 
     @property
     def watched_light_ids(self) -> list[int]:
@@ -647,7 +653,10 @@ def _parse_curtain(name: str, raw: Any, wake_workday: time, wake_weekend: time, 
     facing = raw.get("facing_deg")
     if type(facing) not in (int, float) or not 0 <= facing <= 360:
         raise ConfigError("facing_deg must be a compass direction from 0 to 360")
-    values = {**CURTAIN_DEFAULTS, **{k: v for k, v in raw.items() if k != "facing_deg"}}
+    device_id = raw.get("id")
+    if device_id is not None and (type(device_id) is not int or device_id <= 0):
+        raise ConfigError("id must be the curtain's Control4 device id (a positive integer)")
+    values = {**CURTAIN_DEFAULTS, **{k: v for k, v in raw.items() if k not in ("facing_deg", "id")}}
     for key in ("open_at", "close_at"):
         expr = str(values[key])
         try:
@@ -670,7 +679,8 @@ def _parse_curtain(name: str, raw: Any, wake_workday: time, wake_weekend: time, 
         if not (opens.date() == day == closes.date() and opens < closes):
             raise ConfigError(f"close_at must be later than open_at on {day.isoformat()}")
         day += timedelta(days=4)
-    return CurtainConfig(name, float(facing), values["open_at"], values["close_at"], float(threshold), position)
+    return CurtainConfig(name, float(facing), values["open_at"], values["close_at"], float(threshold), position,
+                         device_id)
 
 
 def load_config_dict(

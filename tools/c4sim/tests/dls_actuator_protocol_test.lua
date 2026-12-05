@@ -56,7 +56,7 @@ end
 
 local function connect(handle)
   local boot = sim.epoch + math.floor(sim.now_ms / 1000)
-  t.eq(feed(auth, handle), string.format("OK 0.3.0 %.0f\nA %s\n", boot, sim.Properties.Automation:lower()))
+  t.eq(feed(auth, handle), string.format("OK 0.4.0 %.0f\nA %s\n", boot, sim.Properties.Automation:lower()))
 end
 
 local function disconnect(handle)
@@ -90,7 +90,7 @@ t.test("AUTH is first, checks token and version, and keeps the stream open", fun
   t.eq(feed("AUTH " .. fixtureToken .. " 2\n", 3), "ERR AUTH\n")
   t.eq(#sim.net.server_closed, 3)
   t.eq(feed(auth:sub(1, 5), 4), "")
-  t.eq(feed(auth:sub(6) .. "PING\n", 4), "OK 0.3.0 1767225600\nA off\nPONG off\n")
+  t.eq(feed(auth:sub(6) .. "PING\n", 4), "OK 0.4.0 1767225600\nA off\nPONG off\n")
   t.eq(feed("PING\n", 4), "PONG off\n")
   t.eq(#sim.sent, 0)
 end)
@@ -105,13 +105,13 @@ end)
 t.test("the line limit applies across reads and rejects trailing bytes from that stream", function()
   local token = string.rep("x", 193) -- AUTH plus token plus version is exactly 200 bytes.
   start({ ["Brain Token"] = token })
-  t.eq(feed("AUTH " .. token .. " 1\n"), "OK 0.3.0 1767225600\nA off\n")
+  t.eq(feed("AUTH " .. token .. " 1\n"), "OK 0.4.0 1767225600\nA off\n")
   t.eq(feed(string.rep("X", 200)), "")
   t.eq(feed("X\nPING\n"), "")
   t.eq(sim.net.server_closed[1].handle, 1)
   t.eq(feed(string.rep("X", 201) .. "\n", 2), "")
   t.eq(sim.net.server_closed[2].handle, 2)
-  t.eq(feed("AUTH " .. token .. " 1\nPING\n", 3), "OK 0.3.0 1767225600\nA off\nPONG off\n")
+  t.eq(feed("AUTH " .. token .. " 1\nPING\n", 3), "OK 0.4.0 1767225600\nA off\nPONG off\n")
 end)
 
 t.test("WATCH replaces listeners, reports both device types, and preserves report order", function()
@@ -338,7 +338,7 @@ t.test("disconnect clears a partial line and a token change drops queued authori
   sim.advance(200)
   t.eq(#sim.sent, 1)
   t.eq(feed(auth), "ERR AUTH\n")
-  t.eq(feed("AUTH fixture-replacement 1\n"), "OK 0.3.0 1767225600\nA on\n")
+  t.eq(feed("AUTH fixture-replacement 1\n"), "OK 0.4.0 1767225600\nA on\n")
 end)
 
 t.test("failed optional reads and failed device sends leave the server usable", function()
@@ -601,9 +601,9 @@ t.test("R2-06 Loki has its own stream and decoded beacon", function()
   local stream = C4:JsonDecode(post.body).streams[1]
   t.eq(stream.stream.driver, "dls-actuator")
   t.eq(stream.stream.job, "control4")
-  t.eq(stream.stream.version, "0.3.0")
+  t.eq(stream.stream.version, "0.4.0")
   t.eq(stream.values[1][1], "1767225600000000000")
-  t.ok(stream.values[1][2]:match("^dls%-actuator loaded version 0%.3%.0 xml v"))
+  t.ok(stream.values[1][2]:match("^dls%-actuator loaded version 0%.4%.0 xml v"))
 end)
 
 t.test("R2-07a four silent pre-auth sockets expire at five seconds", function()
@@ -809,7 +809,7 @@ t.test("R2-INIT late init retries early registration and restores persisted erro
       start({ ["Driver Version"] = "fixture old version" }, nil,
         { actuatorLastError = "fixture saved error" })
       t.ok(failed.HEARTBEAT and failed.LAST_ERROR and failed["Driver Version"])
-      t.eq(sim.Properties["Driver Version"], "0.3.0")
+      t.eq(sim.Properties["Driver Version"], "0.4.0")
       t.eq(sim.Properties["Last Error"], "fixture saved error")
       t.eq(sim.dvars.LAST_ERROR, "fixture saved error")
       t.ok(sim.dvars.HEARTBEAT ~= nil and sim.dvars.HEARTBEAT ~= "")
@@ -829,7 +829,7 @@ t.test("R2-LOKI rejected POST is retried and a daily beacon is emitted the next 
   sim.advance(2 * 86400000)
   t.eq(#sim.http, 4)
   local stream = C4:JsonDecode(sim.http[4].body).streams[1]
-  t.ok(stream.values[1][2]:match("^dls%-actuator daily version 0%.3%.0 xml v"))
+  t.ok(stream.values[1][2]:match("^dls%-actuator daily version 0%.4%.0 xml v"))
 end)
 
 t.finish("dls-actuator-protocol")

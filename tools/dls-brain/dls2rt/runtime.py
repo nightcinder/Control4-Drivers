@@ -258,7 +258,7 @@ class Runtime:
             os.environ.get("DLS2_ACTUATOR_HOST") or os.environ.get("EA1_HOST", ""),
             int(os.environ.get("DLS2_ACTUATOR_PORT") or "8732"),
             os.environ.get("DLS2_TOKEN", ""),
-            **options, on_alert=lambda *_: self._enqueue(None),
+            **options, curtain_ids=getattr(self.config, "curtain_ids", None), on_alert=lambda *_: self._enqueue(None),
             log=lambda message: self._log("link", message), trace=self._count_feedback, now=self.clock.now,
         )
 

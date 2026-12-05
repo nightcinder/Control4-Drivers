@@ -13,6 +13,7 @@ from dls.curtains import (
     CurtainAutomationEvent,
     CurtainCommand,
     CurtainModule,
+    CurtainRefusedEvent,
     CurtainReportEvent,
     CurtainSentEvent,
 )
@@ -181,6 +182,7 @@ BrainEvent = Union[
     AckEvent,
     SnapEvent,
     CurtainAutomationEvent,
+    CurtainRefusedEvent,
     CurtainReportEvent,
     CurtainSentEvent,
 ]
@@ -490,20 +492,26 @@ class Brain:
                     self._automation_walk_in.update(self.sensor_rooms)
                 elif not ev.enabled:
                     self._automation_off()
-                    self.curtains.drop_queue()
+                    self.curtains.drop_queue(now, reason="automation_off")
                     commands.clear()
                     scene_commands.clear()
                 self.volatile.automation_enabled = ev.enabled
             elif isinstance(ev, LinkDownEvent):
                 self._automation_off()
-                self.curtains.drop_queue()
+                self.curtains.link_down(now)
                 self.volatile.latest_commands.clear()
                 self.volatile.pending_reconcile.clear()
                 self._reconcile_next_snapshot = True
                 commands.clear()
                 scene_commands.clear()
             elif isinstance(ev, AckEvent):
-                if not ev.ok and ev.reason is not None:
+                if self.curtains.owns(ev.seq):
+                    # Curtain commands share the light sequence counter (spec 7.7).
+                    if ev.ok:
+                        self.curtains.sent(ev.seq, now)
+                    else:
+                        self.curtains.refused(ev.seq, ev.reason, now)
+                elif not ev.ok and ev.reason is not None:
                     was_enabled = self.volatile.automation_enabled
                     retry = self.sender.refuse(ev.seq, ev.reason, now)
                     if retry is not None:
@@ -527,11 +535,13 @@ class Brain:
                 self.daylight.update_estimate(ev.measured_at, ev.shortwave_radiation * RADIATION_TO_LUX)
                 self.curtains.update_weather(ev.measured_at, ev.direct_normal_irradiance)
             elif isinstance(ev, CurtainAutomationEvent):
-                self.curtains.set_switch(ev.enabled)
+                self.curtains.set_switch(ev.enabled, now)
             elif isinstance(ev, CurtainReportEvent):
                 self.curtains.report(ev.curtain, ev.level, now, gate_open=self._curtain_gate())
             elif isinstance(ev, CurtainSentEvent):
                 self.curtains.sent(ev.seq, now)
+            elif isinstance(ev, CurtainRefusedEvent):
+                self.curtains.refused(ev.seq, ev.reason, now)
             elif isinstance(ev, (SensorEvent, SensorLostEvent, SensorLinkEvent, SensorUnknownEvent)):
                 if ev.sensor_id not in self.occupancy.sensor_readings:
                     continue
@@ -566,6 +576,7 @@ class Brain:
                     scene_commands.extend(levels)
             elif isinstance(ev, SnapEvent):
                 if ev.reconcile or self._reconcile_next_snapshot:
+                    self.curtains.link_up()
                     self.snapshot_requested = False
                     self._has_snapshot = True
                     self._reconcile_next_snapshot = False

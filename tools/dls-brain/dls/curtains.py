@@ -1,9 +1,11 @@
-"""Curtain module (docs/presence-night-rewrite-spec.md v4.3, section 7.6, OR17, OR19).
+"""Curtain module (docs/presence-night-rewrite-spec.md v4.3, sections 7.6 and 7.7, OR17, OR19).
 
-Pure: no wall-clock calls, no I/O. The brain feeds it reported levels, send receipts and the Open-Meteo sample, and
-asks for the commands due at `now`. A curtain's openness (0 closed .. 100 open) is sent as the Control4 level, 1:1.
+Pure: no wall-clock calls, no I/O. The brain feeds it reported levels, send receipts, refusals and the Open-Meteo
+sample, and asks for the commands due at `now`. A curtain's openness (0 closed .. 100 open) is sent as the Control4
+level, 1:1.
 
 Target, worked out on every step:
+0. after a process start, until the first Open-Meteo reading: no target, nothing is sent (6 h at most);
 1. a hand hold is active: no target, nothing is sent;
 2. before `open_at` or from `close_at`: closed (0), and the glare state clears;
 3. glare tripped: `glare_position`;
@@ -11,6 +13,12 @@ Target, worked out on every step:
 
 Glare is `cos(sun azimuth - facing) * cos(sun elevation) * DNI / 1000` with the sun at least 3 degrees up and in
 front of the window. It trips at the threshold and releases under 0.8 x the threshold.
+
+A hand move is an exact 0 or 100 report that differs from the current target, outside the 60 s guard window after
+a send receipt. Every other report is feedback.
+
+One command per curtain may be pending (queued, no receipt yet). It is recorded as sent at its receipt, expires
+after 2 min, and is cleared by a refusal, a link drop, Automation off or Curtain Automation off.
 """
 
 from __future__ import annotations
@@ -26,34 +34,44 @@ from dls.config import CurtainConfig, HouseConfig
 from dls.curve import resolve_time_expr
 from dls.state import CurtainPersistedState, PersistedState
 
-FEEDBACK_WINDOW = timedelta(seconds=30)  # a report this soon after a command is its feedback (SwitchBot is slow)
-HAND_MIN_POINTS = 5  # a report further than this from the last level sent is a hand move
+GUARD_WINDOW = timedelta(seconds=60)  # after a send receipt an endpoint report may be the old position (OR19)
+PENDING_EXPIRY = timedelta(minutes=2)  # a command with no send receipt by then is dropped and decided again
+HAND_LEVELS = (0, 100)  # the owner moves a curtain by hand only to fully closed or fully open (OR19 item 5)
 MIN_SUN_ELEVATION = 3.0
 RELEASE_RATIO = 0.8
 WEATHER_MAX_AGE = timedelta(hours=6)
-CLEAR_SKY_DNI = 1000.0  # DNI taken when the Open-Meteo data is missing or too old
+CLEAR_SKY_DNI = 1000.0  # DNI taken when the Open-Meteo data is older than 6 h
 
 
 @dataclass(frozen=True)
 class CurtainAutomationEvent:
-    """The separate Curtain Automation switch (default Off)."""
+    """The separate Curtain Automation switch (default Off): the actuator's `C <on|off>` line."""
 
     enabled: bool
 
 
 @dataclass(frozen=True)
 class CurtainReportEvent:
-    """A curtain's reported level (0..100) from Control4."""
+    """A curtain's reported level from Control4 (`CL`). The module range-checks it: anything that is not a number
+    from 0 to 100 is ignored and logged. None is an unknown level (`-`)."""
 
     curtain: str
-    level: int
+    level: object
 
 
 @dataclass(frozen=True)
 class CurtainSentEvent:
-    """The actuator really sent the queued command `seq`."""
+    """The actuator really sent the queued command `seq` (`OK <seq>`)."""
 
     seq: int
+
+
+@dataclass(frozen=True)
+class CurtainRefusedEvent:
+    """The actuator refused the queued command `seq` (`ERR <seq> RANGE|CURTAIN|OFF|COFF`)."""
+
+    seq: int
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -70,13 +88,27 @@ def command_kind(level: int) -> str:
     return "OPEN" if level == 100 else "CLOSE" if level == 0 else "SET_POSITION"
 
 
+def valid_level(level: object) -> int | None:
+    """The reported level as an int, or None when it is not a number from 0 to 100."""
+    if isinstance(level, bool):
+        return None
+    if isinstance(level, str):
+        try:
+            level = float(level.strip())
+        except ValueError:
+            return None
+    if not isinstance(level, (int, float)) or not math.isfinite(level) or not 0 <= level <= 100:
+        return None
+    return int(round(level))
+
+
 @dataclass
 class CurtainStatus:
     """What the module worked out at the last step (read by the diagnostic log)."""
 
     target: int | None = None
     reason: str = ""
-    dni: float = CLEAR_SKY_DNI
+    dni: float | None = None
     glare_index: float = 0.0
     sun_azimuth: float = 0.0
     sun_elevation: float = 0.0
@@ -84,10 +116,18 @@ class CurtainStatus:
     hold_end: datetime | None = None
 
 
+@dataclass(frozen=True)
+class _Pending:
+    seq: int
+    target: int
+    queued_at: datetime
+
+
 @dataclass
 class _Volatile:
-    reported: int | None = None  # last reported level; None until the first report after the start
-    inflight: dict[int, int] = field(default_factory=dict)  # queued command seq -> target
+    reported: int | None = None  # last valid reported level; None until the first report after the start
+    pending: _Pending | None = None  # the one queued command waiting for its send receipt
+    receipt_at: datetime | None = None  # the last send receipt (start of the guard window)
     status: CurtainStatus = field(default_factory=CurtainStatus)
 
 
@@ -97,15 +137,19 @@ class CurtainModule:
         self.state = state
         self._next_seq = next_seq
         self.shadow = config.shadow
-        self.switch = False
+        self.switch: bool | None = None  # Curtain Automation; None until the first report of it (treated as Off)
+        self.linked = True  # False from a link drop until the next reconcile SNAP
         self.curtains = config.curtains
         for name in list(state.curtains):
             if name not in self.curtains:
                 del state.curtains[name]
         for name in self.curtains:
             state.curtains.setdefault(name, CurtainPersistedState())
-        self._vol = {name: _Volatile() for name in self.curtains}
+        self._vol = {
+            name: _Volatile(receipt_at=state.curtains[name].last_sent_time) for name in self.curtains
+        }
         self._weather: tuple[datetime, float] | None = None
+        self._started_at: datetime | None = None  # this module's first step (the process start, spec 7.6)
         self.log: list[tuple[datetime, dict]] = []  # drained by the diagnostic log (Loki `curtain` stream)
         self.dirty = False  # a saved fact changed (a send, a hold start or end): the brain saves at once
 
@@ -114,52 +158,111 @@ class CurtainModule:
         if self._weather is None or measured_at >= self._weather[0]:
             self._weather = (measured_at, max(0.0, float(dni)))
 
-    def set_switch(self, enabled: bool) -> None:
-        self.switch = bool(enabled)
+    def set_switch(self, enabled: bool, now: datetime | None = None) -> None:
+        """Curtain Automation. Off clears every pending command (m4). An Off-to-On edge clears each last sent level,
+        so the first tick sends the present target even if it equals the old one (m3). The first report after a
+        start is not an edge."""
+        enabled = bool(enabled)
+        previous, self.switch = self.switch, enabled
+        if enabled and previous is False:
+            for name, st in self.state.curtains.items():
+                if st.last_sent is not None:
+                    st.last_sent = st.last_sent_time = None
+                    self.dirty = True
+                if now is not None:
+                    self._record(now, name, event="switch_on", last_sent_cleared=1)
+        elif not enabled:
+            self.drop_queue(now, reason="curtain_automation_off")
 
-    def drop_queue(self) -> None:
-        """Commands still queued will not go out (Automation off, link lost): they are decided again."""
-        for vol in self._vol.values():
-            vol.inflight.clear()
+    def drop_queue(self, now: datetime | None = None, *, reason: str = "dropped") -> None:
+        """Commands still pending will not get a receipt (Automation off, Curtain Automation off, link lost): they are
+        decided again on a later tick."""
+        for name, vol in self._vol.items():
+            if vol.pending is not None:
+                if now is not None:
+                    self._record(now, name, event="pending_cleared", seq=vol.pending.seq,
+                                 value=vol.pending.target, reason=reason)
+                vol.pending = None
+
+    def link_down(self, now: datetime | None = None) -> None:
+        self.linked = False
+        self.drop_queue(now, reason="link_down")
+
+    def link_up(self) -> None:
+        self.linked = True
+
+    def owns(self, seq: int) -> bool:
+        return any(vol.pending is not None and vol.pending.seq == seq for vol in self._vol.values())
+
+    def _take_pending(self, seq: int) -> tuple[str, _Pending] | None:
+        for name, vol in self._vol.items():
+            if vol.pending is not None and vol.pending.seq == seq:
+                pending, vol.pending = vol.pending, None
+                return name, pending
+        return None
 
     def sent(self, seq: int, now: datetime) -> bool:
-        """The queued command went out. The last sent target is written now, not when it was queued."""
-        for name, vol in self._vol.items():
-            if seq in vol.inflight:
-                target = vol.inflight.pop(seq)
-                st = self.state.curtains[name]
-                st.last_sent, st.last_sent_time = target, now
-                self.dirty = True
-                return True
-        return False
+        """The pending command went out. The last sent target is written now, not when it was queued. A receipt for
+        a command that was already cleared (expired, refused, switched off) is ignored."""
+        found = self._take_pending(seq)
+        if found is None:
+            return False
+        name, pending = found
+        st = self.state.curtains[name]
+        st.last_sent, st.last_sent_time = pending.target, now
+        self._vol[name].receipt_at = now
+        self.dirty = True
+        self._record(now, name, event="receipt", seq=seq, value=pending.target)
+        return True
 
-    def report(self, name: str, level: int, now: datetime, *, gate_open: bool) -> None:
-        """A reported level. The first after the start is the baseline. A later change outside the 30 s feedback
-        window that is more than 5 points from the last level DLS sent is a hand move (OR19)."""
+    def refused(self, seq: int, reason: str | None, now: datetime) -> bool:
+        """`ERR <seq> ...`: the pending command is cleared at once and not recorded as sent."""
+        found = self._take_pending(seq)
+        if found is None:
+            return False
+        name, pending = found
+        self._record(now, name, event="refused", seq=seq, value=pending.target, reason=reason or "")
+        return True
+
+    def report(self, name: str, level: object, now: datetime, *, gate_open: bool) -> None:
+        """A reported level. The first valid one after the start is the baseline; an unchanged one is nothing. A hand
+        move is an exact 0 or 100 that differs from the current target, outside the guard window after a send
+        receipt (OR19 item 5). Any other report is feedback."""
         vol, st = self._vol.get(name), self.state.curtains.get(name)
-        if vol is None or st is None or not isinstance(level, (int, float)) or isinstance(level, bool):
+        if vol is None or st is None:
             return
-        level = int(level)
-        previous, vol.reported = vol.reported, level
-        vol.status.level = level
-        if previous is None or level == previous:
+        if level is None:
+            # `-`: the proxy has no level. The next report is a new baseline.
+            vol.reported = vol.status.level = None
             return
-        reference = st.last_sent if st.last_sent is not None else previous
-        recent = st.last_sent_time is not None and now - st.last_sent_time <= FEEDBACK_WINDOW
-        if recent or abs(level - reference) <= HAND_MIN_POINTS:
+        checked = valid_level(level)
+        if checked is None:
+            self._record(now, name, event="report_ignored", reason="invalid_level", level=str(level)[:16])
             return
+        previous, vol.reported = vol.reported, checked
+        vol.status.level = checked
+        if previous is None or checked == previous:
+            return
+        target = vol.status.target
+        if checked not in HAND_LEVELS or target is None or checked == target:
+            return  # feedback: an interior level, the target itself, or no target yet
+        if vol.receipt_at is not None and now - vol.receipt_at <= GUARD_WINDOW:
+            return  # feedback: the old position echoed before the curtain starts to travel
+        if vol.pending is not None:
+            return  # feedback: a command is on its way and its receipt is still due
         if self.shadow:
             # Shadow sends nothing, and DLS 1 may be driving the curtain: a move is only logged (OR18 spirit).
-            self._record(now, name, event="hand_move", level=level, last_sent=reference, held=0)
+            self._record(now, name, event="hand_move", level=checked, target=target, held=0)
         elif not gate_open:
             return
         elif st.hold_end is None:
             st.hold_end = self.next_boundary(self.curtains[name], now)
             self.dirty = True
-            self._record(now, name, event="hand_move", level=level, last_sent=reference, held=1,
+            self._record(now, name, event="hand_move", level=checked, target=target, held=1,
                          hold_end=st.hold_end.isoformat())
         else:
-            self._record(now, name, event="hand_move", level=level, last_sent=reference, held=1,
+            # A second move during the hold restarts nothing: the hold still ends at the same boundary.
+            self._record(now, name, event="hand_move", level=checked, target=target, held=1,
                          hold_end=st.hold_end.isoformat())
 
     # ------------------------------------------------------------------ schedule and sun
@@ -188,8 +291,13 @@ class CurtainModule:
         observer = self.config.location.observer
         return float(sun_azimuth(observer, now)), float(sun_elevation(observer, now))
 
-    def dni(self, now: datetime) -> float:
-        if self._weather is None or now - self._weather[0] > WEATHER_MAX_AGE:
+    def dni(self, now: datetime) -> float | None:
+        """The DNI in use, or None while waiting for the first reading after a process start (M1). Data older than
+        6 h is clear sky. With no reading 6 h after the start, the start counts as the age of the data."""
+        if self._weather is None:
+            started = self._started_at if self._started_at is not None else now
+            return CLEAR_SKY_DNI if now - started >= WEATHER_MAX_AGE else None
+        if now - self._weather[0] > WEATHER_MAX_AGE:
             return CLEAR_SKY_DNI
         return self._weather[1]
 
@@ -211,17 +319,32 @@ class CurtainModule:
         switch or Curtain Automation is Off. In shadow nothing is returned and the would-be command is logged."""
         if not self.curtains:
             return []
+        if self._started_at is None:
+            self._started_at = now
+        gate_open = gate_open and (self.shadow or self.linked)
         commands: list[CurtainCommand] = []
         azimuth, elevation = self.sun_position(now)
         dni = self.dni(now)
         for name, cfg in self.curtains.items():
             st, vol = self.state.curtains[name], self._vol[name]
+            if vol.pending is not None and now - vol.pending.queued_at > PENDING_EXPIRY:
+                self._record(now, name, event="expired", seq=vol.pending.seq, value=vol.pending.target)
+                vol.pending = None
             if st.hold_end is not None and now >= st.hold_end:
-                # The schedule takes over: the curtain is sent its target at once, even an equal one.
+                # The schedule takes over: the curtain is sent its target at once, even an equal one. This also
+                # covers a hold that ended while DLS 2 was down (OR19 item 6).
                 self._record(now, name, event="hold_end", hold_end=st.hold_end.isoformat())
                 st.hold_end = None
                 st.last_sent = st.last_sent_time = None
                 self.dirty = True
+            status = vol.status
+            if dni is None:
+                changed = status.reason != "weather_wait"
+                status.target, status.reason, status.hold_end, status.dni = None, "weather_wait", st.hold_end, None
+                status.sun_azimuth, status.sun_elevation, status.glare_index = azimuth, elevation, 0.0
+                if changed:
+                    self._record(now, name, event="target", target=None, reason="weather_wait")
+                continue
             opens, closes = self.bounds(cfg, self._local(now).date())
             index = self.glare_index(cfg, azimuth, elevation, dni)
             night = now < opens or now >= closes
@@ -238,7 +361,6 @@ class CurtainModule:
             else:
                 target, reason = 100, "open"
             held = st.hold_end is not None
-            status = vol.status
             changed = (status.target, status.reason, status.hold_end) != (target, reason, st.hold_end)
             status.target, status.reason, status.hold_end = target, reason, st.hold_end
             status.dni, status.glare_index = dni, index
@@ -253,10 +375,10 @@ class CurtainModule:
                              reason=reason)
                 st.last_sent, st.last_sent_time = target, now  # virtual: nothing was sent
                 continue
-            if target in vol.inflight.values() and list(vol.inflight.values())[-1] == target:
-                continue  # already queued, waiting for its send receipt
+            if vol.pending is not None:
+                continue  # one command per curtain: wait for its receipt, refusal or expiry
             seq = self._next_seq()
-            vol.inflight[seq] = target
+            vol.pending = _Pending(seq, target, now)
             commands.append(CurtainCommand(command_kind(target), name, seq, target, now))
             self._record(now, name, event="command", would=0, kind=command_kind(target), value=target,
                          reason=reason, seq=seq)
@@ -267,11 +389,12 @@ class CurtainModule:
         out = []
         for name in self.curtains:
             status, st = self._vol[name].status, self.state.curtains[name]
-            if status.target is None:
+            if not status.reason:
                 continue
             out.append({
                 "curtain": name, "event": "reading", "target": status.target, "reason": status.reason,
-                "glare_index": round(status.glare_index, 3), "dni": round(status.dni, 1),
+                "glare_index": round(status.glare_index, 3),
+                "dni": None if status.dni is None else round(status.dni, 1),
                 "sun_azimuth": round(status.sun_azimuth, 1), "sun_elevation": round(status.sun_elevation, 1),
                 "level": status.level, "last_sent": st.last_sent, "held": int(st.hold_end is not None),
             })

@@ -6,8 +6,8 @@ from datetime import UTC, datetime
 import logging
 
 from dls.brain import (
-    AckEvent, AutomationEvent, LightReportEvent, LinkDownEvent,
-    RangeEvent, SceneEvent, SnapEvent,
+    AckEvent, AutomationEvent, CurtainAutomationEvent, CurtainRefusedEvent, CurtainReportEvent, CurtainSentEvent,
+    LightReportEvent, LinkDownEvent, RangeEvent, SceneEvent, SnapEvent,
 )
 from dls.state import LightReport
 
@@ -18,7 +18,9 @@ AUTH_REFUSED = "actuator refused AUTH"
 WATCH_REFUSED = "actuator refused WATCH"
 SHADOW_COMMAND = "DLS2 shadow blocked an actuator command"
 CURTAIN_KINDS = ("OPEN", "CLOSE", "SET_POSITION")
-CURTAIN_UNWIRED = "DLS2 curtain command not sent: the actuator protocol has no curtain line yet"
+CURTAIN_UNWIRED = "DLS2 curtain commands not sent this session: the actuator has no curtain support (no C line)"
+CURTAIN_WATCH_REFUSED = "DLS2 curtain commands not sent this session: the actuator refused CWATCH"
+CURTAIN_NO_ID = "DLS2 curtain command not sent: the curtain has no Control4 id in house.yaml"
 UNSTABLE_LEVELS = "DLS2 actuator levels did not stabilize after reboot"
 
 
@@ -62,6 +64,8 @@ def parse_line(line, received_at):
             return int(n), SceneEvent(room, scene)
         case ["A" | "PONG", "on" | "off" as value]:
             return None, AutomationEvent(value == "on")
+        case ["C", "on" | "off" as value]:
+            return None, CurtainAutomationEvent(value == "on")
         case ["OK", seq]:
             return None, AckEvent(int(seq), True)
         case ["ERR", seq, reason]:
@@ -77,10 +81,15 @@ class ActuatorMonitor:
 
     def __init__(self, host, port, token, *, timings=LinkTimings(), on_event,
                  watched_light_ids=(), on_alert=lambda message, active: None,
-                 log=LOG.info, trace=None, now=lambda: datetime.now(UTC)):
+                 log=LOG.info, trace=None, now=lambda: datetime.now(UTC), curtain_ids=None):
         self.host, self.port, self.token = host, port, token
         self.timings, self.on_event, self._on_alert = timings, on_event, on_alert
         self.watched_light_ids = list(watched_light_ids)
+        # Curtains (spec 7.7): Control4 id -> curtain name. Empty: the session never probes for the C line.
+        self.curtain_ids = {int(cid): str(name) for cid, name in (curtain_ids or {}).items()}
+        self._curtain_switch = None  # this session's `C` value; None: the actuator sent no C line (unwired)
+        self._curtains_wired = False
+        self._curtain_seqs = set()
         self.log, self.trace, self.now = LOG.info if log is None else log, trace, now
         self.alerts = set()
         self.connected = False
@@ -211,6 +220,19 @@ class ActuatorMonitor:
             automation = await self._read()
             if automation not in ("A on", "A off"):
                 raise ProtocolError("missing initial Automation state")
+            self._curtain_switch = None
+            self._curtains_wired = False
+            self._curtain_seqs = set()
+            early = []
+            if self.curtain_ids:
+                # A curtain-capable actuator sends `C <on|off>` right after `A` (spec 7.7). The PONG marks the end
+                # of that greeting, so an actuator without curtain support is told apart without a timer.
+                self._write("PING")
+                while not (answer := await self._read()).startswith("PONG "):
+                    if answer in ("C on", "C off"):
+                        self._curtain_switch = answer == "C on"
+                    else:
+                        early.append(answer)
         if boot != self._boot:
             self._check_boot_levels = self._boot is not None
             self._boot, self._number = boot, None
@@ -221,6 +243,8 @@ class ActuatorMonitor:
         self._commands_refused = False
         self._automation_event(automation == "A on")
         self.state = "watching"
+        for line in early:
+            self._dispatch(line)
         for line in watch_lines(self.watched_light_ids):
             self._write(line)
             async with asyncio.timeout(self.timings.auth_timeout_s):
@@ -230,6 +254,8 @@ class ActuatorMonitor:
                 self._set_alert(WATCH_REFUSED, True)
                 raise ProtocolError(WATCH_REFUSED)
         self._set_alert(WATCH_REFUSED, False)
+        if self.curtain_ids:
+            await self._watch_curtains()
         self.state = "reconciling"
         self._pong_due = None
         self._ping_at = loop.time() + self.timings.ping_s
@@ -244,6 +270,46 @@ class ActuatorMonitor:
             for task in (reader, timer):
                 task.cancel()
             await asyncio.gather(reader, timer, return_exceptions=True)
+
+    async def _watch_curtains(self):
+        if self._curtain_switch is None:
+            self.log(CURTAIN_UNWIRED)
+            return
+        self._write("CWATCH " + ",".join(str(cid) for cid in sorted(self.curtain_ids)))
+        async with asyncio.timeout(self.timings.auth_timeout_s):
+            while (answer := await self._read()) not in ("OK", "ERR"):
+                self._dispatch(answer)
+        if answer == "ERR":
+            self.log(CURTAIN_WATCH_REFUSED)
+            return
+        self._curtains_wired = True
+
+    def _curtain_switch_event(self):
+        """Curtain Automation as the brain must see it: the session's C value, Off when curtains are unwired."""
+        if self.curtain_ids:
+            self.on_event(CurtainAutomationEvent(bool(self._curtains_wired and self._curtain_switch)))
+
+    def _curtain_report(self, fields):
+        _, n, oid, level = fields
+        try:
+            name = self.curtain_ids.get(int(oid))
+        except ValueError:
+            name = None
+        if name is None:
+            self.log("Actuator reported an unknown curtain")
+        else:
+            # The level is passed on as reported; the curtain module range-checks it (spec 7.6).
+            value = None if level == "-" else level
+            if value is not None:
+                try:
+                    value = int(value)
+                except ValueError:
+                    pass
+            self.on_event(CurtainReportEvent(name, value))
+        try:
+            return int(n)
+        except ValueError:
+            return None
 
     def _automation_event(self, enabled, *, explicit=False):
         if explicit or enabled != self._automation:
@@ -297,12 +363,29 @@ class ActuatorMonitor:
                 self._outage_timer.cancel()
                 self._set_alert(UNREACHABLE, False)
                 self._automation_event(self._automation, explicit=True)
+                self._curtain_switch_event()
             self.on_event(SnapEvent(list(reports.values()), reconcile))
             for event in ranges.values():
                 self.on_event(event)
             self._wake_timer.set()
             return
-        number, event = parse_line(line, self.now())
+        fields = line.split()
+        if len(fields) == 4 and fields[0] == "CL":
+            self._count(self._curtain_report(fields))
+            return
+        try:
+            number, event = parse_line(line, self.now())
+        except ValueError:
+            number, event = None, None
+        if isinstance(event, CurtainAutomationEvent):
+            self._curtain_switch = event.enabled
+            if self.state == "up" and self.curtain_ids:
+                self._curtain_switch_event()
+            return
+        if isinstance(event, AckEvent) and event.seq in self._curtain_seqs:
+            self._curtain_seqs.discard(event.seq)
+            self.on_event(CurtainSentEvent(event.seq) if event.ok else CurtainRefusedEvent(event.seq, event.reason))
+            return
         if line.startswith("PONG ") and isinstance(event, AutomationEvent):
             self._pong_due = None
             self._wake_timer.set()
@@ -331,6 +414,10 @@ class ActuatorMonitor:
             self.log("Actuator sent an unsolicited ERR")
         else:
             self.log("Unexpected actuator line")
+        self._count(number)
+
+    def _count(self, number):
+        """`L`, `S` and `CL` share one sequence counter; a gap asks for a SNAP."""
         if number is not None and (self._number is None or number > self._number):
             gap = self._number is not None and number > self._number + 1
             self._number = number
@@ -365,11 +452,13 @@ class ActuatorMonitor:
 
 class ActuatorLink(ActuatorMonitor):
     def __init__(self, host, port, token, *, watch_ids, timings=LinkTimings(), on_event, shadow,
-                 log=None, on_alert=lambda message, active: None, trace=None, now=lambda: datetime.now(UTC)):
+                 log=None, on_alert=lambda message, active: None, trace=None, now=lambda: datetime.now(UTC),
+                 curtain_ids=None):
         super().__init__(host, port, token, watched_light_ids=watch_ids, timings=timings,
-                         on_event=on_event, log=log, on_alert=on_alert, trace=trace, now=now)
+                         on_event=on_event, log=log, on_alert=on_alert, trace=trace, now=now,
+                         curtain_ids=curtain_ids)
         self.shadow = shadow
-        self._curtain_unwired = False
+        self._curtain_names = {name: cid for cid, name in self.curtain_ids.items()}
 
     def send(self, commands):
         if not commands:
@@ -383,11 +472,17 @@ class ActuatorLink(ActuatorMonitor):
             return
         for command in commands:
             if command.kind in CURTAIN_KINDS:
-                # Protocol 1 has no curtain line yet (the wire framing is open, spec 7.6): nothing goes out, so no
-                # send receipt follows and the saved last command is not written.
-                if not self._curtain_unwired:
-                    self._curtain_unwired = True
-                    self.log(CURTAIN_UNWIRED)
+                # Spec 7.7: `CUR <seq> <id> OPEN|CLOSE|<level>`. Unwired (no C line, or CWATCH refused): nothing goes
+                # out (logged once per session), no receipt follows and the command expires in the module.
+                cid = self._curtain_names.get(command.curtain)
+                if not self._curtains_wired:
+                    continue
+                if cid is None:
+                    self.log(CURTAIN_NO_ID)
+                    continue
+                arg = command.kind if command.kind in ("OPEN", "CLOSE") else f"{int(command.value):d}"
+                self._curtain_seqs.add(command.seq)
+                self._write(f"CUR {command.seq:d} {cid:d} {arg}")
                 continue
             if command.kind not in ("SET", "CCT"):
                 raise ValueError("unknown actuator command kind")

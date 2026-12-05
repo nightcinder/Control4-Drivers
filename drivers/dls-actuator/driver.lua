@@ -1,18 +1,23 @@
--- DLS Actuator. Version: 0.3.0
-local DRIVER_VERSION = "0.3.0"
+-- DLS Actuator. Version: 0.4.0
+local DRIVER_VERSION = "0.4.0"
 local BOOT_ID = os.time()
 local MAX_LINE, MAX_PENDING, MAX_INTEGER = 200, 4, 9007199254740991
 local AUTH_TIMEOUT, BRAIN_TIMEOUT, SERVER_RETRY = 5000, 30000, 30000
 local LEVEL, TARGET, KELVIN, RAMP_LEFT, KELVIN_RANGE = 1001, 1110, 1202, 1121, 1300
 local OPTIONAL_FEEDBACK = { TARGET, KELVIN, RAMP_LEFT, KELVIN_RANGE }
 local MIN_K, MAX_K = 1667, 25000
+-- Spec 7.7: the curtain proxy's reported level. Port task: confirm the installed variable with both curtains open
+-- and closed (c4sim uses 1001).
+local CURTAIN_LEVEL = 1001
 
 local clients, brain, serverPort, serverTarget = {}, nil, nil, nil
 local watched, watchOrder, registered = {}, {}, {}
+local curtains, curtainOrder = {}, {}
 local queue, sendTimer, nextSendAt, cooldownGap = {}, nil, nil, nil
 local heartbeatTimer, logTimer, serverRetryTimer
 local eventNumber = 0
 local automation = "off"
+local curtainAutomation = "off"
 local addedVariables, running = {}, false
 local lastError, recentErrors = "", {}
 local logEntries, logPost, logSecond, logSequence = {}, nil, nil, 0
@@ -249,9 +254,10 @@ local function registerListener(id, var)
   vars[var] = true
 end
 
-local function syncListeners(lights)
+local function syncListeners(lights, watchedCurtains)
+  watchedCurtains = watchedCurtains or curtains
   for id, vars in pairs(registered) do
-    if not lights[id] then
+    if not lights[id] and not watchedCurtains[id] then
       for var in pairs(vars) do
         local result = C4:UnregisterVariableListener(id, var)
         if result == false then error("UnregisterVariableListener failed for " .. unsignedText(id) .. ":" .. var) end
@@ -265,6 +271,10 @@ local function syncListeners(lights)
     registerListener(id, LEVEL)
     -- Some proxies don't expose these variables. Their absence cannot block WATCH.
     for _, var in ipairs(OPTIONAL_FEEDBACK) do pcall(registerListener, id, var) end
+  end
+  for id in pairs(watchedCurtains) do
+    if not registered[id] then registered[id] = {} end
+    registerListener(id, CURTAIN_LEVEL)
   end
 end
 
@@ -298,6 +308,52 @@ local function sendReports(handle, reports, ranges, first, last)
   if #lines > 0 and sendWire(handle, table.concat(lines)) then
     eventNumber = eventNumber + #reports
   end
+end
+
+local function curtainLevel(raw)
+  -- Spec 7.7: passed on as reported (the brain range-checks it); "-" when the proxy has no number.
+  local n = tonumber(raw)
+  if not n or n ~= n or n == math.huge or n == -math.huge then return "-" end
+  local whole = math.floor(n)
+  return string.format("%.0f", n - whole >= 0.5 and whole + 1 or whole)
+end
+
+local function curtainReport(id, changedValue)
+  local raw = changedValue
+  if raw == nil then raw = getVariable(id, CURTAIN_LEVEL) end
+  return unsignedText(id) .. " " .. curtainLevel(raw)
+end
+
+local function sendCurtainReports(handle, ids, first, last)
+  local lines = {}
+  if first then lines[#lines + 1] = first .. "\n" end
+  for i, id in ipairs(ids) do
+    lines[#lines + 1] = "CL " .. unsignedText(eventNumber + i) .. " " .. curtainReport(id) .. "\n"
+  end
+  if last then lines[#lines + 1] = last .. "\n" end
+  if #lines > 0 and sendWire(handle, table.concat(lines)) then
+    eventNumber = eventNumber + #ids
+  end
+end
+
+local function snapshot(handle)
+  -- Spec 7.7: SNAP lists the watched lights, then one CL line per watched curtain, all before END.
+  local lines, ranges, count = {}, {}, 0
+  for _, id in ipairs(watchOrder) do
+    local light = watched[id]
+    local report, range = lightReport(light)
+    light.range = range
+    count = count + 1
+    lines[#lines + 1] = "L " .. unsignedText(eventNumber + count) .. " " .. report .. "\n"
+    if range then ranges[#ranges + 1] = range .. "\n" end
+  end
+  for _, id in ipairs(curtainOrder) do
+    count = count + 1
+    lines[#lines + 1] = "CL " .. unsignedText(eventNumber + count) .. " " .. curtainReport(id) .. "\n"
+  end
+  for _, range in ipairs(ranges) do lines[#lines + 1] = range end
+  lines[#lines + 1] = "END\n"
+  if sendWire(handle, table.concat(lines)) then eventNumber = eventNumber + count end
 end
 
 local function reportBatch(handle, ids, first, last)
@@ -345,13 +401,43 @@ local function watch(handle, list, append)
   -- SPEC-QUESTION 1: WATCH removal revokes queued commands for the removed light.
   local kept, dropped = {}, {}
   for _, command in ipairs(queue) do
-    local lane = lights[command.id] and kept or dropped
+    local lane = (command.kind == "CUR" or lights[command.id]) and kept or dropped
     lane[#lane + 1] = command
   end
   queue = kept
   status()
   reportBatch(handle, batch, "OK")
   for _, command in ipairs(dropped) do reply(handle, "ERR " .. command.seq .. " LIGHT") end
+end
+
+local function watchCurtains(handle, list)
+  -- Spec 7.7: CWATCH replaces the watched curtain set. Same list rules as WATCH.
+  if not list or not list:match("^%d[%d,]*$") or list:match(",$") or list:find(",,", 1, true) then
+    return reply(handle, "ERR")
+  end
+  local set, order = {}, {}
+  for text in list:gmatch("%d+") do
+    local id = deviceID(text)
+    if not id then return reply(handle, "ERR") end
+    if not set[id] then
+      set[id] = true
+      order[#order + 1] = id
+    end
+  end
+  if not guard("CWATCH listeners", syncListeners, watched, set) then
+    guard("CWATCH listener rollback", syncListeners, watched, curtains)
+    return reply(handle, "ERR")
+  end
+  curtains, curtainOrder = set, order
+  local kept, dropped = {}, {}
+  for _, command in ipairs(queue) do
+    local lane = (command.kind ~= "CUR" or set[command.id]) and kept or dropped
+    lane[#lane + 1] = command
+  end
+  queue = kept
+  status()
+  sendCurtainReports(handle, order, "OK")
+  for _, command in ipairs(dropped) do reply(handle, "ERR " .. command.seq .. " CURTAIN") end
 end
 
 -- Kim et al. Planckian locus approximation, as used by the previous driver.
@@ -373,6 +459,13 @@ local function cctToXY(k)
 end
 
 local function sendDevice(command)
+  if command.kind == "CUR" then
+    -- Spec 7.7: the DLS 1 curtain proxy commands.
+    if command.value == "OPEN" or command.value == "CLOSE" then
+      return C4:SendToDevice(command.id, command.value, {})
+    end
+    return C4:SendToDevice(command.id, "SET_POSITION", { POSITION = command.value })
+  end
   if command.kind == "SET" then
     return C4:SendToDevice(command.id, "RAMP_TO_LEVEL", { LEVEL = command.value, TIME = command.ms })
   end
@@ -398,6 +491,11 @@ local function clockMs()
 end
 
 local function commandRejection(id, kind, value)
+  if kind == "CUR" then
+    if not curtains[id] then return "CURTAIN" end
+    if curtainAutomation == "off" then return "COFF" end
+    return
+  end
   if not watched[id] then return "LIGHT" end
   if kind == "CCT" then
     local minK, maxK = kelvinRange(getVariable(id, KELVIN_RANGE))
@@ -414,6 +512,17 @@ local function rejectQueue(reason)
   sendTimer = nil
   status()
   for _, command in ipairs(pending) do reply(handle, "ERR " .. command.seq .. " " .. reason) end
+end
+
+local function rejectCurtains(reason)
+  local kept, dropped = {}, {}
+  for _, command in ipairs(queue) do
+    local lane = command.kind == "CUR" and dropped or kept
+    lane[#lane + 1] = command
+  end
+  queue = kept
+  status()
+  for _, command in ipairs(dropped) do reply(brain, "ERR " .. command.seq .. " " .. reason) end
 end
 
 local pumpQueue
@@ -488,6 +597,28 @@ local function enqueue(handle, kind, seq, idText, valueText, msText, priority)
   pumpQueue()
 end
 
+local function enqueueCurtain(handle, seq, idText, valueText)
+  -- Spec 7.7: CUR <seq> <id> OPEN|CLOSE|<level 1-99>. Both switches must be On.
+  if automation == "off" then return reply(handle, "ERR " .. seq .. " OFF") end
+  if curtainAutomation == "off" then return reply(handle, "ERR " .. seq .. " COFF") end
+  local id = deviceID(idText)
+  local value = valueText
+  if value ~= "OPEN" and value ~= "CLOSE" then
+    value = integer(valueText, 1, 99)
+    if not value then return reply(handle, "ERR " .. seq .. " RANGE") end
+  end
+  if not id or not curtains[id] then return reply(handle, "ERR " .. seq .. " CURTAIN") end
+  for i, command in ipairs(queue) do
+    if command.kind == "CUR" and command.id == id then
+      table.remove(queue, i)
+      if not reply(handle, "ERR " .. command.seq .. " REPLACED") then return end
+      break
+    end
+  end
+  queue[#queue + 1] = { kind = "CUR", seq = seq, id = id, value = value, ms = 0 }
+  pumpQueue()
+end
+
 local function processLine(handle, line)
   if handle ~= brain then
     local token = line:match("^AUTH ([^%s%c]+) 1$")
@@ -500,11 +631,15 @@ local function processLine(handle, line)
     if brain then closeClient(brain) end
     brain = handle
     status()
-    sendWire(handle, "OK " .. DRIVER_VERSION .. " " .. unsignedText(BOOT_ID) .. "\nA " .. automation .. "\n")
+    sendWire(handle, "OK " .. DRIVER_VERSION .. " " .. unsignedText(BOOT_ID) .. "\nA " .. automation
+      .. "\nC " .. curtainAutomation .. "\n")
     return
   end
 
-  if line == "SNAP" then return reportBatch(handle, watchOrder, nil, "END") end
+  if line == "SNAP" then return snapshot(handle) end
+  if line == "CWATCH" or line:sub(1, 7) == "CWATCH " then return watchCurtains(handle, line:sub(8)) end
+  local curSeq, curID, curValue = line:match("^CUR (%d+) ([^%s%c]+) ([^%s%c]+)$")
+  if curSeq then return enqueueCurtain(handle, curSeq, curID, curValue) end
   if line == "PING" then return reply(handle, "PONG " .. automation) end
   if line == "WATCH" or line:sub(1, 6) == "WATCH " then return watch(handle, line:sub(7)) end
   if line == "WATCH+" or line:sub(1, 7) == "WATCH+ " then return watch(handle, line:sub(8), true) end
@@ -601,6 +736,17 @@ local function updateAutomation()
   end
 end
 
+local function updateCurtainAutomation()
+  local value = Properties["Curtain Automation"]
+  if value ~= "On" and value ~= "Off" then return end
+  value = value:lower()
+  if value ~= curtainAutomation then
+    curtainAutomation = value
+    if brain then reply(brain, "C " .. value) end
+    if value == "off" and brain then rejectCurtains("COFF") end
+  end
+end
+
 local function updateLogURL()
   local url = logURL()
   if configuredLogURL == url then return end
@@ -633,6 +779,7 @@ function OnDriverLateInit()
   guard("Late init", function()
     configuredToken = Properties["Brain Token"]
     updateAutomation()
+    updateCurtainAutomation()
     status()
     updateLogURL()
   end)
@@ -672,6 +819,8 @@ function OnPropertyChanged(name)
       end
     elseif name == "Automation" then
       updateAutomation()
+    elseif name == "Curtain Automation" then
+      updateCurtainAutomation()
     elseif name == "Remote Log URL" then
       updateLogURL()
     end
@@ -698,8 +847,14 @@ end
 function OnWatchedVariableChanged(device, var, value)
   guard("Light feedback", function()
     if not brain then return end
-    local light = watched[tonumber(device)]
+    local id = tonumber(device)
     var = tonumber(var)
+    if id and curtains[id] and var == CURTAIN_LEVEL and registered[id] and registered[id][var] then
+      local n = eventNumber + 1
+      if reply(brain, "CL " .. unsignedText(n) .. " " .. curtainReport(id, value)) then eventNumber = n end
+      if not watched[id] then return end
+    end
+    local light = watched[id]
     if not light or not registered[light.id][var] then return end
     local report, range = lightReport(light, var, value)
     local changed = range ~= light.range
@@ -715,6 +870,11 @@ function ExecuteCommand(command, params)
       local value = command == "Automation On" and "On" or "Off"
       local ok, result = property("Automation", value)
       if ok and result ~= false then updateAutomation() else recordError("Automation update failed") end
+    elseif command == "Curtain Automation On" or command == "Curtain Automation Off" then
+      -- Spec 7.7: the same switch for Composer programming and Navigator.
+      local value = command == "Curtain Automation On" and "On" or "Off"
+      local ok, result = property("Curtain Automation", value)
+      if ok and result ~= false then updateCurtainAutomation() else recordError("Curtain Automation update failed") end
     elseif command == "ApplyScene" then
       if not brain then return recordError("ApplyScene: no brain connected") end
       params = params or {}
@@ -742,6 +902,7 @@ function OnDriverDestroyed()
   sendTimer, nextSendAt, cooldownGap, serverRetryTimer = nil, nil, nil, nil
   heartbeatTimer, logTimer = nil, nil
   queue, watched, watchOrder, logEntries, logPost = {}, {}, {}, {}, nil
+  curtains, curtainOrder = {}, {}
   configuredLogURL = nil
   for id, vars in pairs(registered) do
     for var in pairs(vars) do
