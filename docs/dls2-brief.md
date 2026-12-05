@@ -7,6 +7,14 @@ set of minors, mostly at the edges of the core: shadow mode, the link, and
 restarts. Version 7 settles them as engineering rulings. No owner decision
 changes. Version 6 is in git history.
 
+**Superseded in part (2026-12-05).** `docs/presence-night-rewrite-spec.md` v4.4
+wins where the two differ. In particular: the per-room `owner` key is removed
+(one whole-house switch, spec 7.9); the sensor-room wake runs only in an
+occupied room and has no quiet end (spec 7.3, OR21); the away lamp and the
+Vacation Pattern follow DLS 1 (spec 7.8, OR26); cutover and rollback are whole
+house (spec 10, 10.2, 10.3, OR15); there is no `OCC` feed to DLS 1 (spec 7.1).
+Each affected passage below carries a short note.
+
 Earlier: round 2 (commit 85715c4) fixed the brain against an independent judge
 suite written from version 5. That judge found ten places where version 5 was
 ambiguous, the live sensor tests of 2026-12-02 changed what the sensors can be
@@ -541,9 +549,9 @@ walk-in, not an arrival.
 | wake | section 8.3 | defined there; ends early with its own 5-minute fade if the house goes Away |
 | hours start | an `assumed` room's hours begin while effectively Home | `start_fade` (default 10 min), stepped |
 | hours end | an `assumed` room's hours end | `end_fade` (lamps 30 min, bedroom 5 min), stepped |
-| Home / Away edge | an `assumed` room gains or loses occupancy from the house state; `away_lamp` on (at sunset) and off | 3 s on, 60 s off |
-| on from off | room occupied (sensor or assumed), light at 0, target above 0 (dusk). Never in a `hand: level` room while a re-on is due | one step to the light's `min_on` over 30 s, then drift |
-| drift | room occupied, target moved; override hold expired; night glide of held lights; colour temperature | every 30 s one step, sent as a 30 s fade (below) |
+| Home / Away edge | an `assumed` room gains or loses occupancy from the house state; `away_lamp` on and off (times: spec v4.4 7.8) | 3 s on, 60 s off |
+| on from off | room occupied (sensor or assumed), light at 0, target above 0 (dusk). Never in a `hand: level` room while a re-on is due. Never while a sensor room is `clearing` (spec v4.4 OR24) | one step to the light's `min_on` over 30 s, then drift |
+| drift | room occupied, target moved; override hold expired; night glide of held lights; colour temperature. No upward drift while a sensor room is `clearing` (spec v4.4 OR24) | every 30 s one step, sent as a 30 s fade (below) |
 
 - **Colour.** Whenever a colour lamp is turned on from 0 by any transition, its
   colour command (1 s) is sent immediately before its level command, in the
@@ -776,6 +784,9 @@ sunset until a set time (`until`). Each day both the start and the end are
 shifted by the same repeatable amount, within 15 minutes either way, so the
 lamp runs the same length of time but not at the same clock times. `away_lamp`
 applies only then; it never competes with normal occupancy.
+**Superseded (spec v4.4, 7.8):** the ±15 minute shift is removed. The away lamp
+runs from the room's `hours` start to `until`, and only the off time moves, by
+the DLS 1 Vacation Pattern offset when that switch is On.
 
 Adding a sensor later changes `source: assumed` to `source: sensor`, adds the
 sensor name and removes `hours`. Nothing else.
@@ -791,6 +802,12 @@ effectively Home, regardless of the room's hours, making the room occupied by
 last one ends at 06:45 and the light reaches 15% at the wake time, not a minute
 before. It is fifteen small steps, not one continuous glide. From `wake` onward,
 while the room's occupancy is `wake`, `desired()` is `wake.level` (15%).
+
+**Superseded for sensor rooms (spec v4.4, 7.3, OR21).** The wake ramp runs
+only while the room is occupied (`people`) and never in a vacant room; it
+holds to `hold_until`; a release ends the wake light with the early-end fade.
+The quiet-end rule below and "occupied by `wake`" for a sensor room no longer
+apply. The assumed-room rule at the end of this section is unchanged.
 
 **(v8) Quiet-end rule (sensor rooms).** In a `source: sensor` room with a
 `wake:` block, the wake light no longer turns off at a fixed `hold_until` time
@@ -1311,7 +1328,9 @@ on_evidence: { agree_window: 5s, night_gate: 60s }
   `max`. There is no kelvin range key: ranges come from the lamps (9.1).
 - Each room has `owner: dls` or `owner: brain` (default `dls`, section 13).
   The brain sends no command of any kind, scenes included, to a light in a
-  room owned by `dls`.
+  room owned by `dls`. **Superseded (spec v4.4, 7.9, OR25):** `owner` is
+  removed and a config containing it is refused. Live or shadow is one
+  whole-house switch: `shadow` with `DLS2_SHADOW_ONLY`.
 - A sensor listed only in a room's `daylight:` or `robot:` block is read for
   lux and never used for occupancy (4.2).
 - **Sensor keys** (version 6). `presence` (was `entity`), `pir` and `track`
@@ -1341,10 +1360,12 @@ on_evidence: { agree_window: 5s, night_gate: 60s }
 - `outdoor_lux` (optional): `sensor`, `dark`, `bright` for the measured
   outdoor lux (4.2). Absent: the sun model.
 - `shadow` (default `false`): section 13, step 5. It is the only switch for
-  shadow mode; room owners are not changed by it.
+  shadow mode. (Spec v4.4, 7.9: with `shadow: false` the runtime also needs
+  `DLS2_SHADOW_ONLY=0`, and there are no room owners.)
 - Dropped from the old config on purpose: per-light window facing and gain,
   `on_daylight`, room `type`, `follow`, the morning block, lux targets by time,
-  `nightAfterDark`, vacation pattern (replaced by the `away_lamp` shift), the
+  `nightAfterDark`, vacation pattern (replaced by the `away_lamp` shift;
+  superseded: spec v4.4 7.8 ports the DLS 1 Vacation Pattern back), the
   programming events Room Occupied / Room Vacant / Lighting Held (no Composer
   programming uses them; checked 2026-12-02).
 - Not built in this version: `source: manual`. No room uses it.
@@ -1393,6 +1414,15 @@ a long glide down through the evening, near-dark nights.
   can drop faster.
 
 ## 13. Build order and cutover
+
+**Superseded in part (spec v4.4, 10, 10.1-10.3).** Steps 4 and 6 and the
+per-room rollback below no longer apply. There is no `OCC` / `PRESENCE` feed
+from the brain to DLS 1 (the frozen legacy presence instance feeds DLS 1 until
+go-live, spec 7.1 and 10.1) and no room owner (spec 7.9). Shadow (step 5) covers
+every room and both curtains. Cutover is whole house in one change (spec 10.2
+go-live checklist, OR15); the keypad scene rebind of step 6.4 and the program
+check of step 6.5 are done in that one change. Rollback is whole house (spec
+10.3 checklist).
 
 0. **Housekeeping.** Commit the live `dls_presence.py` (1,575 lines; the repo copy is 1,417 though both say 1.6.7). Pin the Python dependencies in an image instead of installing at every start.
 1. Remaining checks in section 15.
@@ -1634,7 +1664,7 @@ Answered 2026-12-03:
 
 5. **Night lights-on waits for sustained presence.** Inside the sensor night window a dark room lights only after 60 s of presence (8.1). A short pass at night stays dark.
 6. **Automation starts Off**, in the brain as well as the actuator, and both refuse to move a light while it is off (9.4).
-7. **A room's owner defaults to `dls`** (section 10): a room is the brain's only when its config says `owner: brain`.
+7. **A room's owner defaults to `dls`** (section 10): a room is the brain's only when its config says `owner: brain`. *Superseded 2026-12-05 (spec v4.4 OR25): `owner` is removed; one whole-house switch.*
 8. **A colour changed by hand stays** on that lamp until the next morning; DLS keeps the brightness, on and off and fades (section 6).
 
 Rulings on the round-2 judge's ten questions (2026-12-03) are written into the sections they concern: S2 on the real level (1), entering is not a request (7, 8.5), retry lane and fade (7), periodic SNAP (9.1, 9.2), hand during the end fade (6), LIFX value equal to our command (9.2), own light per room (4.2), `off_delay_held` in S4 (6, 14), first start (9.3), recomputed steps (5, 7, S6).
