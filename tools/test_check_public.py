@@ -9,7 +9,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from check_public import scan_text  # noqa: E402
+from check_public import AGENT_FILE, infra_host_pattern, load_private_hosts, scan_text  # noqa: E402
 
 
 def kinds(text):
@@ -17,6 +17,31 @@ def kinds(text):
 
 
 class PublicDataTests(unittest.TestCase):
+    def test_infra_hostname_fails_only_in_agent_files(self):
+        pattern = infra_host_pattern(["hostone", "hosttwo"])
+        line = "deploy on hostone, build on HostTwo"
+        self.assertEqual(len(list(scan_text(line, agent_file=True, infra_host=pattern))), 2)
+        self.assertEqual(list(scan_text(line, infra_host=pattern)), [])
+
+    def test_infra_hostname_rule_is_off_without_a_list(self):
+        self.assertIsNone(infra_host_pattern([]))
+        self.assertEqual(list(scan_text("deploy on hostone", agent_file=True)), [])
+
+    def test_infra_hostname_matches_whole_words_only(self):
+        pattern = infra_host_pattern(["hostone"])
+        self.assertEqual(list(scan_text("hostones and ahostone", agent_file=True, infra_host=pattern)), [])
+
+    def test_private_host_list_loading(self):
+        self.assertEqual(load_private_hosts({}, hosts_file=None), [])
+        self.assertEqual(load_private_hosts({"C4_PRIVATE_HOSTS": " b, a ,,b"}, hosts_file=None), ["a", "b"])
+
+    def test_agent_file_paths(self):
+        for path in ("CLAUDE.md", "sub/AGENTS.md", ".github/copilot-instructions.md", ".claude/x.md",
+                     "docs/GEMINI.md", ".cursorrules"):
+            self.assertTrue(AGENT_FILE.search(path), path)
+        for path in ("README.md", "NOTCLAUDE.md", "docs/claude.txt", "src/agents.lua"):
+            self.assertFalse(AGENT_FILE.search(path), path)
+
     def test_private_ipv4_fails(self):
         # Split literals so this test file does not itself trip the repo scan.
         self.assertIn("private IPv4 address", kinds("host 192.168." + "1.20"))
