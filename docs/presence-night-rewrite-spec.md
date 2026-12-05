@@ -55,6 +55,13 @@ Where an item below names DLS 1, rooms.json or "both consumers", v4.1 replaces i
 5. Curtains are in DLS 2 go-live scope and go-live retires DLS 1 completely (OR17). New section 7.6 (curtain module): DLS 1 curtain behaviour ported, glare from Open-Meteo direct radiation and sun position per window. Scope, 7.2, 10 and 10.1 adjusted. In `docs/dls2-brief.md`, cutover item 7 and CHECK 5 are withdrawn.
 6. New judge targets: J21 (restart recovery), J22-J27 (curtains) (9).
 7. Curtain answers (OR19, 7.6): openness is sent as the Control4 level, 1:1; a hand move is a hold until the next `open_at` / `close_at` boundary and glare does not override it; the cooldown, minimum change and daily cap are removed; nothing is sent while the Automation switch is off. J25 is now `curtain_hand_hold`. Open for owner is empty again (11.1).
+8. Curtain follow-ups (OR19 items 5-7, REVIEW-OPUS-3, 7.6):
+   - a hand move is an uncommanded report of exactly 0 or 100 that differs from the current target; the 5-point margin is gone and a 60 s guard after each send receipt stays;
+   - a hand hold that ended while DLS 2 was down re-sends the scheduled target on restart (m2);
+   - after a process start, curtains send nothing until the first Open-Meteo reading arrives; clear-sky DNI applies only to data older than 6 h (M1);
+   - the last sent level is cleared when Curtain Automation turns On (m3); a command with no send receipt expires after 2 min and is cleared when Curtain Automation turns Off (m4); reported levels outside 0..100 are ignored and logged (m7);
+   - Appendix B S12 (curtain calibration) is done;
+   - new section 7.7: actuator protocol additions for curtains (`CWATCH`, `CUR`, `CL`, `C` lines, the Curtain Automation property); new judge and c4sim targets J28-J31 (9).
 
 ## 0. Owner rulings
 
@@ -105,7 +112,7 @@ Where an item below names DLS 1, rooms.json or "both consumers", v4.1 replaces i
 | OR16 | Restart (amends OR7). On start DLS recovers from the last saved state and fast-forwards to the current time, skipping the commands in between. Real light levels and live sensor presence still win; the saved state only supplies running timers and holds (off delay and its start, held scene or hand, wake and fade position, fallback mode). Lights off now: not lit, whatever was saved. Presence now: lit, holds kept. Lights on, no presence, and a saved off delay still running at the current time: it continues for its remaining time, holds included. Saved off delay already expired while down: vacancy fade now, holds cleared. No or unreadable state file: the v4.2 behaviour. Wake and fades jump to their present-time position. Shadow keeps no state file. |
 | OR17 | Curtains (the Den West and Lounge curtains, both in the Downstairs room today) are in DLS 2 go-live scope. Go-live retires DLS 1 completely. DLS 1 curtain behaviour is ported where the owner wants it. DLS 1's sun-time and cloud-cover glare is replaced by Open-Meteo direct radiation and the sun position per window: glare is high direct radiation with a low sun on that window. |
 | OR18 | Shadow must not record hand holds from the difference between its own unsent commands and the real lights after a Control4 reconnect. |
-| OR19 | Curtains (answers of 2026-12-05 09:40). (1) DLS 2 sends openness as the Control4 level, 1:1 (DLS 1 sent the Den West curtain openness 25 and it reported level 26). No `open_level` / `closed_level` keys. Wrong curtain ends are a SwitchBot calibration fix, not a DLS mapping. (2) DLS 2 reads curtain position. A position change it did not command is a hand hold that lasts until the next `open_at` or `close_at` boundary; then the schedule takes over. Glare does not override a hand hold. (The owner moves a curtain by hand, fully open or fully closed, when DLS failed to act in time.) (3) No cooldown, no minimum change, no daily cap. Only the glare trip and release hysteresis stays. (4) Nothing is sent while the main Automation switch is off. The separate Curtain Automation switch stays. |
+| OR19 | Curtains (answers of 2026-12-05 09:40). (1) DLS 2 sends openness as the Control4 level, 1:1 (DLS 1 sent the Den West curtain openness 25 and it reported level 26). No `open_level` / `closed_level` keys. Wrong curtain ends are a SwitchBot calibration fix, not a DLS mapping. (2) DLS 2 reads curtain position. A position change it did not command is a hand hold that lasts until the next `open_at` or `close_at` boundary; then the schedule takes over. Glare does not override a hand hold. (The owner moves a curtain by hand, fully open or fully closed, when DLS failed to act in time.) (3) No cooldown, no minimum change, no daily cap. Only the glare trip and release hysteresis stays. (4) Nothing is sent while the main Automation switch is off. The separate Curtain Automation switch stays. (5) 12:00: a hand move only ever sends a curtain to 100 or 0; so a hand move is an uncommanded report of exactly 0 or 100 that differs from the current target, and any other report is feedback. (6) 12:00: when a hand hold ended while DLS 2 was down, the scheduled target is re-sent on restart. (7) Both curtains were recalibrated on 12-05; Control4 reports 100 at fully open. |
 
 ## Scope
 
@@ -133,7 +140,7 @@ This is a rewrite. It replaces the night stuck rule, the night trip latch and it
 | R9 | Startup and power recovery read real state; saved state only supplies running timers and holds, fast-forwarded to now (OR16). | 4.3, J16, J21 |
 | R10 | A dropped sensor never holds lights; when all of a room's sensors are down for 3 min, the room runs its schedule, or nothing automatic if it has none. | 4.4, J10 |
 | R11 | Every v8 lighting behaviour the owner asked for is kept: wake with the 15 min quiet end, fades, schedules, hand overrides, robot rules, household Away. | 7.3 |
-| R12 | Curtains run in DLS 2 from go-live, so DLS 1 retires completely. | 7.6, J22-J27 |
+| R12 | Curtains run in DLS 2 from go-live, so DLS 1 retires completely. | 7.6, 7.7, J22-J31 |
 | G1-G8 | Binding gap fixes from the brief check. | G1 moot (no Laundry exception), 6 (G2), 3.2 (G3, G4), G5 moot (no entry zones), 7.2 (G6), 9 (G7), RESULT.md (G8) |
 
 ## 2. Evidence used
@@ -516,9 +523,12 @@ The daylight factor uses the first source in this chain that has data:
 
 DLS 2 drives the Den West curtain and the Lounge curtain (SwitchBot Curtain blind proxies, both in the Downstairs room today). This replaces DLS 1's curtain automation (DLS 1 1.9.0 to 1.17.11), so go-live retires DLS 1 completely. The rules below port DLS 1's schedule, with the glare model replaced (OR17) and the owner's answers applied (OR19): no level mapping, a real hand hold, and no rate limits.
 
-**Switches (OR19).** Nothing is sent while the main Automation switch is off (v8 9.4). The separate "Curtain Automation" switch stays, default Off; while it is Off, DLS 2 sends no curtain command either. Shadow sends nothing (would-be log only).
+**Switches (OR19).** Nothing is sent while the main Automation switch is off (v8 9.4). The separate "Curtain Automation" switch stays, default Off; while it is Off, DLS 2 sends no curtain command either. Shadow sends nothing (would-be log only). Both switches live on the actuator (7.7).
 
-**Config** (house.yaml, top-level `curtains:`, one entry per curtain, named by its Control4 name). Fields and DLS 1 defaults: `facing_deg` (compass direction the window faces), `open_at` (`sunrise+15`), `close_at` (`sunset+30`), `glare_threshold` (0.35), `glare_position` (25). Times are `HH:MM` or `sunrise±min` / `sunset±min`, resolved to the exact crossing, not to a pass. `close_at` must be later than `open_at` on the same day; times do not wrap past midnight. Port task: copy each curtain's values from the live DLS 1 Rooms JSON.
+- When Curtain Automation turns On, the module clears each curtain's last sent level, so the first tick sends the present target even if it equals the old last sent level (REVIEW-OPUS-3 m3).
+- When Curtain Automation turns Off, every pending command (sent but not yet receipted) is cleared (m4).
+
+**Config** (house.yaml, top-level `curtains:`, one entry per curtain, named by its Control4 name). Fields and DLS 1 defaults: `id` (the curtain's Control4 device id, used only on the actuator wire, 7.7), `facing_deg` (compass direction the window faces), `open_at` (`sunrise+15`), `close_at` (`sunset+30`), `glare_threshold` (0.35), `glare_position` (25). Times are `HH:MM` or `sunrise±min` / `sunset±min`, resolved to the exact crossing, not to a pass. `close_at` must be later than `open_at` on the same day; times do not wrap past midnight. Port task: copy each curtain's values from the live DLS 1 Rooms JSON.
 
 **Target openness** (0 = closed, 100 = open), worked out on every brain tick:
 
@@ -531,26 +541,70 @@ DLS 2 drives the Den West curtain and the Lounge curtain (SwitchBot Curtain blin
 
 - `front = cos(sun azimuth − facing_deg)`. Glare is 0 unless the sun is at least 3 degrees up and `front > 0` (the sun is in front of the window).
 - `glare index = front × cos(sun elevation) × DNI / 1000`, where DNI is the Open-Meteo `direct_normal_irradiance` in W/m² (fetched with the daylight values of 7.4). `cos(elevation)` is the vertical-window term: a low sun in front of the window gives the most glare.
-- When the Open-Meteo data is missing or older than 6 h, DNI is taken as 1000 W/m² (clear sky), as DLS 1 does with missing cloud data.
+- After a process start, until the first Open-Meteo reading arrives, every curtain keeps its current state and DLS 2 sends no curtain command (REVIEW-OPUS-3 M1). A brain rebuild inside one process keeps its reading and does not wait.
+- When the Open-Meteo data is older than 6 h, DNI is taken as 1000 W/m² (clear sky), as DLS 1 does with missing cloud data. "No reading yet since start" is not old data. If no reading has arrived 6 h after the process start, the start time counts as the age of the data, so the clear-sky rule applies then (my rule, so that an Open-Meteo outage at boot cannot freeze the curtains for good).
 - Hysteresis: glare trips when the index reaches `glare_threshold` and releases only when it falls under 0.8 × `glare_threshold`.
 - The 0.35 starting threshold carries over from DLS 1. Shadow logs the index, DNI and sun position per curtain so the threshold can be tuned.
 
-**When a command is sent (OR19).** A curtain is commanded when its target differs from its last sent target. There is no cooldown, no minimum change and no daily cap; DLS 1's 15 min cooldown, 10-point minimum and 200 per day cap are removed. The only anti-flap rule is the glare hysteresis above.
+**When a command is sent (OR19).** A curtain is commanded when its target differs from its last sent target and no command for it is pending. There is no cooldown, no minimum change and no daily cap; DLS 1's 15 min cooldown, 10-point minimum and 200 per day cap are removed. The only anti-flap rule is the glare hysteresis above.
 
-**Commands (OR19).** Openness is sent as the Control4 level, 1:1. (On 2026-12-05 DLS 1 sent the Den West curtain openness 25 and the curtain reported level 26.) Target 100 sends `OPEN`; target 0 sends `CLOSE`; any other target sends `SET_POSITION` with that level. There are no `open_level` / `closed_level` keys (rejected by the loader, 3.4). If a curtain's ends are wrong in shadow, that is a SwitchBot calibration fix (Appendix B, S12), not a DLS mapping. Commands go through the actuator's send queue.
+- The last sent level is recorded at the send receipt (`OK <seq>`, 7.7), not when the command is queued.
+- A command with no receipt after 2 min expires: it is cleared, its level is not recorded as sent, and the next tick may send the target again (REVIEW-OPUS-3 m4). An `ERR` answer clears it at once. Automation off, Curtain Automation off and a link drop also clear pending commands.
+
+**Commands (OR19).** Openness is sent as the Control4 level, 1:1. (On 2026-12-05 DLS 1 sent the Den West curtain openness 25 and the curtain reported level 26.) Target 100 sends `OPEN`; target 0 sends `CLOSE`; any other target sends `SET_POSITION` with that level. There are no `open_level` / `closed_level` keys (rejected by the loader, 3.4). Both curtains were recalibrated on 12-05 and report 100 at fully open (Appendix B, S12, done). If an end drifts again, that is a SwitchBot calibration fix, not a DLS mapping. Commands go through the actuator's send queue (7.7).
 
 **Away and night.** Curtains follow the same rules while the house is Away: they still close at `close_at` and open after `open_at`. Room occupancy and light state do not affect them.
 
-**Hand hold (OR19).** DLS 2 reads each curtain's reported level. A level change it did not command is a hand move. The owner makes one, fully open or fully closed, when DLS failed to act in time.
+**Hand hold (OR19).** DLS 2 reads each curtain's reported level (`CL` lines, 7.7). The owner moves a curtain by hand only to fully open or fully closed, when DLS failed to act in time. So:
 
-- A report within 30 s after a DLS command is that command's feedback, never a hand (SwitchBot reports 3-5 s late). A report outside that window that differs by more than 5 points from the last level DLS sent is a hand move. (30 s and 5 points are starting values, checked in shadow.)
+- A **hand move** is a report of exactly 0 or exactly 100 that differs from the curtain's current target and arrives outside the guard window below.
+- Any other report is feedback, never a hand move: any level from 1 to 99, a report equal to the current target, and any report inside the guard window. A late report is still feedback unless it is an exact 0 or 100 that differs from the target.
+- **Guard window: 60 s after each send receipt.** It is kept only as a guard: inside it a 0 or 100 can be the old position echoed before the curtain starts to travel (SwitchBot reports 3-5 s late). This replaces the v4.3 30 s window and 5-point margin, so a slow full travel (REVIEW-OPUS-3 m1) cannot start a false hold.
+- A reported level below 0 or above 100, or one that is not a number, is ignored and logged (REVIEW-OPUS-3 m7).
 - A hand move starts a hand hold. During the hold DLS 2 sends that curtain nothing. Glare does not override it.
 - The hold ends at the next `open_at` or `close_at` boundary. Then the schedule takes over again and the curtain is sent its target at once, even if that equals the last target DLS sent.
 - A hand move during a hold restarts nothing; the hold still ends at that next boundary.
 
-**Restart (OR16).** The last sent target, its time, and any hand hold with its end boundary are saved when they happen (the last command when it really goes out, not when it is queued). On start the module fast-forwards: a hand hold whose boundary passed while DLS 2 was down has ended; otherwise it stays. Then the present target is sent only if it differs from the saved last command. A restart never re-sends the same target. No state file: every curtain gets its present target on the first tick, and the reported levels are the baseline for hand detection.
+**Restart (OR16).** The last sent target, its time, and any hand hold with its end boundary are saved when they happen (the last command when it really goes out, not when it is queued). On start the module fast-forwards, once the first Open-Meteo reading has arrived (above):
 
-**Logging.** Each change of computed target (with the reason: night, glare index, open, hand hold), each command, each detected hand move and each hold end go to the Loki `curtain` stream.
+- a hand hold whose boundary is still ahead stays; nothing is sent to that curtain;
+- a hand hold whose boundary passed while DLS 2 was down has ended, and the scheduled target is re-sent at once, even if it equals the saved last command (OR19 item 6; the curtain was moved by hand, so the saved level no longer describes it; REVIEW-OPUS-3 m2);
+- any other curtain gets its present target only if it differs from the saved last command. Apart from the ended-hold case, a restart never re-sends the same target.
+
+No state file: every curtain gets its present target on the first tick after the first reading, and the reported levels are the baseline for hand detection.
+
+**Logging.** Each change of computed target (with the reason: night, glare index, open, hand hold, waiting for weather), each command and its receipt or expiry, each detected hand move, each hold end and each ignored out-of-range report go to the Loki `curtain` stream.
+
+### 7.7 Actuator protocol additions for curtains (OR17, OR19)
+
+The DLS 2 actuator (`drivers/dls-actuator`) today has no curtain command, no curtain level report, no curtain receipt and no Curtain Automation switch; the brain's link drops curtain commands. These additions extend the v8 protocol (v8 9.1). Everything not named here is unchanged. Curtains are addressed by their Control4 device id on the wire, like lights; house.yaml carries that id with each curtain, and logs and docs name the curtain.
+
+**Actuator property and commands.**
+
+- New property "Curtain Automation" (On / Off, default Off), and commands "Curtain Automation On" and "Curtain Automation Off" usable from Composer programming and Navigator, exactly like the Automation switch (v8 9.4). A new actuator instance starts with it Off.
+- Both sides block: while Automation is off, or Curtain Automation is off, the actuator refuses every `CUR` itself and sends nothing to the curtain.
+
+**Brain to actuator (new lines):**
+
+```
+CWATCH <id,id,...>                       -> OK, then one CL line per curtain (replaces the watched curtain set) | ERR
+CUR <seq> <id> OPEN|CLOSE|<level>        -> OK <seq> when sent to the device | ERR <seq> RANGE|CURTAIN|OFF|COFF
+```
+
+- `CUR ... OPEN` sends the proxy `OPEN`; `CLOSE` sends `CLOSE`; a level 1-99 sends `SET_POSITION` with `POSITION` = level (the DLS 1 commands, which work today). `RANGE`: a level outside 1-99. `CURTAIN`: the id is not a watched curtain. `OFF`: Automation is off. `COFF`: Curtain Automation is off.
+- `OK <seq>` is the send receipt (7.6). The brain re-sends `CWATCH` after every `AUTH`, like `WATCH`.
+
+**Actuator to brain (new lines, at any time):**
+
+```
+CL <n> <id> <level|->                    a watched curtain's reported level changed (- = unknown)
+C <on|off>                               the Curtain Automation switch changed
+```
+
+- `CL` uses the same sequence counter `n` as `L`. The level is the curtain proxy's reported level as Control4 shows it (100 = fully open after the 12-05 recalibration). Port task: confirm which proxy variable carries it, by reading it with both curtains open and closed. The actuator passes the value on as reported; the brain range-checks it (7.6).
+- Right after a successful `AUTH` the actuator sends `A <on|off>` and then `C <on|off>`. `SNAP` also returns one `CL` line per watched curtain before `END`. `PING` is unchanged.
+- **Compatibility.** An actuator without these additions sends no `C` line after `AUTH`. Then the brain treats curtains as unwired: it sends no `CWATCH` or `CUR`, logs once per session that curtain commands are not sent, and the module behaves as if Curtain Automation were Off. This is the brain's behaviour today.
+- Line length, framing, authentication and session rules are as in v8 9.1. Queued `CUR` commands are dropped without an answer when the session ends, as for `SET`.
 
 ## 8. Review findings (R6)
 
@@ -633,10 +687,14 @@ Replay fixtures: trimmed, secret-free extracts of `greatroom-capture.csv` (12-02
 | J21 (v4.3) | `restart_recover_fast_forward` | DLS 2 restarts with a state file: (a) December workday, 18:45, Living Room lights on in the Dinner scene, sensor clear, a 60 min `off_delay_held` running since 18:30; (b) the same, but the saved off delay ended while DLS 2 was down; (c) lights off now, saved state lit with a hand hold; (d) lights on, presence now, a saved hand hold; (e) saved fallback mode, sensor still down at the 30 s ceiling; (f) an unreadable state file; (g) shadow: a process restart, and separately a brain rebuild in the same process; (h) shadow: a walk-in (virtual 60, real 0), then a Control4 link drop and reconnect `SNAP` | (a) the Dinner scene holds until 19:30, then the vacancy fade, with no command before that; (b) vacancy fade at once, holds cleared; (c) not lit, hold cleared, no command; (d) lit, hold kept; (e) fallback at once, no new grace; (f) the v4.2 rules; (g) a fresh start after the process restart, in-memory state kept across the rebuild; (h) no hand hold is recorded and later shadow decisions for that room are not muted. No missed command is replayed in any case. |
 | J22 (v4.3) | `curtain_schedule` | a curtain with `open_at` `sunrise+15` and `close_at` `sunset+30`; a full day, Home and Away; Curtain Automation Off, then On; Automation switch off | closed before `open_at` and from `close_at`, open between (no glare); the same while Away; nothing sent while either switch is off |
 | J23 (v4.3) | `curtain_glare_dni` | west-facing curtain, afternoon: DNI 800 W/m² with a low sun in front; the same sun with DNI 100; sun behind the window; sun 2 degrees up; index between 0.8 × and 1 × threshold after a trip | `glare_position`; open; open; open; stays at `glare_position` (hysteresis), releases only under 0.8 × threshold |
-| J24 (v4.3) | `curtain_dni_missing` | Open-Meteo missing, and separately older than 6 h, with a low sun in front | glare index from the sun geometry with DNI 1000 (clear sky) |
-| J25 (v4.3, OR19) | `curtain_hand_hold` | `rate_limits` is withdrawn (no limits, OR19). Cases: (a) DLS sends 25, the curtain reports 26 four seconds later; (b) at 14:00 the curtain reports 100 with no DLS command, then glare trips at 15:30; (c) the same hold until `close_at`; (d) a second hand move during the hold; (e) two target changes a minute apart with no hand move | (a) feedback, no hold; (b) hand hold, nothing sent, glare ignored; (c) at `close_at` the hold ends and `CLOSE` is sent at once; (d) the hold still ends at the same boundary; (e) both commands sent, no cooldown or cap |
-| J26 (v4.3) | `curtain_restart` | restart with a saved last command equal to the present target; with a different present target; with a saved hand hold whose boundary is still ahead; with one whose boundary passed while down; no state file; shadow | nothing sent; one command at once; still held, nothing sent; hold ended, present target sent; present target sent on the first tick and reported levels taken as the hand baseline; shadow sends nothing and logs would-be commands |
+| J24 (v4.3) | `curtain_dni_stale` | Open-Meteo data older than 6 h, with a low sun in front (the "no reading yet since start" case is J28) | glare index from the sun geometry with DNI 1000 (clear sky) |
+| J25 (v4.3, OR19) | `curtain_hand_hold` | `rate_limits` is withdrawn (no limits, OR19). Cases: (a) DLS sends 25, the curtain reports 26 four seconds later; (b) at 14:00, target 100, the curtain reports 0 with no DLS command, then glare trips at 15:30; (c) the same hold until `close_at`; (d) a second hand move during the hold; (e) two target changes a minute apart with no hand move; (f) target 25, a report of 60 at 14:00 with no command; (g) DLS sends 25 from fully open and the old position 100 is echoed 10 s after the receipt; (h) a full travel that reports 40 s and 90 s after the receipt; (i) a report of 100 when the target is 100 | (a) feedback, no hold; (b) hand hold, nothing sent, glare ignored; (c) at `close_at` the hold ends and `CLOSE` is sent at once; (d) the hold still ends at the same boundary; (e) both commands sent, no cooldown or cap; (f) feedback, no hold (only 0 or 100 can be a hand move); (g) feedback (guard window); (h) feedback, no false hold; (i) feedback, no hold |
+| J26 (v4.3) | `curtain_restart` | restart (after the first Open-Meteo reading) with a saved last command equal to the present target; with a different present target; with a saved hand hold whose boundary is still ahead; with one whose boundary passed while down and a present target equal to the saved last command; no state file; shadow | nothing sent; one command at once; still held, nothing sent; hold ended and the scheduled target re-sent at once although it equals the saved last command (OR19 item 6); present target sent on the first tick and reported levels taken as the hand baseline; shadow sends nothing and logs would-be commands |
 | J27 (v4.3) | `curtain_commands` | targets 100, 0 and 25; a config with `open_level` | `OPEN`, `CLOSE`, `SET_POSITION` 25 (openness = level, 1:1); the saved last command is written when the command is sent, not when queued; the loader rejects `open_level` (3.4) |
+| J28 (v4.3) | `curtain_weather_at_start` | process start at 14:00 with a low sun in front, the first Open-Meteo reading arriving 20 s later (DNI 100); a second start where no reading arrives for 6 h; a brain rebuild in the same process | nothing sent before the first reading; then the target from that reading (open), never a glare move and back; in the second start, nothing sent until 6 h after start, then the clear-sky rule; the rebuild keeps its reading and does not wait |
+| J29 (v4.3) | `curtain_gate_and_receipts` | (a) Curtain Automation Off, the curtain moved meanwhile, then On with a target equal to the old last sent level; (b) a `CUR` with no receipt for 2 min; (c) a pending `CUR`, then Curtain Automation Off; (d) an `ERR <seq> COFF` answer; (e) `CL` reports of 120, -5 and `x` | (a) the present target is sent on the first tick after On; (b) the command expires, is not recorded as sent, and the target is sent again; (c) the pending command is cleared; (d) cleared at once, not recorded as sent; (e) each ignored and logged, no hand hold |
+| J30 (c4sim, v4.3) | `actuator_curtain_protocol` | the actuator driver in c4sim: `AUTH` then `CWATCH` of both curtains; `CUR` OPEN, CLOSE and 25; `CUR` with level 0, 100 and 101; `CUR` to an unwatched id; `CUR` with Automation off and with Curtain Automation off; a curtain level change; `SNAP`; the "Curtain Automation On/Off" commands and property | `A` then `C` lines after `AUTH`; `OK` then one `CL` per curtain; the proxy gets `OPEN`, `CLOSE`, `SET_POSITION` with `POSITION` 25, each answered `OK <seq>` when sent; `ERR <seq> RANGE` for 0, 100 and 101 as levels; `ERR <seq> CURTAIN`; `ERR <seq> OFF` / `COFF` and nothing sent to the device; `CL <n> <id> <level>` with the shared sequence counter; `SNAP` lists `CL` lines before `END`; a `C <on|off>` line on every switch change; a new instance starts Off |
+| J31 (v4.3) | `brain_curtain_link` | brain link against an actuator that sends a `C` line after `AUTH`, and against one that does not (today's actuator); a session end with `CUR` queued | with `C`: `CWATCH` sent after every `AUTH`, `CUR` lines sent, receipts and `CL` lines reach the module; without `C`: no `CWATCH` or `CUR` sent, one "curtain commands not sent" log line per session, module treated as Curtain Automation Off; on session end the queued `CUR` is dropped and cleared as pending |
 
 ## 10. Rollout (not part of the implementation task)
 
@@ -646,6 +704,7 @@ Replay fixtures: trimmed, secret-free extracts of `greatroom-capture.csv` (12-02
 - Port task: copy the Living Room's DLS 1 schedule hours into house.yaml as its fallback `hours` (3.3).
 - Port task: copy each curtain's `facing_deg`, `open_at`, `close_at`, `glare_threshold` and `glare_position` from the live DLS 1 Rooms JSON into house.yaml (7.6).
 - In shadow the curtain module runs too and logs would-be commands and the glare index beside DLS 1's real curtain commands.
+- Build task: the actuator curtain additions of 7.7 (`CWATCH`, `CUR`, `CL`, `C`, the Curtain Automation property and commands) and the brain side of the link, before curtains can be tested live (J30, J31). Port task: confirm which curtain proxy variable carries the reported level (7.7).
 - Deploy only through the Portainer stack path, after the owner says go.
 - **Go-live is whole house, go or no-go (OR15, OR17).** The v8 room-by-room cutover (v8 13 step 6) is replaced: all rooms and both curtains move to DLS 2 in one change, after the shadow pass criteria hold for every room and curtain. DLS 1 is then retired completely; no DLS 1 room entry stays behind for the curtains. Rollback is also whole house.
 - Upstairs is a sensor room on `bedroom_epp` from go-live (OR14).
@@ -732,7 +791,7 @@ Each item is fixed at the source (OR1). DLS adds no rule while an item is open. 
 | S9 | Mount or calibrate room lux so it measures daylight, not the room's own lamps. | room sensors with lux | 36 | after go-live; the own-light table stays until then |
 | S10 | Phone presence sources healthy and timely; publish availability and age. | UniFi exporter, Life360 | 37 | ongoing; `/arrival` (OR9) and a later BLE proxy cover the Wi-Fi join delay |
 | S11 | Each sensor accepts a second ESPHome API client (the DLS 2 instance) beside the legacy one (10.1). | Bar EPP, Bedroom EPP, Laundry EP1 | n/a | before shadow mode |
-| S12 | If a curtain's fully open or fully closed end is wrong in shadow, recalibrate it on the SwitchBot. DLS 2 maps openness 1:1 to the level (OR19). | Den West curtain, Lounge curtain | n/a | only if shadow shows it |
+| S12 | Calibrate each curtain on the SwitchBot so its fully open and fully closed ends match the Control4 level 1:1 (OR19). | Den West curtain, Lounge curtain | n/a | done 2026-12-05 (owner recalibrated both; Control4 reports 100/100 at fully open) |
 
 ## Appendix C. Audit rows: surviving workarounds
 
