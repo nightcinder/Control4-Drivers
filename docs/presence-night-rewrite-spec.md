@@ -80,6 +80,7 @@ Where v4.4 and an earlier version differ, v4.4 wins. Source: the owner rulings o
 11. Names (Fable MAJOR 6): alerts, logs and comments name lights and curtains by their Control4 name; the id stays on the wire. Lights in house.yaml become `{ id, name }` (3.3, new 7.10).
 12. Fable minors taken in: a sensor returns from fallback only once every declared entity has reported (MINOR 1, 4.4); state is saved at once on an occupancy change and on a new hold (MINOR 2, 4.3); text fixes (MINOR 5: header, guard text, `BUSY` / `REPLACED`, proxy -1, `docs/dls2-brief.md` section 13); presence-service defaults are placeholders (MINOR 7, 7.1). MINOR 3 and 4 are accepted behaviour (6.1).
 13. Rollback is a checklist (10.3). Judge targets J32-J42 are added; J16 (e)/(f), J20, J24, J28 and J25 (g)/(h) are replaced (9).
+15. OR28: hand-closed curtains read exactly 0 or 100; anything else is calibration (S12), no near-end rule. OR29: Upstairs is daylight-driven from the Bedroom EPP lux (7.4), not a static %. Judge target J43. (Owner answers 15:39 to the two v4.4 11.1 questions.)
 14. `docs/dls2-brief.md`: owner, quiet-end wake, away-lamp shift, vacation and the room-by-room cutover are marked superseded by this spec.
 
 ## 0. Owner rulings
@@ -147,6 +148,8 @@ Owner rulings on the Fable go/no-go review (`REVIEW-FABLE.md`, majors 1-6, Q1-Q6
 | OR25 | The per-room `owner` key is removed. There is one whole-house switch (7.9). A config that contains `owner` is refused with a clear error. |
 | OR26 | Port the DLS 1 "look lived-in" lighting: the per-room away lamp (one lamp at a level until an off time while the house is Away) and the Vacation Pattern (a deterministic per-day jitter of each room's scheduled off times, away-lamp off time included, up to Vacation Jitter minutes, never crossing noon, with the DLS 1 hash so the same day gives the same shift) (7.8). |
 | OR27 | Undecided, not built: a "home but vacant" downstairs level that presence wakes to full lighting (4.5). |
+| OR28 | (2026-12-05 15:39, answers 11.1 Q1) A curtain moved by hand reads exactly 0 or 100. If it reads anything else (for example 1 or 99 on the two-motor Lounge), that is a SwitchBot calibration fault to fix (Appendix B S12), not a DLS rule. No near-end hand rule: OR19 item 5 stands as written. |
+| OR29 | (2026-12-05 15:39, answers 11.1 Q2) Upstairs (master bedroom) lights to the right level for a bedroom from the Bedroom EPP's own lux, by the daylight rules of 7.4, not a static % from the curve. The `bedroom` profile gets `daylight: true` and the `upstairs` room a `daylight` block like the Living Room; the curve is the ceiling, the room lux sets the level under it. A walk-in by day in a bright bedroom gives 0 or a low level, not a fixed 10 %. |
 
 ## Scope
 
@@ -297,6 +300,7 @@ rooms:
     source: sensor            # was assumed in v8 (OR14)
     sensors: [bedroom_epp]
     hours: "sunset-60..22:30" # the v8 assumed hours, now the fallback schedule
+    daylight: { dark: 2, bright: 12, own_light: [...] }   # OR29: lux from bedroom_epp; starting values, tuned in shadow
     lights: [{ id: 337, name: Ceiling Lights, max: 30 }]
     wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45" }   # occupied only (OR21)
   laundry:
@@ -315,6 +319,7 @@ curtains:
 - **Lights are `{ id, name }` (v4.4, 7.10).** `name` is the light's Control4 name and is required; a bare number or a light without `name` is refused with an error naming the room. `max` and `min_on` stay optional. No `enabled: false` for broken lights (7.5). Scenes keep light ids (they are wire values).
 - **No `owner` key (OR25).** A room with `owner` is refused (3.4); the whole house is live or shadow by one switch (7.9).
 - Curtain `id` is the Control4 proxy id (wire only, 7.7); the key is the curtain's Control4 name.
+- **Upstairs daylight (OR29).** The `bedroom` profile has `daylight: true`. The `upstairs` `daylight` block starts at the Living Room values (`dark: 2`, `bright: 12`; both rooms use EPP lux, which reads low until the EPP gain fix) and is tuned from shadow data. Its `own_light` table (lux the Ceiling Lights add at 25/50/100 %) is measured at night before go-live (10.2) and shipped as the Living Room table until then; this is a starting value, not a workaround.
 - The core has no tunable values. Off delays stay in DLS 2 (profile `off_delay` / `off_delay_night` / `off_delay_held`).
 
 ### 3.4 Removed keys and mechanisms
@@ -474,7 +479,7 @@ The v3 section 5 and its Laundry exception are removed. Every room follows its s
 | Room | Sensor (class) | On path, day and night | Hold | Fallback while all sensors are down (4.4) |
 |------|----------------|------------------------|------|-------------------------------------------|
 | Living Room | `bar_epp` (xy) | PIR rise | PIR or `occupancy` | `sunset-60..23:30`, from DLS 1 (3.3, 10.2) |
-| Upstairs (master bedroom) | `bedroom_epp` (xy), all day and night | PIR rise | PIR or `occupancy` | `sunset-60..22:30`, wake by the assumed rule. With the sensor up, wake runs only while occupied (7.3, OR21) |
+| Upstairs (master bedroom) | `bedroom_epp` (xy), all day and night | PIR rise | PIR or `occupancy` | `sunset-60..22:30`, wake by the assumed rule. With the sensor up, wake runs only while occupied (7.3, OR21). Level from the room's own lux under the curve (7.4, OR29) |
 | Laundry | `laundry_ep1` (nopos) | PIR rise; `mmwave` rise from clear | PIR or `mmwave` | none: nothing automatic, keypads still work (OA2) |
 | future FP300 room | FP300 (nopos) | PIR rise; presence rise | PIR or presence | its `hours`, if any |
 | presence-only room | `nopos-nopir` | presence rise | presence | its `hours`, if any |
@@ -856,6 +861,7 @@ Replay fixtures: trimmed, secret-free extracts of `greatroom-capture.csv` (12-02
 | J39 (v4.4) | `shipped_house_yaml` | load `tools/dls-brain/config/house.yaml` itself, with no fixture edits; build the brain from it and run one live step (`shadow: false`, `DLS2_SHADOW_ONLY=0`, a fake actuator) | it parses; no `owner` key anywhere; every light has `id` and `name`; every curtain has an `id` (Den West 493, Lounge 499); the away lamp is on 480; Living Room has `hours`; the step runs without refusing and without a config alert |
 | J40 (v4.4) | `names_in_alerts` | a light that does not answer; a refused `SET`; an unknown writer report; a config error on a light; a curtain log line | every alert and log text names the light or curtain ("TV Lights", "Den West"); no alert text contains the numeric id; the wire lines still carry the id |
 | J41 (v4.4, MINOR 1) | `fallback_return_when_ready` | a room in fallback mode, lights on, nobody in it; the sensor returns with its link-up, then its states one step later (PIR False, presence False); separately, one declared entity never reports after the link-up | no `to_sensor` before every declared entity has reported; then the vacancy transition at once (no off delay); in the second case the room stays in fallback and the sensor stays down after 30 s |
+| J43 (v4.4, OR29) | `bedroom_daylight` | Upstairs with the `bedroom` profile and a `daylight` block, sensor up: (a) a PIR walk-in at 13:00 with room lux 40 (bright); (b) the same at 13:00 with room lux 1 (dark, curtains drawn); (c) a walk-in at 21:30 with room lux 0; (d) occupied at 16:00 while the room lux falls from 20 to 1 over an hour; (e) room lux missing (sensor lux entity unavailable) at 13:00 | (a) no light or a level well under the curve, never the static 10 %; (b) the curve level (factor 1); (c) the 21:30 curve level; (d) the level rises by drift as the lux falls, never above the curve; (e) the 7.4 chain: Open-Meteo, then the sun curve |
 | J42 (v4.4, MINOR 2) | `save_on_change` | a scene hold at 18:30:10 and a release at 18:30:20, then a crash (no clean stop) at 18:30:30 and a restart at 18:31 | the state file written at 18:30:10 and 18:30:20 holds the hold and the off delay; the restart keeps the scene hold and the running off delay by 4.3; shadow writes no file |
 
 ## 10. Rollout (not part of the implementation task)
@@ -923,7 +929,7 @@ Port tasks:
 2. Sensor gates done: S4, S6 (Bedroom EPP sleeper tuning, OR20), S11. The new presence instance listens on its own port, not the legacy default.
 3. The shipped house.yaml as above; J39 passes on it.
 4. Actuator with variable 1004, `V` and `C` lines installed on the controller before the brain that expects them (J30, J38 pass). After `AUTH`: `A`, `C`, `V` lines; `CWATCH 493,499` answered `OK` with one `CL` per curtain, each a level 0-100.
-5. Curtain end check (read only, before Curtain Automation On): with each curtain closed and then opened by hand, variable 1004 reads exactly 0 and exactly 100 (Lounge: both motors). If not, it is a SwitchBot calibration fix (S12) before go-live; if a hand-closed curtain cannot read exactly 0 or 100, the hand rule cannot see it (11.1).
+5. Curtain end check (read only, before Curtain Automation On): with each curtain closed and then opened by hand, variable 1004 reads exactly 0 and exactly 100 (Lounge: both motors). If not, it is a SwitchBot calibration fix (S12) before go-live; a hand-closed curtain that cannot read exactly 0 or 100 is a calibration fault (OR28). Also measure the Upstairs `own_light` table (Ceiling Lights at 25/50/100 % at night, Bedroom EPP lux) and put it in house.yaml (OR29).
 6. DLS 2 stack environment: `DLS2_SHADOW_ONLY=0`. The old state file from any earlier build is moved away, so DLS 2 starts with no state file.
 7. In one change: DLS 1 Enabled Off and DLS 1 Curtain Automation Off; keypad 329 events 201-204 call only the actuator's `ApplyScene` (the DLS call removed, v8 13 step 6.4); `/arrival` points at the DLS 2 instance; the legacy presence instance stopped (10.1 item 4); actuator Automation On, then Curtain Automation On.
 8. Watch for 10 minutes: Loki writer log with no `src=unknown` line nobody caused; one `CUR` per curtain on its next target change, with its `CL` lines.
@@ -943,10 +949,7 @@ Whole house, the reverse of 10.2 step 7. Try it once before go-live.
 
 ### 11.1 Open for owner
 
-**Questions** (each would change or extend an owner ruling, so nothing is written in for them):
-
-- **Q1 (OR19 item 5).** If the 10.2 step 5 check shows that a curtain closed or opened by hand reads 1 or 99 instead of exactly 0 or 100 (most likely the two-motor Lounge average), the hand rule cannot see that move. Is that only a calibration fix, or should a level near an end also count as a hand move?
-- **Q2 (OR20).** The `bedroom` curve is 10 % from 22:30 until an hour before the next sunset. OR20 answered the night case. By day, a walk-in into Upstairs also lights the Ceiling Lights at 10 % (the profile has no daylight and no zero hours). Is that wanted, or should the curve be 0 in daylight hours? (A schedule choice, not a sensor workaround.)
+**Questions:** none open. Q1 and Q2 of v4.4 were answered 2026-12-05 15:39 (OR28, OR29; 11.2).
 
 **Writer choices** (made by the spec writer within the rulings; the owner may overrule any):
 
@@ -970,6 +973,7 @@ Whole house, the reverse of 10.2 step 7. Try it once before go-live.
 - 2026-12-05 (OR16-OR18, section 0.4): restart recovers saved timers and holds and fast-forwards (the December workday restart case, previously an xfail, is settled); curtains are in go-live scope; shadow records no false hand holds after a reconnect.
 - 2026-12-05 09:40 (OR19, section 0.4): the two v4.3 curtain questions (open/closed levels, hand moves), plus curtain rate limits and the Automation switch.
 - 2026-12-05, Fable set (OR20-OR27, section 0.5): Fable Q1 (bedroom light at night: sensor problem, OR20), Q2 (wake only in an occupied room, OR21), Q3 (curtains open and close without weather, OR22), Q4 (no curtain alerts, OR23), Q5 (no on during the off delay, OR24), Q6 (`owner` removed, OR25); look-lived-in lighting ported (OR26); "home but vacant" level undecided (OR27).
+- 2026-12-05 15:39 (OR28, OR29): v4.4 Q1 (hand-closed curtain reading 1 or 99: calibration, no near-end rule) and Q2 (Upstairs by day: level from the room lux, not a static %).
 - 2026-12-04: people enter from anywhere (no entry zones); PIR is required to turn an `xy` room on; no time caps on still people.
 - 2026-12-04: M1 is next to the cat perch beside the bar (treated as cats); M2 is open floor with no seat.
 - 2026-12-04: bedroom far end is the bath and closet doors south of the master (from the builder plan; wall unconfirmed; not used).
