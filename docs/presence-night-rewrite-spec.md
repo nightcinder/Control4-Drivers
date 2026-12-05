@@ -1,8 +1,8 @@
 # Presence night-path rewrite: design spec
 
-Status: design only (no code), v4.1. Branch `night-rewrite-spec` from `dls2-core` b5deb13. Date 2026-12-04.
+Status: design only (no code), v4.2. Branch `night-rewrite-spec` from `dls2-core` b5deb13. Date 2026-12-04.
 
-v4.1 applies the owner's answers of 2026-12-04 22:33 to the v4 open items (OA1-OA8, section 0.3).
+v4.2 adds the owner's two-instance cutover ruling (OA9, section 10.1). v4.1 applies the owner's answers of 2026-12-04 22:33 to the v4 open items (OA1-OA8, section 0.3).
 
 v4 applies the owner rulings of 2026-12-04 (second set, OR1-OR15 below) and removes every sensor workaround that the DLS 2 workaround audit found still alive in the night build (Appendix C). Where v4 and v3 differ, v4 wins. Build A of the night A/B goes forward; the spec ambiguities that its blind review found are resolved in 4.3, 4.4 and 8.2.
 
@@ -39,6 +39,13 @@ Where an item below names DLS 1, rooms.json or "both consumers", v4.1 replaces i
 7. Late start inside the wake window comes up at the wake level for that moment, with no fade replay. The "skip today's wake" text is removed (OA7, 4.3).
 8. Judge cases that test only the legacy consumer are withdrawn (9). The Open for owner list is empty (11.1).
 
+## Changes in v4.2
+
+1. Cutover runs two presence services side by side (OA9, 10.1). The deployed dls-presence is frozen and keeps feeding DLS 1 until go-live, then is retired. The DLS 2 presence service is a separate new instance with the legacy consumer deleted, not kept for compatibility.
+2. Both instances connect to the same ESPHome sensors. A port task confirms each sensor accepts the second API client (10.1).
+3. Household polling (UniFi, Life360) runs in both instances. `/arrival` points at the DLS 2 instance; the old instance is left as it is.
+4. Text that assumed one shared dls-presence is changed: Scope, 7.1, 10.
+
 ## 0. Owner rulings
 
 ### 0.1 Rulings of 2026-12-04, second set (binding)
@@ -71,7 +78,7 @@ Where an item below names DLS 1, rooms.json or "both consumers", v4.1 replaces i
 
 | ID | Answer |
 |----|--------|
-| OA1 | DLS 1 is out of scope entirely. No requirement on the legacy OCC consumer. dls-presence is kept only where DLS 2 depends on it: household Home/Away, `/arrival` forced Home 15 min, and the robot input. |
+| OA1 | DLS 1 is out of scope entirely. No requirement on the legacy OCC consumer. Presence-service work is kept only where DLS 2 depends on it: household Home/Away, `/arrival` forced Home 15 min, and the robot input (in the new DLS 2 instance, OA9). |
 | OA2 | Laundry has no fallback schedule. While its sensor is down DLS 2 does nothing automatic there: no on, lights left as they are; keypads still work. Living Room falls back to its old (DLS 1) schedule. A sensor room without `hours` simply has no fallback. |
 | OA3 | Lights coming back for a returning person always fade gradually. This includes the v8 grace restore (return within 120 s of vacancy). No 1 s jump on any presence return. |
 | OA4 | The return fade is the 30 s drift fade. |
@@ -79,12 +86,13 @@ Where an item below names DLS 1, rooms.json or "both consumers", v4.1 replaces i
 | OA6 | A room's sensors are one fused source. The room falls back to its schedule only when the fused source cannot answer (all its sensors down). While any sensor is up, the room uses the sensors that are up. |
 | OA7 | Late start: come up in the state that is right for the current time. A restart inside the wake window comes up at the wake level for that moment, with no fade replay. Outside it, the normal present-time state. |
 | OA8 | Kept: an unknown declared entity makes the sensor down; the Automation-on walk-in counts as a presence on. Dropped: `hours` required on every sensor room; the rooms.json `sensors` block. |
+| OA9 | Cutover runs two presence services side by side. The deployed dls-presence is frozen and keeps feeding DLS 1 untouched until go-live, then is retired. The DLS 2 side is a separate new instance with no legacy or DLS 1 code path: the legacy consumer is deleted from the new code, not kept for compatibility. Both connect to the same ESPHome sensors (ESPHome allows several API clients per device). Household polling (UniFi, Life360) runs in both. `/arrival` points at the DLS 2 instance; the old one is left as it is. |
 
 ## Scope
 
 The room-occupancy decision for every sensor room in DLS 2: `tools/dls-brain/dls/occupancy.py`, the shared core `tools/dls-brain/dls/presence_core.py`, the ESPHome adapter `tools/dls-brain/dls2rt/adapter.py`, and the DLS 2 parts that OR7, OR8, OR9, OR11 and OR13 touch (startup, fallback, arrival, lights, daylight).
 
-Out of scope (OA1): DLS 1 and the room-occupancy (OCC) path of `tools/dls-presence/dls_presence.py`. dls-presence is in scope only for what DLS 2 takes from it: household Home/Away, `/arrival`, and the robot input (7.1).
+Out of scope (OA1, OA9): DLS 1 and the deployed dls-presence that feeds it. That instance is frozen at its deployed version and is not changed by this work. In scope instead is a new, separate DLS 2 presence service: household Home/Away, `/arrival`, and the robot input, with no legacy or DLS 1 code path (7.1, 10.1).
 
 This is a rewrite. It replaces the night stuck rule, the night trip latch and its 60 s restore hold, the night PIR gate, the night static reset, DLS 2 `on_evidence` (`agree_window`, `night_gate`), the stuck and `uncertain` path, static trust, and the degraded holds and timeouts. The 2.0.1/2.0.2 patches (1546f7d, 5b97844) are not a base for this work. No rule here delays an on.
 
@@ -410,17 +418,19 @@ Every sensor room has an instant on path. The hallway PIR view and the slow EP1 
 
 Only DLS 2 calls the core (OA1).
 
-### 7.1 dls-presence (only what DLS 2 depends on)
+### 7.1 Presence services: frozen legacy instance and new DLS 2 instance (OA1, OA9)
 
-DLS 1 and the room-occupancy (OCC) path of dls-presence are out of scope (OA1). This spec sets no requirement on them: not their room rules, rooms.json, alerts, fault clocks, OCC output or parity with DLS 2. The legacy workarounds the audit found there (Appendix C rows 22, 27, 28, 29, 30, 31, 32) do not reach DLS 2 and leave with DLS 1.
+There are two presence services during the cutover (10.1). This work changes only the new one.
 
-dls-presence stays in scope only for the inputs DLS 2 takes from it. For these it must keep working:
+**Legacy instance (frozen).** The deployed dls-presence stays at its deployed version, with its own rooms.json, and keeps feeding DLS 1 untouched until go-live. This spec sets no requirement on it: not its room rules, rooms.json, alerts, fault clocks, OCC output or parity with DLS 2. It is retired at go-live. The legacy workarounds the audit found there (Appendix C rows 22, 27, 28, 29, 30, 31, 32) never reach DLS 2 and are retired with it.
 
-- household Home/Away from the phone sources;
-- the `/arrival` endpoint forcing household Home for 15 min (OR9);
-- the robot input, if DLS 2 still receives it through dls-presence at port time.
+**DLS 2 instance (new).** A separate instance built from the new code. It has no legacy or DLS 1 code path:
 
-No DLS 2 rule may depend on any other dls-presence behaviour.
+- delete from the new code: the OCC output to DLS 1, the room tracker and its fallback tracker, rooms.json handling, the legacy ESPHome watcher with its `numbers` replay and Apply presses, and every legacy fault clock. Do not keep them for compatibility;
+- keep and own: household Home/Away polling (UniFi, Life360), the `/arrival` endpoint forcing household Home for 15 min (OR9), and the robot input if DLS 2 receives it through this service at port time;
+- room sensors reach DLS 2 through `dls2rt/adapter.py` (7.2), which connects to the ESPHome sensors as its own API client.
+
+No DLS 2 rule may depend on the legacy instance.
 
 ### 7.2 DLS 2 brain (G6)
 
@@ -553,6 +563,33 @@ Replay fixtures: trimmed, secret-free extracts of `greatroom-capture.csv` (12-02
 - **Go-live is whole house, go or no-go (OR15).** The v8 room-by-room cutover (v8 13 step 6) is replaced: all rooms move to DLS 2 in one change, after the shadow pass criteria hold for every room. Rollback is also whole house.
 - Upstairs is a sensor room on `bedroom_epp` from go-live (OR14).
 
+### 10.1 Cutover: two presence services side by side (OA9)
+
+Until go-live two presence services run at the same time. They share no code path and no config file.
+
+| | Legacy instance | DLS 2 instance |
+|---|---|---|
+| Code | deployed dls-presence, frozen at its deployed version | new code, legacy consumer deleted (7.1) |
+| Feeds | DLS 1 (OCC and PRESENCE lines), untouched | DLS 2 only |
+| Config | its own rooms.json, unchanged | house.yaml |
+| ESPHome sensors | its existing API connection | its own API connection to the same sensors (`dls2rt/adapter.py`) |
+| Household polling (UniFi, Life360) | runs, unchanged | runs |
+| `/arrival` | left as it is | the target for the Tailwind garage close and the phone shortcut |
+| After go-live | retired | the only presence service |
+
+Rules:
+
+- The two instances do not talk to each other. Each polls its own inputs. Neither depends on the other being up.
+- Nothing in this work changes the legacy instance: no redeploy, no config edit, no code change.
+- Neither instance writes radar settings to a sensor (OR12). The DLS 2 instance only reads.
+- ESPHome allows several API clients per device (owner statement). Every sensor therefore serves both instances during the cutover.
+
+Port tasks:
+
+1. **Second API client check.** For each sensor (Bar EPP, Bedroom EPP, Laundry EP1), connect the DLS 2 instance while the legacy instance stays connected. Confirm that both clients get state updates, that neither client is dropped, and that the PIR timing budget (4.6) still holds on both. A sensor that refuses the second client is a sensor fix (Appendix B, S11), not a DLS workaround.
+2. **Repoint `/arrival`.** Point the Tailwind garage-close call and the phone shortcut at the DLS 2 instance's `/arrival`. The legacy endpoint is left as it is.
+3. **Retire at go-live.** At whole-house go-live (OR15) stop and remove the legacy instance from its Portainer stack. Rollback before retirement is to restart DLS 1 with the frozen instance as it was.
+
 ## 11. Owner questions
 
 ### 11.1 Open for owner
@@ -562,6 +599,7 @@ None.
 ### 11.2 Answered
 
 - 2026-12-04 22:33 (OA1-OA8, section 0.3): all seven v4 open items (fallback hours, DLS 1 while a sensor is down, grace restore, return fade length, late start, no lux, multi-sensor rooms) and the four unilateral v4 decisions.
+- 2026-12-04 (OA9): two presence services side by side during the cutover; the legacy one frozen, the DLS 2 one new with no legacy code path (10.1).
 - 2026-12-04: people enter from anywhere (no entry zones); PIR is required to turn an `xy` room on; no time caps on still people.
 - 2026-12-04: M1 is next to the cat perch beside the bar (treated as cats); M2 is open floor with no seat.
 - 2026-12-04: bedroom far end is the bath and closet doors south of the master (from the builder plan; wall unconfirmed; not used).
@@ -603,6 +641,7 @@ Each item is fixed at the source (OR1). DLS adds no rule while an item is open. 
 | S8 | Roborock bridge sends fresh room and activity states with reliable timestamps. | Roborock bridge | 33 | ongoing |
 | S9 | Mount or calibrate room lux so it measures daylight, not the room's own lamps. | room sensors with lux | 36 | after go-live; the own-light table stays until then |
 | S10 | Phone presence sources healthy and timely; publish availability and age. | UniFi exporter, Life360 | 37 | ongoing; `/arrival` (OR9) and a later BLE proxy cover the Wi-Fi join delay |
+| S11 | Each sensor accepts a second ESPHome API client (the DLS 2 instance) beside the legacy one (10.1). | Bar EPP, Bedroom EPP, Laundry EP1 | n/a | before shadow mode |
 
 ## Appendix C. Audit rows: surviving workarounds
 
