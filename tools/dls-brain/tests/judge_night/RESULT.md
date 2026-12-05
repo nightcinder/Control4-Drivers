@@ -1,5 +1,37 @@
 # v4.3 night judge result
 
+## Round-4 curtain amendment
+
+On `3458791` (the v4.3 amendment), the complete night judge ran **262 passing cases and 16 failing cases**, with zero errors and skips. All 16 new pytest cases failed on behavior assertions. The prior missing-DNI case moved from J24 to J28. J24's stale-DNI control and J25's short feedback and 10 s echo control pass.
+
+| Target | Scripted result on `3458791` |
+|---|---|
+| J24 `curtain_dni_stale` | A sample aged six hours and one second gives applied DNI 1000 and the expected glare index. |
+| J25 `curtain_hand_hold` (f–i) | The 10 s endpoint echo leaves the curtain free to open. Current code mistakes 60 at a target of 25, the 40 s endpoint echo, the 90 s intermediate level and a report equal to the current pending target for hand moves. The 40 s and 90 s clocks start at the delayed receipt. |
+| J26 `curtain_restart` | A manual open creates a saved hold while the prior receipt still records CLOSE. Restart at 18:00 sends CLOSE before weather. The judge expects that equal target once, on the first reading. |
+| J28 `curtain_weather_at_start` | The 14:00 cold start sends 25 before low DNI arrives. The outage case sends OPEN at 09:30 instead of waiting until 15:30 for the clear-sky target. The same-process rebuild uses the retained low-DNI sample and sends OPEN. |
+| J29 `curtain_gate_and_receipts` | Switch-on reuses the old OPEN, a missing receipt blocks retry, and a late receipt after switch-off records the canceled target. The COFF trace stops at the missing initial `CUR`. The three malformed `CL` inputs yield no invalid-level diagnostic in the curtain stream. |
+| J30 `actuator_curtain_protocol` | All seven cases fail on behavior assertions. `AUTH` ends at `A off`, the Composer command is absent, and `CWATCH` and `CUR` receive generic `ERR` replies. The downstream proxy, timing, receipt, snapshot and disconnect assertions await the protocol implementation. |
+| J31 `brain_curtain_link` | A capable peer receives AUTH and SNAP without CWATCH. Legacy sessions stay silent on the curtain wire and emit no unwired diagnostic. The capable receipt, feedback and reconnect assertions depend on the missing watch setup. |
+
+Run the Python judge from the checkout root.
+
+```powershell
+$env:PYTHONDONTWRITEBYTECODE = '1'
+$judgeTemp = Join-Path $env:TEMP ('night-judge-' + [guid]::NewGuid().ToString('N'))
+python -m pytest tools/dls-brain/tests/judge_night -q -p no:cacheprovider --basetemp=$judgeTemp
+```
+
+Run J30 with the c4sim runner from the checkout root.
+
+```powershell
+python tools/c4sim/run.py test actuator_curtain_protocol
+```
+
+The existing `dls_actuator_protocol` and `dls_actuator_r4` suites pass all 45 cases. `tools/check_public.py` passes for tracked files and the two added test files. The curtain runs use scripted streams or c4sim. Confirming the installed curtain level variable remains a port task.
+
+## Earlier v4.3 judge
+
 On `36f432e` with the judge changes, **242 cases passed and 21 new cases failed**. Pytest reported zero errors or skips. The December workday scenario also failed its new OR16 assertion after the strict xfail was removed.
 
 | Target | Scripted coverage | Result on `36f432e` |

@@ -49,7 +49,9 @@ end
 local function feed(data, handle)
   handle = handle or 1
   sim.call("OnServerDataIn", handle, data, "192.0.2.1", 50000)
-  return wire(handle)
+  -- The legacy protocol checks share the actuator with J30, which asserts the new C line.
+  local reply = wire(handle)
+  return (reply:gsub("^(OK [^\n]+\nA [^\n]+\n)C off\n", "%1", 1))
 end
 
 local function connect(handle)

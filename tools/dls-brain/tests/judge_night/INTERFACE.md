@@ -1,6 +1,6 @@
 # Night rewrite judge interface
 
-The v4.3 judge drives the pure core and the DLS 2 brain with scripted clocks, sensor inputs, phone events and simulated Control4 feedback. It checks public occupancy events, alerts, actuator commands and diagnostic logs. Scripted inputs provide the expected behavior for J21–J27. Earlier replay cases use recorded sensor changes. J15 is withdrawn.
+The v4.3 judge drives the pure core and the DLS 2 brain with scripted clocks, sensor inputs, phone events and simulated Control4 feedback. It checks public occupancy events, alerts, actuator commands and diagnostic logs. Scripted inputs provide the expected behavior for J21–J31. Earlier replay cases use recorded sensor changes. J15 is withdrawn.
 
 ## Pure core
 
@@ -61,21 +61,28 @@ The judge creates state through sensor input, scene or hand feedback, and the or
 
 The shadow lifecycle case starts `Runtime.run()` with an injected clock, fake link, weather stub and `MemorySink`. A scripted link worker failure forces the real runtime to rebuild its brain. The cold boot starts the brain in a separate Python process with the same state path. The tests inspect emitted `would` commands and check that shadow creates no state file. The reconnect case sends `LinkDownEvent`, `AutomationEvent(True)` and a reconcile SNAP with physical zero after a virtual 60% walk-in. At the next curve change, the normal drift step is 62% with or without the reconnect.
 
-### J22–J27 curtains
+### J22–J29 curtain decisions
 
-The spec defines curtain behavior and leaves Python event names and wire framing open. The judge uses the following proposed public adapter boundary in `test_curtains.py`. If the product chooses different names, adapt the bridge there and keep the scenarios and expected outputs.
+`test_curtains.py` uses the established Python events below. Section 7.7 defines the wire framing. `test_curtain_link.py` checks that framing through the production runtime and link.
 
 | Boundary | Judge interface |
 |---|---|
-| Config | Pass the spec's top-level `curtains` mapping to `load_config_dict`. Keys name the Control4 devices. |
+| Config | Pass the spec's top-level `curtains` mapping to `load_config_dict`. Keys name the Control4 devices. The fixture assigns placeholder `id` 101. For the round-3 loader, the fixture retries without `id` only on the specific unknown-key diagnostic. J31 still requires `CWATCH 101` and `CUR` addressed to 101 on the wire. |
 | Automation | Pass `AutomationEvent(enabled)` and `CurtainAutomationEvent(enabled)` to `Brain.step`. The fixture leaves Curtain Automation untouched when it checks the default. |
 | Feedback | Pass `CurtainReportEvent(curtain, level)` at the step time. Startup feedback gives the reported baseline. The fixture also supplies an ordinary startup SNAP. |
-| Weather and time | Pass `OutdoorEstimateEvent` with scripted DNI and sample time. Use the fixture's location and aware clock. The schedule oracle uses Astral sunrise and sunset. Glare oracles use fixed times, radiation values and expected outputs. |
-| Queue | Read returned commands through `kind`, `curtain`, `seq`, and `value` for `SET_POSITION`. The fake actuator posts `CurtainSentEvent(seq)` at the actual scripted send time. J27 holds a command in the queue and restarts before and after that receipt. |
-| Observability | `BrainLog.step` emits `curtain` records keyed by `curtain`. J24 reads applied `dni` and `glare_index`. J26 reads would-be command records with `would=1`, `kind` and `value`. |
-| Restart | Follow `Brain.from_state_file` when the file exists. Check the resulting command or silence. The judge leaves the state file format to the product. |
+| Weather and time | Pass `OutdoorEstimateEvent` with scripted DNI and sample time. Use the fixture's location and aware clock. The schedule oracle uses Astral sunrise and sunset. Glare oracles use fixed times, radiation values and expected outputs. J24 supplies an old sample. J28 covers a process with no sample, including its six-hour fallback. |
+| Queue and receipts | Read returned commands through `kind`, `curtain`, `seq`, and `value` for `SET_POSITION`. The fake actuator posts `CurtainSentEvent(seq)` at the scripted send time. J27 restarts before and after that receipt. J29 withholds receipts, turns the switch Off with a command pending and sends a late receipt for the canceled sequence. |
+| Observability | `BrainLog.step` emits `curtain` records keyed by `curtain`. J24 reads applied `dni` and `glare_index`. J25 checks `hand_move`. J26 reads would-be command records with `would=1`, `kind` and `value`. J29 checks the rejected `CL` diagnostics and the surviving baseline in the periodic `reading` record. |
+| Restart | Load through `Brain.from_state_file` when the file exists. Check silence or the resulting command, including an equal saved target after an expired hold. J28 runs `Runtime.run()` and forces a link worker failure to rebuild the brain in the same process. The first process sample arrives 20 s after boot. The rebuilt brain uses that sample with a pending command to reconsider. |
 
-The shadow cases inspect published logs and require an empty actuator queue. These cases exercise the brain-to-queue boundary with a simulated actuator. They do not exercise a curtain wire protocol or a physical device.
+The shadow cases inspect published logs and require an empty actuator queue.
+
+### J29, J30 and J31 curtain wire protocol
+
+- For J29(d–e) and J31, a scripted peer replaces the stream transport used by `Runtime.run()`. The production link owns framing, authentication, watch setup, receipt handling and reconnect. The peer supplies distinct `CWATCH` and `SNAP` levels so the judge can verify the SNAP baseline. Scene markers synchronize preceding wire input with a brain step.
+- J29 sends `ERR <seq> COFF` with a command outstanding. It checks for a fresh sequence before the two-minute expiry. The peer sends `CL` levels `120`, `-5` and `x` in independent sessions and the judge checks diagnostics, the physical baseline and the next glare command.
+- J31 exercises `C on` and `C off`, `CWATCH`, `CUR`, `OK`, unsolicited `CL` and `CL` in `SNAP`. The capable peer disconnects with an unreceipted `CUR`. Its replacement must receive a new watch request and a newly issued command. The legacy peer omits `C` across two authenticated sessions. The judge checks wire silence for curtains, the brain's command output and one diagnostic per session.
+- J30 loads `drivers/dls-actuator` in c4sim. The simulator supplies two curtain proxy levels, one light and placeholder IDs 101–103. It uses variable 1001 as the simulated proxy level. Confirming the installed proxy variable remains the spec's port task. The judge inspects property changes, proxy sends, command timing and the actuator's wire output.
 
 ## Replay and baseline
 
