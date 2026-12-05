@@ -30,7 +30,7 @@ ALL_ON = {"occupancy": True, "pir": True}
 
 @pytest.fixture(scope="module")
 def cfg6():
-    """House config as spec v6 section 10 writes it, every room owner: brain."""
+    """House config with the v6 room settings."""
     return A.judge_config_v6()
 
 
@@ -60,18 +60,14 @@ def _fmt(em) -> str:
 
 
 # ------------------------------------------------------------- R3-01 shadow
-def test_R3_01_shadow_mode_computes_dls_rooms_sends_nothing_saves_nothing(tmp_path):
-    """Spec v6 13 step 5 / 9.6: with `shadow: true` and every room owned by DLS
-    (no `owner` key), the brain watches and computes every room, sends no SET or
+def test_R3_01_shadow_mode_computes_every_room_sends_nothing_saves_nothing(tmp_path):
+    """Spec v4.4 7.9: with `shadow: true`, the brain computes every enabled room, sends no SET or
     CCT and never writes the state file, not even at a restart.
 
     Amended for spec v7 (round 4, M1): the round-3 check that a hand on 478
     stops its would-be commands is removed. In shadow a report is `src=dls` and
     never an override (9.5); the in-memory scene hold is checked by R4_14."""
-    def all_dls(d):
-        for room in d["rooms"].values():
-            room.pop("owner", None)
-    cfg = A.judge_config_v6(all_dls, top={"shadow": True})
+    cfg = A.judge_config_v6(top={"shadow": True})
     r = rig_at(cfg, DEC2, "18:50", tmp_path)
     r.person("living_room", "19:00", "21:40", s1=False)
     safe_run(r, "21:30")

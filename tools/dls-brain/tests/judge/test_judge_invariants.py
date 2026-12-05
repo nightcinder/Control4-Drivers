@@ -47,7 +47,11 @@ import json, sys, tempfile
 from pathlib import Path
 sys.path.insert(0, {brain!r}); sys.path.insert(0, {here!r})
 import judge_adapter as A, judge_scripts as S
-rig = S.run({day!r}, A.judge_config(), Path(tempfile.mkdtemp()))
+from pytest import MonkeyPatch
+from tests.legacy_room_gate import enable_legacy_room_gate_bridge
+with MonkeyPatch.context() as monkeypatch:
+    enable_legacy_room_gate_bridge(monkeypatch)
+    rig = S.run({day!r}, A.judge_config(), Path(tempfile.mkdtemp()))
 out = [[e.time.isoformat(), e.cmd.kind, e.cmd.light_id, e.cmd.value, e.cmd.fade_ms, bool(e.cmd.priority)]
        for e in rig.emitted]
 Path({out!r}).write_text(json.dumps(out))

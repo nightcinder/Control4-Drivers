@@ -15,7 +15,7 @@ from dls.brain import (
     AckEvent, ArrivalTriggerEvent, AutomationEvent, Brain, LightReportEvent,
     PhoneEvent, RangeEvent, RobotEvent, SceneEvent, SnapEvent,
 )
-from dls.config import load_config_dict
+from dls.config import LightConfig, load_config_dict
 from dls.curve import LocationConfig
 from dls2rt.adapter import SensorAdapter
 from judge_actuator import FakeActuator
@@ -29,6 +29,7 @@ SENSOR = "bar_epp"
 PIR = "motion"
 PRESENCE = "occupancy"
 LIGHT = 101
+LIGHT_NAME = "TV Lights"
 LEVEL = 60
 OFF_DELAY = 20
 CLEAR = {PIR: False, PRESENCE: False}
@@ -101,6 +102,32 @@ def sensor(sensor_id=SENSOR, sensor_class="xy", pir=PIR, presence=PRESENCE):
     return spec
 
 
+def light(lid=LIGHT, name=LIGHT_NAME, **settings):
+    return {"id": lid, "name": name, **settings}
+
+
+def light_id(entry):
+    return entry["id"] if isinstance(entry, dict) else entry
+
+
+def fixture_document(document):
+    """Use the pre-v4.4 light schema only when running behavior on that checkout."""
+    if "name" in LightConfig.__dataclass_fields__:
+        return document
+    old = copy.deepcopy(document)
+    if isinstance(old.get("rooms"), dict):
+        for room in old["rooms"].values():
+            if isinstance(room, dict):
+                for entry in room.get("lights", []):
+                    if isinstance(entry, dict):
+                        entry.pop("name", None)
+    return old
+
+
+def load_fixture(document, *, location=LOCATION):
+    return load_config_dict(fixture_document(document), location=location)
+
+
 def house(*, room=ROOM, sensors=None, hours=None, wake=False, lifx=False):
     sensors = sensors if sensors is not None else {SENSOR: sensor()}
     profile = {
@@ -110,7 +137,7 @@ def house(*, room=ROOM, sensors=None, hours=None, wake=False, lifx=False):
     }
     if lifx:
         profile["cct"] = [["00:00", 2700], ["12:00", 2700]]
-    settings = {"source": "sensor", "owner": "brain", "profile": "judge", "sensors": list(sensors), "lights": [LIGHT]}
+    settings = {"source": "sensor", "profile": "judge", "sensors": list(sensors), "lights": [light()]}
     if hours is not None:
         settings["hours"] = hours
     if wake:
@@ -134,8 +161,8 @@ def physical_actuator(document):
     profiles = document["profiles"]
     return FakeActuator(SimpleNamespace(
         lights_by_id={
-            lid: SimpleNamespace(room_id=rid, enabled=True)
-            for rid, room in rooms.items() for lid in room["lights"]
+            light_id(entry): SimpleNamespace(room_id=rid, enabled=True)
+            for rid, room in rooms.items() for entry in room["lights"]
         },
         rooms={rid: SimpleNamespace(profile=room["profile"]) for rid, room in rooms.items()},
         profiles={pid: SimpleNamespace(cct=profile.get("cct")) for pid, profile in profiles.items()},
@@ -191,7 +218,7 @@ class CoreRig(Rig):
         for sid, values in states.items():
             self.connect(sid, values)
         rooms_lit = {
-            rid: any(levels.get(lid, 0) > 0 for lid in room["lights"])
+            rid: any(levels.get(light_id(entry), 0) > 0 for entry in room["lights"])
             for rid, room in document["rooms"].items()
         }
         self.record(self.core.start(rooms_lit, self.t))
@@ -249,7 +276,7 @@ class Dls2Rig(Rig):
     def __init__(self, start, document, states, levels, state_path, *, home=True, target="dls2"):
         super().__init__(start, document, target)
         raw = document if NATIVE_CORE else baseline_document(document)
-        self.config = load_config_dict(raw, location=LOCATION)
+        self.config = load_fixture(raw)
         assert set(self.config.rooms) == set(document["rooms"]), self.config.alerts
         self.state_path = state_path
         self.actuator = physical_actuator(document)

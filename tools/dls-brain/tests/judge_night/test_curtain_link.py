@@ -22,9 +22,14 @@ TOKEN = "fixture-token"
 class ScriptedActuator:
     """The actuator end of an in-memory stream. The production link owns the other end."""
 
-    def __init__(self, switch, numbers):
+    def __init__(self, switch, numbers, *, vacation=None, refuse_cwatch=False, levels=None):
         self.switch = switch
         self.numbers = numbers
+        self.vacation = vacation
+        self.refuse_cwatch = refuse_cwatch
+        self.levels = dict(levels or {})
+        self.watched_lights = set()
+        self.watched_curtains = set()
         self.reader = asyncio.StreamReader()
         self.lines = []
         self.commands = asyncio.Queue()
@@ -33,8 +38,11 @@ class ScriptedActuator:
     def send(self, line):
         self.reader.feed_data(f"{line}\n".encode("ascii"))
 
-    def report(self, level):
-        self.send(f"CL {next(self.numbers)} {CURTAIN_ID} {level}")
+    def report(self, level, curtain_id=CURTAIN_ID):
+        self.send(f"CL {next(self.numbers)} {curtain_id} {level}")
+
+    def light_report(self, lid):
+        self.send(f"L {next(self.numbers)} {lid} {self.levels.get(lid, 0)} - - -")
 
     def write(self, data):
         for line in data.decode("ascii").splitlines():
@@ -46,18 +54,35 @@ class ScriptedActuator:
                 self.send("A on")
                 if self.switch is not None:
                     self.send(f"C {self.switch}")
-            elif verb in ("WATCH", "WATCH+", "CWATCH"):
+                if self.vacation is not None:
+                    self.send(f"V {self.vacation}")
+            elif verb in ("WATCH", "WATCH+"):
+                ids = {int(item) for item in line.split()[1].split(",")}
+                self.watched_lights = ids if verb == "WATCH" else self.watched_lights | ids
                 self.send("OK")
-                if verb == "CWATCH":
-                    self.report(25)
+                for lid in sorted(ids):
+                    self.light_report(lid)
+            elif verb == "CWATCH":
+                self.send("ERR" if self.refuse_cwatch else "OK")
+                if not self.refuse_cwatch:
+                    self.watched_curtains = {int(item) for item in line.split()[1].split(",")}
+                    for cid in sorted(self.watched_curtains):
+                        self.report(25, cid)
             elif verb == "SNAP":
-                if self.switch is not None:
-                    self.report(37)
+                for lid in sorted(self.watched_lights):
+                    self.light_report(lid)
+                for cid in sorted(self.watched_curtains):
+                    self.report(37, cid)
                 self.send("END")
             elif verb == "PING":
                 self.send("PONG on")
             elif verb == "CUR":
                 self.commands.put_nowait(line)
+            elif verb == "SET":
+                _, seq, lid, level, *_ = line.split()
+                self.levels[int(lid)] = int(level)
+                self.send(f"OK {seq}")
+                self.light_report(int(lid))
 
     def close(self):
         if not self.closed:
@@ -84,14 +109,16 @@ class ScriptedActuator:
 
 
 class RuntimeScript:
-    def __init__(self, tmp_path, monkeypatch, *, initial_weather=True, link_factory=None):
-        self.now = H.clock(14).astimezone(UTC)
+    def __init__(self, tmp_path, monkeypatch, *, initial_weather=True, link_factory=None,
+                 config_path=None, config=None, at=None, home=True):
+        self.now = (at or H.clock(14)).astimezone(UTC)
         self.sink = MemorySink()
         self.ticks = asyncio.Queue()
         self.commands = []
         self.peers = asyncio.Queue()
         self.numbers = count(1)
         self.initial_weather = initial_weather
+        self.home = home
         self.fence_number = count(1)
 
         class ObservedBrain(api.Brain):
@@ -107,21 +134,22 @@ class RuntimeScript:
 
         monkeypatch.setenv("DLS2_SHADOW_ONLY", "0")
         monkeypatch.setenv("DLS2_TOKEN", TOKEN)
-        monkeypatch.setattr(rt, "load_config", lambda _: _config(_house()))
+        if config_path is None:
+            monkeypatch.setattr(rt, "load_config", lambda _: config or _config(_house()))
         monkeypatch.setattr(rt.weather, "fetch", lambda _: None)
         monkeypatch.setattr(asyncio, "open_connection", connect)
         clock = SimpleNamespace(now=lambda: self.now, monotonic=lambda: self.now.timestamp())
-        self.runtime = rt.Runtime(tmp_path / "house.yaml", tmp_path / "state.json", clock=clock,
+        self.runtime = rt.Runtime(config_path or tmp_path / "house.yaml", tmp_path / "state.json", clock=clock,
                                   sinks=self.sink, brain_factory=ObservedBrain, link_factory=link_factory)
 
-    def peer(self, switch="on"):
-        peer = ScriptedActuator(switch, self.numbers)
+    def peer(self, switch="on", **settings):
+        peer = ScriptedActuator(switch, self.numbers, **settings)
         self.peers.put_nowait(peer)
         return peer
 
     @asynccontextmanager
     async def run(self):
-        self.runtime.phone("phone", True)
+        self.runtime.phone("phone", self.home)
         if self.initial_weather:
             self.runtime.submit(_weather(self.now, 100))
         task = asyncio.create_task(self.runtime.run())
@@ -152,12 +180,19 @@ class RuntimeScript:
                 if "curtain" in row["line"].lower() and "not sent" in row["line"].lower()]
 
 
-def test_j28_curtain_weather_at_start_and_rebuild(tmp_path, monkeypatch):
+def test_j33_curtain_no_weather_rebuild_retains_reading_and_glare(tmp_path, monkeypatch):
     async def scenario():
         links = []
         break_link = asyncio.Event()
 
         class RebuildLink(FakeLink):
+            def send(self, commands):
+                super().send(commands)
+                for cmd in commands:
+                    if self is links[0] and cmd.kind == "OPEN":
+                        self.on_event(api.CurtainSentEvent(cmd.seq))
+                        self.on_event(_report(100))
+
             async def run(self):
                 self.on_event(api.AutomationEvent(True))
                 self.on_event(_switch(True))
@@ -186,22 +221,30 @@ def test_j28_curtain_weather_at_start_and_rebuild(tmp_path, monkeypatch):
         async with script.run():
             original, _ = await script.until(api.SnapEvent)
             before_weather = list(links[0].sent)
-            script.now += timedelta(seconds=20)
-            sample = _weather(script.now, 100)
-            script.runtime.submit(sample)
+            if before_weather:
+                await script.until(api.CurtainSentEvent)
+            script.now = H.clock(15, 30).astimezone(UTC)
+            script.runtime.submit(_weather(script.now, 800))
             await script.until(api.OutdoorEstimateEvent)
             after_weather = links[0].sent[len(before_weather):]
-            # Break with OPEN still outstanding. The rebuilt brain must decide it again from retained DNI.
+            # In the hysteresis band, this reading can sustain an existing trip only.
+            script.now += timedelta(seconds=1)
+            script.runtime.submit(_weather(script.now, 410))
+            await script.until(api.OutdoorEstimateEvent)
+            # The receipted state is still OPEN, so rebuild must calculate GLARE again.
             script.now += timedelta(seconds=1)
             break_link.set()
             script.runtime.phone("phone", True)
+            log_start = len(script.sink.records)
             rebuilt, _ = await script.until(api.SnapEvent)
             assert rebuilt is not original and len(links) == 2
-            assert [_signature(cmd) for cmd in links[1].sent] == [("OPEN", None)], (
-                "the same-process rebuild did not use its retained low-DNI reading"
-            )
-            assert before_weather == [], "startup sent a glare command before the first weather reading"
-            assert [_signature(cmd) for cmd in after_weather] == [("OPEN", None)]
+            assert [_signature(cmd) for cmd in before_weather] == [("OPEN", None)]
+            assert [_signature(cmd) for cmd in after_weather] == [("SET_POSITION", 25)]
+            assert [_signature(cmd) for cmd in links[1].sent] == [("SET_POSITION", 25)]
+            readings = [logfmt(row["line"]) for row in script.sink.records[log_start:]
+                        if row["labels"]["stream"] == "curtain"]
+            assert any(row.get("event") == "reading" and row.get("curtain") == CURTAIN
+                       and float(row.get("dni", "nan")) == 410 for row in readings)
 
     asyncio.run(scenario())
 
@@ -272,10 +315,35 @@ def test_j31_brain_curtain_link_legacy_sessions(tmp_path, monkeypatch):
             for peer in (first, second):
                 assert not [line for line in peer.lines if line.startswith(("CWATCH ", "CUR "))], peer.lines
             assert not script.commands, "the brain returned a command with curtains unwired"
+            assert not script.runtime.link.alerts and not script.runtime.alerts
             notices = script.unwired_logs()
             assert (len(first_notices), len(notices)) == (1, 2), (
                 f"expected one unwired diagnostic per session, got {first_notices} then {notices}"
             )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("no-id", "no Control4 id"), ("watch-refused", "refused CWATCH"), ("legacy", "no C line"),
+])
+def test_j34_curtain_no_alerts_unwired(tmp_path, monkeypatch, fault, reason):
+    async def scenario():
+        doc = _house()
+        if fault == "no-id":
+            doc["curtains"][CURTAIN].pop("id")
+        script = RuntimeScript(tmp_path, monkeypatch, config=_config(doc))
+        peer = script.peer(switch=None if fault == "legacy" else "on", refuse_cwatch=fault == "watch-refused")
+        async with script.run():
+            await script.until(api.SnapEvent)
+            await script.fence(peer)
+            await script.fence(peer)
+            assert not [line for line in peer.lines if line.startswith("CUR ")]
+            watches = [line for line in peer.lines if line.startswith("CWATCH ")]
+            assert watches == ([f"CWATCH {CURTAIN_ID}"] if fault == "watch-refused" else [])
+            assert not script.runtime.link.alerts and not script.runtime.alerts
+            notices = [row["line"] for row in script.sink.records if reason.lower() in row["line"].lower()]
+            assert len(notices) == 1 and CURTAIN in notices[0], notices
 
     asyncio.run(scenario())
 

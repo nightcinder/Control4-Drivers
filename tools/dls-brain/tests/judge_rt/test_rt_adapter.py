@@ -24,7 +24,7 @@ HOSTS = {
 
 @pytest.fixture(scope="module")
 def cfg(tmp_path_factory):
-    return load_cfg(write_config(tmp_path_factory.mktemp("rt_adapter"), shadow=True, owner=None))
+    return load_cfg(write_config(tmp_path_factory.mktemp("rt_adapter"), shadow=True))
 
 
 def adapter(cfg, hosts=None):

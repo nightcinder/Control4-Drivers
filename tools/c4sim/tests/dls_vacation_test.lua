@@ -79,4 +79,19 @@ t.test("the shift never crosses noon", function()
   t.ok(v.shift(1400, now) < 1440, "evening off stays inside the day")
 end)
 
+t.test("the DLS 2 judge offset fixture matches the DLS 1 hook", function()
+  local v = start()
+  setprop("Vacation Pattern", "On")
+  setprop("Vacation Jitter (min)", "15")
+  local path = "tools/dls-brain/tests/judge_night/fixtures/dls1-vacation-offsets.csv.fixture"
+  for row in io.lines(path) do
+    if row ~= "date,offset_minutes" then
+      local year, month, day, offset = row:match("^(%d+)%-(%d+)%-(%d+),(%d+)$")
+      t.ok(offset, "invalid vacation fixture row: " .. row)
+      local noon = os.time({year = tonumber(year), month = tonumber(month), day = tonumber(day), hour = 12})
+      t.eq(v.offset(noon), tonumber(offset), row)
+    end
+  end
+end)
+
 t.finish("dls-vacation")

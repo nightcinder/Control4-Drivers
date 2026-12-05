@@ -135,13 +135,16 @@ def test_shadow_guard_refuses_live_config_before_start(tmp_path, monkeypatch, gu
     state = tmp_path / "state.json"
     link_factory, brain_factory = Mock(), Mock()
     runtime = Runtime(HOUSE, state, link_factory=link_factory, brain_factory=brain_factory)
-    with pytest.raises(ShadowRequiredError, match="requires shadow: true"):
+    with pytest.raises(ShadowRequiredError) as thread_error:
         runtime.start_thread()
-    with pytest.raises(ShadowRequiredError, match="requires shadow: true"):
+    with pytest.raises(ShadowRequiredError) as loop_error:
         asyncio.run(runtime.run())
     brain_factory.assert_not_called()
     link_factory.assert_not_called()
     assert not state.exists()
+    message = "live mode (shadow: false) needs DLS2_SHADOW_ONLY=0; set it, or set shadow: true"
+    for error in (thread_error, loop_error):
+        assert str(error.value).replace("`", "") == message
 
 
 def test_tick_waits_at_least_ten_milliseconds(tmp_path):

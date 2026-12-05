@@ -15,7 +15,6 @@ from judge_rt.rt_support import FakeLink, logfmt
 @pytest.mark.parametrize("thresholds", [False, True], ids=["uncalibrated", "calibrated"])
 def test_j18_shadow_fetch_logs_and_gates_estimate(tmp_path, monkeypatch, thresholds):
     from dls.brain import Brain, OutdoorEstimateEvent, SensorEvent, SensorLinkEvent, SnapEvent
-    from dls.config import load_config_dict
     from dls2rt import runtime as rt
     from dls2rt.shadowlog import MemorySink
 
@@ -25,7 +24,7 @@ def test_j18_shadow_fetch_logs_and_gates_estimate(tmp_path, monkeypatch, thresho
     doc["profiles"]["judge"]["daylight"] = True
     if thresholds:
         doc["outdoor_estimate"] = {"dark": 0, "bright": 22_000}
-    config = load_config_dict(doc, location=H.LOCATION)
+    config = H.load_fixture(doc)
     monkeypatch.setattr(rt, "load_config", lambda _: config)
 
     # Both geometric and apparent solar elevation round to a 22% walk-in here.

@@ -13,6 +13,7 @@ from dls.brain import SensorEvent, SensorLinkEvent
 from dls.config import HouseConfig, load_config_dict
 from dls.curve import HOME_TZ
 from sim.world import SimulationResult
+from tests.legacy_room_gate import enable_legacy_room_gate_bridge
 
 BRAIN_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = BRAIN_ROOT / "config" / "house.yaml"
@@ -21,16 +22,18 @@ SCENARIOS_DIR = BRAIN_ROOT / "scenarios"
 
 @pytest.fixture(scope="session")
 def house_config() -> HouseConfig:
-    """The house config with every room opted in to the brain.
-
-    Spec v5/v6 section 10: a room without an `owner` key belongs to DLS and the
-    brain sends it nothing. These legacy tests exercise the brain's own lighting,
-    so each room gets `owner: brain` here (round 3; the file itself is unchanged).
-    """
+    """Load the house config for the whole-house lighting tests."""
     raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
-    for room in raw["rooms"].values():
-        room.setdefault("owner", "brain")
     return load_config_dict(raw)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol(item):
+    # The December scenario's module fixture also runs the real brain.
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        if not item.name.startswith(("test_OPUS_SG2_live_room_needs_no_owner", "test_j36", "test_j39")):
+            enable_legacy_room_gate_bridge(monkeypatch)
+        return (yield)
 
 
 def sensor_link(sensor_id: str) -> SensorLinkEvent:

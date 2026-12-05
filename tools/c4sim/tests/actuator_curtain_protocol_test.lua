@@ -4,7 +4,7 @@ local t = require("t")
 local driver = "drivers/dls-actuator/driver.lua"
 local token = "fixture-token"
 local auth = "AUTH " .. token .. " 1\n"
-local levelVar = 1001 -- c4sim proxy fixture. The installed blind variable is a port task.
+local lightLevel, curtainLevel, fullyClosed = 1001, 1004, 1001
 
 local function start(properties)
   properties = properties or {}
@@ -13,9 +13,11 @@ local function start(properties)
   t.ok(sim.load_driver(driver, {
     properties = properties,
     before = function(s)
-      s.set_var(101, levelVar, "100")
-      s.set_var(102, levelVar, "25")
-      s.set_var(103, levelVar, "12")
+      s.set_var(101, curtainLevel, "100")
+      s.set_var(102, curtainLevel, "25")
+      s.set_var(101, fullyClosed, "False")
+      s.set_var(102, fullyClosed, "False")
+      s.set_var(103, lightLevel, "12")
     end,
   }), tostring(sim.errors[1]))
 end
@@ -47,30 +49,39 @@ end
 t.test("AUTH advertises the new instance's default Off switch", function()
   start()
   local hello = feed(auth)
-  t.ok(hello:match("^OK %S+ %S+\nA off\nC off\n$") ~= nil,
+  t.ok(hello:match("^OK %S+ %S+\nA off\nC off\nV off\n$") ~= nil,
     "unexpected AUTH reply: " .. hello:gsub("\n", "\\n"))
   t.eq(sim.Properties["Curtain Automation"], "Off")
+  t.eq(sim.Properties["Vacation Pattern"], "Off")
 end)
 
-t.test("Curtain Automation property and Composer commands broadcast changes", function()
+local function checkSwitch(property, prefix)
   start()
   feed(auth)
   local file = assert(io.open("drivers/dls-actuator/driver.xml", "r"))
   local xml = file:read("*a")
   file:close()
   for _, switch in ipairs({ "On", "Off" }) do
-    local command = "Curtain Automation " .. switch
+    local command = property .. " " .. switch
     t.ok(xml:find("<name>" .. command .. "</name>", 1, true), command .. " missing from driver.xml")
     sim.exec(command)
-    t.eq(sim.Properties["Curtain Automation"], switch)
-    t.eq(wire(), "C " .. switch:lower() .. "\n")
+    t.eq(sim.Properties[property], switch)
+    expectWire(wire(), prefix .. " " .. switch:lower() .. "\n", "Composer command")
   end
   for _, switch in ipairs({ "On", "Off" }) do
-    sim.Properties["Curtain Automation"] = switch
-    t.ok(sim.call("OnPropertyChanged", "Curtain Automation"))
-    t.eq(wire(), "C " .. switch:lower() .. "\n")
+    sim.Properties[property] = switch
+    t.ok(sim.call("OnPropertyChanged", property))
+    expectWire(wire(), prefix .. " " .. switch:lower() .. "\n", "property change")
   end
   t.eq(#sim.sent, 0, "the switch moved a device")
+end
+
+t.test("Curtain Automation property and Composer commands broadcast changes", function()
+  checkSwitch("Curtain Automation", "C")
+end)
+
+t.test("Vacation Pattern property and Composer commands broadcast changes", function()
+  checkSwitch("Vacation Pattern", "V")
 end)
 
 t.test("CWATCH returns reports, shares the L counter, and replaces its watch set", function()
@@ -80,9 +91,9 @@ t.test("CWATCH returns reports, shares the L counter, and replaces its watch set
   local watched = feed("CWATCH 101,102\n")
   t.ok(watched == "OK\nCL 2 101 100\nCL 3 102 25\n" or watched == "OK\nCL 2 102 25\nCL 3 101 100\n",
     "expected CWATCH OK and both level reports, got " .. watched:gsub("\n", "\\n"))
-  sim.fire_var(101, levelVar, "62")
+  sim.fire_var(101, curtainLevel, "62")
   t.eq(wire(), "CL 4 101 62\n")
-  sim.fire_var(103, levelVar, "15")
+  sim.fire_var(103, lightLevel, "15")
   t.eq(wire(), "L 5 103 15 - - -\n")
 
   -- SNAP may group light and curtain lines in either order. All precede END.
@@ -104,10 +115,29 @@ t.test("CWATCH returns reports, shares the L counter, and replaces its watch set
   t.eq(levels[103], "L 15")
 
   t.eq(feed("CWATCH 102\n"), "OK\nCL 9 102 25\n")
-  sim.fire_var(101, levelVar, "63")
+  sim.fire_var(101, curtainLevel, "63")
   t.eq(wire(), "")
-  sim.fire_var(102, levelVar, "26")
+  sim.fire_var(102, curtainLevel, "26")
   t.eq(wire(), "CL 10 102 26\n")
+end)
+
+t.test("Fully Closed is never watched or reported as the curtain level", function()
+  start()
+  watchCurtains()
+  sim.fire_var(101, fullyClosed, "True")
+  expectWire(wire(), "", "Fully Closed change produced feedback")
+  local vars = {}
+  for _, listener in ipairs(sim.listeners) do vars[#vars + 1] = listener.device .. ":" .. listener.var end
+  table.sort(vars)
+  t.eq(table.concat(vars, ","), "101:1004,102:1004")
+end)
+
+t.test("A blind proxy level of -1 is unknown in feedback and SNAP", function()
+  start()
+  watchCurtains()
+  sim.fire_var(101, curtainLevel, "-1")
+  expectWire(wire(), "CL 3 101 -\n", "unknown level change")
+  t.ok(feed("SNAP\n"):match("CL %d+ 101 %-\n"), "SNAP lost unknown level")
 end)
 
 t.test("CUR sends proxy commands and receipts at the actuator command gap", function()
@@ -171,6 +201,52 @@ t.test("session end drops a queued CUR without a receipt", function()
   sim.advance(1000)
   t.eq(#sim.sent, 1, "session end left a CUR in the send queue")
   t.eq(wire(), "", "session end emitted a receipt for a dropped CUR")
+end)
+
+t.test("A new CUR replaces an older command for the same curtain before send", function()
+  start({ Automation = "On", ["Curtain Automation"] = "On" })
+  watchCurtains()
+  expectWire(feed("CUR 1 101 OPEN\nCUR 2 102 CLOSE\nCUR 3 102 25\n"),
+    "OK 1\nERR 2 REPLACED\n", "replacement receipt")
+  t.eq(#sim.sent, 1, "queued command sent before the device gap")
+  sim.advance(100)
+  expectWire(wire(), "OK 3\n", "only the replacement should get a send receipt")
+  t.eq(#sim.sent, 2)
+  t.eq(sim.sent[2].id, 102)
+  t.eq(sim.sent[2].cmd, "SET_POSITION")
+  t.eq(sim.sent[2].params.POSITION, 25)
+end)
+
+t.test("CUR gets BUSY when the device command queue cannot arm its gap timer", function()
+  start({ Automation = "On", ["Curtain Automation"] = "On" })
+  watchCurtains()
+  expectWire(feed("CUR 1 101 OPEN\n"), "OK 1\n", "first command is sent")
+  local timer = sim.C4.SetTimer
+  sim.C4.SetTimer = function(self, ms, callback, repeating)
+    if ms == 100 then return nil end
+    return timer(self, ms, callback, repeating)
+  end
+  local reply = feed("CUR 2 102 CLOSE\n")
+  sim.C4.SetTimer = timer
+  expectWire(reply, "ERR 2 BUSY\n", "refused CUR")
+  sim.advance(100)
+  expectWire(wire(), "", "refused CUR received a send receipt")
+  t.eq(#sim.sent, 1, "refused CUR reached the proxy")
+end)
+
+t.test("CUR gets BUSY when delivery reports a full device queue", function()
+  start({ Automation = "On", ["Curtain Automation"] = "On" })
+  watchCurtains()
+  local send = sim.C4.SendToDevice
+  sim.C4.SendToDevice = function() return false end
+  local reply = feed("CUR 1 101 OPEN\n")
+  sim.C4.SendToDevice = send
+  expectWire(reply, "ERR 1 BUSY\n", "full device queue")
+  sim.advance(100)
+  t.eq(#sim.sent, 0, "refused CUR reached the proxy")
+  expectWire(wire(), "", "refused CUR received a send receipt")
+  expectWire(feed("CUR 2 101 OPEN\n"), "OK 2\n", "queue accepts a later command")
+  t.eq(#sim.sent, 1)
 end)
 
 t.finish("actuator_curtain_protocol")

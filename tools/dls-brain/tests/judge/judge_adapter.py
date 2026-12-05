@@ -17,6 +17,7 @@ from typing import Any
 import yaml
 
 import dls.brain as brain_mod
+import dls.config as config_mod
 from dls.brain import (
     Brain,
     LightReportEvent,
@@ -41,6 +42,17 @@ ADAPTER_NOTES: list[str] = []
 def _note(msg: str) -> None:
     if msg not in ADAPTER_NOTES:
         ADAPTER_NOTES.append(msg)
+
+
+def _load_fixture(data: dict[str, Any]) -> HouseConfig:
+    """Read named test lights with the v4.3 baseline loader."""
+    if "name" not in getattr(config_mod, "_LIGHT_KEYS", {"name"}):
+        data = copy.deepcopy(data)
+        for room in data["rooms"].values():
+            for light in room["lights"]:
+                if isinstance(light, dict):
+                    light.pop("name", None)
+    return load_config_dict(data)
 
 
 # --------------------------------------------------------------------- config
@@ -82,15 +94,12 @@ V5_PROFILE_KEYS = {"living": {"off_delay_night": "3m"}}
 def judge_config(mutate=None, v5: bool = True) -> HouseConfig:
     """Load the house config as spec v5 section 10 writes it.
 
-    - every room gets an explicit ``owner: brain`` (spec default is ``dls``);
     - v5 profile keys (``off_delay_night``) are added. If the loader refuses
       them, the adapter drops them and records a note: tests that depend on
       them then fail on behaviour, not on load.
     ``mutate(data)`` may edit the raw dict first.
     """
     data = house_dict()
-    for room in data["rooms"].values():
-        room.setdefault("owner", "brain")
     if mutate is not None:
         mutate(data)
     if v5:
@@ -99,10 +108,10 @@ def judge_config(mutate=None, v5: bool = True) -> HouseConfig:
             if prof in v5data["profiles"]:
                 v5data["profiles"][prof].update(keys)
         try:
-            return load_config_dict(v5data)
+            return _load_fixture(v5data)
         except ConfigError as exc:
             _note(f"loader refused v5 profile keys ({exc}); ran without them")
-    return load_config_dict(data)
+    return _load_fixture(data)
 
 
 # Spec v6 section 10 keys (round 3). Added only by judge_config_v6, so the
@@ -117,16 +126,12 @@ V6_ROOM_KEYS = {
 def judge_config_v6(mutate=None, top: dict[str, Any] | None = None) -> HouseConfig:
     """Load the house config as spec v6 section 10 writes it (round 3 tests).
 
-    Same as ``judge_config`` (``owner: brain`` set by default, v5 profile keys),
-    plus the v6 room key ``end_fade_raise`` and any v6 top-level keys in
-    ``top`` (for example ``{"shadow": True}``). ``mutate(data)`` runs after the
-    owner default, so it may remove an ``owner`` key again. If the loader
-    refuses the v6 keys, the adapter drops them, records a note and loads the
-    v5 form: tests that need them then fail on behaviour, not on load.
+    Same as ``judge_config`` plus the v6 room key ``end_fade_raise`` and any v6
+    top-level keys in ``top`` (for example ``{"shadow": True}``). If the loader
+    refuses the v6 keys, the adapter drops them, records a note and loads the v5
+    form so tests still exercise the behavior.
     """
     data = house_dict()
-    for room in data["rooms"].values():
-        room.setdefault("owner", "brain")
     if mutate is not None:
         mutate(data)
     for prof, keys in V5_PROFILE_KEYS.items():
@@ -139,7 +144,7 @@ def judge_config_v6(mutate=None, top: dict[str, Any] | None = None) -> HouseConf
                 v6data["rooms"][rid].setdefault(k, v)
     v6data.update(top or {})
     try:
-        cfg = load_config_dict(v6data)
+        cfg = _load_fixture(v6data)
         errs = getattr(cfg, "room_errors", None)
         if not errs:
             return cfg
@@ -149,13 +154,13 @@ def judge_config_v6(mutate=None, top: dict[str, Any] | None = None) -> HouseConf
     except ConfigError as exc:
         _note(f"loader refused v6 keys ({exc}); ran without them")
     try:
-        return load_config_dict(data)
+        return _load_fixture(data)
     except ConfigError as exc:
         _note(f"loader refused v5 profile keys ({exc}); ran without them")
         for prof, keys in V5_PROFILE_KEYS.items():
             for k in keys:
                 data["profiles"].get(prof, {}).pop(k, None)
-        return load_config_dict(data)
+        return _load_fixture(data)
 
 
 # --------------------------------------------------------------------- brain
@@ -249,19 +254,16 @@ def shadow_log(brain: Brain) -> list[tuple[Any, int, str, int, str]]:
 
 # --------------------------------------------------------------------- round 4
 def judge_config_house(mutate=None, top: dict[str, Any] | None = None) -> HouseConfig:
-    """Round 4 (T4): the shipped `config/house.yaml` as it is - the great room has
-    only `bar_epp` (no test copy `tv_epp`) - with `owner: brain` on every room.
+    """Round 4 (T4): the shipped single-sensor great-room layout.
     ``mutate(data)`` may edit the raw dict first; ``top`` adds top-level keys.
     The v6 room keys are already in house.yaml. No fallback: a loader that
     refuses the shipped file fails the test."""
     with HOUSE_YAML.open("r", encoding="utf-8") as fh:
         data = yaml.safe_load(fh)
-    for room in data["rooms"].values():
-        room.setdefault("owner", "brain")
     if mutate is not None:
         mutate(data)
     data.update(top or {})
-    return load_config_dict(data)
+    return _load_fixture(data)
 
 
 def periodic_snap_event(reports: list[Any]) -> Any:

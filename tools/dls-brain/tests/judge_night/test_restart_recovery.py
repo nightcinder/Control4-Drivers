@@ -13,7 +13,6 @@ import judge_night_harness as H
 from dls.brain import (
     AutomationEvent, Brain, LinkDownEvent, SceneEvent, SensorEvent, SensorLinkEvent, SnapEvent,
 )
-from dls.config import load_config_dict
 from dls2rt import runtime as rt
 from dls2rt.shadowlog import MemorySink
 from judge_night_harness import CLEAR, LEVEL, LIGHT, PIR, PRESENCE, ROOM, SENSOR
@@ -151,7 +150,7 @@ def _cold_shadow(state_path):
     """Run the cold boot in a new interpreter with an empty address space."""
     doc = _held_delay_house()
     doc["shadow"] = True
-    config = load_config_dict(doc, location=H.LOCATION)
+    config = H.load_fixture(doc)
     now = _december(18, 45).astimezone(UTC)
     brain = Brain(config, state_path=state_path)
     physical = H.physical_actuator(doc)
@@ -168,7 +167,7 @@ def test_j21_restart_recover_fast_forward_shadow_lifecycle(tmp_path, monkeypatch
     """(g) Rebuild the real runtime, then cold-start the same fixture in a new process."""
     doc = _held_delay_house()
     doc["shadow"] = True
-    config = load_config_dict(doc, location=H.LOCATION)
+    config = H.load_fixture(doc)
     monkeypatch.setattr(rt, "load_config", lambda _: config)
     monkeypatch.setattr(rt.weather, "fetch", lambda _: None)
     state_path = tmp_path / "shadow.json"

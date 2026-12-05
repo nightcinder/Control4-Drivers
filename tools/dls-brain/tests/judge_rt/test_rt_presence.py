@@ -62,7 +62,7 @@ def dls2_env(monkeypatch, tmp_path, port, *, shadow=True):
     monkeypatch.setenv("DLS2_ACTUATOR_HOST", "127.0.0.1")
     monkeypatch.setenv("DLS2_ACTUATOR_PORT", str(port))
     monkeypatch.setenv("DLS2_TOKEN", TOKEN)
-    monkeypatch.setenv("DLS2_CONFIG", str(write_config(tmp_path, shadow=shadow, owner=None)))
+    monkeypatch.setenv("DLS2_CONFIG", str(write_config(tmp_path, shadow=shadow)))
     monkeypatch.setenv("DLS2_STATE_FILE", str(tmp_path / "dls2-state.json"))
     monkeypatch.setenv("DLS2_SENSOR_HOSTS", "{}")
     for k in ("DLS2_LOKI_URL", "DLS2_KUMA_PUSH_URL"):

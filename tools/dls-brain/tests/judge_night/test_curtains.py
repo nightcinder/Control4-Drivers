@@ -1,6 +1,7 @@
-"""J22–J29. Script the inputs at the brain and actuator queue boundary."""
+﻿"""J22â€“J29. Script the inputs at the brain and actuator queue boundary."""
 
 from copy import deepcopy
+import csv
 from datetime import UTC, timedelta
 
 from astral.sun import sun
@@ -148,12 +149,12 @@ def test_j22_curtain_schedule(home):
 
 def test_j23_curtain_glare_dni():
     config = _config(_house())
-    low_west = H.clock(15, 30)  # Sun about 230° azimuth and 9.5° elevation.
+    low_west = H.clock(15, 30)  # Sun about 230Â° azimuth and 9.5Â° elevation.
     for at, dni, expected in [
         (low_west, 800, GLARE),
         (low_west, 100, OPEN),
         (H.clock(8, 30), 800, OPEN),  # Sun behind the west-facing window.
-        (H.clock(16, 18), 800, OPEN),  # Sun in front but about 2° up.
+        (H.clock(16, 18), 800, OPEN),  # Sun in front but about 2Â° up.
     ]:
         rig = CurtainRig(config)
         assert rig.boot(at, _report(0), _weather(at, dni)) == [expected], (at, dni, expected)
@@ -166,48 +167,51 @@ def test_j23_curtain_glare_dni():
     assert rig.tick(below, _weather(below, 350)) == [OPEN], "index about 0.269 must release"
 
 
-def test_j24_curtain_dni_stale():
-    doc = _house()
-    doc["shadow"] = True
-    rig = CurtainRig(_config(doc))
-    at = H.clock(15, 30)
-    assert rig.boot(at, _report(0), _weather(at, 100, age=timedelta(hours=6, seconds=1))) == []
-    readings = [fields for fields in rig.curtain_logs() if "glare_index" in fields and "dni" in fields]
-    assert readings, "no published curtain glare index and DNI"
-    assert float(readings[-1]["dni"]) == 1000
-    assert float(readings[-1]["glare_index"]) == pytest.approx(0.76, abs=0.005)
+def switchbot_trace(scenario):
+    path = H.HERE / "fixtures" / "switchbot-actuator-trace.csv.fixture"
+    with path.open(encoding="utf-8", newline="") as stream:
+        return [
+            (timedelta(milliseconds=int(row["elapsed_ms"])),
+             None if row["level"] == "-" else int(row["level"]))
+            for row in csv.DictReader(stream) if row["scenario"] == scenario
+        ]
 
 
-def test_j25_curtain_hand_hold_feedback():
-    # (a, g) Following the 26 report, the proxy echoes its pre-command level of 100.
+@pytest.mark.parametrize("scenario,end", [("set_position", 26), ("failed_set_position", 100)])
+def test_j25_curtain_hand_hold_partial_feedback(scenario, end):
     rig = CurtainRig(_config(_house()))
     at = H.clock(15, 30)
     assert rig.boot(at, _report(100), _weather(at, 800)) == [GLARE]
-    assert rig.tick(at + timedelta(seconds=4), _report(26)) == []
-    assert rig.tick(at + timedelta(seconds=10), _report(100)) == []
-    release = at + timedelta(minutes=1)
-    assert rig.tick(release, _weather(release, 100)) == [OPEN], "travel feedback or the old endpoint started a hold"
+    trace = switchbot_trace(scenario)
+    assert [level for _, level in trace] == [25, end]
+    baseline_alerts = set(rig.brain.alerts)
+    for elapsed, level in trace:
+        assert rig.tick(at + elapsed, _report(level)) == []
+    later = at + timedelta(minutes=5)
+    assert rig.tick(later) == [], "feedback caused a retry of an already receipted command"
+    assert set(rig.brain.alerts) == baseline_alerts
+    assert rig.tick(later, _weather(later, 100)) == [OPEN], "feedback started a hand hold"
 
 
-@pytest.mark.parametrize("second_move", [False, True], ids=["one-move", "two-moves"])
-def test_j25_curtain_hand_hold_ends_at_boundary(second_move):
+@pytest.mark.parametrize("source", ["hand_pull", "navigator_down", "second_move"])
+def test_j25_curtain_hand_hold_ends_at_boundary(source):
     rig = CurtainRig(_config(_house()))
-    if second_move:
-        at = H.clock(13, 58)
-        assert rig.boot(at, _report(0), _weather(at, 1000)) == [GLARE]
+    start = H.clock(12)
+    assert rig.boot(start, _report(100), _weather(start, 100)) == [OPEN]
+    if source == "navigator_down":
+        assert switchbot_trace(source)[0] == (timedelta(), 0)
     else:
-        midday = H.clock(12)
-        assert rig.boot(midday, _report(100), _weather(midday, 100)) == [OPEN]
+        assert switchbot_trace("hand_pull")[-1][1] == 0
     at = H.clock(14)
-    assert rig.tick(at, _report(100 if second_move else 0), _weather(at, 100)) == [], (
-        "an independent move must start a hold"
-    )
+    assert rig.tick(at, _report(0)) == []
     at = H.clock(15, 30)
     assert rig.tick(at, _weather(at, 800)) == [], "glare overrode the hand hold"
-    if second_move:
-        assert rig.tick(H.clock(16), _report(0)) == []
-    assert rig.tick(H.clock(17, 29, 59)) == []
-    assert rig.tick(H.clock(17, 30)) == [CLOSE], "the original boundary must send CLOSE"
+    if source == "second_move":
+        assert rig.tick(H.clock(16), _report(100)) == []
+        assert rig.tick(H.clock(16, 1), _report(0)) == []
+    boundary = H.clock(17, 30)
+    assert rig.tick(boundary - timedelta(seconds=1)) == []
+    assert rig.tick(boundary) == [CLOSE], "the hold did not end at the scheduled close"
 
 
 def test_j25_curtain_hand_hold_no_rate_limits():
@@ -228,48 +232,79 @@ def test_j25_curtain_hand_hold_no_rate_limits():
 def test_j25_curtain_hand_hold_interior_feedback():
     # (f) A late report of 60 at a target of 25 is feedback.
     rig = CurtainRig(_config(_house()))
-    at = H.clock(13, 58)
+    at = H.clock(13, 50)
     assert rig.boot(at, _report(100), _weather(at, 1000)) == [GLARE]
     assert rig.tick(H.clock(14), _report(60)) == []
     release = H.clock(15, 30)
     assert rig.tick(release, _weather(release, 100)) == [OPEN], "interior feedback started a hold"
 
 
-@pytest.mark.parametrize("seconds,level", [(40, 100), (90, 10)], ids=["old-endpoint", "late-travel"])
-def test_j25_curtain_hand_hold_full_travel_feedback(seconds, level):
-    # (h) CLOSE is a full travel. At 40 s the proxy echoes 100. At 90 s it reports 10.
-    # Test each report in its own travel so a hold at 40 s cannot mask the 90 s result.
+def test_j25_curtain_hand_hold_slow_close():
     rig = CurtainRig(_config(_house()))
     at = H.clock(6)
     assert rig.boot(at, _report(100), _weather(at, 100), send=False) == [CLOSE]
-    receipt_at = at + timedelta(seconds=25)
-    assert rig.send(receipt_at) == [CLOSE]
-    assert rig.tick(receipt_at + timedelta(seconds=5), _report(80)) == []
-    assert rig.tick(receipt_at + timedelta(seconds=seconds), _report(level)) == []
-    assert not any(row.get("event") == "hand_move" for row in rig.curtain_logs()), (
-        f"full-travel report of {level} after {seconds} s started a hold"
-    )
-    opens = H.clock(8)
-    assert rig.tick(opens, _weather(opens, 100)) == [OPEN]
+    receipt = at + timedelta(seconds=25)
+    assert rig.send(receipt) == [CLOSE]
+    trace = switchbot_trace("slow_close")
+    assert [level for _, level in trace] == [0, 0]
+    for elapsed, level in trace:
+        assert rig.tick(receipt + elapsed, _report(level)) == []
+    assert rig.tick(H.clock(8)) == [OPEN], "the real slow-close sequence started a hold"
+
+
+@pytest.mark.parametrize("seconds,held", [(239, False), (241, True)])
+def test_j25_curtain_hand_hold_guard_after_receipt(seconds, held):
+    rig = CurtainRig(_config(_house()))
+    at = H.clock(6)
+    assert rig.boot(at, _report(100), _weather(at, 100), send=False) == [CLOSE]
+    receipt = at + timedelta(seconds=25)
+    assert rig.send(receipt) == [CLOSE]
+    rig.tick(receipt, _report(0))  # The real driver publishes CLOSE's target at once.
+    assert rig.tick(receipt + timedelta(seconds=seconds), _report(100)) == []
+    moves = [row for row in rig.curtain_logs() if row.get("event") == "hand_move"]
+    assert bool(moves) is held, f"incorrect hold classification {seconds} s after the receipt"
+    assert rig.tick(H.clock(8)) == [OPEN]  # Any hold ends at this boundary.
 
 
 def test_j25_curtain_hand_hold_report_equals_current_target():
-    # (i) OPEN is the current target while its receipt is outstanding. The last sent level is still 25.
     rig = CurtainRig(_config(_house()))
-    at = H.clock(15, 28)
-    assert rig.boot(at, _report(25), _weather(at, 800)) == [GLARE]
+    start = H.clock(14)
+    assert rig.boot(start, _report(37), _weather(start, 100)) == [OPEN]
+    assert rig.tick(H.clock(14, 5), _report(100)) == []
     at = H.clock(15, 30)
-    assert rig.tick(at, _weather(at, 100), send=False) == [OPEN]
-    at += timedelta(seconds=1)
-    assert rig.tick(at, _report(100), send=False) == [OPEN]
-    assert rig.send(at) == [OPEN]
-    at += timedelta(seconds=1)
-    assert rig.tick(at, _weather(at, 800)) == [GLARE], "report equal to the target started a hold"
+    assert rig.tick(at, _weather(at, 800)) == [GLARE], "a report at target started a hold"
 
 
+@pytest.mark.parametrize("level", [1, 99])
+def test_j25_curtain_hand_hold_requires_exact_endpoint(level):
+    rig = CurtainRig(_config(_house()))
+    at = H.clock(14)
+    assert rig.boot(at, _report(100), _weather(at, 100)) == [OPEN]
+    assert rig.tick(H.clock(14, 5), _report(level)) == []
+    at = H.clock(15, 30)
+    assert rig.tick(at, _weather(at, 800)) == [GLARE], "a near-end report started a hand hold"
+
+
+@pytest.mark.parametrize("unknown", [False, True], ids=["repeat-is-feedback", "unknown-resets-baseline"])
+def test_j25_curtain_hand_hold_repeated_endpoint(unknown):
+    rig = CurtainRig(_config(_house()))
+    at = H.clock(15, 20)
+    assert rig.boot(at, _report(37), _weather(at, 100)) == [OPEN]
+    assert rig.tick(at, _report(100)) == []
+    assert rig.tick(at + timedelta(seconds=30), _report(0)) == []
+    if unknown:
+        assert switchbot_trace("unknown")[-1][1] is None
+        assert rig.tick(at + timedelta(minutes=5), _report(None)) == []
+        assert not any(row.get("event") == "hand_move" for row in rig.curtain_logs())
+    assert rig.tick(at + timedelta(minutes=6), _report(0)) == []
+    at = H.clock(15, 30)
+    assert rig.tick(at, _weather(at, 800)) == ([] if unknown else [GLARE])
+
+
+@pytest.mark.parametrize("with_weather", [False, True], ids=["no-weather", "with-weather"])
 @pytest.mark.parametrize("held", [False, True], ids=["saved-target", "saved-hand-hold"])
 @pytest.mark.parametrize("closed", [False, True], ids=["before-boundary", "after-boundary"])
-def test_j26_curtain_restart(tmp_path, held, closed):
+def test_j26_curtain_restart(tmp_path, held, closed, with_weather):
     rig = CurtainRig(_config(_house()), tmp_path / "curtains.json")
     at = H.clock(12)
     assert rig.boot(at, _report(100), _weather(at, 100)) == [OPEN]
@@ -281,7 +316,8 @@ def test_j26_curtain_restart(tmp_path, held, closed):
     at = H.clock(18) if closed else H.clock(15, 30)
     dni = 800 if held else 100  # A live hold must suppress the otherwise different glare target.
     restarted = rig.restart(at)
-    assert restarted.boot(at, _report(0 if held else 100), _weather(at, dni)) == ([CLOSE] if closed else [])
+    weather = (_weather(at, dni),) if with_weather else ()
+    assert restarted.boot(at, _report(0 if held else 100), *weather) == ([CLOSE] if closed else [])
     assert restarted.tick(at + timedelta(seconds=1)) == [], "restart replayed a missed command"
 
 
@@ -298,8 +334,8 @@ def test_j26_curtain_restart_resends_equal_target_after_ended_hold(tmp_path):
     before_weather = restarted.boot(at, _report(100))
     at += timedelta(seconds=20)
     after_weather = restarted.tick(at, _weather(at, 100))
-    assert before_weather == [], "the saved hold expired while down, but startup must wait for weather"
-    assert after_weather == [CLOSE], "the expired hold must re-send CLOSE even though CLOSE was saved"
+    assert before_weather == [CLOSE], "the saved hold expired while down, so CLOSE is due at startup"
+    assert after_weather == [], "the expired hold must re-send CLOSE even though CLOSE was saved"
     assert restarted.tick(at + timedelta(seconds=1)) == []
 
 
@@ -346,14 +382,75 @@ def test_j27_curtain_commands_reject_open_level():
         load_config_dict(_house(open_level=80), location=H.LOCATION)
 
 
-def test_j28_curtain_weather_at_start_six_hour_outage():
+def test_j33_curtain_no_weather_runs_solar_schedule():
+    day = H.clock(5)
+    solar = sun(H.LOCATION.observer, date=day.date(), tzinfo=H.HOME_TZ)
+    opens = solar["sunrise"] + timedelta(minutes=5)
+    closes = solar["sunset"] + timedelta(minutes=10)
+    rig = CurtainRig(_config(_house(open_at="sunrise+5", close_at="sunset+10")))
+    assert rig.boot(day, _report(0)) == [CLOSE], "cold start did not apply the closed target"
+    second = timedelta(seconds=1)
+    assert rig.tick(opens - second) == []
+    assert rig.tick(opens) == [OPEN], "sunrise OPEN waited for the weather"
+    assert rig.tick(H.clock(15, 30)) == [], "missing data tripped clear-sky glare"
+    assert rig.tick(closes - second) == []
+    assert rig.tick(closes) == [CLOSE], "sunset CLOSE waited for the weather"
+
+
+def test_j33_curtain_no_weather_only_glare_waits():
     rig = CurtainRig(_config(_house()))
-    at = H.clock(9, 30)
-    at_timeout = H.clock(15, 30)
-    assert rig.boot(at, _report(100)) == [], "missing weather allowed a startup command"
-    assert rig.tick(at_timeout - timedelta(seconds=1)) == [], "clear-sky fallback started before 6 h"
-    assert rig.tick(at_timeout) == [GLARE], "clear-sky fallback did not start at 6 h"
-    assert rig.tick(at_timeout + timedelta(seconds=1)) == []
+    at = H.clock(14)
+    assert rig.boot(at, _report(100)) == [OPEN], "startup OPEN waited for the weather"
+    first_reading = at + timedelta(minutes=20)
+    assert rig.tick(first_reading - timedelta(seconds=1)) == []
+    assert rig.tick(first_reading, _weather(first_reading, 800)) == [GLARE]
+
+
+def test_j33_curtain_no_weather_stale_reading_freezes_glare():
+    # Weather loses freshness at 17:00, after the low-sun check would release glare.
+    rig = CurtainRig(_config(_house(close_at="18:00")))
+    at = H.clock(14)
+    assert rig.boot(at, _report(100), _weather(at, 800, age=timedelta(hours=3))) == [GLARE]
+    assert rig.tick(H.clock(17, 0, 1), _report(25)) == [], "stale weather released the glare hold"
+    assert rig.tick(H.clock(17, 59, 59)) == []
+    assert rig.tick(H.clock(18)) == [CLOSE]
+
+
+def test_j33_curtain_no_weather_restart_retains_saved_glare(tmp_path):
+    rig = CurtainRig(_config(_house()), tmp_path / "glare.json")
+    at = H.clock(15, 30) - timedelta(days=1)
+    assert rig.boot(at, _report(100), _weather(at, 800)) == [GLARE]
+    at = H.clock(14)
+    rig = rig.restart(at)
+    assert rig.boot(at, _report(25)) == []
+    assert rig.tick(at + timedelta(seconds=1)) == []
+    assert rig.tick(at + timedelta(minutes=20), _weather(at + timedelta(minutes=20), 100)) == [OPEN]
+
+
+def test_j34_curtain_no_alerts_expired_command():
+    rig = CurtainRig(_config(_house()))
+    at = H.clock(14)
+    before = set(rig.brain.alerts)
+    assert rig.boot(at, _report(0), _weather(at, 100), send=False) == [OPEN]
+    rig.pending.clear()  # The fake wire drops the receipt.
+    retry = rig.queue(at + timedelta(seconds=121))
+    assert [_signature(cmd) for cmd in retry] == [OPEN]
+    assert set(rig.brain.alerts) == before
+    assert any(row.get("event") == "expired" for row in rig.curtain_logs())
+
+
+def test_j34_curtain_no_alerts_after_stalled_move():
+    rig = CurtainRig(_config(_house()))
+    at = H.clock(15, 30)
+    assert rig.boot(at, _report(100), _weather(at, 800)) == [GLARE]
+    before = set(rig.brain.alerts)
+    for elapsed, level in switchbot_trace("failed_set_position"):
+        assert rig.tick(at + elapsed, _report(level)) == []
+    assert rig.tick(at + timedelta(minutes=5)) == []
+    assert set(rig.brain.alerts) == before
+    assert any(row.get("level") == "100" and row.get("target") == "25" for row in rig.curtain_logs()), (
+        "the curtain log did not show the named curtain away from its target"
+    )
 
 
 def test_j29_curtain_gate_and_receipts_resend_on_enable():
@@ -393,3 +490,4 @@ def test_j29_curtain_gate_and_receipts_disable_clears_pending(tmp_path):
     retry = rig.queue(at + timedelta(seconds=2), _switch(True))
     assert [_signature(cmd) for cmd in retry] == [OPEN], "Curtain Automation Off left the command pending"
     assert retry[0].seq != original.seq
+

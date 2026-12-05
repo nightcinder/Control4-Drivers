@@ -24,7 +24,7 @@ _BASELINES: dict[str, object] = {}
 
 @pytest.fixture(scope="session")
 def jcfg():
-    """House config as spec v5 section 10 writes it (owner: brain on every room)."""
+    """House config with the judge's test sensors and profile defaults."""
     return A.judge_config()
 
 

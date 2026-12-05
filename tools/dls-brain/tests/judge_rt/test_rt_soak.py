@@ -1,6 +1,6 @@
 """RT-13: chaos soak. 30 scaled minutes (link timings x1/60, 30 s of wall time) of random faults.
 
-Runtime + real ActuatorLink + real Brain (live, every room owner: brain)
+Runtime + real ActuatorLink + real Brain (whole-house live or shadow)
 against the fake actuator, with chaos.Chaos knobs flipped at random every
 0.25 s and random sensor, hand and scene inputs. Invariants, from the wire log
 and the outside only:
@@ -92,7 +92,7 @@ async def chaos_driver(rig: Rig, rng: random.Random, until: float, log: list[str
 
 @pytest.mark.parametrize("shadow", [False, True])
 def test_rt13_chaos_soak(tmp_path, shadow):
-    cfgp = write_config(tmp_path, shadow=shadow, owner=None if shadow else "brain")
+    cfgp = write_config(tmp_path, shadow=shadow)
     Brain = script_brain_class()
     sink = memory_sink()
     rng = random.Random(1305 + int(shadow))

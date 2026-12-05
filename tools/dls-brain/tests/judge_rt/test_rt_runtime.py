@@ -93,7 +93,7 @@ def test_rt05_walk_in_after_first_session_a_on(tmp_path):
 
 # ------------------------------------------------------------------ RT-06 (runtime)
 def test_rt06_shadow_runtime_sends_nothing_and_logs_would(tmp_path):
-    cfgp = write_config(tmp_path, shadow=True, owner=None)
+    cfgp = write_config(tmp_path, shadow=True)
     sink = memory_sink()
     Brain = script_brain_class()
 
@@ -291,7 +291,7 @@ def test_rt09_stop_interrupts_the_rebuild_wait(tmp_path):
 # ------------------------------------------------------------------ RT-10
 @pytest.mark.parametrize("shadow", [False, True])
 def test_rt10_stop_from_another_thread_saves_once_and_exits(tmp_path, shadow):
-    cfgp = write_config(tmp_path, shadow=shadow, owner=None if shadow else "brain")
+    cfgp = write_config(tmp_path, shadow=shadow)
     Brain = script_brain_class()
     FakeLink.instances.clear()
     runtime = make_runtime(cfgp, tmp_path / "state.json", clock=OffsetClock(), brain_factory=Brain,

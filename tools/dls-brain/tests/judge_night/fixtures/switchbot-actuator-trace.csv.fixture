@@ -1,0 +1,15 @@
+scenario,elapsed_ms,level
+set_position,0,25
+set_position,32800,26
+failed_open,0,100
+failed_open,32800,0
+failed_set_position,0,25
+failed_set_position,32800,100
+slow_close,0,0
+slow_close,188800,0
+hand_pull,302000,0
+navigator_up,0,100
+navigator_down,0,0
+paired_rounding,2000,0
+paired_rounding,2000,1
+unknown,0,-

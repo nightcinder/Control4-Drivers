@@ -43,7 +43,7 @@ def test_invalid_room_refused_others_run(house_config) -> None:
         "profile": "nonexistent_profile",
         "source": "sensor",
         "sensors": ["bar_epp"],
-        "lights": [999],
+        "lights": [{"id": 999, "name": "Test Light"}],
     }
     cfg = load_config_dict(raw)
     assert "bad_room" in cfg.room_errors

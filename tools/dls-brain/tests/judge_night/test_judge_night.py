@@ -8,7 +8,7 @@ import pytest
 import judge_night_harness as H
 from judge_night_harness import CLEAR, LEVEL, LIGHT, PIR, PRESENCE, ROOM, SENSOR
 from dls.brain import ArrivalTriggerEvent, PhoneEvent, RobotEvent, SceneEvent
-from dls.config import ConfigError, load_config_dict
+from dls.config import ConfigError
 
 
 def _edges(rig, room=ROOM):
@@ -544,7 +544,7 @@ REMOVED_KEYS = {
 
 def _rejection(doc, key, *, sensor_key=False):
     try:
-        config = load_config_dict(doc, location=H.LOCATION)
+        config = H.load_fixture(doc)
     except ConfigError as exc:
         diagnostics = [str(exc)]
     else:
@@ -602,7 +602,7 @@ def test_j14_bad_container_reports_config_error(container):
     doc = H.house()
     doc[container] = ["malformed"]
     try:
-        load_config_dict(doc, location=H.LOCATION)
+        H.load_fixture(doc)
     except ConfigError as exc:
         assert container in str(exc)
     except (AttributeError, TypeError) as exc:
@@ -615,17 +615,17 @@ def test_j14_bad_container_reports_config_error(container):
 def test_j14_invalid_declaration_refuses_room_only(problem):
     doc = H.house()
     doc["sensors"]["good"] = H.sensor("good")
-    doc["rooms"]["good_room"] = {"profile": "judge", "source": "sensor", "lights": [102], "sensors": ["good"]}
+    doc["rooms"]["good_room"] = {"profile": "judge", "source": "sensor", "lights": [H.light(102, "Hall Light")], "sensors": ["good"]}
     if problem == "class":
         doc["sensors"][SENSOR].pop("class")
     else:
         doc["sensors"]["duplicate"] = H.sensor("duplicate")
         doc["sensors"]["duplicate"]["host"] = doc["sensors"][SENSOR]["host"]
-        doc["rooms"]["duplicate_room"] = {**doc["rooms"][ROOM], "sensors": ["duplicate"], "lights": [103]}
+        doc["rooms"]["duplicate_room"] = {**doc["rooms"][ROOM], "sensors": ["duplicate"], "lights": [H.light(103, "Stair Light")]}
     if not H.NATIVE_CORE:
         doc = H.baseline_document(doc)
     try:
-        config = load_config_dict(doc, location=H.LOCATION)
+        config = H.load_fixture(doc)
     except ConfigError as exc:
         assert problem == "host" and "host" in str(exc).lower()
         return
@@ -642,7 +642,7 @@ def test_j14_sensor_room_may_omit_hours():
     doc = H.house()
     if not H.NATIVE_CORE:
         doc = H.baseline_document(doc)
-    config = load_config_dict(doc, location=H.LOCATION)
+    config = H.load_fixture(doc)
     assert ROOM in config.rooms, f"valid sensor room without hours was refused: {config.alerts}"
     assert config.rooms[ROOM].hours is None
 
@@ -773,27 +773,12 @@ def test_j16_never_connected_is_down_from_startup(rig_factory):
     assert any(e.kind == "to_fallback" and e.t == started + 180 for e in rig.edges())
 
 
-@pytest.mark.parametrize(
-    ("hour", "minute", "level"),
-    [(6, 30, 8), (6, 55, 15), (9, 0, 0)],
-    ids=["mid-ramp", "quiet-after-wake", "outside-window"],
-)
-def test_j16_late_start_wake_uses_clock_level(rig_factory, hour, minute, level):
+def test_j16_start_outside_wake_window(rig_factory):
     sid, room = "bedroom_epp", "upstairs"
     doc = H.house(room=room, sensors={sid: H.sensor(sid)}, wake=True, lifx=True)
-    rig = rig_factory("dls2", H.clock(hour, minute), document=doc)
+    rig = rig_factory("dls2", H.clock(9), document=doc)
     rig.advance(2)
-    assert rig.level() == level, f"late start at {hour:02}:{minute:02} did not come up at {level}%"
-    if level:
-        first = rig.commands(delivered=True)[0]
-        assert first.value == level and first.fade_ms <= 1000, "startup replayed a missed wake fade"
-    else:
-        _dark(rig, room)
-    if hour == 6 and minute == 55:
-        rig.at(H.clock(6, 59, 59))
-        assert rig.level() == 15
-        rig.at(H.clock(7, 15, 1), step=1)
-        assert rig.level() == 0, "late wake did not run its quiet end"
+    _dark(rig, room)
 
 
 def test_j17_offline_light_back_in_line(rig_factory):
@@ -871,8 +856,8 @@ def test_j19_arrival_forces_home_15m(rig_factory):
     doc = H.house()
     doc["rooms"][ROOM]["arrival"] = True
     doc["rooms"]["scheduled"] = {
-        "profile": "judge", "owner": "brain", "source": "assumed", "hours": "18:00..23:00",
-        "lights": [LIGHT + 1],
+        "profile": "judge", "source": "assumed", "hours": "18:00..23:00",
+        "lights": [H.light(LIGHT + 1, "Entry Light")],
     }
     rig = rig_factory("dls2", H.clock(20), document=doc, home=False)
     rig.advance(6 * 60, step=10)
@@ -894,38 +879,12 @@ def test_j19_arrival_forces_home_15m(rig_factory):
     assert rig.level(LIGHT + 1) == 0, "phone Away did not take over after forced Home and normal debounce"
 
 
-@pytest.mark.parametrize("walk_in", [False, True], ids=["quiet-at-wake", "quiet-at-07"])
-def test_j20_wake_quiet_end(rig_factory, walk_in):
-    sid, room = "bedroom_epp", "upstairs"
-    doc = H.house(room=room, sensors={sid: H.sensor(sid)}, wake=True, lifx=True)
-    doc["profiles"]["judge"].update(curve=[["00:00", 15], ["12:00", 15]], off_delay="20s")
-    rig = rig_factory("dls2", H.clock(6, 14), document=doc)
-    rig.at(H.clock(6, 45), step=5)
-    assert rig.level() == 15
-    if walk_in:
-        rig.at(H.clock(6, 50))
-        rig.binary(sid, PIR, True)
-        rig.binary(sid, PRESENCE, True)
-        rig.at(H.clock(6, 59, 40))
-        rig.binary(sid, PIR, False)
-        rig.binary(sid, PRESENCE, False)
-    fade = H.clock(7, 15 if walk_in else 0).timestamp()
-    rig.at(fade - 1)
-    assert rig.level() == 15, "wake ended before 15 minutes of vacancy"
-    rig.at(fade + 3, step=1)
-    assert any(cmd.value < 15 for cmd in rig.commands(fade, delivered=True)), "5 min wake fade did not start at quiet end"
-    rig.at(fade + 150, step=5)
-    assert 0 < rig.level() < 15, "wake fade did not progress gradually"
-    rig.at(fade + 301, step=5)
-    assert rig.level() == 0, "wake fade did not finish in 5 min"
-
-
 def test_j21_fallback_entry_uses_same_step_away(rig_factory):
     doc = H.house(hours="14:00..16:00")
     scheduled_light = LIGHT + 1
     doc["rooms"]["scheduled"] = {
-        "profile": "judge", "owner": "brain", "source": "assumed", "hours": "14:00..16:00",
-        "lights": [scheduled_light],
+        "profile": "judge", "source": "assumed", "hours": "14:00..16:00",
+        "lights": [H.light(scheduled_light, "Entry Light")],
     }
     rig = rig_factory("dls2", H.clock(14), document=doc)
     rig.advance(5)

@@ -1,4 +1,21 @@
-# v4.3 night judge result
+# Night judge result (v4.4)
+
+## Round 5 (v4.4, spec f207417)
+
+Tests written by Sol (judge6); counts verified by the main run on `f207417` (code still v4.3, b2c4d6e) on 2026-12-05 16:16-16:36.
+
+| Suite | Result on the v4.3 code |
+|---|---|
+| `tests/judge_night` | 59 failed, 289 passed. Every failure is a new or revised v4.4 case: J25 (guard after receipt, repeated endpoint), J26 restart, J32 `wake_occupied_only`, J33 `curtain_no_weather`, J34 `curtain_no_alerts`, J35 `clearing_no_rise`, J36 `whole_house_switch`, J37 `away_lamp_and_vacation`, J39 `shipped_house_yaml`, J40 `names_in_alerts`, J41 `fallback_return_when_ready`, J42 `save_on_change`, J43 `bedroom_daylight`. No collection or import errors. |
+| old brain suite (`tests`, without judge_night) | 18 failed, 257 passed. All failures are in tests moved to v4.4 expectations: `test_judge_v8_wakeoff.py` (wake only in an occupied room, OR21), `test_judge_faults.py::test_OPUS_SG2_live_room_needs_no_owner` (OR25), `test_judge_r4.py::test_R4_16_not_responding_alert_clears_when_light_responds` (names, 7.10), `rt/test_runtime.py` shadow guard and shadow drain (7.9). |
+| c4sim | Failing: `actuator_curtain_protocol` (level from 1004, not 1001; -1 as `-`) and `switchbot_actuator_real_sequence` (J38, real SwitchBot driver against the actuator). Green: `dls_vacation` 5/5 (DLS 1 golden offsets), `dls_actuator_protocol` 42/42. |
+| presence | 27 passed. |
+
+`tests/legacy_room_gate.py` is a test-only bridge that lets lighting tests of unrelated rules run on the v4.3 room gate. It does nothing once `RoomConfig` has no `owner` field, so it cannot mask the v4.4 build. J36 and J39 do not use it.
+
+Run c4sim with `TZ=EST5EDT` (Windows) or `TZ=America/New_York` (Linux) for the DLS 1 golden dates: `python tools/c4sim/run.py test switchbot_actuator_real_sequence`, `... test actuator_curtain_protocol`, `... test dls_vacation`, `... test all`.
+
+# v4.3 night judge result (history)
 
 ## Round-4 curtain amendment
 

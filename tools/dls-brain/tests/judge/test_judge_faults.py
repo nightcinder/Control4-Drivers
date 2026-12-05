@@ -356,8 +356,8 @@ def test_F21a_SOL7b_stepped_end_fade_ends_on_time_not_early(jcfg, tmp_path):
         fail(f"337 at {early:.2f} at 22:34:30; the fade must end exactly at 22:35", r, 337, "22:29", "22:36")
 
 
-def test_F21b_wake_reaches_15_at_0645_not_0644(jcfg, tmp_path):
-    r = rig_at(jcfg, DEC2, "06:00", tmp_path)
+def test_F21b_assumed_wake_reaches_15_at_0645_not_0644(tmp_path):
+    r = rig_at(A.judge_config(A.assumed_bedroom), DEC2, "06:00", tmp_path)
     safe_run(r, "06:46")
     a, b = r.level(337, r.t("06:44:30")), r.level(337, r.t("06:45:00"))
     if a >= 14.99 or b < 14.99:
@@ -467,7 +467,11 @@ def test_F31_OPUS11b_assumed_room_light_at_0_gets_on_from_off(jcfg, tmp_path):
     min_on (5) over 30 s, not a 1-point drift."""
     def dusk(d):
         d["profiles"]["lamps"]["curve"] = [["sunset-60", 0], ["18:00", 0], ["19:00", 50], ["21:00", 50], ["23:30", 35]]
-        d["rooms"]["downstairs_lamps"]["lights"] = [480, 478, {"id": 476, "min_on": 5}]
+        d["rooms"]["downstairs_lamps"]["lights"] = [
+            {"id": 480, "name": "Living Room Lamp"},
+            {"id": 478, "name": "Lounge Lamp"},
+            {"id": 476, "name": "Den Lamp", "min_on": 5},
+        ]
     cfg = A.judge_config(dusk)
     r = rig_at(cfg, DEC2, "15:00", tmp_path)
     safe_run(r, "18:10")
@@ -485,35 +489,36 @@ def test_F32_OPUS11c_hand_off_in_occupied_hand_level_room_is_turned_back_on(jcfg
         fail("light switched off by hand stayed off with a (still) person in the laundry", r, 568, "23:14", "23:16")
 
 
-def test_F30_SOL9c_dls_owned_room_gets_no_scene_command(jcfg, tmp_path):
-    def dls_owned(d):
-        d["rooms"]["downstairs_lamps"]["owner"] = "dls"
-        d["rooms"]["living_room"]["owner"] = "dls"
-    cfg = A.judge_config(dls_owned)
+def test_F30_SOL9c_disabled_room_gets_no_scene_command(tmp_path):
+    def disable_lamps(d):
+        d["rooms"]["downstairs_lamps"]["enabled"] = False
+        d["scenes"]["Downstairs"]["Dinner"][331] = 60
+    cfg = A.judge_config(disable_lamps)
     r = rig_at(cfg, DEC2, "18:00", tmp_path)
     r.scene("18:30", "Downstairs", "Dinner")
     safe_run(r, "18:31")
-    c = [e for e in r.cmds(None, "18:30", "18:31") if e.cmd.light_id in (476, 478, 480, *LIVING)]
-    if c:
-        fail("command sent to a light in a DLS-owned room", r, None, "18:30", "18:31")
+    scene_ids = {e.cmd.light_id for e in r.cmds(None, "18:30", "18:31") if e.cmd.transition == "scene"}
+    if scene_ids != {331}:
+        fail("Dinner did not drive only the enabled Living Room light", r, None, "18:30", "18:31")
 
 
-def test_OPUS_SG2_room_owner_defaults_to_dls(tmp_path):
-    """Spec 10: `owner` defaults to `dls`; the brain sends nothing to such a room."""
-    from dls.config import load_config_dict
-    cfg = load_config_dict(A.house_dict())
+def test_OPUS_SG2_live_room_needs_no_owner(tmp_path):
+    """Spec v4.4 7.9: live automation drives enabled rooms without an owner key."""
+    cfg = A.judge_config()
     r = rig_at(cfg, DEC2, "18:59", tmp_path, ambient={"bar_epp": 0.2})
     r.person("living_room", "19:00", "19:30")
     safe_run(r, "19:01")
-    if r.cmds():
-        fail("brain commanded lights of rooms with no owner key (default must be dls)", r)
+    lit = {entry.cmd.light_id for entry in r.cmds(kind="SET")
+           if entry.cmd.transition == "walk_in" and entry.cmd.value > 0}
+    if not set(LIVING) <= lit:
+        fail("live automation skipped an enabled Living Room without an owner key", r)
 
 
 def test_F34_OPUS11e_bad_profile_refuses_only_its_rooms():
     def bad(d):
         d["profiles"]["garage"] = {"hand": "full", "curve": [["00:00", 50]], "colour": "blue"}
         d["rooms"]["garage"] = {"profile": "garage", "source": "assumed", "hours": "18:00..22:00",
-                                "lights": [999], "owner": "brain"}
+                                "lights": [{"id": 999, "name": "Test Garage Light"}]}
     try:
         cfg = A.judge_config(bad)
     except Exception as exc:
@@ -622,11 +627,11 @@ def test_F24_SOL7e_anchors_pushed_to_same_minute_keep_list_order():
     assert not bad, f"curve at the pushed anchors {got}, expected {want}"
 
 
-def test_F25c_F21b_SOL8f_wake_and_scene_fades_come_from_the_table(jcfg, tmp_path):
-    """Spec 7 and 8.3: the fade is chosen by the transition table only. Wake: 15
+def test_F25c_F21b_SOL8f_assumed_wake_and_scene_fades_come_from_the_table(tmp_path):
+    """Spec v4.4 7.3 keeps assumed-room wake timing. Wake: 15
     one-point steps, each a 60 s fade that ENDS on its 2-minute mark (06:17 ...
     06:45). Scene: 2 s for the lights the brain moves."""
-    r = rig_at(jcfg, DEC2, "06:00", tmp_path)
+    r = rig_at(A.judge_config(A.assumed_bedroom), DEC2, "06:00", tmp_path)
     r.scene("18:30", "Downstairs", "Dinner")
     safe_run(r, "18:31")
     wake = [e for e in sets(r, 337, "06:10", "06:46") if e.cmd.value > 0]

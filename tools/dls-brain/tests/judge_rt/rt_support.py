@@ -93,13 +93,10 @@ class OffsetClock:
 
 
 # --------------------------------------------------------------- configs
-def write_config(tmp_path: Path, *, shadow: bool = False, owner: str | None = "brain",
+def write_config(tmp_path: Path, *, shadow: bool = False,
                  mutate: Callable[[dict], None] | None = None, name: str = "house.yaml") -> Path:
     raw = yaml.safe_load(HOUSE_YAML.read_text(encoding="utf-8"))
     raw["shadow"] = shadow
-    if owner is not None:
-        for room in raw["rooms"].values():
-            room["owner"] = owner
     if mutate is not None:
         mutate(raw)
     p = tmp_path / name

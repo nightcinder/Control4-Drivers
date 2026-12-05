@@ -176,7 +176,7 @@ def test_r4_l_lines_per_minute_logged_each_minute(tmp_path, monkeypatch):
         return await real_sleep(0.5 if delay == 60 else delay, *a, **k)
 
     monkeypatch.setattr(asyncio, "sleep", scaled)
-    cfgp = write_config(tmp_path, shadow=True, owner=None)
+    cfgp = write_config(tmp_path, shadow=True)
     sink = memory_sink()
 
     async def body():

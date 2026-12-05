@@ -39,8 +39,7 @@ REPO = Path(__file__).resolve().parents[4]
 
 @pytest.fixture(scope="module")
 def cfg6():
-    """House config as spec v6/v7 section 10 writes it, every room owner: brain,
-    with the judge's test copy `tv_epp` in the great room (two EPPs)."""
+    """House config with the judge's test copy `tv_epp` in the great room."""
     return A.judge_config_v6()
 
 
@@ -51,11 +50,6 @@ def cfgh():
         return A.judge_config_house()
     except ConfigError as exc:
         pytest.fail(f"the loader refuses the shipped config/house.yaml: {exc}")
-
-
-def _all_dls(d):
-    for room in d["rooms"].values():
-        room.pop("owner", None)
 
 
 def rig_at(cfg, day: datetime, hhmm: str, tmp, **kw) -> Rig:
@@ -328,13 +322,13 @@ def test_R4_12_a_on_walk_in_waits_for_the_reconcile_snap(cfg6, tmp_path):
 
 # ------------------------------------------------------------- R4-13 shadow src=dls (M1)
 def test_R4_13_shadow_dls_writes_are_src_dls_not_overrides(tmp_path):
-    """Spec v7 9.5 / 13 step 5 (M1). Shadow mode, every room owned by DLS. A person
+    """Spec v7 9.5 / 13 step 5 (M1). Whole-house shadow mode. A person
     is in the living room 20:00-23:00. The old DLS writes the ceilings: 45 at
     20:00:00.3 (its walk-in) and 40 at 21:30 (its own drift). These are not
     hands: the writer log marks every report of 331 `src=dls` (none `unknown`),
     and the would-be log keeps following the curve (would-be SETs to 331 after
     21:31, the curve falls from 45 at 21:00 to 30 at 22:30)."""
-    cfg = A.judge_config_v6(_all_dls, top={"shadow": True})
+    cfg = A.judge_config_v6(top={"shadow": True})
     r = rig_at(cfg, DEC2, "19:50", tmp_path)
     r.person("living_room", "20:00", "23:00", s1=False)
     for lid in LIVING:
@@ -359,14 +353,14 @@ def test_R4_13_shadow_dls_writes_are_src_dls_not_overrides(tmp_path):
 
 # ------------------------------------------------------------- R4-14 shadow scenes (M2)
 def test_R4_14_shadow_scene_is_held_in_memory(tmp_path):
-    """Spec v7 9.1 / 13 step 5 (M2). Shadow mode, every room owned by DLS. The
+    """Spec v7 9.1 / 13 step 5 (M2). Whole-house shadow mode. The
     downstairs lamps are lit by the would-be hours start fade (sunset-60 is
     about 15:58). At 19:00 the keypad presses Downstairs / Dinner: the actuator
     sends the `S` line (its ApplyScene is called from the same keypad event) and
     DLS sets 478 to 75 and 476 to 50 at 19:00:00.5. The brain holds both lamps as
     a scene in memory: no would-be command to 478 or 476 from 19:00:06 to 23:00
     (the scene holds until the room's hours end at 23:30)."""
-    cfg = A.judge_config_v6(_all_dls, top={"shadow": True})
+    cfg = A.judge_config_v6(top={"shadow": True})
     r = rig_at(cfg, DEC2, "15:30", tmp_path)
     r.scene("19:00", "Downstairs", "Dinner")
     r.dls_write("19:00:00.5", 478, 75)
@@ -451,10 +445,10 @@ def test_R4_15b_unwritable_state_file_never_crashes_or_sleeps(cfg6, tmp_path, mo
 def test_R4_16_not_responding_alert_clears_when_light_responds(cfg6, tmp_path):
     """Spec v7 13 step 3 (alerts are the conditions active now). The laundry's two
     next SETs are lost on the way to the device (answered OK, no effect), so the
-    20:00 walk-in and its retry never act: the brain alerts that 568 is not
+    20:00 walk-in and its retry never act: the brain alerts that Laundry is not
     responding (seen at 20:01:30). The person leaves at 20:05; the vacancy SET 0
     reaches the light and is confirmed by its report, so by 20:08 no alert names
-    568 any more."""
+    Laundry any more (v4.4 7.10)."""
     r = rig_at(cfg6, DEC2, "19:58", tmp_path)
     r.call("19:59", lambda: r.act.ignore_commands(568, "SET", 2))
     r.person("laundry", "20:00", "20:05", s1=False)
@@ -462,12 +456,13 @@ def test_R4_16_not_responding_alert_clears_when_light_responds(cfg6, tmp_path):
     r.call("20:01:30", lambda: seen.__setitem__("a", list(A.brain_alerts(r.brain))))
     safe_run(r, "20:08")
     v = []
-    if not any("568" in a for a in seen.get("a", [])):
-        v.append(f"no 'not responding' alert naming 568 at 20:01:30 (alerts: {seen.get('a')})")
+    active_alerts = seen.get("a", [])
+    if not any("Laundry" in a and "not responding" in a.lower() and "568" not in a for a in active_alerts):
+        v.append(f"no 'not responding' alert naming Laundry at 20:01:30 (alerts: {active_alerts})")
     confirmed = [d for d in r.act.delivered if d.light_id == 568 and d.kind == "SET" and d.time >= r.t("20:05")]
     if not confirmed:
         v.append("harness: no SET reached 568 after 20:05 (no vacancy command?)")
-    left = [a for a in A.brain_alerts(r.brain) if "568" in a]
+    left = [a for a in A.brain_alerts(r.brain) if "Laundry" in a or "568" in a]
     if left:
         v.append(f"alert still active at 20:08 after 568 confirmed a command: {left}")
     if v:

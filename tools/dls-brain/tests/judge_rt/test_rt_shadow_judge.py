@@ -19,7 +19,7 @@ T0 = datetime(2026, 12, 2, 18, 0, 0, tzinfo=HOME_TZ)
 
 @pytest.fixture(scope="module")
 def cfg(tmp_path_factory):
-    return load_cfg(write_config(tmp_path_factory.mktemp("rt_sj"), shadow=True, owner=None))
+    return load_cfg(write_config(tmp_path_factory.mktemp("rt_sj"), shadow=True))
 
 
 def rec(sec: float, stream: str, line: str) -> dict:
@@ -75,7 +75,7 @@ def test_rt14_cli_writes_report(cfg, tmp_path):
     p = tmp_path / "trace.jsonl"
     p.write_text("".join(json.dumps(r) + "\n" for r in clean_trace()), encoding="utf-8")
     out = tmp_path / "report.md"
-    code = SJ.main([str(p), "--config", str(write_config(tmp_path, shadow=True, owner=None, name="c.yaml")),
+    code = SJ.main([str(p), "--config", str(write_config(tmp_path, shadow=True, name="c.yaml")),
                     "--out", str(out)])
     assert code == 0
     md = out.read_text(encoding="utf-8")
