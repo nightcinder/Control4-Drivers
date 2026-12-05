@@ -1,5 +1,5 @@
 import asyncio
-from datetime import timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 import threading
 import time
@@ -8,8 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from dls.brain import AutomationEvent, Brain, PhoneEvent, SceneEvent, SensorEvent
-from dls2rt.runtime import Runtime, ShadowRequiredError
+from dls.brain import AutomationEvent, Brain, PhoneEvent, SceneEvent, SensorEvent, SensorLinkEvent
+from dls2rt.runtime import Clock, Runtime, ShadowRequiredError
 from dls2rt.shadowlog import MemorySink
 
 HOUSE = Path(__file__).resolve().parents[2] / "config" / "house.yaml"
@@ -92,31 +92,24 @@ def test_runtime_step_failure_early_wake_and_shutdown(tmp_path, monkeypatch, sha
     asyncio.run(run())
 
 
-def test_pending_input_and_subsecond_deadline(tmp_path, monkeypatch):
+def test_pending_input_replays_link_before_sensor_state(tmp_path, monkeypatch):
     monkeypatch.setenv("DLS2_SHADOW_ONLY", "0")
 
     async def run():
         stepped = asyncio.Event()
         calls = []
 
-        class DeadlineBrain(Brain):
-            deadline = None
-
-            def next_deadline(self):
-                return self.deadline
-
+        class RecordingBrain(Brain):
             def step(self, now, events):
                 calls.append((now, events))
-                if len(calls) == 1:
-                    self.deadline = now + timedelta(milliseconds=60)
-                if len(calls) > 1 and now >= self.deadline:
-                    self.deadline = None
-                    stepped.set()
-                return super().step(now, events)
+                result = super().step(now, events)
+                stepped.set()
+                return result
 
-        runtime = Runtime(HOUSE, tmp_path / "state.json", brain_factory=DeadlineBrain,
+        runtime = Runtime(HOUSE, tmp_path / "state.json", brain_factory=RecordingBrain,
                           link_factory=Link)
         runtime.phone("phone", True)
+        runtime.submit(SensorLinkEvent("bar_epp", True, None))
         runtime.submit(SensorEvent("bar_epp", occupancy=True))
         task = asyncio.create_task(runtime.run())
         try:
@@ -124,8 +117,11 @@ def test_pending_input_and_subsecond_deadline(tmp_path, monkeypatch):
         finally:
             await runtime.stop()
             await asyncio.wait_for(task, 2)
-        assert calls[0][1] == [PhoneEvent("phone", True), SensorEvent("bar_epp", occupancy=True)]
-        assert 0.055 <= (calls[-1][0] - calls[0][0]).total_seconds() < 0.15
+        assert calls[0][1] == [
+            SensorLinkEvent("bar_epp", True, None),
+            PhoneEvent("phone", True),
+            SensorEvent("bar_epp", occupancy=True),
+        ]
 
     asyncio.run(run())
 
@@ -148,15 +144,17 @@ def test_shadow_guard_refuses_live_config_before_start(tmp_path, monkeypatch, gu
     assert not state.exists()
 
 
-def test_past_deadline_waits_at_least_ten_milliseconds(tmp_path):
+def test_tick_waits_at_least_ten_milliseconds(tmp_path):
+    class NearTickClock(Clock):
+        def now(self):
+            return datetime(2026, 12, 2, 12, 0, 0, 999_999, tzinfo=UTC)
+
     async def run():
-        runtime = Runtime(HOUSE, tmp_path / "state.json")
+        runtime = Runtime(HOUSE, tmp_path / "state.json", clock=NearTickClock())
         runtime._queue = asyncio.Queue()
-        brain = Mock()
-        brain.next_deadline.return_value = runtime.clock.now() - timedelta(seconds=1)
         loop = asyncio.get_running_loop()
         start = loop.time()
-        assert await runtime._sleep_until_step(brain) == []
+        assert await runtime._sleep_until_step(Mock()) == []
         assert loop.time() - start >= 0.01 - time.get_clock_info("monotonic").resolution
 
     asyncio.run(run())

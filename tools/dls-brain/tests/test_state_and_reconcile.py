@@ -10,11 +10,10 @@ from dls.brain import (
     Brain,
     LightReportEvent,
     PhoneEvent,
-    RobotEvent,
-    SceneEvent,
     SensorEvent,
     SnapEvent,
 )
+from tests.conftest import sensor_baseline, sensor_link
 from dls.curve import HOME_TZ
 from dls.state import (
     LastColourCommand,
@@ -78,7 +77,7 @@ def test_state_rows_across_restart(house_config, tmp_path: Path) -> None:
 
     # Row 1 (override), Row 2 (last cmd), Row 3 (last colour), Row 4 (occupancy clearing),
     # Row 6 (walk_in_level), Row 7 (robot latch & gone time), Row 8 (arrival_end_time),
-    # Row 9 (wake_early_end), Row 10 (house/latch), Row 11 (degraded)
+    # Row 9 (wake_early_end), Row 10 (house/latch)
     b = Brain(house_config, state_path=p)
     b.state.overrides[331] = OverrideRecord(level=70, is_off=False, kind="hand", set_time=t)
     b.state.last_level_cmds[333] = LastLevelCommand(45.0, 45, t, t + timedelta(seconds=2), "walk_in")
@@ -95,8 +94,6 @@ def test_state_rows_across_restart(house_config, tmp_path: Path) -> None:
     b.state.rooms["upstairs"].wake_early_end_level = 15
     b.state.house.home = False
     b.state.house.presence_latch = True
-    b.state.rooms["laundry"].degraded = True
-    b.state.rooms["laundry"].degraded_since = t - timedelta(minutes=5)
     b.save()
 
     t_restart = t + timedelta(seconds=10)
@@ -104,7 +101,12 @@ def test_state_rows_across_restart(house_config, tmp_path: Path) -> None:
     # Reconcile via SNAP: 331 is overridden (ignored), 333 matches 45
     cmds = b2.step(
         t_restart,
-        [SnapEvent([_lutron_rep(331, 40, t_restart), _lutron_rep(333, 45, t_restart)])],
+        [
+            sensor_link("bar_epp"),
+            sensor_link("bedroom_epp"),
+            *sensor_baseline("laundry_ep1", occupied=True),
+            SnapEvent([_lutron_rep(lid, level, t_restart) for lid, level in [(331, 40), (333, 45), (335, 45), (568, 80)]]),
+        ],
     )
     # Sensor room awaiting sensor reread within 30s -> no on/off commands sent
     assert not [c for c in cmds if c.light_id in (331, 333, 335)]
@@ -112,7 +114,6 @@ def test_state_rows_across_restart(house_config, tmp_path: Path) -> None:
     assert b2.state.rooms["laundry"].walk_in_level == 80
     assert b2.state.rooms["laundry"].robot_dark_latch is True
     assert b2.state.house.presence_latch is True
-    assert b2.state.rooms["laundry"].degraded is True
     assert b2.state.rooms["upstairs"].wake_early_end_level == 15
 
     # Row 5: Vacancy snapshot (150 s life) survives restart and enables grace restore
@@ -124,13 +125,16 @@ def test_state_rows_across_restart(house_config, tmp_path: Path) -> None:
     b3.save()
     t_back = t + timedelta(seconds=40)
     b4 = Brain.from_state_file(house_config, p, restarted_at=t_back)
-    b4.step(t_back, [SnapEvent([_lutron_rep(331, 0, t_back), _lutron_rep(333, 0, t_back), _lutron_rep(335, 0, t_back)])])
+    b4.step(t_back, [
+        SnapEvent([_lutron_rep(lid, 0, t_back) for lid in (331, 333, 335)]),
+        *sensor_baseline("bar_epp"),
+    ])
     cmds_gr = b4.step(
         t_back + timedelta(seconds=1),
-        [SensorEvent("tv_epp", occupancy=True, pir=True, track=True)],
+        [SensorEvent("bar_epp", occupancy=True, pir=True)],
     )
     assert len(cmds_gr) == 3
-    assert all(c.transition == "grace_restore" and c.fade_ms == 1000 and c.priority for c in cmds_gr)
+    assert all(c.transition == "grace_restore" and c.fade_ms == 30000 and not c.priority for c in cmds_gr)
 
 
 def test_reconcile_9_3_all_cells(house_config) -> None:
@@ -140,6 +144,7 @@ def test_reconcile_9_3_all_cells(house_config) -> None:
     b.state.rooms["downstairs_lamps"].occupancy = "people"
     b.state.last_level_cmds[478] = LastLevelCommand(50.0, 50, t - timedelta(minutes=1), t, "drift")
     b.state.last_level_cmds[476] = LastLevelCommand(50.0, 50, t - timedelta(minutes=1), t, "drift")
+    b.state.last_level_cmds[480] = LastLevelCommand(50.0, 50, t - timedelta(minutes=1), t, "drift")
 
     # Cell 1: saved override -> nothing even if report differs
     b.state.overrides[331] = OverrideRecord(level=60, is_off=False, kind="hand", set_time=t - timedelta(minutes=5))
@@ -161,6 +166,7 @@ def test_reconcile_9_3_all_cells(house_config) -> None:
         t,
         [
             AutomationEvent(True),  # the actuator's `A on` after AUTH (spec v6 9.4: brain starts off)
+            *(sensor_link(sensor_id) for sensor_id in house_config.sensors),
             SnapEvent(
                 [
                     _lutron_rep(331, 20, t),
@@ -171,6 +177,7 @@ def test_reconcile_9_3_all_cells(house_config) -> None:
                     _lutron_rep(337, 25, t),
                     _lifx_rep(478, 50, 50, 2500, t),
                     _lifx_rep(476, 50, 50, 2500, t),
+                    _lifx_rep(480, 50, 50, 2500, t),
                 ]
             )
         ],
@@ -185,8 +192,8 @@ def test_reconcile_9_3_all_cells(house_config) -> None:
         t + timedelta(seconds=1),
         [
             SensorEvent("laundry_ep1", occupancy=False, pir=False),
-            SensorEvent("tv_epp", occupancy=True, pir=True, track=True),
-            SensorEvent("bar_epp", occupancy=True, pir=True, track=True),
+            SensorEvent("bar_epp", occupancy=True, pir=False),
+            SensorEvent("bedroom_epp", occupancy=True, pir=False),
         ],
     )
     # Only 568 gets a vacancy fade-off command, once the laundry sensor is re-read
@@ -224,7 +231,9 @@ def test_lifx_two_report_hand_and_lutron_single_report(house_config) -> None:
 def test_hand_level_laundry_re_on_and_clear_ends_visit(house_config) -> None:
     t = datetime(2026, 12, 2, 12, 0, tzinfo=HOME_TZ)
     b = Brain(house_config)
-    b.step(t, [SnapEvent([_lutron_rep(568, 0, t)]), SensorEvent("laundry_ep1", occupancy=True, pir=True)])
+    before = t - timedelta(seconds=1)
+    b.step(before, [SnapEvent([_lutron_rep(568, 0, before)]), *sensor_baseline("laundry_ep1")])
+    b.step(t, [SensorEvent("laundry_ep1", occupancy=True, pir=True)])
     # Walk-in sets 80
     assert b.state.rooms["laundry"].walk_in_level == 80
 

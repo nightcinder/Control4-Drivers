@@ -10,14 +10,13 @@ the published `alerts`.
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
 import threading
 import time
 import urllib.parse
 
 import pytest
 
-from dls.brain import AckEvent, AutomationEvent, LinkDownEvent, PhoneEvent, SensorEvent, SnapEvent
+from dls.brain import AckEvent, AutomationEvent, LinkDownEvent, PhoneEvent, SensorEvent, SensorLinkEvent, SnapEvent
 from rt_support import (
     FakeLink, OffsetClock, as_set, cmd, logfmt, make_runtime, memory_sink, rt, run, script_brain_class,
     sink_records, wait_until, write_config,
@@ -26,6 +25,9 @@ from runtime_rig import Rig
 
 
 def laundry_occupied(rig: Rig) -> None:
+    rig.submit(SensorLinkEvent("laundry_ep1", True, frozenset({"occupancy", "pir"})))
+    rig.submit(SensorEvent("laundry_ep1", occupancy=False))
+    rig.submit(SensorEvent("laundry_ep1", pir=False))
     rig.submit(SensorEvent("laundry_ep1", occupancy=True))
     rig.submit(SensorEvent("laundry_ep1", pir=True))
 
@@ -171,67 +173,6 @@ def test_rt_wiring_ack_and_link_down_reach_the_brain(tmp_path):
 
 
 # ------------------------------------------------------------------ RT-08
-def test_rt08_next_deadline_stepped_within_50ms(tmp_path):
-    cfgp = write_config(tmp_path, shadow=False)
-    plan: dict = {"target": None, "hit": False}
-
-    def deadline(brain):
-        if plan["target"] is not None and not plan["hit"]:
-            return plan["target"]
-        return None
-
-    Brain = script_brain_class(deadline=deadline)
-    clock = OffsetClock()
-
-    async def body():
-        rig = await Rig(cfgp, tmp_path / "state.json", fake_link=True, brain_factory=Brain, clock=clock).start()
-        try:
-            assert await wait_until(lambda: Brain.instances and Brain.instances[-1].n >= 2, 4)
-            now = clock.now()
-            whole = now.replace(microsecond=0) + timedelta(seconds=1)
-            target = whole + timedelta(milliseconds=450)    # between two whole-second ticks
-            plan["target"] = target
-            rig.submit(PhoneEvent("judge", True))         # a step, so the new deadline is read at once
-            b = Brain.instances[-1]
-            assert await wait_until(lambda: any(t >= target for t in b.step_times), 3)
-            plan["hit"] = True
-            after = [t for t in b.step_times if t >= target]
-            late = (after[0] - target).total_seconds()
-            assert late <= 0.05, f"deadline stepped {late * 1000:.0f} ms late (limit 50 ms)"
-        finally:
-            await rig.stop()
-
-    run(body())
-
-
-def test_rt08_past_deadline_steps_at_once(tmp_path):
-    cfgp = write_config(tmp_path, shadow=False)
-    plan = {"until": -1}
-
-    def deadline(brain):
-        if brain.n < plan["until"]:
-            return brain.step_times[-1] - timedelta(seconds=1)
-        return None
-
-    Brain = script_brain_class(deadline=deadline)
-
-    async def body():
-        rig = await Rig(cfgp, tmp_path / "state.json", fake_link=True, brain_factory=Brain).start()
-        try:
-            assert await wait_until(lambda: Brain.instances and Brain.instances[-1].n >= 2, 4)
-            b = Brain.instances[-1]
-            start = b.n
-            plan["until"] = start + 4
-            rig.submit(PhoneEvent("judge", True))
-            assert await wait_until(lambda: b.n >= start + 4, 1.0), "a deadline in the past must step at once"
-            gaps = [b.step_mono[i + 1] - b.step_mono[i] for i in range(start, start + 3)]
-            assert max(gaps) <= 0.05, f"gaps between past-deadline steps: {gaps}"
-        finally:
-            await rig.stop()
-
-    run(body())
-
-
 def test_rt08_event_wakes_the_loop_at_once(tmp_path):
     cfgp = write_config(tmp_path, shadow=False)
     Brain = script_brain_class()

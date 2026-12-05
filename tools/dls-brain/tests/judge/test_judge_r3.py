@@ -25,7 +25,7 @@ from dls.curve import HOME_TZ
 DEC2 = datetime(2026, 12, 2, tzinfo=HOME_TZ)   # Wednesday, workday; Dec 3 is a workday too
 JUN20 = datetime(2026, 6, 20, tzinfo=HOME_TZ)  # Saturday
 LIVING = [331, 333, 335]
-ALL_ON = {"occupancy": True, "pir": True, "track": True}
+ALL_ON = {"occupancy": True, "pir": True}
 
 
 @pytest.fixture(scope="module")
@@ -170,7 +170,7 @@ def test_R3_04_state_saved_at_most_once_a_minute_with_lux_sampling(cfg6, tmp_pat
 
 
 # ------------------------------------------------------- R3-05 hand in end fade
-def test_R3_05_hand_during_end_fade_per_room_option(cfg6, tmp_path):
+def test_R3_05_hand_during_end_fade_per_room_option(tmp_path):
     """Spec v6 6 (`end_fade_raise`). One evening, three hands during hours-end fades:
     - Upstairs 337 (bedroom, `stay`): raised to 25 at 22:32 during the 22:30-22:35
       end fade. Above the fade line: stays at 25 until turned off by hand, no
@@ -181,7 +181,8 @@ def test_R3_05_hand_during_end_fade_per_room_option(cfg6, tmp_path):
     - Downstairs lamp 476 (shared, `1h`): raised to 60 at 23:40 during the
       23:30-00:00 end fade. Held 1 h (no command until 00:40), then faded off over
       `end_fade` (30 min): first fade step 00:40-00:41:30, off by 01:12."""
-    r = rig_at(cfg6, DEC2, "21:40", tmp_path)
+    cfg = A.judge_config_v6(A.assumed_bedroom)
+    r = rig_at(cfg, DEC2, "21:40", tmp_path)
     r.hand("22:32", 337, 25)
     r.hand("22:45", 482, 5)
     r.hand("23:40", 476, 60)
@@ -249,46 +250,10 @@ def test_R3_07_hand_colour_change_holds_colour_until_next_morning(cfg6, tmp_path
         fail("; ".join(problems), r, 478, "17:59", "+1 16:30")
 
 
-# ------------------------------------------------------- R3-08 PIR + presence
-def test_R3_08_lights_on_needs_pir_and_presence_to_agree(cfg6, tmp_path):
-    """Spec v6 8.1 (on-evidence). Laundry EP1 (PIR + mmWave, no tracking), 20:00,
-    outside the sensor night window:
-    - PIR alone for 2 s (a cat, or a person seen through the doorway): no light;
-    - mmWave presence alone for 2 min (static ghost): no light;
-    - PIR at 20:08:00, presence at 20:08:02: light, first command within 300 ms
-      of the second signal (S1), not before it.
-    Living room bar EPP, 19:59: PIR alone for 3 s (a cat; EPP tracking does not
-    see cats): no light."""
-    r = rig_at(cfg6, DEC2, "19:58", tmp_path)
-    r.sensor("19:59:00", "bar_epp", pir=True)
-    r.sensor("19:59:03", "bar_epp", pir=False)
-    r.sensor("20:00:00", "laundry_ep1", pir=True)
-    r.sensor("20:00:02", "laundry_ep1", pir=False)
-    r.sensor("20:03:00", "laundry_ep1", occupancy=True)
-    r.sensor("20:05:00", "laundry_ep1", occupancy=False)
-    r.sensor("20:08:00", "laundry_ep1", pir=True)
-    r.sensor("20:08:02", "laundry_ep1", occupancy=True)
-    r.sensor("20:10:00", "laundry_ep1", pir=False, occupancy=False)
-    safe_run(r, "20:09")
-    problems: list[str] = []
-    liv = [e for lid in LIVING for e in sets(r, lid, "19:58", "20:09") if e.cmd.value > 0]
-    if liv:
-        problems.append(f"living room lit on EPP PIR alone: {_fmt(liv[0])}")
-    early = [e for e in sets(r, 568, "20:00", "20:08:01.999") if e.cmd.value > 0]
-    if early:
-        problems.append(f"laundry lit on one signal alone: {_fmt(early[0])}")
-    on = [e for e in sets(r, 568, "20:08:02", "20:09") if e.cmd.value > 0]
-    if not on or on[0].time > r.t("20:08:02.3"):
-        problems.append("PIR then presence 2 s later: no light within 300 ms of the second signal"
-                        + (f" (first {_fmt(on[0])})" if on else ""))
-    if problems:
-        fail("; ".join(problems), r, None, "19:58", "20:09")
-
-
 # ------------------------------------------------------- R3-09 first start
 def test_R3_09_first_start_rulings(cfg6, tmp_path):
     """Spec v6 9.3 (first start, no state file), ruling 9.
-    A. 23:40, living room occupied (tracked person until 00:40), 331/333/335 on at
+    A. 23:40, living room occupied (person present until 00:40), 331/333/335 on at
        40: each is a hand override at 40. Nothing raises it; it joins the night
        glide (baseline 23:40, curve 15 there, 5 at midnight: about 13) and is at
        most 20 by 00:35; the room empties at 00:40 and is off by 00:50.

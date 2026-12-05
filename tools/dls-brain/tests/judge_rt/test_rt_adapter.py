@@ -12,7 +12,7 @@ import asyncio
 import pytest
 
 import fake_esphome as FE
-from dls.brain import SensorEvent, SensorLostEvent
+from dls.brain import SensorEvent, SensorLinkEvent, SensorLostEvent, SensorUnknownEvent
 from rt_support import as_set, load_cfg, load_presence, need, rt, run, wait_until, write_config
 
 HOSTS = {
@@ -38,7 +38,7 @@ def adapter(cfg, hosts=None):
 
 
 def only(ev: SensorEvent) -> dict:
-    return {k: getattr(ev, k) for k in ("occupancy", "pir", "track", "lux") if getattr(ev, k) is not None}
+    return {k: getattr(ev, k) for k in ("occupancy", "pir", "lux") if getattr(ev, k) is not None}
 
 
 def test_rt07_mapping_one_field_per_event(cfg):
@@ -55,8 +55,7 @@ def test_rt07_mapping_one_field_per_event(cfg):
     assert ("laundry_ep1", {"pir": True}) in got
     assert ("bar_epp", {"occupancy": True}) in got
     assert ("bar_epp", {"pir": False}) in got
-    # Adjudication 2: binary tracking alone is not motion (the target must move, Fable item 3)
-    assert ("bar_epp", {"track": True}) not in got, "tracking without target movement must not be motion"
+    assert len(got) == 4, "an undeclared tracking entity must not emit any input"
     assert all(len(only(e)) == 1 for e in evs), "inputs are never merged: one field per SensorEvent"
 
 
@@ -67,7 +66,7 @@ def test_rt07_unknown_entities_and_hosts_ignored(cfg):
     a.on_state("bar-epp.test", "temperature", 21.5, "C")
     a.on_state("other-device.test", "occupancy", True, None)    # not a configured sensor's host
     a.on_state("<bar_epp_ip>", "occupancy", True, None)          # the placeholder itself is never a host
-    assert not out, out
+    assert out == [SensorLinkEvent("bar_epp", True, None)]
     assert need(a, "hosts", "SensorAdapter")["bar_epp"] == "bar-epp.test"
 
 
@@ -124,6 +123,7 @@ def test_rt07_disconnect_one_lost_then_full_state_on_reconnect(cfg):
     a.on_state(h, "mmwave", True, None)        # unchanged values: still sent after a reconnect
     a.on_state(h, "pir", False, None)
     a.on_state(h, "illuminance", 20.0, "lx")
+    assert out[m] == SensorLinkEvent("laundry_ep1", True, None)
     got = [only(e) for e in out[m:] if isinstance(e, SensorEvent)]
     assert {"occupancy": True} in got and {"pir": False} in got, f"full state not re-sent: {got}"
     assert any("lux" in g for g in got), "lux not re-sent after reconnect"
@@ -132,16 +132,14 @@ def test_rt07_disconnect_one_lost_then_full_state_on_reconnect(cfg):
     assert not [e for e in out[k:] if isinstance(e, SensorEvent)]
 
 
-def test_rt07_missing_state_gives_one_lost(cfg):
+def test_rt07_missing_state_is_a_per_entity_unknown(cfg):
     a, out = adapter(cfg)
     h = "bar-epp.test"
     a.on_up(h)
     a.on_state(h, "occupancy", True, None)
     n = len(out)
     a.on_missing(h, "occupancy")
-    a.on_missing(h, "occupancy")
-    lost = [e for e in out[n:] if isinstance(e, SensorLostEvent)]
-    assert len(lost) == 1 and lost[0].sensor_id == "bar_epp"
+    assert out[n:] == [SensorUnknownEvent("bar_epp", ("occupancy",))]
 
 
 # ------------------------------------------------------------------ behind the watcher hook
@@ -155,8 +153,7 @@ def _fast_sleep(monkeypatch):
 
 
 def test_rt07_watcher_hook_end_to_end(cfg, monkeypatch):
-    """EsphomeWatcher (dls_presence 2.0.0) feeds the adapter through `listeners`; the old state is kept;
-    a disconnect gives one SensorLostEvent, a reconnect the full state; a raising listener changes nothing."""
+    """The ESPHome watcher sends baselines and updates even when another listener raises."""
     FE.install(monkeypatch)
     dev = FE.ep1("laundry-ep1.test")
     bed = FE.epp("bedroom-epp.test")
@@ -170,31 +167,24 @@ def test_rt07_watcher_hook_end_to_end(cfg, monkeypatch):
         on_up = on_down = on_missing = on_state
 
     async def body():
-        w = dp.EsphomeWatcher({"Laundry": [{"host": "laundry-ep1.test", "entity": "mmwave", "pir": "pir"}]},
-                              log=lambda *_: None)
+        w = dp.EsphomeWatcher(log=lambda *_: None)
         listeners = need(w, "listeners", "EsphomeWatcher")
         listeners.append(Boom())
-        listeners.append(a)
-        need(w, "add_device", "EsphomeWatcher")("bedroom-epp.test")
+        a.attach(w)
         tasks = [asyncio.ensure_future(w._device_loop(h, w.devs[h])) for h in ("laundry-ep1.test", "bedroom-epp.test")]
         try:
             assert await wait_until(lambda: dev.connects >= 1 and bed.connects >= 1, 2)
             await asyncio.sleep(0.05)
             dev.set("mmwave", True)
             dev.set("pir", True)
-            bed.set("tracking_presence", True)
+            bed.set("occupancy", True)
             assert await wait_until(lambda: any(isinstance(e, SensorEvent) and e.sensor_id == "laundry_ep1"
                                                 and e.pir is True for e in out), 1)
-            assert w.state[("laundry-ep1.test", "mmwave")] is True, "old tracker state must still update"
-            # Adjudication 2: a still tracking target counts as presence, not motion
             assert any(isinstance(e, SensorEvent) and e.sensor_id == "bedroom_epp" and e.occupancy is True
-                       for e in out), "a brain-only sensor (add_device) must reach the adapter"
-            assert not any(isinstance(e, SensorEvent) and e.sensor_id == "bedroom_epp" and e.track is True
-                           for e in out), "tracking without target movement must not be motion"
+                       for e in out), "the declared bedroom presence must reach the adapter"
             n = len(out)
             dev.drop()
             assert await wait_until(lambda: any(isinstance(e, SensorLostEvent) for e in out[n:]), 2)
-            assert w.state[("laundry-ep1.test", "mmwave")] is None
             assert await wait_until(lambda: dev.connects >= 2, 3), "watcher did not reconnect"
             m = n
             assert await wait_until(lambda: any(isinstance(e, SensorEvent) and e.occupancy is True
@@ -203,7 +193,7 @@ def test_rt07_watcher_hook_end_to_end(cfg, monkeypatch):
             assert len(lost) == 1
             k = len(out)
             dev.set_missing("pir")
-            assert await wait_until(lambda: any(isinstance(e, SensorLostEvent) for e in out[k:]), 1)
+            assert await wait_until(lambda: SensorUnknownEvent("laundry_ep1", ("pir",)) in out[k:], 1)
             assert not dev.buttons and not dev.numbers and not bed.buttons and not bed.numbers, \
                 "the adapter path never presses buttons or writes numbers (spec 3)"
         finally:

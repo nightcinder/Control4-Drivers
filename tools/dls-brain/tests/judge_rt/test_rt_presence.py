@@ -1,37 +1,35 @@
-"""RT-12: the old DLS feed is unchanged, and DLS2_ENABLE unset means nothing connects to the actuator.
-
-The golden trace golden/v167_feed.json was recorded by record_golden.py from
-dls_presence 1.6.7 at 7acf086. Each variant loads the working-tree
-dls_presence.py as a fresh module with the DLS2 environment under test.
-"""
+"""RT-12: DLS 2 presence service startup, health, metrics and arrival."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from http.server import ThreadingHTTPServer
 import json
 import socket
 import threading
 import time
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 import pytest
 
-import dls.brain
-import old_feed_script as S
 from dls.brain import ArrivalTriggerEvent
-from rt_support import HERE, PRESENCE_DIR, TOKEN, load_presence, need, write_config
-
-GOLDEN = json.loads((HERE / "golden" / "v167_feed.json").read_text(encoding="utf-8"))
-CLEAR = ("PEOPLE", "LIFE360_TOKEN", "EVENT_LOG", "ROBOT_URL", "ARRIVAL_TOKEN")
-VARIANTS = [None, "0", "1"]
+from rt_support import PRESENCE_DIR, TOKEN, load_presence, need, write_config
 
 
-def presence(monkeypatch, enable):
-    env = {k: None for k in CLEAR}
-    env["DLS2_ENABLE"] = enable
-    return load_presence(env, monkeypatch)
+def presence(monkeypatch):
+    return load_presence({
+        "PEOPLE": '[{"name":"judge","unifi":"test-phone"}]',
+        "LIFE360_TOKEN": None,
+        "EVENT_LOG": None,
+        "ROBOT_URL": None,
+        "ARRIVAL_TOKEN": "test-arrival",
+        "POLL_SEC": "30",
+    }, monkeypatch)
 
 
 class Listener:
-    """A bare TCP listener on 127.0.0.1 that counts accepted connections (never answers)."""
+    """A loopback TCP listener that counts accepted connections without answering."""
 
     def __init__(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -60,82 +58,80 @@ class Listener:
         self.sock.close()
 
 
-def dls2_env(monkeypatch, tmp_path, port, enable):
+def dls2_env(monkeypatch, tmp_path, port, *, shadow=True):
     monkeypatch.setenv("DLS2_ACTUATOR_HOST", "127.0.0.1")
     monkeypatch.setenv("DLS2_ACTUATOR_PORT", str(port))
     monkeypatch.setenv("DLS2_TOKEN", TOKEN)
-    monkeypatch.setenv("DLS2_CONFIG", str(write_config(tmp_path, shadow=True, owner=None)))
+    monkeypatch.setenv("DLS2_CONFIG", str(write_config(tmp_path, shadow=shadow, owner=None)))
     monkeypatch.setenv("DLS2_STATE_FILE", str(tmp_path / "dls2-state.json"))
     monkeypatch.setenv("DLS2_SENSOR_HOSTS", "{}")
     for k in ("DLS2_LOKI_URL", "DLS2_KUMA_PUSH_URL"):
         monkeypatch.delenv(k, raising=False)
-    if enable is None:
-        monkeypatch.delenv("DLS2_ENABLE", raising=False)
-    else:
-        monkeypatch.setenv("DLS2_ENABLE", enable)
 
 
-def test_rt12_version_is_2_0_0(monkeypatch):
-    dp = presence(monkeypatch, None)
-    assert dp.VERSION == "2.0.0", dp.VERSION
+@contextmanager
+def service_http(dp):
+    with ThreadingHTTPServer(("127.0.0.1", 0), dp._FreshHandler) as server:
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            worker.join(1)
 
 
-@pytest.mark.parametrize("enable", VARIANTS)
-def test_rt12_8730_lines_identical_to_v167(monkeypatch, enable):
-    dp = presence(monkeypatch, enable)
-    got = S.scripted_day(dp)
-    want = GOLDEN["day"]
-    assert got["notes"] == want["notes"], "notify subjects differ from 1.6.7"
-    if got["lines"] != want["lines"]:
-        for i, (g, w) in enumerate(zip(got["lines"], want["lines"])):
-            if g != w:
-                pytest.fail(f"8730 line {i} differs from 1.6.7: got {g}, want {w}", pytrace=False)
-        pytest.fail(f"8730 line count differs: {len(got['lines'])} vs {len(want['lines'])}", pytrace=False)
+def request(base, path, *, method="GET", token=""):
+    req = Request(base + path, method=method, headers={"X-Arrival-Token": token})
+    try:
+        response = urlopen(req, timeout=2)
+    except HTTPError as exc:
+        response = exc
+    with response:
+        data = response.read().decode("utf-8")
+        if response.headers.get_content_type() == "application/json":
+            data = json.loads(data)
+        return response.code, data
 
 
-@pytest.mark.parametrize("enable", VARIANTS)
-def test_rt12_health_metrics_arrival_identical_to_v167(monkeypatch, enable):
-    dp = presence(monkeypatch, enable)
-    monkeypatch.setattr(dp, "dls2_submit", lambda ev: None, raising=False)
-    for key, last in (("http_away", None), ("http_home", "HOME")):
-        got = S.http_probe(dp, last_state=last)
-        want = GOLDEN[key]
-        assert got["metrics"] == want["metrics"], f"{key}: /metrics differs from 1.6.7"
-        assert got["health"] == want["health"], f"{key}: /health differs from 1.6.7 with no runtime running"
-        assert got["arrival"] == want["arrival"], f"{key}: POST /arrival differs"
-        assert got["arrival_forbidden"] == want["arrival_forbidden"]
+@pytest.mark.parametrize(("house_state", "home"), [("AWAY", 0), ("HOME", 1)])
+def test_rt12_household_metrics_and_source_health(monkeypatch, house_state, home):
+    dp = presence(monkeypatch)
+    dp._last_state = house_state
+    dp.set_health("esp:bar-epp.test", True, 60)
+    dp.set_health("esp:laundry-ep1.test", False, 60, "judge: missing binary_sensor")
+    with service_http(dp) as base:
+        status, metrics = request(base, "/metrics")
+        assert status == 200
+        assert f'dls_presence_up{{version="{dp.VERSION}"}} 1' in metrics.splitlines()
+        assert f"dls_presence_home {home}" in metrics.splitlines()
+
+        status, health = request(base, "/health")
+        assert status == 503
+        assert health["ok"] is False
+        expected = {
+            "unifi": {"poll_s": 30.0, "ever_ok": False, "stale": False},
+            "esp:bar-epp.test": {"poll_s": 60, "ever_ok": True, "stale": False},
+            "esp:laundry-ep1.test": {
+                "poll_s": 60, "ever_ok": False, "stale": True, "reason": "judge: missing binary_sensor",
+            },
+        }
+        assert {source: {k: v for k, v in values.items() if k != "last_ok_age_s"}
+                for source, values in health["sources"].items()} == expected
 
 
-@pytest.mark.parametrize("enable", [None, "0"])
-def test_rt12_dls2_disabled_nothing_connects(monkeypatch, tmp_path, enable):
+def test_rt12_dls2_connects_and_stops(monkeypatch, tmp_path):
     lst = Listener()
     try:
-        dls2_env(monkeypatch, tmp_path, lst.port, enable)
-        dp = presence(monkeypatch, enable)
-        start = need(dp, "start_dls2", "dls_presence")
-        threads = threading.active_count()
-        handle = start()
-        assert handle is None, "DLS2_ENABLE unset or 0 must not start the runtime"
-        time.sleep(1.5)
-        assert not lst.accepted, "something connected to the actuator port with DLS2 disabled"
-        assert threading.active_count() == threads, "a thread was started with DLS2 disabled"
-    finally:
-        lst.close()
-
-
-def test_rt12_dls2_enabled_connects_and_stops(monkeypatch, tmp_path):
-    """Positive control for the test above: with DLS2_ENABLE=1 the runtime does reach the port."""
-    lst = Listener()
-    try:
-        dls2_env(monkeypatch, tmp_path, lst.port, "1")
-        dp = presence(monkeypatch, "1")
+        dls2_env(monkeypatch, tmp_path, lst.port)
+        dp = presence(monkeypatch)
         handle = need(dp, "start_dls2", "dls_presence")()
         assert handle is not None
         try:
             end = time.monotonic() + 5
             while time.monotonic() < end and not lst.accepted:
                 time.sleep(0.05)
-            assert lst.accepted, "DLS2_ENABLE=1 did not connect to the actuator"
+            assert lst.accepted, "runtime did not connect to the actuator"
         finally:
             t0 = time.monotonic()
             handle.stop(5)
@@ -148,46 +144,24 @@ def test_rt12_dls2_enabled_connects_and_stops(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("running", [True, False])
 def test_rt12_arrival_also_sends_arrival_trigger(monkeypatch, running):
-    """Adjudication 1: the event is submitted only while a runtime runs (`_dls2` set); accepted."""
-    dp = presence(monkeypatch, "1")
-    got: list = []
-    need(dp, "dls2_submit", "dls_presence")
-    need(dp, "_dls2", "dls_presence")
-    monkeypatch.setattr(dp, "dls2_submit", got.append)
-    class RunningStub:   # stands for a running runtime; /health asks it for its entry
-        def health(self):
-            return {"step_age_s": 0, "stale": False, "link": "up"}
+    dp = presence(monkeypatch)
+    got = []
 
+    class RunningStub:
         def submit(self, event):
             got.append(event)
 
     monkeypatch.setattr(dp, "_dls2", RunningStub() if running else None)
-    out = S.http_probe(dp, last_state=None)
-    assert out["arrival"] == GOLDEN["http_away"]["arrival"], "POST /arrival answer differs from 1.6.7"
-    sent = any(isinstance(e, ArrivalTriggerEvent) for e in got)
-    assert sent is running, f"ArrivalTriggerEvent submitted={sent} with runtime running={running}"
-
-
-def test_rt12_runtime_failure_does_not_stop_the_feed(monkeypatch, tmp_path):
-    lst = Listener()
-    try:
-        dls2_env(monkeypatch, tmp_path, lst.port, "1")
-
-        def broken(self, now, events=None):
-            raise RuntimeError("judge: brain fault")
-
-        monkeypatch.setattr(dls.brain.Brain, "step", broken)
-        dp = presence(monkeypatch, "1")
-        handle = need(dp, "start_dls2", "dls_presence")()
-        try:
-            time.sleep(1.5)
-            got = S.scripted_day(dp)
-            assert got == GOLDEN["day"], "the 8730 feed changed while the runtime was failing"
-        finally:
-            if handle is not None:
-                handle.stop(5)
-    finally:
-        lst.close()
+    with service_http(dp) as base:
+        assert request(base, "/arrival", method="POST") == (403, {"ok": False, "error": "forbidden"})
+        assert not got
+        response = request(base, "/arrival", method="POST", token="test-arrival")
+        if running:
+            assert response == (200, {"ok": True, "action": "forced"})
+            assert got == [ArrivalTriggerEvent()]
+        else:
+            assert response == (503, {"ok": False, "error": "DLS 2 is not running"})
+            assert not got
 
 
 def test_rt12_sigterm_handler_is_installed():

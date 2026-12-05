@@ -163,9 +163,9 @@ class Rig:
         self.sensor_vals: dict[str, dict[str, Any]] = {}
         self.sensor_connected: dict[str, bool] = {}
         for sid, scfg in config.sensors.items():
-            v = {"occupancy": False, "pir": False}
-            if scfg.track is not None:
-                v["track"] = False
+            v = {"occupancy": False}
+            if scfg.pir is not None:
+                v["pir"] = False
             self.sensor_vals[sid] = v
             self.sensor_connected[sid] = True
         for sid, vals in (initial_sensors or {}).items():
@@ -187,7 +187,6 @@ class Rig:
             ev += A.range_events(self.act.range_lines())
         ev += [A.phone_event(p, h) for p, h in self.phones.items()]
         ev += self._all_sensor_events()
-        self._deadline = None
         self.link_log: list[tuple[datetime, datetime | None]] = []  # (down, up) of link drops (round 4)
         self.dls_writes: list[tuple[datetime, int, int]] = []
         if periodic_snap_s:
@@ -232,10 +231,12 @@ class Rig:
         amb = self.ambient.get(sid, 0.0)
         own = 0.0
         for room in self.cfg.rooms.values():
-            ids = [lt.id for lt in room.enabled_lights]
-            if room.daylight is not None and room.daylight.lux_sensor == sid:
+            ids = [lt.id for lt in room.lights]
+            if sid not in room.sensors:
+                continue
+            if room.daylight is not None:
                 own = own_light_lux(list(room.daylight.own_light), self.act.mean_level(ids, now))
-            elif room.robot is not None and room.robot.lux_sensor == sid:
+            elif room.robot is not None:
                 own = own_light_lux(LAUNDRY_OWN_LIGHT, self.act.mean_level(ids, now))
         return round(amb + own, 1)
 
@@ -254,18 +255,20 @@ class Rig:
         return out
 
     def _has_lux(self, sid: str) -> bool:
-        for room in self.cfg.rooms.values():
-            if room.daylight is not None and room.daylight.lux_sensor == sid:
-                return True
-            if room.robot is not None and room.robot.lux_sensor == sid:
-                return True
-        return False
+        # The extra TV sensor models presence only. Other fakes publish the room's lux.
+        return sid != "tv_epp" and any(
+            sid in room.sensors and (room.daylight is not None or room.robot is not None)
+            for room in self.cfg.rooms.values()
+        )
+
+    def _sensor_baseline(self, sid: str) -> list[Any]:
+        vals = self.sensor_vals[sid]
+        return [A.sensor_link_event(sid, frozenset(vals)), A.sensor_event(sid, **vals)]
 
     def _all_sensor_events(self) -> list[Any]:
-        out = []
-        for sid, vals in self.sensor_vals.items():
-            if self.sensor_connected[sid]:
-                out.append(A.sensor_event(sid, **vals))
+        connected = [sid for sid in self.sensor_vals if self.sensor_connected[sid]]
+        out = [A.sensor_link_event(sid, frozenset(self.sensor_vals[sid])) for sid in connected]
+        out.extend(A.sensor_event(sid, **self.sensor_vals[sid]) for sid in connected)
         out += self._lux_events(self.now, force=True)
         return out
 
@@ -281,8 +284,8 @@ class Rig:
     def person(self, room: str, start, end=None, *, still_after: timedelta | None = None,
                s1: bool | None = None, sensors: list[str] | None = None) -> None:
         """A person is in `room` from start to end. Sensors see them as people do:
-        occupancy + PIR + tracking on entry; `still_after` drops PIR and tracking
-        while occupancy stays (a still person)."""
+        presence and (where declared) PIR on entry; `still_after` drops PIR
+        while presence stays (a still person)."""
         t0 = self.t(start)
         t1 = self.t(end) if end is not None else None
         rcfg = self.cfg.rooms[room]
@@ -293,20 +296,15 @@ class Rig:
         if s1:
             self.truth.s1_points.append((room, t0))
         for sid in sids:
-            on = {"occupancy": True, "pir": True}
-            if self.cfg.sensors[sid].track is not None:
-                on["track"] = True
+            has_pir = self.cfg.sensors[sid].pir is not None
+            on = {"occupancy": True}
+            if has_pir:
+                on["pir"] = True
             self.sensor(t0, sid, **on)
-            if still_after is not None:
-                off_motion = {"pir": False}
-                if self.cfg.sensors[sid].track is not None:
-                    off_motion["track"] = False
-                self.sensor(t0 + still_after, sid, **off_motion)
+            if still_after is not None and has_pir:
+                self.sensor(t0 + still_after, sid, pir=False)
             if t1 is not None:
-                off = {"occupancy": False, "pir": False}
-                if self.cfg.sensors[sid].track is not None:
-                    off["track"] = False
-                self.sensor(t1, sid, **off)
+                self.sensor(t1, sid, **dict.fromkeys(on, False))
 
     def hand(self, when, light: int, level: int, fade_ms: int = 0, single: bool | None = None) -> None:
         tt = self.t(when)
@@ -373,7 +371,7 @@ class Rig:
         def fn() -> list[Any]:
             self.sensor_connected[sid] = True
             self.lux_reported[sid] = None
-            return [A.sensor_event(sid, **self.sensor_vals[sid])]
+            return self._sensor_baseline(sid)
         self._sched(when, fn)
 
     def set_automation(self, when, on: bool) -> None:
@@ -500,7 +498,9 @@ class Rig:
                 self._sched(back + timedelta(seconds=link_delay_s), link_up)
             else:
                 ev = link_up()
-            # ESPHome re-sends on connect
+            # Announce the connections before the delayed inventory and state reports.
+            ev.extend(A.sensor_link_event(sid) if connected else A.sensor_lost_event(sid)
+                      for sid, connected in self.sensor_connected.items())
             self._sched(back + timedelta(seconds=ESPHOME_RECONNECT_S), lambda: self._all_sensor_events())
             # phones on their next poll; robot bridge on its own schedule
             el = (back - self.start).total_seconds()
@@ -528,8 +528,6 @@ class Rig:
             if not reps and not acks:
                 break
             cmds = A.step(self.brain, now, acks + [A.report_event(r) for r in reps])
-        nd = A.next_deadline(self.brain)
-        self._deadline = nd if nd is not None and nd > now else None
         # Round-4 adjudication: the link honours `brain.snapshot_requested` (spec
         # 9.4: the brain sends a SNAP when `A on` arrives; step-5 build list).
         # If no SNAP is already on its way, the answer arrives 1 s later.
@@ -562,9 +560,6 @@ class Rig:
             rp = self.act.next_report_time()
             if rp is not None:
                 cands.append(max(rp, self.now))
-            dl = self._deadline if self.brain_up else None
-            if dl is not None and dl > self.now:
-                cands.append(dl)
             t = min(cands)
             if t > end:
                 self.now = end
@@ -586,8 +581,7 @@ class Rig:
             reps = self.act.pop_reports(t) if self.brain_up else []
             events.extend(self._ack_events(t) if self.brain_up else [])
             events.extend(A.report_event(r) for r in reps)
-            is_deadline = dl is not None and t == dl
-            if is_tick or events or is_deadline:
+            if is_tick or events:
                 self._step(t, events)
 
     # ----------------------------------------------------------- queries

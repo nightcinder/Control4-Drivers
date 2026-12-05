@@ -31,9 +31,7 @@ def test_house_config_loads_cleanly(house_config) -> None:
         "upstairs",
         "guest_bedroom",
     }
-    # Light 480 is disabled so not in watched_light_ids
-    assert 480 not in house_config.watched_light_ids
-    assert set(house_config.watched_light_ids) == {331, 333, 335, 568, 478, 476, 337, 482}
+    assert set(house_config.watched_light_ids) == {331, 333, 335, 568, 480, 478, 476, 337, 482}
 
 
 def test_invalid_room_refused_others_run(house_config) -> None:
@@ -44,7 +42,7 @@ def test_invalid_room_refused_others_run(house_config) -> None:
     raw["rooms"]["bad_room"] = {
         "profile": "nonexistent_profile",
         "source": "sensor",
-        "sensors": ["tv_epp"],
+        "sensors": ["bar_epp"],
         "lights": [999],
     }
     cfg = load_config_dict(raw)

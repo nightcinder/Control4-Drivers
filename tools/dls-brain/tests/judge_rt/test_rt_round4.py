@@ -1,10 +1,9 @@
 """Adjudication 2: judge tests for builder round 4 (Fable review items 1, 3, 5, 6, 7).
 
-- still LD2450 target: never motion, and the core's stuck-static guard still empties the room;
-  a moving target is motion and keeps the room lit (scripted positions, fake monotonic clock);
+- LD2450 target positions stay out of the occupancy inputs;
 - actuator boot-id change: reconcile waits for two consecutive SNAPs that agree (cap 3, then an
   alert and proceed); a first start needs one SNAP;
-- any exception while DLS 2 starts leaves the legacy 8730 feed identical to 1.6.7;
+- an exception while DLS 2 starts does not connect to the actuator;
 - `l_lines_per_minute` logged on the `link` stream every minute, idle minutes included, and
   matching the L lines the fake actuator sent.
 
@@ -14,40 +13,32 @@ The 30 s rebuild backoff is in test_rt_runtime.py (RT-09).
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta
+import sys
 import time
 
 import pytest
 
-import sys
-
-import old_feed_script as S
-from chaos import Chaos
-from dls.brain import (
-    AutomationEvent, Brain, LightReportEvent, LinkDownEvent, SensorEvent, SnapEvent,
-)
-from dls.curve import HOME_TZ
+from dls.brain import SensorEvent, SnapEvent
 from fake_actuator_tcp import FakeActuatorServer
-from judge_actuator import FakeActuator
 from rt_support import (
     TOKEN, OffsetClock, as_set, load_cfg, logfmt, make_link, make_runtime, memory_sink, need, rt, run,
     sink_records,
     wait_until, write_config,
 )
 from runtime_rig import Rig
-from test_rt_presence import GOLDEN, Listener, presence
+from test_rt_presence import Listener, dls2_env, presence
 
 BAR = "bar-epp.test"
 HOSTS = {"bar_epp": {"host": BAR, "key": ""}, "laundry_ep1": {"host": "laundry-ep1.test", "key": ""},
          "bedroom_epp": {"host": "bedroom-epp.test", "key": ""}}
 
 
-def adapter(cfg, clock, out, **kw):
+def adapter(cfg, clock, out):
     SensorAdapter = rt("adapter", "SensorAdapter")
     try:
-        a = SensorAdapter(cfg, dict(HOSTS), out.append, monotonic=lambda: clock[0], **kw)
+        a = SensorAdapter(cfg, dict(HOSTS), out.append, monotonic=lambda: clock[0])
     except TypeError as exc:
-        pytest.fail(f"SensorAdapter lacks monotonic/track_* keywords (INTERFACE-RT.md): {exc}", pytrace=False)
+        pytest.fail(f"SensorAdapter lacks a testable monotonic clock: {exc}", pytrace=False)
     need(a, "on_tick", "SensorAdapter")
     return a
 
@@ -58,109 +49,23 @@ def target(a, x_mm: float, y_mm: float, speed: float = 0.0, slot: int = 1) -> No
     a.on_state(BAR, f"target_{slot}_speed", speed, "mm/s")
 
 
-def tracks(out):
-    return [e.track for e in out if isinstance(e, SensorEvent) and e.sensor_id == "bar_epp" and e.track is not None]
-
-
-# ------------------------------------------------------------------ item 3: still vs moving target
 @pytest.fixture(scope="module")
 def cfg(tmp_path_factory):
     return load_cfg(write_config(tmp_path_factory.mktemp("rt_r4"), shadow=False))
 
 
-def test_r4_still_target_is_never_motion(cfg):
+def test_r4_still_target_emits_no_occupancy_input(cfg):
     clock, out = [0.0], []
     a = adapter(cfg, clock, out)
     a.on_up(BAR)
     a.on_state(BAR, "occupancy", True, None)
-    a.on_state(BAR, "tracking_presence", True, None)
+    expected = list(out)
     for s in range(180):                       # 3 min, radar jitter of +-20 mm around one spot
         clock[0] = float(s)
         target(a, 1000 + (20 if s % 2 else -20), 2000 + (15 if s % 3 else -15))
         a.on_tick(BAR)
-    assert True not in tracks(out), f"a still target became motion: {tracks(out)}"
-    assert any(isinstance(e, SensorEvent) and e.occupancy is True for e in out), "still target is presence"
-
-
-def test_r4_moving_target_is_motion_then_lapses(cfg):
-    clock, out = [0.0], []
-    a = adapter(cfg, clock, out)
-    a.on_up(BAR)
-    a.on_state(BAR, "occupancy", True, None)
-    a.on_state(BAR, "tracking_presence", True, None)
-    first_true = None
-    for s in range(200):
-        clock[0] = float(s)
-        x = 1000 + 400 * min(s // 20, 2)        # moves 0.4 m at s=20 and s=40, then stands still
-        target(a, x, 2000, speed=200 if s in (20, 40) else 0)
-        a.on_tick(BAR)
-        if first_true is None and True in tracks(out):
-            first_true = s
-    assert first_true is not None and 20 <= first_true <= 22, f"motion seen at {first_true}, want at the 0.4 m move"
-    assert tracks(out)[-1] is False, "motion must lapse once the target has stood still for the window"
-
-
-def test_r4_jump_between_slots_is_not_motion(cfg):
-    """Displacement counts only within one target slot."""
-    clock, out = [0.0], []
-    a = adapter(cfg, clock, out)
-    a.on_up(BAR)
-    a.on_state(BAR, "occupancy", True, None)
-    a.on_state(BAR, "tracking_presence", True, None)
-    for s in range(90):
-        clock[0] = float(s)
-        target(a, 1000, 2000, slot=1)
-        target(a, 3000, 500, slot=2)           # a second, still target far away
-        a.on_tick(BAR)
-    assert True not in tracks(out)
-
-
-def _simulate(cfg, moving: bool, hours: float = 3.0, dt: int = 2):
-    """Adapter -> real Brain -> judge FakeActuator from 22:50 into the sensor night window (the
-    stuck-static guard's window, spec 8.1). Returns the real level of 331 over time."""
-    clock, out = [0.0], []
-    a = adapter(cfg, clock, out)
-    t0 = datetime(2026, 12, 2, 22, 50, tzinfo=HOME_TZ)
-    fa = FakeActuator(cfg)
-    brain = Brain(cfg)
-    brain.step(t0, [AutomationEvent(True), SnapEvent(fa.snapshot(t0))])
-    a.on_up(BAR)
-    a.on_state(BAR, "occupancy", True, None)
-    a.on_state(BAR, "tracking_presence", True, None)
-    a.on_state(BAR, "motion", True, None)      # a person walks in: PIR, presence and a moving target
-    levels = []
-    reports: list = []
-    for s in range(dt, int(hours * 3600), dt):
-        now = t0 + timedelta(seconds=s)
-        clock[0] = float(s)
-        if s == 10:
-            a.on_state(BAR, "motion", False, None)
-        if s < 90:                                   # the person walks in: the target moves
-            x = 500 + 400 * ((s // 10) % 2)
-        elif moving:                                 # then keeps moving 0.4 m every 30 s ...
-            x = 1700 + 400 * ((s // 30) % 2)
-        else:                                        # ... or sits still (radar jitter only)
-            x = 1700 + (10 if s % 4 else 0)
-        target(a, x, 2500)
-        a.on_tick(BAR)
-        events = list(out) + [LightReportEvent(r) for r in reports]
-        out.clear()
-        for c in brain.step(now, events):
-            fa.submit(c, now)
-        fa.run_until(now)
-        fa.tick(now)
-        reports = fa.pop_reports(now)
-        levels.append((s, fa.real_level(331, now)))
-    return levels
-
-
-def test_r4_still_target_reaches_the_stuck_static_guard(cfg):
-    still = _simulate(cfg, moving=False)
-    moving = _simulate(cfg, moving=True)
-    assert max(lv for _s, lv in still) > 0, "the walk-in did not light the room (scenario broken)"
-    lit_then_dark = [s for s, lv in still if lv == 0 and s > 60]
-    assert lit_then_dark, "a still LD2450 target held the room lit for 3 h: the stuck-static guard was defeated"
-    assert all(lv > 0 for s, lv in moving if s > 60), "a moving target must keep the room lit"
+    assert out == expected, "target positions must not emit occupancy inputs"
+    assert SensorEvent("bar_epp", occupancy=True) in out, "declared presence must still reach the brain"
 
 
 # ------------------------------------------------------------------ item 5: boot-id double SNAP
@@ -238,15 +143,10 @@ def test_r4_boot_change_unstable_levels_cap_at_three_with_alert(cfg):
 # ------------------------------------------------------------------ item 1: start exceptions
 @pytest.mark.parametrize("exc", [ImportError("judge: no yaml"), ModuleNotFoundError("judge: no dls2rt"),
                                  ValueError("judge: bad env"), RuntimeError("judge: boom"), OSError("judge: io")])
-def test_r4_any_start_exception_keeps_the_legacy_feed(monkeypatch, tmp_path, exc):
+def test_r4_any_start_exception_leaves_actuator_disconnected(monkeypatch, tmp_path, exc):
     lst = Listener()
     try:
-        monkeypatch.setenv("DLS2_ENABLE", "1")
-        monkeypatch.setenv("DLS2_ACTUATOR_HOST", "127.0.0.1")
-        monkeypatch.setenv("DLS2_ACTUATOR_PORT", str(lst.port))
-        monkeypatch.setenv("DLS2_TOKEN", TOKEN)
-        monkeypatch.setenv("DLS2_CONFIG", str(write_config(tmp_path, shadow=True, owner=None)))
-        monkeypatch.setenv("DLS2_STATE_FILE", str(tmp_path / "s.json"))
+        dls2_env(monkeypatch, tmp_path, lst.port)
         if isinstance(exc, ModuleNotFoundError):
             monkeypatch.setitem(sys.modules, "dls2rt.runtime", None)   # the import itself fails
         else:
@@ -258,12 +158,11 @@ def test_r4_any_start_exception_keeps_the_legacy_feed(monkeypatch, tmp_path, exc
             monkeypatch.setattr(Runtime, "__init__", boom)
             if hasattr(Runtime, "from_env"):
                 monkeypatch.setattr(Runtime, "from_env", staticmethod(boom))
-        dp = presence(monkeypatch, "1")
+        dp = presence(monkeypatch)
         handle = need(dp, "start_dls2", "dls_presence")()       # must not raise
         assert handle is None
         time.sleep(0.5)
         assert not lst.accepted
-        assert S.scripted_day(dp) == GOLDEN["day"], "the 8730 feed changed after a failed DLS 2 start"
     finally:
         lst.close()
 

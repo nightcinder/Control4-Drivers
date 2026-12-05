@@ -204,7 +204,7 @@ def script_brain_class(**script):
     """A real Brain subclass with scripted faults; records what the runtime does to it.
 
     script keys: raise_steps (set of step indexes that raise RuntimeError),
-    raise_always (bool), deadline (callable(now)->datetime|None),
+    raise_always (bool),
     commands (dict step index -> list[Command]), alerts (list, mutable, shared).
     """
 
@@ -243,12 +243,6 @@ def script_brain_class(**script):
             if not self._in_step:
                 self.outside_saves += 1
             return super().save()
-
-        def next_deadline(self):
-            fn = script.get("deadline")
-            if fn is not None:
-                return fn(self)
-            return super().next_deadline()
 
         @property
         def alerts(self):

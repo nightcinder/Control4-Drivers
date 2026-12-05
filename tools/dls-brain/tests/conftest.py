@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from dls.config import HouseConfig, load_config, load_config_dict
+from dls.brain import SensorEvent, SensorLinkEvent
+from dls.config import HouseConfig, load_config_dict
 from dls.curve import HOME_TZ
 from sim.world import SimulationResult
 
@@ -29,18 +30,15 @@ def house_config() -> HouseConfig:
     raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
     for room in raw["rooms"].values():
         room.setdefault("owner", "brain")
-    # Spec v6 drops the TV EPP from house.yaml; these tests and the scenarios
-    # still script `tv_epp`, so a test copy of the bar EPP is added under that
-    # name when house.yaml no longer has it (no effect on the v5 house.yaml).
-    sensors = raw.get("sensors") or {}
-    if "tv_epp" not in sensors and "bar_epp" in sensors:
-        tv = dict(sensors["bar_epp"])
-        tv["host"] = "<tv_epp_ip>"
-        sensors["tv_epp"] = tv
-        living = raw["rooms"].get("living_room")
-        if living is not None:
-            living["sensors"] = ["tv_epp"] + [s for s in living.get("sensors", []) if s != "tv_epp"]
     return load_config_dict(raw)
+
+
+def sensor_link(sensor_id: str) -> SensorLinkEvent:
+    return SensorLinkEvent(sensor_id, True, frozenset({"pir", "occupancy"}))
+
+
+def sensor_baseline(sensor_id: str, *, occupied: bool = False) -> list[SensorLinkEvent | SensorEvent]:
+    return [sensor_link(sensor_id), SensorEvent(sensor_id, occupancy=occupied, pir=False)]
 
 
 @pytest.fixture(autouse=True)
@@ -128,9 +126,9 @@ def assert_spec_invariants(res: SimulationResult, config: HouseConfig) -> None:
         rid = entry.room_id or lights_by_id[lid].room_id
         occ = room_occ_at(rid, c.time)
 
-        # S2: While room is people, uncertain, or clearing, no level 0 and no drop > 1 drift step
+        # S2: While room is people or clearing, no level 0 and no drop > 1 drift step
         # (except human-requested transitions: scene, or away/hours_end when vacant)
-        if occ in ("people", "uncertain", "clearing") and c.transition != "scene":
+        if occ in ("people", "clearing") and c.transition != "scene":
             assert c.value != 0, f"S2 violated (level 0 while {occ}) at {c.time}: {c}"
             if c.value < prev_lvl:
                 max_drop = min(4, max(1, math.floor(prev_lvl * 0.15)))
@@ -157,7 +155,7 @@ def assert_spec_invariants(res: SimulationResult, config: HouseConfig) -> None:
 
         last_known_lvl[lid] = c.value
 
-    # S1: Every walk-in / grace restore transition emitted priority=True commands at exact event time
+    # S1: Walk-ins use the priority lane. Grace restores use the 30 s return fade.
     for tr in res.occupancy_transitions:
         if tr.new_state == "people" and tr.old_state in ("vacant", "robot"):
             # Check priority commands at tr.time (if target > 0)
@@ -169,5 +167,7 @@ def assert_spec_invariants(res: SimulationResult, config: HouseConfig) -> None:
                 and e.command.transition in ("walk_in", "grace_restore", "arrival")
             ]
             for c in cmds_at_t:
-                if c.transition in ("walk_in", "grace_restore"):
+                if c.transition == "walk_in":
                     assert c.priority is True, f"S1 priority=False on {c}"
+                elif c.transition == "grace_restore":
+                    assert c.fade_ms == 30000 and not c.priority, f"Invalid grace restore: {c}"

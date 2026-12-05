@@ -53,11 +53,11 @@ jobs:
         run: python tools/test_check_c4z.py
 
       - name: Helper test dependency
-        run: python -m pip install --quiet pillow
+        run: python -m pip install --quiet -c tools/dls-presence/requirements.txt pillow astral PyYAML
 
       - name: Bridge helper tests
         run: |
-          python tools/dls-presence/test_dls_presence.py
+          python -m unittest discover -s tools/dls-presence -p "test_dls_presence*.py"
           python -m unittest discover -s tools/roborock-bridge -p "test_*.py"
           python tools/shield-bridge/test_bridge.py
           python tools/moen-bridge/test_mock_client.py --port 18799

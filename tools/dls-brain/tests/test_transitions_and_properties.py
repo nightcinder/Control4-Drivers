@@ -1,4 +1,4 @@
-"""Tests for every Section 7 transition row, confirm/retry, degraded sensors, and random property checks."""
+"""Tests for Section 7 transition rows, confirm/retry, and random property checks."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from dls.brain import (
 from dls.curve import HOME_TZ
 from dls.state import LightReport
 from sim.actuator import FakeActuator
+from tests.conftest import sensor_baseline
 
 
 def _lutron_rep(lid: int, lvl: int, now: datetime) -> LightReport:
@@ -29,10 +30,14 @@ def test_transition_table_rows(house_config) -> None:
     """Verify every transition type in Section 7 produces its exact fade time."""
     t0 = datetime(2026, 12, 2, 18, 0, tzinfo=HOME_TZ)
     b = Brain(house_config)
-    b.step(t0, [SnapEvent([_lutron_rep(lid, 0, t0) for lid in house_config.watched_light_ids]), PhoneEvent("p", True)])
+    b.step(t0, [
+        SnapEvent([_lutron_rep(lid, 0, t0) for lid in house_config.watched_light_ids]),
+        PhoneEvent("p", True),
+        *sensor_baseline("bar_epp"),
+    ])
 
     # 1. walk_in (living 2000 ms, priority=True)
-    cmds = b.step(t0 + timedelta(seconds=1), [SensorEvent("tv_epp", occupancy=True, pir=True, track=True)])
+    cmds = b.step(t0 + timedelta(seconds=1), [SensorEvent("bar_epp", occupancy=True, pir=True)])
     assert cmds and all(c.transition == "walk_in" and c.fade_ms == 2000 and c.priority for c in cmds)
     for c in cmds:
         b.step(t0 + timedelta(seconds=1), [LightReportEvent(_lutron_rep(c.light_id, c.value, t0 + timedelta(seconds=1)))])
@@ -41,35 +46,42 @@ def test_transition_table_rows(house_config) -> None:
     cmds_sc = b.step(t0 + timedelta(seconds=2), [SceneEvent("Downstairs", "Dinner")])
     assert any(c.transition == "scene" and c.fade_ms == 2000 for c in cmds_sc)
 
-    # 3. vacancy (30000 ms) and grace_restore (1000 ms, priority=True)
+    # 3. vacancy and grace_restore (both 30000 ms, §4.2)
     t_clr = t0 + timedelta(seconds=3)
-    b.step(t_clr, [SensorEvent("tv_epp", occupancy=False, pir=False, track=False)])
+    b.step(t_clr, [SensorEvent("bar_epp", occupancy=False, pir=False)])
     # Before night_glide_from with Dinner scene override, off_delay_held = 60m
     t_vac = t_clr + timedelta(minutes=60)
-    cmds_vac = b.step(t_vac)
+    b.step(t_vac)
     # 331/333/335 had Dinner scene override cleared at vacancy -> if they were at 0? Wait: scene only moved 478/476 unless lutron_moves arrived
     assert b.state.rooms["living_room"].occupancy == "vacant"
 
     # Re-test grace restore on clean walk-in -> vacancy -> quick return
     b2 = Brain(house_config)
     b2.state.house.home = False
-    b2.step(t0, [SnapEvent([_lutron_rep(lid, 0, t0) for lid in house_config.watched_light_ids]), PhoneEvent("p", False)])
-    c_wi = b2.step(t0 + timedelta(seconds=1), [SensorEvent("tv_epp", occupancy=True, pir=True, track=True)])
+    b2.step(t0, [
+        SnapEvent([_lutron_rep(lid, 0, t0) for lid in house_config.watched_light_ids]),
+        PhoneEvent("p", False),
+        *sensor_baseline("bar_epp"),
+    ])
+    c_wi = b2.step(t0 + timedelta(seconds=1), [SensorEvent("bar_epp", occupancy=True, pir=True)])
     for c in c_wi:
         b2.step(t0 + timedelta(seconds=1), [LightReportEvent(_lutron_rep(c.light_id, c.value, t0 + timedelta(seconds=1)))])
-    b2.step(t0 + timedelta(seconds=2), [SensorEvent("tv_epp", occupancy=False, pir=False, track=False)])
+    b2.step(t0 + timedelta(seconds=2), [SensorEvent("bar_epp", occupancy=False, pir=False)])
     c_vac = b2.step(t0 + timedelta(minutes=20, seconds=2))
     assert any(c.transition == "vacancy" and c.fade_ms == 30000 for c in c_vac)
     for c in c_vac:
         b2.step(t0 + timedelta(minutes=20, seconds=2), [LightReportEvent(_lutron_rep(c.light_id, 0, t0 + timedelta(minutes=20, seconds=2)))])
-    c_gr = b2.step(t0 + timedelta(minutes=21), [SensorEvent("tv_epp", occupancy=True, pir=True, track=True)])
+    c_gr = b2.step(t0 + timedelta(minutes=21), [SensorEvent("bar_epp", occupancy=True, pir=True)])
     assert len(c_gr) == 3
-    assert all(c.transition == "grace_restore" and c.fade_ms == 1000 and c.priority for c in c_gr)
+    assert all(c.transition == "grace_restore" and c.fade_ms == 30000 and not c.priority for c in c_gr)
 
     # 4. robot_on (2000 ms), people_to_robot (30000 ms), robot_off (30000 ms)
     b3 = Brain(house_config)
     b3.state.house.home = False
-    b3.step(t0, [SnapEvent([_lutron_rep(568, 0, t0)]), PhoneEvent("p", False), SensorEvent("laundry_ep1", occupancy=False, pir=False, lux=2.0)])
+    b3.step(t0, [
+        SnapEvent([_lutron_rep(568, 0, t0)]), PhoneEvent("p", False),
+        *sensor_baseline("laundry_ep1"), SensorEvent("laundry_ep1", lux=2.0),
+    ])
     c_ron = b3.step(t0 + timedelta(seconds=1), [RobotEvent("laundry", True)])
     assert len(c_ron) == 1 and c_ron[0].transition == "robot_on" and c_ron[0].fade_ms == 2000 and c_ron[0].value == 35
     b3.step(t0 + timedelta(seconds=1), [LightReportEvent(_lutron_rep(568, 35, t0 + timedelta(seconds=1)))])
@@ -95,7 +107,7 @@ def test_confirm_retry_and_not_responding_and_off_retry(house_config) -> None:
     b = Brain(house_config)
     b.state.house.home = False
     act = FakeActuator(house_config)
-    b.step(t0, [SnapEvent(act.snapshot(t0)), PhoneEvent("p", False)])
+    b.step(t0, [SnapEvent(act.snapshot(t0)), PhoneEvent("p", False), *sensor_baseline("laundry_ep1")])
 
     # Drop reports for 568 so confirm fails
     act.drop_reports(568, 10)
@@ -125,30 +137,10 @@ def test_confirm_retry_and_not_responding_and_off_retry(house_config) -> None:
     assert any(c.light_id == 568 and c.value == 0 for c in cmds_5m)
 
 
-def test_degraded_sensors_no_commands_and_2h_timeout(house_config) -> None:
-    """Section 8.4: unknown 180 s -> degraded (no on/off), 2 h -> vacant."""
-    t0 = datetime(2026, 12, 2, 18, 0, tzinfo=HOME_TZ)
-    b = Brain(house_config)
-    b.step(t0, [SnapEvent([_lutron_rep(568, 0, t0)]), SensorEvent("laundry_ep1", occupancy=True, pir=True)])
-    assert b.state.rooms["laundry"].occupancy == "people"
-
-    # Sensors drop to unknown (None)
-    b.occupancy.sensor_readings["laundry_ep1"].occupancy = None
-    b.occupancy.sensor_readings["laundry_ep1"].pir = None
-    b.step(t0 + timedelta(seconds=10))
-    assert b.state.rooms["laundry"].degraded is False
-    b.step(t0 + timedelta(seconds=190))
-    assert b.state.rooms["laundry"].degraded is True
-    assert b.state.rooms["laundry"].occupancy == "people"
-    # After 2 hours degraded -> vacant
-    b.step(t0 + timedelta(seconds=190) + timedelta(hours=2))
-    assert b.state.rooms["laundry"].occupancy == "vacant"
-
-
 def test_automation_switch_silences_commands(house_config) -> None:
     t0 = datetime(2026, 12, 2, 18, 0, tzinfo=HOME_TZ)
     b = Brain(house_config)
-    b.step(t0, [SnapEvent([_lutron_rep(568, 0, t0)]), AutomationEvent(False)])
+    b.step(t0, [SnapEvent([_lutron_rep(568, 0, t0)]), AutomationEvent(False), *sensor_baseline("laundry_ep1")])
     cmds = b.step(t0 + timedelta(seconds=1), [SensorEvent("laundry_ep1", occupancy=True, pir=True)])
     assert cmds == []
     assert b.state.rooms["laundry"].occupancy == "people"
@@ -160,7 +152,10 @@ def test_property_random_event_traces_obey_s2_s3_s4_s7(house_config) -> None:
     t = datetime(2026, 12, 2, 16, 0, tzinfo=HOME_TZ)
     act = FakeActuator(house_config)
     b = Brain(house_config)
-    b.step(t, [SnapEvent(act.snapshot(t)), PhoneEvent("owner", True)])
+    b.step(t, [
+        SnapEvent(act.snapshot(t)), PhoneEvent("owner", True),
+        *sensor_baseline("bar_epp"), *sensor_baseline("laundry_ep1"),
+    ])
 
     last_drift: dict[int, datetime] = {}
     last_lvl: dict[int, int] = {lid: 0 for lid in house_config.watched_light_ids}
@@ -173,7 +168,7 @@ def test_property_random_event_traces_obey_s2_s3_s4_s7(house_config) -> None:
         r = rng.random()
         if r < 0.03:
             occ = rng.choice([True, False])
-            evs.append(SensorEvent("tv_epp", occupancy=occ, pir=occ, track=occ))
+            evs.append(SensorEvent("bar_epp", occupancy=occ, pir=occ))
         elif r < 0.05:
             occ = rng.choice([True, False])
             evs.append(SensorEvent("laundry_ep1", occupancy=occ, pir=occ))
@@ -201,7 +196,7 @@ def test_property_random_event_traces_obey_s2_s3_s4_s7(house_config) -> None:
                 prev = last_lvl[cmd.light_id]
                 rid = house_config.lights_by_id[cmd.light_id].room_id
                 occ = b.state.rooms[rid].occupancy
-                if occ in ("people", "uncertain", "clearing") and cmd.transition != "scene":
+                if occ in ("people", "clearing") and cmd.transition != "scene":
                     assert cmd.value != 0
                     if cmd.value < prev:
                         assert (prev - cmd.value) <= min(4, max(1, math.floor(prev * 0.15)))

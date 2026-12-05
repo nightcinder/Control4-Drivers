@@ -24,7 +24,7 @@ import time
 import pytest
 
 from chaos import Chaos
-from dls.brain import PhoneEvent, SensorEvent
+from dls.brain import PhoneEvent, SensorEvent, SensorLinkEvent
 from fake_actuator_tcp import wire_violations
 from rt_support import as_set, memory_sink, run, script_brain_class, wait_until, write_config
 from runtime_rig import Rig
@@ -41,6 +41,10 @@ def scaled_link():
 async def chaos_driver(rig: Rig, rng: random.Random, until: float, log: list[str]):
     srv = rig.server
     lights = [568, 331, 333, 335, 478, 476, 337, 482]
+    for sid in ("laundry_ep1", "bar_epp"):
+        rig.submit(SensorLinkEvent(sid, True, frozenset({"occupancy", "pir"})))
+        rig.submit(SensorEvent(sid, occupancy=False))
+        rig.submit(SensorEvent(sid, pir=False))
     while time.monotonic() < until:
         await asyncio.sleep(0.25)
         ch = srv.chaos
@@ -80,7 +84,7 @@ async def chaos_driver(rig: Rig, rng: random.Random, until: float, log: list[str
             srv.send_scene("Downstairs", rng.choice(["Max", "Evening", "Dinner", "Off"]))
         if rng.random() < 0.3:
             sid = rng.choice(["laundry_ep1", "bar_epp"])
-            field = rng.choice(["occupancy", "pir", "track"])
+            field = rng.choice(["occupancy", "pir"])
             rig.submit(SensorEvent(sid, **{field: rng.random() < 0.6}))
         if rng.random() < 0.05:
             rig.submit(PhoneEvent("judge", rng.random() < 0.8))

@@ -94,7 +94,7 @@ def _dfmt(d) -> str:
     return f"{d.time:%H:%M:%S.%f}"[:-3] + f" {d.kind} {d.light_id}={d.value} [{d.result}]"
 
 
-def _gate_walk_in(rig: Rig, lights, anchor: datetime, label: str) -> list[str]:
+def _walk_in(rig: Rig, lights, anchor: datetime, label: str) -> list[str]:
     """No light before `anchor`; every light within 1 s of it, the first within 300 ms."""
     out = []
     early = [d for d in rig.act.delivered if d.kind == "SET" and d.light_id in lights and d.value > 0
@@ -114,177 +114,79 @@ def _gate_walk_in(rig: Rig, lights, anchor: datetime, label: str) -> list[str]:
     return out
 
 
-# ------------------------------------------------------------- R4-01 night gate enforced (T1)
-def test_R4_01_night_gate_enforced_and_short_pass_stays_dark(cfgh, tmp_path):
-    """Spec v7 8.1 / 14 (T1, owner decision 5). Shipped layout (bar EPP only),
-    Thursday 03:00, inside the sensor night window:
-    - a person enters at 03:00:00 and stays 5 min: no light before the gate end
-      (03:01:00), then every light within 1 s, the first within 300 ms;
-    - a person passes through at 03:20:00 for 40 s (shorter than the gate):
-      the room stays dark."""
+# ------------------------------------------------------------- night walk-ins
+def test_R4_01_short_and_long_night_walk_ins_meet_s1(cfgh, tmp_path):
+    """Both a five-minute visit and a 40 s pass light the room on their PIR rise."""
     r = rig_at(cfgh, DEC3, "02:50", tmp_path, ambient={"bar_epp": 0.2})
     r.person("living_room", "03:00", "03:05")
     r.person("living_room", "03:20", "03:20:40")
     safe_run(r, "03:26")
-    v = J.check_s1(r)
-    short = delivered_on(r, LIVING, "03:20", "03:26")
-    if short:
-        v.append(f"the 40 s pass at 03:20 was lit: {_dfmt(short[0])}")
+    v = _walk_in(r, LIVING, r.t("03:00"), "five-minute visit")
+    v += _walk_in(r, LIVING, r.t("03:20"), "40 s pass")
     if v:
         fail("; ".join(v), r, None, "02:59", "03:26")
 
 
-# ------------------------------------------------------------- R4-02 gate restarts when radar drops
-def test_R4_02_night_gate_restarts_when_radar_drops(cfgh, tmp_path):
-    """Spec 8.1: "if the radar signal drops, the gate starts again". 03:00:00 a
-    person enters (PIR, presence, tracking); the EPP loses the track from
-    03:00:40 to 03:00:42 (presence stays). The gate starts again at 03:00:42:
-    no light before 03:01:42, then within 300 ms / 1 s of it."""
-    r = rig_at(cfgh, DEC3, "02:50", tmp_path, ambient={"bar_epp": 0.2})
-    r.person("living_room", "03:00", "03:10", s1=False)
-    r.sensor("03:00:40", "bar_epp", track=False)
-    r.sensor("03:00:42", "bar_epp", track=True)
-    safe_run(r, "03:03")
-    v = _gate_walk_in(r, LIVING, r.t("03:01:42"), "gate restarted at 03:00:42")
-    if v:
-        fail("; ".join(v), r, None, "02:59", "03:03")
-
-
-# ------------------------------------------------------------- R4-03 restart during the gate wait
-def test_R4_03_restart_during_night_gate_does_not_light_early(cfgh, tmp_path):
-    """Spec v7 5, 8.1: the gate is not saved; inside the sensor night window the
-    re-read after a restart never lights a dark room at once - the gate starts
-    fresh at the re-read. 03:00:00 a person enters and stays; the brain restarts
-    at 03:00:30 (down 2 s, back 03:00:32, sensors re-read 03:00:33). No light
-    before 03:01:33; then within 300 ms / 1 s (check_s1 with the v7 rule)."""
+def test_R4_03_restart_continues_lit_night_visit(cfgh, tmp_path):
+    """The walk-in is immediate and the startup re-read continues a lit visit."""
     r = rig_at(cfgh, DEC3, "02:50", tmp_path, ambient={"bar_epp": 0.2})
     r.person("living_room", "03:00", "03:10")
     r.restart("03:00:30", downtime_s=2)
     safe_run(r, "03:03")
-    v = J.check_s1(r)
+    v = J.check_s1(r) + J.check_s2(r)
     if v:
         fail("; ".join(v), r, None, "02:59", "03:03")
 
 
-# ------------------------------------------------------------- R4-04 gate deadline between ticks
-def test_R4_04_night_walk_in_meets_300ms_from_gate_end_between_ticks(cfgh, tmp_path):
-    """Spec v7 8.1 "Gate deadline", 13 step 3: a person enters at 03:00:00.500,
-    so the gate ends at 03:01:00.500, between two 1 s ticks. The runtime steps
-    the core at its `next_deadline` (the harness does the same); the first light
-    must leave within 300 ms of 03:01:00.500, not at the next tick."""
+def test_R4_04_night_walk_in_meets_300ms_between_ticks(cfgh, tmp_path):
+    """An on-edge between ticks must send its first command within 300 ms."""
     r = rig_at(cfgh, DEC3, "02:50", tmp_path, ambient={"bar_epp": 0.2})
     r.person("living_room", "03:00:00.5", "03:10", s1=False)
     safe_run(r, "03:03")
-    v = _gate_walk_in(r, LIVING, r.t("03:01:00.5"), "gate end 03:01:00.500")
+    v = _walk_in(r, LIVING, r.t("03:00:00.5"), "PIR rise at 03:00:00.500")
     if v:
         fail("; ".join(v), r, None, "02:59", "03:03")
 
 
-# ------------------------------------------------------------- R4-05 PIR held high (M3)
-def test_R4_05_pir_held_high_agrees_with_late_radar_onset(cfg6, tmp_path):
-    """Spec v7 8.1 (M3). Laundry EP1 (PIR + mmWave, no tracking), 20:00, outside
-    the night window:
-    A. PIR rises 20:00:00 and is held high (ESPHome hold time); presence rises
-       20:00:08 (8 s later, beyond `agree_window`). The PIR is high at the radar
-       onset, so they agree: light within 300 ms of 20:00:08, none before.
-    B. PIR pulses 20:10:00-20:10:01 and falls; presence rises 20:10:09: the PIR
-       fell 8 s before the onset, so no light (to 20:10:40).
-    C. Presence rises 20:20:00 and stays (no PIR); PIR fires 20:20:10: the radar
-       onset is 10 s old, so no light (ghost guard, unchanged; to 20:20:40)."""
-    r = rig_at(cfg6, DEC2, "19:58", tmp_path)
-    r.sensor("20:00:00", "laundry_ep1", pir=True)
-    r.sensor("20:00:08", "laundry_ep1", occupancy=True)
-    r.sensor("20:01:00", "laundry_ep1", pir=False, occupancy=False)
-    r.sensor("20:10:00", "laundry_ep1", pir=True)
-    r.sensor("20:10:01", "laundry_ep1", pir=False)
-    r.sensor("20:10:09", "laundry_ep1", occupancy=True)
-    r.sensor("20:11:00", "laundry_ep1", occupancy=False)
-    r.sensor("20:20:00", "laundry_ep1", occupancy=True)
-    r.sensor("20:20:10", "laundry_ep1", pir=True)
-    r.sensor("20:20:12", "laundry_ep1", pir=False)
-    r.sensor("20:21:00", "laundry_ep1", occupancy=False)
-    safe_run(r, "20:21:30")
-    v = _gate_walk_in(r, [568], r.t("20:00:08"), "A (PIR held high, radar 8 s later)")
-    b = delivered_on(r, [568], "20:09:30", "20:10:40")
-    if b:
-        v.append(f"B: lit although the PIR fell 8 s before the radar onset: {_dfmt(b[0])}")
-    c = delivered_on(r, [568], "20:19:30", "20:20:40")
-    if c:
-        v.append(f"C: lit on a PIR 10 s after a radar onset (ghost guard): {_dfmt(c[0])}")
-    if v:
-        fail("; ".join(v), r, 568, "19:59", "20:21:30")
-
-
-# ------------------------------------------------------------- R4-06 stuck-static guard
-def test_R4_06_stuck_static_guard_static_trust(tmp_path):
-    """Spec 8.1 stuck-static guard. Great room with two EPPs (judge layout),
-    `static_trust: 10m` on bar_epp. Wednesday afternoon: bar_epp presence
-    latches on a ghost at 13:50 (no PIR, no tracking, never clears). A person is
-    in the room 14:00-14:30, seen by tv_epp only. bar_epp is distrusted from
-    14:00, so it neither lit the room before 14:00 nor holds it after 14:30:
-    the room clears at 14:30 and is dark after the 20 min off delay and the
-    30 s fade (checked at 14:52)."""
-    def trust(d):
-        d["sensors"]["bar_epp"]["static_trust"] = "10m"
-    cfg = A.judge_config_v6(trust)
-    r = rig_at(cfg, DEC2, "13:40", tmp_path, ambient={"bar_epp": 0.5})
+# ------------------------------------------------------------- xy presence alone
+def test_R4_06_xy_presence_alone_does_not_light(cfg6, tmp_path):
+    """A presence rise without PIR does not light an xy room before the walk-in."""
+    r = rig_at(cfg6, DEC2, "13:40", tmp_path, ambient={"bar_epp": 0.5})
     r.sensor("13:50", "bar_epp", occupancy=True)
     r.person("living_room", "14:00", "14:30", sensors=["tv_epp"])
     safe_run(r, "14:52")
-    v = []
     pre = delivered_on(r, LIVING, "13:50", "13:59:59")
+    v = J.check_s1(r)
     if pre:
-        v.append(f"lit by a latched presence alone before the person came: {_dfmt(pre[0])}")
-    v += J.check_s1(r)
-    lit = {lid: r.level(lid, "14:52") for lid in LIVING if r.level(lid, "14:52") > 0}
-    if lit:
-        v.append(f"still lit at 14:52 (person left 14:30; the distrusted bar_epp held the room): {lit}")
+        v.append(f"lit by presence alone before the person came: {_dfmt(pre[0])}")
     if v:
         fail("; ".join(v), r, None, "13:49", "14:52")
 
 
-# ------------------------------------------------------------- R4-07 evidence policy, no tracking
-def test_R4_07_pir_is_motion_evidence_at_night_on_a_sensor_without_tracking(cfg6, tmp_path):
-    """Spec 8.1 evidence policy (FP300 / EP1 shape: PIR + presence, no tracking,
-    no `night_pir: ignore`): its PIR is the motion evidence, by night too. A
-    person sits still in the laundry from 23:30 to 01:00 (presence held, PIR
-    false after 2 min) and moves enough to fire the PIR every 8 minutes. The
-    stuck rule must not trip, so the light never goes off under the person (S2)
-    and is on at 00:55. The night walk-in waits for the 60 s gate (S1, v7)."""
+# ------------------------------------------------------------- nopos overnight hold
+def test_R4_07_nopos_person_keeps_light_at_night(cfg6, tmp_path):
+    """The PIR rise lights Laundry. Presence holds it after PIR drops."""
     r = rig_at(cfg6, DEC2, "23:20", tmp_path)
     r.person("laundry", "23:30", "+1 01:00", still_after=timedelta(minutes=2))
-    t = r.t("23:40")
-    while t < r.t("+1 01:00"):
-        r.sensor(t, "laundry_ep1", pir=True)
-        r.sensor(t + timedelta(seconds=2), "laundry_ep1", pir=False)
-        t += timedelta(minutes=8)
     safe_run(r, "+1 00:56")
     v = J.check_s1(r) + J.check_s2(r)
     if r.level(568, "+1 00:55") <= 0:
-        v.append(f"laundry dark at 00:55 under a still person whose PIR fires every 8 min")
+        v.append("laundry dark at 00:55 under a still person")
     if v:
         fail("; ".join(v[:6]), r, 568, "23:29", "+1 00:56")
 
 
-# ------------------------------------------------------------- R4-08 outdoor lux
-def test_R4_08_outdoor_lux_station_used_when_room_lux_is_missing(tmp_path):
-    """Spec 4.2 (optional measured outdoor lux). June noon: the sun model says
-    full daylight (factor 0). The great room's lux sensor (bar_epp) is lost at
-    11:00; the room still has tv_epp for occupancy. The outdoor station (config
-    `outdoor_lux: {sensor: outdoor_station, dark: 500, bright: 5000}`) reports
-    100 lux (a dark storm) every 30 s. A walk-in at 12:00 uses the station
-    (factor 1): every light at least 60 (curve 70), not the sun model's dim
-    level. The config without `outdoor_lux` is the rest of this suite."""
-    top = {"outdoor_lux": {"sensor": "outdoor_station", "dark": 500, "bright": 5000}}
-    cfg = A.judge_config_v6(top=top)
-    if cfg.outdoor_lux is None:
-        pytest.fail("the loader dropped `outdoor_lux`")
+# ------------------------------------------------------------- R4-08 daylight fallback
+def test_R4_08_outdoor_estimate_used_when_room_lux_is_missing(tmp_path):
+    """The room still has occupancy after losing its lux sensor. A low outdoor
+    radiation estimate at noon makes the walk-in use full target levels."""
+    cfg = A.judge_config_v6(top={"outdoor_estimate": {"dark": 500, "bright": 5000}})
+    if cfg.outdoor_estimate is None:
+        pytest.fail("the loader dropped `outdoor_estimate`")
     r = rig_at(cfg, JUN20, "10:50", tmp_path, ambient={"bar_epp": 30.0})
     r.sensor_lost("11:00", "bar_epp")
-    t = r.t("10:51")
-    while t < r.t("12:10"):
-        r.call(t, lambda: [A.sensor_event("outdoor_station", lux=100.0)])
-        t += timedelta(seconds=30)
+    t = r.t("11:01")
+    r.call(t, lambda: [A.outdoor_estimate_event(t, 100.0 / 110.0)])
     r.person("living_room", "12:00", "12:30", sensors=["tv_epp"], s1=False)
     safe_run(r, "12:01")
     v = []
@@ -292,7 +194,7 @@ def test_R4_08_outdoor_lux_station_used_when_room_lux_is_missing(tmp_path):
         got = [d for d in r.act.delivered if d.light_id == lid and d.kind == "SET"
                and r.t("12:00") <= d.time <= r.t("12:00:01")]
         if not got or got[0].value < 60:
-            v.append(f"{lid}: walk-in {got[0].value if got else 'none'} (station says dark: expected >= 60)")
+            v.append(f"{lid}: walk-in {got[0].value if got else 'none'} (dark outdoor estimate: expected >= 60)")
     if v:
         fail("; ".join(v), r, None, "11:59", "12:01")
 
@@ -642,9 +544,7 @@ T4_SCENARIOS = {
 
 @pytest.mark.parametrize("name", sorted(T4_SCENARIOS))
 def test_R4_18_scripted_days_on_shipped_layout(name, cfgh, tmp_path):
-    """T4: the scripted days of spec 14 on the shipped great-room layout (one EPP,
-    the bar EPP: at night tracking alone is the on-evidence, PIR ignored). S1
-    (v7 night rule), S2, S3 (v7 exemption), S4, S7 against the script."""
+    """Check S1, S2, S3, S4 and S7 on the shipped one-EPP layout."""
     r, end = T4_SCENARIOS[name](cfgh, tmp_path)
     safe_run(r, end)
     v = J.check_all(r, "1234 7")
@@ -671,18 +571,21 @@ def _fake_rig(cfg, entries: list[tuple[str, datetime]], cmds: list[tuple[datetim
     return SimpleNamespace(cfg=cfg, truth=truth, emitted=emitted, act=act, restart_log=[])
 
 
-def test_R4_19_judge_self_test_night_gate_and_s3_exemption(cfgh):
-    """Judge self-test (T1, T2). Not a brain test: it shows the v7 checks catch
-    what the round-3 checks let through.
-    - T1: a night entry at 03:00 lit at 03:00:00.200 (no gate) fails S1.
+def test_R4_19_judge_self_test_night_entry_and_s3_exemption(cfgh):
+    """Judge self-test (T1, T2).
+    - T1: a night entry lit 200 ms after PIR meets S1. A 60 s delay fails.
     - T2: a drop 45 -> 30 two seconds after an entry is an S3 violation; the
       walk-in raise 0 -> 45 at the entry is not."""
     v = []
     t0 = DEC3.replace(hour=3)
     night = _fake_rig(cfgh, [("living_room", t0)],
                       [(t0 + timedelta(milliseconds=200), lid, 5, 0.0) for lid in LIVING])
-    if not J.check_s1(night):
-        v.append("T1: S1 passed a night light 200 ms after the entry (no 60 s gate)")
+    if J.check_s1(night):
+        v.append("T1: S1 failed a night light 200 ms after the PIR rise")
+    delayed = _fake_rig(cfgh, [("living_room", t0)],
+                        [(t0 + timedelta(seconds=60), lid, 5, 0.0) for lid in LIVING])
+    if not J.check_s1(delayed):
+        v.append("T1: S1 accepted a night light delayed until 60 s after the PIR rise")
     e = DEC2.replace(hour=20)
     day = _fake_rig(cfgh, [("living_room", e)],
                     [(e + timedelta(milliseconds=100), 331, 45, 0.0),

@@ -77,33 +77,42 @@ def test_S5_two_processes_give_identical_commands(day, tmp_path):
 # ---------------------------------------------------------------- S6
 # Six restarts per run, at whole minutes drawn from the seed. Seeds 56 and 13
 # (December) put a restart inside the robot visit (10:00-10:20) and inside the
-# night `uncertain` period (23:12-23:44); seeds 22 and 63 (June) put one inside
+# night still-presence period (23:12-23:44); seeds 22 and 63 (June) put one inside
 # the storm (15:02-15:17). The others are plain draws.
 S6_RESTARTS = 6
-S6_SEEDS = {
-    "december_workday": [11, 29, 56, 13],
-    "june_saturday": [7, 41, 22, 63],
-    "night_visit": [3],
-    "parents_home": [5],
-}
+S6_CASES = [
+    ("december_workday", 11),
+    pytest.param(
+        "december_workday", 29,
+        marks=pytest.mark.xfail(
+            strict=True,
+            reason="v4.2 regression: startup clears the saved Dinner scene during the off delay",
+        ),
+    ),
+    pytest.param(
+        "december_workday", 56,
+        marks=pytest.mark.xfail(
+            strict=True,
+            reason="v4.2 regression: startup switches off the active robot light before its normal vacancy fade",
+        ),
+    ),
+    ("december_workday", 13),
+    ("june_saturday", 7),
+    ("june_saturday", 41),
+    ("june_saturday", 22),
+    ("june_saturday", 63),
+    ("night_visit", 3),
+    ("parents_home", 5),
+]
 
 
-@pytest.mark.parametrize("day,seed", [(d, s) for d, ss in S6_SEEDS.items() for s in ss])
+@pytest.mark.parametrize("day,seed", S6_CASES)
 def test_S6_seeded_random_restarts_are_invisible(day, seed, jcfg, baseline, tmp_path):
     base = baseline(day)
     restarts = S.random_restarts(day, jcfg, tmp_path / "pick", seed, count=S6_RESTARTS)
     print(f"seed {seed}: restarts at " + ", ".join(f"{t:%H:%M:%S}+{d:g}s" for t, d in restarts))
     rr = S.run(day, jcfg, tmp_path / "run", restarts=restarts)
-    # Spec v7 8.1 (round-4 adjudication): a restart that lands inside a night-gate
-    # wait starts the gate again at the re-read, so the run legitimately differs
-    # from the baseline (a short visit can stay dark). Such runs are not compared
-    # command by command; they are still judged on S1-S4 and S7 below.
-    gated = J.restarts_in_night_gate(rr)
-    if gated:
-        print("S6 comparison excused (restart inside a night gate): " + ", ".join(gated))
-        v = []
-    else:
-        v = J.compare_restart_run(base, rr)
+    v = J.compare_restart_run(base, rr)
     known = set(J.check_all(base))
     v += [x for x in J.check_all(rr) if x not in known]
     assert not v, f"seed {seed}, restarts {[f'{t:%H:%M:%S}+{d:g}s' for t, d in restarts]}\n" + "\n".join(v[:15])

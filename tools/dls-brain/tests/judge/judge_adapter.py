@@ -20,10 +20,13 @@ import dls.brain as brain_mod
 from dls.brain import (
     Brain,
     LightReportEvent,
+    OutdoorEstimateEvent,
     PhoneEvent,
     RobotEvent,
     SceneEvent,
     SensorEvent,
+    SensorLinkEvent,
+    SensorLostEvent,
     SnapEvent,
 )
 from dls.config import ConfigError, HouseConfig, load_config_dict
@@ -63,6 +66,13 @@ def ensure_test_sensors(data: dict[str, Any]) -> None:
     living = data.get("rooms", {}).get("living_room")
     if living is not None and "tv_epp" not in living.get("sensors", []):
         living["sensors"] = ["tv_epp"] + list(living.get("sensors", []))
+
+
+def assumed_bedroom(data: dict[str, Any]) -> None:
+    """Use the bedroom curves in an assumed room for schedule-specific tests."""
+    upstairs = data["rooms"]["upstairs"]
+    upstairs["source"] = "assumed"
+    upstairs.pop("sensors")
 
 
 # Spec v5 section 10 keys that a stage-1 loader may not know yet.
@@ -165,19 +175,19 @@ def step(brain: Brain, now, events: list[Any]) -> list[Any]:
 
 # --------------------------------------------------------------------- events
 def sensor_event(sid: str, **vals: Any) -> Any:
-    return SensorEvent(sensor_id=sid, occupancy=vals.get("occupancy"), pir=vals.get("pir"),
-                       track=vals.get("track"), lux=vals.get("lux"))
+    return SensorEvent(sensor_id=sid, **vals)
 
 
-def sensor_lost_event(sid: str) -> Any:
-    """INTERFACE: dls.brain.SensorLostEvent(sensor_id) marks a sensor unknown
-    (disconnected / no value, spec 8.4). Fallback: a SensorEvent with every
-    field None, which is all the stage-1 API can express."""
-    cls = getattr(brain_mod, "SensorLostEvent", None)
-    if cls is not None:
-        return cls(sensor_id=sid)
-    _note("dls.brain.SensorLostEvent missing: sensor loss sent as an all-None SensorEvent")
-    return SensorEvent(sensor_id=sid, occupancy=None, pir=None, track=None, lux=None)
+def sensor_link_event(sid: str, fields: frozenset[str] | None = None) -> SensorLinkEvent:
+    return SensorLinkEvent(sensor_id=sid, entities=fields)
+
+
+def sensor_lost_event(sid: str) -> SensorLostEvent:
+    return SensorLostEvent(sensor_id=sid)
+
+
+def outdoor_estimate_event(measured_at, shortwave_radiation: float) -> OutdoorEstimateEvent:
+    return OutdoorEstimateEvent(measured_at=measured_at, shortwave_radiation=shortwave_radiation)
 
 
 def range_events(lines: list[tuple[int, int, int]]) -> list[Any]:
@@ -283,23 +293,6 @@ def link_down_event() -> Any:
         _note("dls.brain.LinkDownEvent missing: session end not delivered")
         return None
     return cls()
-
-
-def next_deadline(brain: Brain) -> Any:
-    """INTERFACE (spec v7 8.1, 13 step 3): ``brain.next_deadline`` - a datetime
-    (or None), or a method returning one - the next moment the core must be
-    stepped without a new event (at least every pending night-gate end). The
-    harness steps the brain then, as the runtime does. Missing: None."""
-    nd = getattr(brain, "next_deadline", None)
-    if nd is None:
-        _note("brain.next_deadline missing: brain stepped on the 1 s tick and events only")
-        return None
-    if callable(nd):
-        try:
-            return nd()
-        except TypeError:
-            return None
-    return nd
 
 
 def writer_log(brain: Brain) -> list[tuple[Any, int, Any, str]]:

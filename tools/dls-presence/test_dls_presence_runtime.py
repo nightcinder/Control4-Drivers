@@ -1,0 +1,222 @@
+"""Exercise the presence service's DLS 2 boundary with fake inputs."""
+
+import builtins
+import io
+import os
+from pathlib import Path
+import signal
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, call, patch
+
+import dls_presence as dp
+
+BRAIN_DIR = Path(__file__).resolve().parents[1] / "dls-brain"
+sys.path.insert(0, str(BRAIN_DIR))
+
+from dls.brain import ArrivalTriggerEvent, RobotEvent
+from dls2rt.adapter import RobotAdapter
+from dls2rt.runtime import Runtime
+
+
+class RuntimeCases(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(dp, "_dls2", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_runtime_starts_and_stops_on_sigterm(self):
+        runtime = Mock()
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(Runtime, "from_env", return_value=runtime),
+        ):
+            handle = dp.start_dls2()
+        self.assertIs(handle.runtime, runtime)
+        self.assertIs(handle.thread, runtime.start_thread.return_value)
+        runtime.prepare.assert_called_once_with()
+        runtime.start_thread.assert_called_once_with()
+
+        with (
+            patch.object(sys, "argv", ["dls_presence.py"]),
+            patch.object(dp, "start_dls2", return_value=handle),
+            patch.object(dp, "start_freshness") as freshness,
+            patch.object(dp, "start_sensors") as sensors,
+            patch.object(dp, "household_loop") as household,
+            patch.object(signal, "signal") as install_signal,
+            patch("builtins.print"),
+        ):
+            dp.main()
+        freshness.assert_called_once_with()
+        sensors.assert_called_once_with()
+        household.assert_called_once_with()
+        signum, terminate = install_signal.call_args.args
+        self.assertEqual(signum, signal.SIGTERM)
+        with self.assertRaises(SystemExit) as exited:
+            terminate(signum, None)
+        self.assertEqual(exited.exception.code, 0)
+        runtime.request_stop.assert_called_once_with()
+        handle.thread.join.assert_called_once_with(timeout=5)
+        self.assertIsNone(dp._dls2)
+
+    def test_live_config_rejection_exits_before_starting_service(self):
+        with (
+            patch.dict(os.environ, {"DLS2_CONFIG": str(BRAIN_DIR / "config" / "house.yaml")}, clear=True),
+            patch.object(dp, "NOTIFY_TO", ""),
+            patch.object(Runtime, "start_thread") as start_thread,
+            patch.object(dp, "start_freshness") as freshness,
+            patch.object(dp, "start_sensors") as sensors,
+            patch.object(dp, "household_loop") as household,
+            patch.object(sys, "argv", ["dls_presence.py"]),
+            patch("builtins.print") as output,
+        ):
+            with self.assertRaisesRegex(SystemExit, "DLS 2 did not start"):
+                dp.main()
+        start_thread.assert_not_called()
+        freshness.assert_not_called()
+        sensors.assert_not_called()
+        household.assert_not_called()
+        self.assertIsNone(dp._dls2)
+        self.assertIn("requires shadow: true", output.call_args.args[0])
+
+    def test_runtime_startup_failure_reports_type_and_stops_partial_runtime(self):
+        for stage in ("import", "from_env", "prepare", "start_thread"):
+            with self.subTest(stage=stage):
+                runtime = Mock()
+                factory = Mock(return_value=runtime)
+                if stage == "import":
+                    setup = patch.dict(sys.modules, {"dls2rt.runtime": None})
+                    error_type = "ModuleNotFoundError"
+                else:
+                    failing = factory if stage == "from_env" else getattr(runtime, stage)
+                    failing.side_effect = ValueError("sensitive configuration detail")
+                    setup = patch.object(Runtime, "from_env", factory)
+                    error_type = "ValueError"
+                with (
+                    setup,
+                    patch.object(dp, "NOTIFY_TO", "alerts@example.test"),
+                    patch.object(dp, "notify", side_effect=RuntimeError("notification failed")) as notify,
+                    patch("builtins.print") as output,
+                ):
+                    self.assertIsNone(dp.start_dls2())
+                self.assertIsNone(dp._dls2)
+                if stage in ("prepare", "start_thread"):
+                    runtime.request_stop.assert_called_once_with()
+                message = f"DLS2 startup failed ({error_type})"
+                output.assert_called_once_with(message, flush=True)
+                notify.assert_called_once_with("DLS2 startup failed", message)
+
+    def test_robot_poll_delivers_room_changes_to_runtime(self):
+        room = SimpleNamespace(id="laundry", robot=SimpleNamespace(name="Laundry"))
+        events = []
+        runtime = Mock()
+        runtime.robot = RobotAdapter(SimpleNamespace(rooms={"laundry": room}), events.append)
+
+        class StopPolling(Exception):
+            pass
+
+        payloads = [
+            {"state": "segment_cleaning", "last_success_age_s": 0, "current_room": {"name": "Laundry"}},
+            {"state": "charging", "last_success_age_s": 0, "current_room": None},
+        ]
+
+        def poll_without_thread(watcher):
+            watcher.fetch = Mock(side_effect=payloads)
+            watcher.sleep = Mock(side_effect=[None, StopPolling])
+            with self.assertRaises(StopPolling):
+                watcher._loop()
+
+        with (
+            patch.object(dp, "_dls2", runtime),
+            patch.object(dp, "ROBOT_URL", "http://robot.example"),
+            patch.object(dp, "set_health"),
+            patch.object(dp.RobotWatcher, "start", poll_without_thread),
+        ):
+            watcher, robot = dp.start_sensors()
+        runtime.attach_sensors.assert_called_once_with(watcher)
+        self.assertEqual(robot.state, "charging")
+        self.assertEqual(events, [RobotEvent("laundry", True), RobotEvent("laundry", False)])
+
+
+class EndpointCases(unittest.TestCase):
+    def setUp(self):
+        self.handler = object.__new__(dp._FreshHandler)
+        self.handler._json = Mock()
+        self.handler.path = "/arrival"
+        self.handler.headers = {}
+        self.handler.rfile = io.BytesIO()
+        self.handler.client_address = ("localhost", 0)
+
+    def test_health_uses_runtime_step_age_and_source_freshness(self):
+        runtime = Mock()
+        fresh_runtime = {"last_step_age_s": 3, "stale": False, "link": "down"}
+        stale_runtime = {"last_step_age_s": 31, "stale": True, "link": "down"}
+        runtime.health.side_effect = [fresh_runtime, stale_runtime, stale_runtime]
+        stale_unifi = {"unifi": {"stale": True}}
+        self.handler.path = "/health"
+        with patch.object(dp, "freshness", side_effect=[{}, {}, {}, stale_unifi, stale_unifi]):
+            with patch.object(dp, "_dls2", None):
+                self.handler.do_GET()
+            with patch.object(dp, "_dls2", runtime):
+                self.handler.do_GET()
+                self.handler.do_GET()
+                self.handler.do_GET()
+                self.handler.path = "/freshness"
+                self.handler.do_GET()
+        self.assertEqual(self.handler._json.call_args_list, [
+            call(200, {"ok": True, "sources": {}}),
+            call(200, {"ok": True, "sources": {"dls2": fresh_runtime}}),
+            call(200, {"ok": True, "sources": {"dls2": stale_runtime}}),
+            call(503, {"ok": False, "sources": {**stale_unifi, "dls2": stale_runtime}}),
+            call(503, {"ok": False, "sources": stale_unifi}),
+        ])
+
+    def test_arrival_submits_trigger_for_authorized_request(self):
+        runtime = Mock()
+        with (
+            patch.object(dp, "_dls2", runtime),
+            patch.object(dp, "_last_state", "HOME"),
+            patch.object(dp, "_last_arrival", None),
+            patch.object(dp, "ARRIVAL_TOKEN", "test-arrival"),
+            patch.object(dp, "record") as record,
+            patch("builtins.print"),
+        ):
+            self.handler.do_POST()
+            runtime.submit.assert_not_called()
+            self.handler._json.assert_called_once_with(403, {"ok": False, "error": "forbidden"})
+            self.handler.headers["X-Arrival-Token"] = "test-arrival"
+            self.handler.do_POST()
+            self.assertIsNotNone(dp._last_arrival)
+
+        runtime.submit.assert_called_once_with(ArrivalTriggerEvent())
+        self.handler._json.assert_called_with(200, {"ok": True, "action": "forced"})
+        record.assert_called_once_with("trigger", source="localhost", value="forced", detail="{}")
+
+    def test_arrival_returns_unavailable_without_importing_runtime(self):
+        self.handler.headers["X-Arrival-Token"] = "test-arrival"
+        original_import = builtins.__import__
+
+        def check_import(name, *args, **kwargs):
+            self.assertNotIn(name.partition(".")[0], {"dls", "dls2rt"})
+            return original_import(name, *args, **kwargs)
+
+        with (
+            patch.object(dp, "ARRIVAL_TOKEN", "test-arrival"),
+            patch.object(dp, "_dls2", None),
+            patch.object(dp, "record") as record,
+            patch.object(builtins, "__import__", check_import),
+        ):
+            self.handler.do_POST()
+        self.handler._json.assert_called_once_with(503, {"ok": False, "error": "DLS 2 is not running"})
+        record.assert_not_called()
+
+
+class PackagingCases(unittest.TestCase):
+    def test_live_deploy_dependency_pin_and_unused_dockerfile(self):
+        directory = Path(__file__).resolve().parent
+        requirements = (directory / "requirements.txt").read_text().splitlines()
+        self.assertEqual([line for line in requirements if line.startswith("aioesphomeapi")], ["aioesphomeapi==46.33.0"])
+        dockerfile = (directory / "Dockerfile").read_text().splitlines()
+        self.assertTrue(dockerfile[0].startswith("# Unused by the live deploy"))
+        self.assertIn("FROM python:3.12-slim", dockerfile)

@@ -31,15 +31,12 @@ UPSTAIRS_LIGHT = 337
 def bedroom_sensor_cfg(
     *,
     off_delay: str = "2m",
-    uncertain_off: str | None = None,
 ):
     """Shipped house.yaml with `upstairs` switched to `source: sensor` using the
     existing `bedroom_epp` sensor (spec 8.2 L780-L781, 8.3 L795-L798)."""
     def mutate(d):
         prof = d["profiles"]["bedroom"]
         prof["off_delay"] = off_delay
-        if uncertain_off is not None:
-            prof["uncertain_off"] = uncertain_off
         up = d["rooms"]["upstairs"]
         up["source"] = "sensor"
         up["sensors"] = ["bedroom_epp"]
@@ -161,32 +158,6 @@ def test_V8_04_clearing_is_not_quiet_timer_starts_when_clearing_ends(tmp_path):
         v.append(f"337 still {r.level(UPSTAIRS_LIGHT, '07:30:05'):.1f} at 07:30:05 (expected off by 07:30)")
     if v:
         fail("; ".join(v), r, UPSTAIRS_LIGHT, "06:59", "07:32")
-
-
-# ------------------------------------------------ V8-05 uncertain is not quiet
-def test_V8_05_uncertain_is_not_quiet_waits_until_uncertain_off_ends(tmp_path):
-    """Spec v8 8.3 (L800-L805, L817-L820), 8.1 (L724-L752): `uncertain` is not
-    quiet. With `uncertain_off: 10m`, sensor sees a person at 06:40, motion stops
-    at 06:42 while `occupancy` stays latched -> stuck trips at 06:52 (10m night
-    stuck) -> `uncertain_off` ends at 07:02 (quiet starts directly, no clearing)
-    -> 15-min wait 07:02-07:17, fade 07:17-07:22. Stays dark after on latched
-    reading."""
-    cfg = bedroom_sensor_cfg(off_delay="2m", uncertain_off="10m")
-    r = rig_at(cfg, DEC2, "06:00", tmp_path)
-    r.sensor("06:40", "bedroom_epp", occupancy=True, pir=True, track=True)
-    r.sensor("06:42", "bedroom_epp", pir=False, track=False)  # static occupancy latched
-    safe_run(r, "07:35")
-    v = J.check_s7(r)
-    if r.level(UPSTAIRS_LIGHT, "07:16:30") <= 0:
-        v.append(f"337 already {r.level(UPSTAIRS_LIGHT, '07:16:30'):.1f} at 07:16:30 "
-                 "(treated `uncertain` at 06:52 as quiet instead of waiting for uncertain_off at 07:02)")
-    if r.level(UPSTAIRS_LIGHT, "07:22:05") > 0:
-        v.append(f"337 still {r.level(UPSTAIRS_LIGHT, '07:22:05'):.1f} at 07:22:05 "
-                 "(expected off 15 min + 5 min fade after uncertain_off at 07:02)")
-    if r.level(UPSTAIRS_LIGHT, "07:34:00") > 0:
-        v.append("337 relit by the same latched occupancy reading after wake ended")
-    if v:
-        fail("; ".join(v), r, UPSTAIRS_LIGHT, "06:40", "07:35")
 
 
 # ------------------------------------------------ V8-06 room never becoming quiet
