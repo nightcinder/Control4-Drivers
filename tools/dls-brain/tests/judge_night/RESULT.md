@@ -20,14 +20,14 @@ On `b9e060d` with the judge changes, all **235 existing cases passed** and all *
 
 An injected weather sample without thresholds yielded the expected 22% solar target in a separate brain check. J16 still checks that a sensor which never connects enters fallback after 3 min.
 
-S6 excludes `december_workday-29` because §4.3 clears scene holds when restart finds a vacant room. All nine remaining S6 restart cases passed.
+S6 excludes `december_workday-29` because Â§4.3 clears scene holds when restart finds a vacant room. All nine remaining S6 restart cases passed.
 
 Run the night judge from the checkout root.
 
 ```powershell
 $env:PYTHONDONTWRITEBYTECODE = '1'
 $judgeTemp = Join-Path $env:TEMP ('night-judge-' + [guid]::NewGuid().ToString('N'))
-& 'C:\Users\Nick\agent-bakeoff\judge-night\.venv\Scripts\python.exe' -m pytest tools/dls-brain/tests/judge_night -q -p no:cacheprovider --basetemp=$judgeTemp
+& '<repo>\.venv\Scripts\python.exe' -m pytest tools/dls-brain/tests/judge_night -q -p no:cacheprovider --basetemp=$judgeTemp
 ```
 
 ## Baseline by case
@@ -42,26 +42,26 @@ Items with both labels share the result shown below. The J14 placement matrix fo
 | J3 `replay_first_on_is_2324_pir` | core, dls2 | 2.4, 4.1, 6.1 | Fail. Recorded PIR did not start the light. |
 | J3 `replay_latched_night_stays_dark` | core, dls2 | 2.4, 4.1, 6.1 | Pass. A dark room stays dark through the latch. |
 | J4 `napper_presence_holds_hours` | core, dls2 | 4.2 | Fail. The room drops the still sitter at the 245 min checkpoint. |
-| J5 `bedroom_replay_follows_sensor[2]` | core, dls2 | 4.1–4.2, 5 | Fail. The capture gives 38 edges. The baseline publishes none. |
-| J5 `bedroom_replay_follows_sensor[3]` | core, dls2 | 4.1–4.2, 5 | Fail. The capture gives 11 edges. The baseline publishes none. |
-| J6 `release_when_both_false[clear]` | core, dls2 | 4.2, OA3–OA4 | Fail. The light fades after the delay but there is no published release edge. |
-| J6 `release_when_both_false[one-sample-clear]` | core, dls2 | 4.2, OA3–OA4 | Fail. A presence-only rise cancels vacancy after the first clear. |
-| J6 `gradual_return[at-target]` | dls2 | 4.2, OA3–OA4 | Fail. There is no redundant SET, but no published PIR return edge. |
-| J6 `gradual_return[below-target]` | dls2 | 4.2, OA3–OA4 | Fail. There is no 30 s SET to the below-target light. |
-| J6 `gradual_return[vacancy-fade]` | dls2 | 4.2, OA3–OA4 | Fail. Return sends a 1 s priority SET. |
-| J6 `gradual_return[100s-after-fade]` | dls2 | 4.2, OA3–OA4 | Fail. Return sends a 1 s priority SET. |
-| J7 `pir_only_cat_burst` | core, dls2 | 4.1–4.2, 6.2 | Fail. The replay gives 14 on/release edges. The baseline publishes none. |
-| J7 `scripted_pir_only_bursts` | core, dls2 | 4.1–4.2, 6.2 | Fail. PIR did not start the light within 2 s. |
+| J5 `bedroom_replay_follows_sensor[2]` | core, dls2 | 4.1â€“4.2, 5 | Fail. The capture gives 38 edges. The baseline publishes none. |
+| J5 `bedroom_replay_follows_sensor[3]` | core, dls2 | 4.1â€“4.2, 5 | Fail. The capture gives 11 edges. The baseline publishes none. |
+| J6 `release_when_both_false[clear]` | core, dls2 | 4.2, OA3â€“OA4 | Fail. The light fades after the delay but there is no published release edge. |
+| J6 `release_when_both_false[one-sample-clear]` | core, dls2 | 4.2, OA3â€“OA4 | Fail. A presence-only rise cancels vacancy after the first clear. |
+| J6 `gradual_return[at-target]` | dls2 | 4.2, OA3â€“OA4 | Fail. There is no redundant SET, but no published PIR return edge. |
+| J6 `gradual_return[below-target]` | dls2 | 4.2, OA3â€“OA4 | Fail. There is no 30 s SET to the below-target light. |
+| J6 `gradual_return[vacancy-fade]` | dls2 | 4.2, OA3â€“OA4 | Fail. Return sends a 1 s priority SET. |
+| J6 `gradual_return[100s-after-fade]` | dls2 | 4.2, OA3â€“OA4 | Fail. Return sends a 1 s priority SET. |
+| J7 `pir_only_cat_burst` | core, dls2 | 4.1â€“4.2, 6.2 | Fail. The replay gives 14 on/release edges. The baseline publishes none. |
+| J7 `scripted_pir_only_bursts` | core, dls2 | 4.1â€“4.2, 6.2 | Fail. PIR did not start the light within 2 s. |
 | J8 `ghost_after_real_period_stays_lit` | core, dls2 | 4.2, 6.1 | Fail. A real lit period ended despite asserted presence. |
 | J9 `reconnect_latched_ghost_no_on[latched-ghost]` | core, dls2 | 4.1, 4.3, 8.2 | Fail. The latch stays dark. The following real PIR rise does not light the room. |
 | J9 `reconnect_latched_ghost_no_on[up-before-inventory]` | core, dls2 | 4.1, 4.3, 8.2 | Fail. First high states on the new connection light the room. |
-| J10 `sensor_down_grace_then_fallback[120-link]` | core, dls2 | 3.1, 4.3–4.4, 5 | Fail. The light stays on, but no presence reason is published when readings return. |
-| J10 `sensor_down_grace_then_fallback[120-unknown]` | core, dls2 | 3.1, 4.3–4.4, 5 | Fail. The light stays on, but no presence reason is published when readings return. |
-| J10 `sensor_down_grace_then_fallback[600-link]` | core, dls2 | 3.1, 4.3–4.4, 5 | Fail. After grace the light stays on outside its fallback hours. |
-| J10 `sensor_down_grace_then_fallback[600-unknown]` | core, dls2 | 3.1, 4.3–4.4, 5 | Fail. After grace the light stays on outside its fallback hours. |
-| J10 `no_hours_leaves_light_alone[0]` | dls2 | 3.1, 4.3–4.4, 5 | Fail. The light stays dark and keypad control works. The 3 min fallback edge is absent. |
-| J10 `no_hours_leaves_light_alone[60]` | dls2 | 3.1, 4.3–4.4, 5 | Fail. The baseline commands a lit room during the long outage. |
-| J10 `fused_room_uses_healthy_sensor` | core, dls2 | 3.1, 4.3–4.4, 5 | Fail. A healthy peer holds the room, but clearing it publishes no release. |
+| J10 `sensor_down_grace_then_fallback[120-link]` | core, dls2 | 3.1, 4.3â€“4.4, 5 | Fail. The light stays on, but no presence reason is published when readings return. |
+| J10 `sensor_down_grace_then_fallback[120-unknown]` | core, dls2 | 3.1, 4.3â€“4.4, 5 | Fail. The light stays on, but no presence reason is published when readings return. |
+| J10 `sensor_down_grace_then_fallback[600-link]` | core, dls2 | 3.1, 4.3â€“4.4, 5 | Fail. After grace the light stays on outside its fallback hours. |
+| J10 `sensor_down_grace_then_fallback[600-unknown]` | core, dls2 | 3.1, 4.3â€“4.4, 5 | Fail. After grace the light stays on outside its fallback hours. |
+| J10 `no_hours_leaves_light_alone[0]` | dls2 | 3.1, 4.3â€“4.4, 5 | Fail. The light stays dark and keypad control works. The 3 min fallback edge is absent. |
+| J10 `no_hours_leaves_light_alone[60]` | dls2 | 3.1, 4.3â€“4.4, 5 | Fail. The baseline commands a lit room during the long outage. |
+| J10 `fused_room_uses_healthy_sensor` | core, dls2 | 3.1, 4.3â€“4.4, 5 | Fail. A healthy peer holds the room, but clearing it publishes no release. |
 | J11 `missing_declared_entity_is_down[vacant-xy]` | core, dls2 | 3.2, 4.4, 8.1 | Fail. Missing entity did not mark the sensor down. |
 | J11 `missing_declared_entity_is_down[vacant-nopos-nopir]` | core, dls2 | 3.2, 4.4, 8.1 | Fail. Missing entity did not mark the sensor down. |
 | J11 `missing_declared_entity_is_down[lit-xy]` | core, dls2 | 3.2, 4.4, 8.1 | Fail. Missing entity did not mark the sensor down. |
@@ -72,34 +72,34 @@ Items with both labels share the result shown below. The J14 placement matrix fo
 | J12 `dst_and_midnight[midnight]` | core, dls2 | 4.2, 6.2 | Pass. The lit room holds through midnight without a time edge. |
 | J12 `dst_and_midnight[07-boundary]` | core, dls2 | 4.2, 6.2 | Pass. The latent high reading stays dark across the hour boundary. |
 | J12 `dst_and_midnight[23-boundary]` | core, dls2 | 4.2, 6.2 | Pass. The latent high reading stays dark across the hour boundary. |
-| J13 `nopos_generic[pir]` | core, dls2 | 3.2, 4.1–4.2, 5 | Fail. Nopos pir input did not light a dark room on its real rise. |
-| J13 `nopos_generic[presence]` | core, dls2 | 3.2, 4.1–4.2, 5 | Fail. Nopos presence input did not light a dark room on its real rise. |
-| J13 `nopos_generic[unknown]` | core, dls2 | 3.2, 4.1–4.2, 5 | Fail. Nopos unknown input did not light a dark room on its real rise. |
-| J13 `nopos_without_pir` | core, dls2 | 3.2, 4.1–4.2, 5 | Fail. The presence rise did not start the light within 2 s. |
-| J14 `removed_context_keys_rejected[daylight.lux]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The loader keeps the room active with the removed key. |
-| J14 `removed_context_keys_rejected[robot.lux]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The loader keeps the room active with the removed key. |
-| J14 `removed_context_keys_rejected[light.enabled]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The loader keeps the room active with the removed key. |
-| J14 `removed_context_keys_rejected[presence]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The loader omits the removal diagnostic. |
-| J14 `removed_context_keys_rejected[room.presence]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The loader omits the removal diagnostic. |
-| J14 `removed_context_keys_rejected[profile.presence]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The loader omits the removal diagnostic. |
-| J14 `bad_container_reports_config_error[sensors]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. Sensors list caused AttributeError instead of a configuration error. |
-| J14 `bad_container_reports_config_error[rooms]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. Rooms list caused AttributeError instead of a configuration error. |
-| J14 `invalid_declaration_refuses_room_only[class]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The loader accepts a sensor without a class and runs its room. |
-| J14 `invalid_declaration_refuses_room_only[host]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The loader accepts both conflicting declarations. |
-| J14 `sensor_room_may_omit_hours` | dls2 | 3.2–3.4, 7.2, 8.2 | Pass. The v8 schema also permits sensor rooms without hours. |
-| J14 `removed_environment_setting_is_logged_and_ignored[DLS2_TRACK_DISTANCE_M]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The runtime parses the removed value as a float. |
-| J14 `removed_environment_setting_is_logged_and_ignored[DLS2_TRACK_WINDOW_S]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The runtime parses the removed value as a float. |
-| J14 `removed_environment_setting_is_logged_and_ignored[UNKNOWN_DEGRADED_SEC]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. Runtime did not log UNKNOWN_DEGRADED_SEC as removed. |
-| J14 `removed_environment_setting_is_logged_and_ignored[DEGRADED_VACANT_AFTER]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. Runtime did not log DEGRADED_VACANT_AFTER as removed. |
+| J13 `nopos_generic[pir]` | core, dls2 | 3.2, 4.1â€“4.2, 5 | Fail. Nopos pir input did not light a dark room on its real rise. |
+| J13 `nopos_generic[presence]` | core, dls2 | 3.2, 4.1â€“4.2, 5 | Fail. Nopos presence input did not light a dark room on its real rise. |
+| J13 `nopos_generic[unknown]` | core, dls2 | 3.2, 4.1â€“4.2, 5 | Fail. Nopos unknown input did not light a dark room on its real rise. |
+| J13 `nopos_without_pir` | core, dls2 | 3.2, 4.1â€“4.2, 5 | Fail. The presence rise did not start the light within 2 s. |
+| J14 `removed_context_keys_rejected[daylight.lux]` | dls2 | 3.2â€“3.4, 7.2, 8.2 | Fail. The loader keeps the room active with the removed key. |
+| J14 `removed_context_keys_rejected[robot.lux]` | dls2 | 3.2â€“3.4, 7.2, 8.2 | Fail. The loader keeps the room active with the removed key. |
+| J14 `removed_context_keys_rejected[light.enabled]` | dls2 | 3.2â€“3.4, 7.2, 8.2 | Fail. The loader keeps the room active with the removed key. |
+| J14 `removed_context_keys_rejected[presence]` | dls2 | 3.2â€“3.4, 7.2, 8.2 | Fail. The loader omits the removal diagnostic. |
+| J14 `removed_context_keys_rejected[room.presence]` | dls2 | 3.2â€“3.4, 7.2, 8.2 | Fail. The loader omits the removal diagnostic. |
+| J14 `removed_context_keys_rejected[profile.presence]` | dls2 | 3.2â€“3.4, 7.2, 8.2 | Fail. The loader omits the removal diagnostic. |
+| J14 `bad_container_reports_config_error[sensors]` | dls2 | 3.2â€“3.4, 7.2, 8.2 | Fail. Sensors list caused AttributeError instead of a configuration error. |
+| J14 `bad_container_reports_config_error[rooms]` | dls2 | 3.2â€“3.4, 7.2, 8.2 | Fail. Rooms list caused AttributeError instead of a configuration error. |
+| J14 `invalid_declaration_refuses_room_only[class]` | dls2 | 3.2â€“3.4, 7.2, 8.2 | Fail. The loader accepts a sensor without a class and runs its room. |
+| J14 `invalid_declaration_refuses_room_only[host]` | dls2 | 3.2â€“3.4, 7.2, 8.2 | Fail. The loader accepts both conflicting declarations. |
+| J14 `sensor_room_may_omit_hours` | dls2 | 3.2â€“3.4, 7.2, 8.2 | Pass. The v8 schema also permits sensor rooms without hours. |
+| J14 `removed_environment_setting_is_logged_and_ignored[DLS2_TRACK_DISTANCE_M]` | dls2 | 3.2â€“3.4, 7.2, 8.2 | Fail. The runtime parses the removed value as a float. |
+| J14 `removed_environment_setting_is_logged_and_ignored[DLS2_TRACK_WINDOW_S]` | dls2 | 3.2â€“3.4, 7.2, 8.2 | Fail. The runtime parses the removed value as a float. |
+| J14 `removed_environment_setting_is_logged_and_ignored[UNKNOWN_DEGRADED_SEC]` | dls2 | 3.2â€“3.4, 7.2, 8.2 | Fail. Runtime did not log UNKNOWN_DEGRADED_SEC as removed. |
+| J14 `removed_environment_setting_is_logged_and_ignored[DEGRADED_VACANT_AFTER]` | dls2 | 3.2â€“3.4, 7.2, 8.2 | Fail. Runtime did not log DEGRADED_VACANT_AFTER as removed. |
 | J15 parity | | 9, OA1 | Withdrawn. |
-| J16 `startup_reads_real_state[lit-present]` | dls2 | 4.3–4.4, OR7, OA7 | Fail. The light stays on, but the brain publishes no startup presence reason. |
-| J16 `startup_reads_real_state[lit-vacant]` | dls2 | 4.3–4.4, OR7, OA7 | Pass. The baseline sends the vacancy fade. |
-| J16 `startup_reads_real_state[dark-present]` | dls2 | 4.3–4.4, OR7, OA7 | Fail. The room stays dark at boot, then misses the normal PIR-started on. |
-| J16 `restart_uses_snap_over_prior_lit_period` | dls2 | 4.3–4.4, OR7, OA7 | Fail. Saved visit overrode a dark physical SNAP. |
-| J16 `never_connected_is_down_from_startup` | dls2 | 4.3–4.4, OR7, OA7 | Fail. Sensor absent at boot did not start its 3 min grace at boot. |
-| J16 `late_start_wake_uses_clock_level[mid-ramp]` | dls2 | 4.3–4.4, OR7, OA7 | Fail. Late start at 06:30 did not come up at 8%. |
-| J16 `late_start_wake_uses_clock_level[quiet-after-wake]` | dls2 | 4.3–4.4, OR7, OA7 | Pass. The room starts at 15% at 06:55 and ends by 07:15. |
-| J16 `late_start_wake_uses_clock_level[outside-window]` | dls2 | 4.3–4.4, OR7, OA7 | Pass. The room stays dark at 09:00. |
+| J16 `startup_reads_real_state[lit-present]` | dls2 | 4.3â€“4.4, OR7, OA7 | Fail. The light stays on, but the brain publishes no startup presence reason. |
+| J16 `startup_reads_real_state[lit-vacant]` | dls2 | 4.3â€“4.4, OR7, OA7 | Pass. The baseline sends the vacancy fade. |
+| J16 `startup_reads_real_state[dark-present]` | dls2 | 4.3â€“4.4, OR7, OA7 | Fail. The room stays dark at boot, then misses the normal PIR-started on. |
+| J16 `restart_uses_snap_over_prior_lit_period` | dls2 | 4.3â€“4.4, OR7, OA7 | Fail. Saved visit overrode a dark physical SNAP. |
+| J16 `never_connected_is_down_from_startup` | dls2 | 4.3â€“4.4, OR7, OA7 | Fail. Sensor absent at boot did not start its 3 min grace at boot. |
+| J16 `late_start_wake_uses_clock_level[mid-ramp]` | dls2 | 4.3â€“4.4, OR7, OA7 | Fail. Late start at 06:30 did not come up at 8%. |
+| J16 `late_start_wake_uses_clock_level[quiet-after-wake]` | dls2 | 4.3â€“4.4, OR7, OA7 | Pass. The room starts at 15% at 06:55 and ends by 07:15. |
+| J16 `late_start_wake_uses_clock_level[outside-window]` | dls2 | 4.3â€“4.4, OR7, OA7 | Pass. The room stays dark at 09:00. |
 | J17 `offline_light_back_in_line` | dls2 | 7.5, OR11 | Fail. The report at 100% was treated as a hand or failed to converge to the room target immediately. |
 | J18 `daylight_chain[room-lux]` | dls2 | 7.4, OA5 | Pass. Room lux yields 30%. The native case also supplies conflicting weather. |
 | J18 `daylight_chain[fresh-weather]` | dls2 | 7.4, OA5 | Fail. The baseline yields 22% from the solar curve. The radiation sample calls for 18%. |
@@ -109,7 +109,7 @@ Items with both labels share the result shown below. The J14 placement matrix fo
 | J20 `wake_quiet_end[quiet-at-wake]` | dls2 | 7.3 | Pass. The existing quiet-end path starts the five-minute fade at 07:00. |
 | J20 `wake_quiet_end[quiet-at-07]` | dls2 | 7.3 | Fail. 5 min wake fade did not start at quiet end. |
 
-### J14 removed keys (§3.4)
+### J14 removed keys (Â§3.4)
 
 Each cell is one pytest item. **A** means the loader accepts the removed key. **U** means it rejects the key without identifying its removal.
 
@@ -151,12 +151,12 @@ Each cell is one pytest item. **A** means the loader accepts the removed key. **
 
 ## Spec conflicts and test choices
 
-- The §9 introduction says DLS 2 only. The brief requires both `core` and `dls2`, and §9.0 names core inputs. Shared sensor cases run on both targets. Lighting, configuration and runtime cases use DLS 2.
-- J7 describes the cat capture as PIR-only with presence false. The capture contains occupancy highs during the named bursts. Replay follows the recorded readings under O1 and §4.2. A separate script holds presence false and drives PIR at the five listed times.
-- OA3 says 120 s of vacancy. §4.2 and the v8 transition place the 120 s window after the vacancy fade and also allow returns during the fade. J6 uses that timing.
-- J11 applies the no-on rule to the sensor inputs and grace phase. §4.4 allows a schedule to light the room after grace and a clear sensor to release the scheduled light upon recovery.
-- §3.2 permits scoped refusal so other rooms run. J14 checks whether a bad sensor or room is refused and the diagnostic names the cause. Contextual removed keys are checked in their old sections. Sensor-level `presence` remains a valid declared role.
-- Living Room's live fallback hours are a port task in §3.3. The judge uses fixed hours in fixtures. The Laundry fixtures exercise the generic no-hours rule with robot and keypad inputs.
+- The Â§9 introduction says DLS 2 only. The brief requires both `core` and `dls2`, and Â§9.0 names core inputs. Shared sensor cases run on both targets. Lighting, configuration and runtime cases use DLS 2.
+- J7 describes the cat capture as PIR-only with presence false. The capture contains occupancy highs during the named bursts. Replay follows the recorded readings under O1 and Â§4.2. A separate script holds presence false and drives PIR at the five listed times.
+- OA3 says 120 s of vacancy. Â§4.2 and the v8 transition place the 120 s window after the vacancy fade and also allow returns during the fade. J6 uses that timing.
+- J11 applies the no-on rule to the sensor inputs and grace phase. Â§4.4 allows a schedule to light the room after grace and a clear sensor to release the scheduled light upon recovery.
+- Â§3.2 permits scoped refusal so other rooms run. J14 checks whether a bad sensor or room is refused and the diagnostic names the cause. Contextual removed keys are checked in their old sections. Sensor-level `presence` remains a valid declared role.
+- Living Room's live fallback hours are a port task in Â§3.3. The judge uses fixed hours in fixtures. The Laundry fixtures exercise the generic no-hours rule with robot and keypad inputs.
 - For a quiet 06:55 start with no saved wake session, J16 checks 15% and completion by 07:15. The spec leaves unobserved quiet time before boot unspecified. J20 fixes observed vacancy times and checks both exact fade starts.
-- J19 injects the public brain event emitted by `/arrival`. An immediate Away transition or normal v8 debounce after expiry satisfies the test. HTTP routing, live input providers and the second-client check belong to cutover in §10.1.
+- J19 injects the public brain event emitted by `/arrival`. An immediate Away transition or normal v8 debounce after expiry satisfies the test. HTTP routing, live input providers and the second-client check belong to cutover in Â§10.1.
 - J18 injects raw radiation readings at the fetch boundary. OA5 retains the solar curve as the final source. Provider requests and live measurements are outside this deterministic run.
