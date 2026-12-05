@@ -1,8 +1,8 @@
 # Presence night-path rewrite: design spec
 
-Status: design only (no code), v4.2. Branch `night-rewrite-spec` from `dls2-core` b5deb13. Date 2026-12-04.
+Status: design only (no code), v4.3. Branch `night-rewrite-spec` from `dls2-core` b5deb13. Date 2026-12-05.
 
-v4.2 adds the owner's two-instance cutover ruling (OA9, section 10.1). v4.1 applies the owner's answers of 2026-12-04 22:33 to the v4 open items (OA1-OA8, section 0.3).
+v4.3 adds the owner rulings of 2026-12-05 (OR16-OR18, section 0.4): restart recovery, curtains in go-live scope, and the shadow hand-hold rule. v4.2 adds the owner's two-instance cutover ruling (OA9, section 10.1). v4.1 applies the owner's answers of 2026-12-04 22:33 to the v4 open items (OA1-OA8, section 0.3).
 
 v4 applies the owner rulings of 2026-12-04 (second set, OR1-OR15 below) and removes every sensor workaround that the DLS 2 workaround audit found still alive in the night build (Appendix C). Where v4 and v3 differ, v4 wins. Build A of the night A/B goes forward; the spec ambiguities that its blind review found are resolved in 4.3, 4.4 and 8.2.
 
@@ -46,6 +46,16 @@ Where an item below names DLS 1, rooms.json or "both consumers", v4.1 replaces i
 3. Household polling (UniFi, Life360) runs in both instances. `/arrival` points at the DLS 2 instance; the old instance is left as it is.
 4. Text that assumed one shared dls-presence is changed: Scope, 7.1, 10.
 
+## Changes in v4.3
+
+1. Restart recovers the last saved state and fast-forwards to the current time, with no replay of missed commands. Real light levels and live presence still win; the saved state only supplies running timers and holds. A still-running off delay continues with its holds; one that expired while down gives a vacancy fade now. No state file: the v4.2 rule (OR16, 4.3). This amends OR7's "no saved state".
+2. Shadow keeps no state file: in-memory state across brain rebuilds, a fresh start on a process restart (OR16, 4.3).
+3. Shadow never records a hand hold from its own unsent commands after a Control4 reconnect (OR18, 4.3).
+4. 4.3 step 5: a sensor counts as down when it has not connected by the 30 s start-up ceiling, not "from the moment of start" (REVIEW-OPUS-2 MINOR 2).
+5. Curtains are in DLS 2 go-live scope and go-live retires DLS 1 completely (OR17). New section 7.6 (curtain module): DLS 1 curtain behaviour ported, glare from Open-Meteo direct radiation and sun position per window. Scope, 7.2, 10 and 10.1 adjusted. In `docs/dls2-brief.md`, cutover item 7 and CHECK 5 are withdrawn.
+6. New judge targets: J21 (restart recovery), J22-J27 (curtains) (9).
+7. Open for owner: two curtain items that may be device workarounds (11.1).
+
 ## 0. Owner rulings
 
 ### 0.1 Rulings of 2026-12-04, second set (binding)
@@ -88,11 +98,19 @@ Where an item below names DLS 1, rooms.json or "both consumers", v4.1 replaces i
 | OA8 | Kept: an unknown declared entity makes the sensor down; the Automation-on walk-in counts as a presence on. Dropped: `hours` required on every sensor room; the rooms.json `sensors` block. |
 | OA9 | Cutover runs two presence services side by side. The deployed dls-presence is frozen and keeps feeding DLS 1 untouched until go-live, then is retired. The DLS 2 side is a separate new instance with no legacy or DLS 1 code path: the legacy consumer is deleted from the new code, not kept for compatibility. Both connect to the same ESPHome sensors (ESPHome allows several API clients per device). Household polling (UniFi, Life360) runs in both. `/arrival` points at the DLS 2 instance; the old one is left as it is. |
 
+### 0.4 Rulings of 2026-12-05 (binding)
+
+| ID | Ruling |
+|----|--------|
+| OR16 | Restart (amends OR7). On start DLS recovers from the last saved state and fast-forwards to the current time, skipping the commands in between. Real light levels and live sensor presence still win; the saved state only supplies running timers and holds (off delay and its start, held scene or hand, wake and fade position, fallback mode). Lights off now: not lit, whatever was saved. Presence now: lit, holds kept. Lights on, no presence, and a saved off delay still running at the current time: it continues for its remaining time, holds included. Saved off delay already expired while down: vacancy fade now, holds cleared. No or unreadable state file: the v4.2 behaviour. Wake and fades jump to their present-time position. Shadow keeps no state file. |
+| OR17 | Curtains (the Den West and Lounge curtains, both in the Downstairs room today) are in DLS 2 go-live scope. Go-live retires DLS 1 completely. DLS 1 curtain behaviour is ported where the owner wants it. DLS 1's sun-time and cloud-cover glare is replaced by Open-Meteo direct radiation and the sun position per window: glare is high direct radiation with a low sun on that window. |
+| OR18 | Shadow must not record hand holds from the difference between its own unsent commands and the real lights after a Control4 reconnect. |
+
 ## Scope
 
-The room-occupancy decision for every sensor room in DLS 2: `tools/dls-brain/dls/occupancy.py`, the shared core `tools/dls-brain/dls/presence_core.py`, the ESPHome adapter `tools/dls-brain/dls2rt/adapter.py`, and the DLS 2 parts that OR7, OR8, OR9, OR11 and OR13 touch (startup, fallback, arrival, lights, daylight).
+The room-occupancy decision for every sensor room in DLS 2: `tools/dls-brain/dls/occupancy.py`, the shared core `tools/dls-brain/dls/presence_core.py`, the ESPHome adapter `tools/dls-brain/dls2rt/adapter.py`, and the DLS 2 parts that OR7, OR8, OR9, OR11, OR13 and OR16 touch (startup and restart, fallback, arrival, lights, daylight). Also in scope: the curtain module (OR17, 7.6), so that go-live retires DLS 1 completely.
 
-Out of scope (OA1, OA9): DLS 1 and the deployed dls-presence that feeds it. That instance is frozen at its deployed version and is not changed by this work. In scope instead is a new, separate DLS 2 presence service: household Home/Away, `/arrival`, and the robot input, with no legacy or DLS 1 code path (7.1, 10.1).
+Out of scope (OA1, OA9): DLS 1 and the deployed dls-presence that feeds it. That instance is frozen at its deployed version and is not changed by this work. DLS 1 runs until go-live and is then retired completely, curtains included (OR17). In scope instead is a new, separate DLS 2 presence service: household Home/Away, `/arrival`, and the robot input, with no legacy or DLS 1 code path (7.1, 10.1).
 
 This is a rewrite. It replaces the night stuck rule, the night trip latch and its 60 s restore hold, the night PIR gate, the night static reset, DLS 2 `on_evidence` (`agree_window`, `night_gate`), the stuck and `uncertain` path, static trust, and the degraded holds and timeouts. The 2.0.1/2.0.2 patches (1546f7d, 5b97844) are not a base for this work. No rule here delays an on.
 
@@ -111,9 +129,10 @@ This is a rewrite. It replaces the night stuck rule, the night trip latch and it
 | R6 | Every 2.0.1 and 2.0.2 review finding designed out, ruled, or moot. Every surviving audit workaround removed or moved to a sensor fix. | 8, Appendix C |
 | R7 | DLS 2 only (OA1); DLS 2 `night_gate 60s` replaced. | 7 |
 | R8 | Works with today's sensors and grows with new ones (FP300, presence-only, BLE proxy later). | 3.2, 5 |
-| R9 | Startup and power recovery read real state; nothing is saved to guess with. | 4.3, J16 |
+| R9 | Startup and power recovery read real state; saved state only supplies running timers and holds, fast-forwarded to now (OR16). | 4.3, J16, J21 |
 | R10 | A dropped sensor never holds lights; when all of a room's sensors are down for 3 min, the room runs its schedule, or nothing automatic if it has none. | 4.4, J10 |
 | R11 | Every v8 lighting behaviour the owner asked for is kept: wake with the 15 min quiet end, fades, schedules, hand overrides, robot rules, household Away. | 7.3 |
+| R12 | Curtains run in DLS 2 from go-live, so DLS 1 retires completely. | 7.6, J22-J27 |
 | G1-G8 | Binding gap fixes from the brief check. | G1 moot (no Laundry exception), 6 (G2), 3.2 (G3, G4), G5 moot (no entry zones), 7.2 (G6), 9 (G7), RESULT.md (G8) |
 
 ## 2. Evidence used
@@ -306,23 +325,40 @@ A **lit period** starts at an on-edge and ends at the release edge.
 - No time-of-day edge causes an on, a hold change or a release.
 - A latched sensor holds its room for as long as it reports presence. No DLS rule ends that hold. The fix is on the sensor (Appendix A, Appendix B).
 
-### 4.3 Startup, restart, power recovery and reconnect (OR7)
+### 4.3 Startup, restart, power recovery and reconnect (OR7, OR16)
 
-Nothing about a lit period is saved. The v3 persisted lit flag is removed. At every start of DLS 2:
+**Recover and fast-forward (OR16).** On start DLS 2 recovers from the last saved state and fast-forwards to the current time. It sends none of the commands that fell due while it was down. Real light levels and live sensor presence always win. The saved state never decides on its own that a room is lit; it only supplies the running timers and holds:
+
+- the off delay (`clearing`), its start time and its length;
+- held scenes and hand overrides (v8 6), with their end rules;
+- the wake session and any stepped fade, with their position;
+- fallback mode (4.4) and the time it started.
+
+At every start of DLS 2:
 
 1. Read the real light levels from Control4 (the first `SNAP`).
 2. Read each sensor's current states after it connects.
-3. Per sensor room:
-   - lights on and an up sensor reports presence (PIR True or the presence entity True): the lit period continues (`reason` `pir` or `presence`); the v8 reconcile rules (v8 9.3) then apply to each light;
-   - lights on and no presence: the room is not lit; its lights go off by the vacancy transition (v8 9.3 row "differs, sensor room vacant");
-   - lights off: the room is not lit, whatever the sensor says. It needs a normal on-edge (4.1).
-4. A sensor not connected at startup is down from the moment of start, and `presence_sensor_down{sensor}` is raised (Neon MAJOR, 8.2). If all of a room's sensors are down, the room's 3 min grace (4.4) starts at startup.
-5. Startup is complete for a room when every declared entity of every one of its sensors has reported a value, or the sensor is down. A PIR-only report counts (Neon MINOR, 8.2). The v8 30 s ceiling stays as the upper bound.
+3. Read the state file. Advance every saved timer to the current time.
+4. Per sensor room, once its start-up read is complete (step 6):
 
-**Late start (power outage, long downtime) (OR7, OA7).** The house comes up in the state that is right for the current time. A missed fade is never replayed:
+| Real lights now | Live presence now | Saved state | Result |
+|-----------------|-------------------|-------------|--------|
+| off | any | any | Not lit, whatever was saved. Saved holds for the room are cleared. It needs a normal on-edge (4.1). |
+| on | presence (PIR True or the presence entity True on an up sensor) | any | Lit (`reason` `pir` or `presence`). Saved holds are kept. The v8 reconcile rules (v8 9.3) apply to each light. |
+| on | no presence | an off delay that is still running at the current time | The off delay continues for its remaining time, holds included. Example: the December workday restart at 18:45 keeps the Dinner scene until its 60 min held off delay (`off_delay_held`) ends. A PIR rise in that time returns the room to `people` (4.2). |
+| on | no presence | an off delay that expired while DLS 2 was down, or no off delay saved | Vacancy transition now (v8 9.3 row "differs, sensor room vacant"). Saved holds are cleared. |
+
+5. A sensor counts as down when it has not connected by the 30 s start-up ceiling (step 6). Then `presence_sensor_down{sensor}` is raised (Neon MAJOR, 8.2). If all of a room's sensors are down at that point, the room's 3 min grace (4.4) is counted from the start. If the state file shows the room already in fallback mode, the room resumes fallback at once with no new grace.
+6. Start-up read is complete for a room when every declared entity of every one of its sensors has reported a value, or the sensor is down. A PIR-only report counts (Neon MINOR, 8.2). The v8 30 s ceiling is the upper bound.
+
+**No state file.** With no state file, or one that cannot be read, step 4 runs without saved state: lights on and presence, lit; lights on and no presence, vacancy transition; lights off, not lit (the v4.2 rule). Fallback starts with a fresh grace.
+
+**Shadow (OR16, OR18).** Shadow keeps no state file. Its state lives in memory and survives a brain rebuild inside the same process. A process restart in shadow starts fresh, by the "No state file" rule. Shadow never records a hand hold from the difference between its own unsent commands and the real lights after a Control4 reconnect: in shadow, the reconcile after a reconnect does nothing for a light that already has a virtual last command. The first-start reconcile (a light with no last command) still runs.
+
+**Late start (power outage, long downtime) (OR7, OA7, OR16).** The house comes up in the state that is right for the current time. A missed fade is never replayed; wake and fades jump to their present-time position:
 
 - inside the wake window (from `wake - ramp` until the wake would end: its quiet end in a sensor room, `hold_until` in an assumed room): the room comes up at the wake level for that moment (the clock level during the ramp, the wake level after it). No fade is replayed;
-- a wake session that was running before the stop (saved wake state, v8 5 and 8.3) resumes by v8 8.3 (the quiet wait resumes from its saved start). Wake state is schedule state, not a lit flag, so it stays saved;
+- a wake session that was running before the stop (saved wake state, v8 5 and 8.3) resumes by v8 8.3 (the quiet wait resumes from its saved start);
 - outside the wake window: the normal present-time state;
 - an assumed room inside its hours while effectively Home: on at the current target, no `start_fade` replay.
 
@@ -399,7 +435,7 @@ Every sensor room has an instant on path. The hallway PIR view and the slow EP1 
 | F1 | All sensors down while lit | 3 min grace (`link_down` / `unknown`), then fallback mode | stays on for 3 min, then follows the room's `hours`; with no `hours`, left as it is | J10 |
 | F2 | All sensors down while vacant | no on; after 3 min, fallback mode | dark for 3 min, then the `hours`; with no `hours`, left as it is | J11 |
 | F3 | Reconnect with a latched ghost, PIR False | baseline only, no edge | no on | J9 |
-| F4 | Restart or power recovery | no saved lit flag; real light state and real presence (4.3) | lights on with presence stay on; lights on without presence fade off; dark rooms stay dark | J16 |
+| F4 | Restart or power recovery | recover saved timers and holds, fast-forward; real light state and live presence win (4.3) | lights on with presence stay on, holds kept; lights on without presence finish a still-running off delay, else fade off; dark rooms stay dark | J16, J21 |
 | F5 | Cat PIR, no radar, presence False | ON-1, then release when PIR and presence are False | lit for PIR time + off delay | J7 |
 | F6 | Ghost or static latch, no PIR, `xy` room | never an on | none | J3 |
 | F7 | Ghost or latch after a real lit period | sensor says present | lit while present (6.1) | J8 |
@@ -443,7 +479,7 @@ No DLS 2 rule may depend on the legacy instance.
 - `dls2rt/adapter.py`: delete `RadarTarget.sample`, `radar.moving`, the motion window, `reset_motion` and the whole-device missing-state gate; forward each declared entity to the core on its own (per-field unknowns); track the link as not-yet-seen / up / down so a sensor that never connects is reported down (4.3); publish a link-up before any state of a connection (4.3). Keep the `ld2450_target` Loki line as tuning evidence only.
 - `dls2rt/runtime.py`: drop `DLS2_TRACK_DISTANCE_M` / `DLS2_TRACK_WINDOW_S` parsing; on replay, a link-up is ordered before every state of that connection.
 - `dls2rt/introspect.py`: log link events and per-entity unknowns to the Loki `sensor` stream.
-- `state.py`: no lit flag. Keep the v8 state table otherwise (wake session, clearing countdown, overrides, robot, house state).
+- `state.py`: no lit flag. Keep the v8 state table (wake session and fade position, clearing countdown with its start and length, overrides and scene holds, robot, house state), plus fallback mode and its start, plus the curtain last sent target and time (7.6). Start-up uses it by 4.3 (OR16). Shadow writes no state file.
 
 ### 7.3 v8 behaviour the port keeps (R11)
 
@@ -473,6 +509,44 @@ The daylight factor uses the first source in this chain that has data:
 - DLS never disables a light for being broken. The per-light `enabled: false` key is removed (3.4). The Living Room Lamp goes back under DLS 2 in its v8 room and scenes.
 - A light that reports `-` or does not answer is **unavailable**. DLS sends it nothing and creates no override for it. It stays in its room and scenes.
 - When it reports a real level again it falls back into line at once: it gets the room's current target by the normal transition for that room state, and its return report is not a hand. This replaces the v8 known false positive of a LIFX bulb returning at full brightness reading as a hand.
+
+### 7.6 Curtain module (OR17)
+
+DLS 2 drives the Den West curtain and the Lounge curtain (SwitchBot Curtain blind proxies, both in the Downstairs room today). This replaces DLS 1's curtain automation (DLS 1 1.9.0 to 1.17.11), so go-live retires DLS 1 completely. The rules below port DLS 1 as it runs today, except the glare model, which OR17 replaces. Items that may be device workarounds are not ported as rules; they are in Open for owner (11.1).
+
+**Switch.** A "Curtain Automation" switch, default Off. While it is Off, DLS 2 sends no curtain command. Curtains also send nothing while the Automation switch is off (v8 9.4) and in shadow (would-be log only).
+
+**Config** (house.yaml, top-level `curtains:`, one entry per curtain, named by its Control4 name). Fields and DLS 1 defaults: `facing_deg` (compass direction the window faces), `open_at` (`sunrise+15`), `close_at` (`sunset+30`), `glare_threshold` (0.35), `glare_position` (25). Times are `HH:MM` or `sunrise±min` / `sunset±min`, resolved to the exact crossing, not to a pass. `close_at` must be later than `open_at` on the same day; times do not wrap past midnight. Port task: copy each curtain's values from the live DLS 1 Rooms JSON.
+
+**Target openness** (0 = closed, 100 = open), worked out on every brain tick:
+
+1. Before `open_at`, or at or after `close_at`: closed (0). This is the night rule. It clears the glare state.
+2. Otherwise, glare tripped (below): `glare_position`.
+3. Otherwise: open (100).
+
+**Glare (OR17, replaces DLS 1's cloud-cover model).** Glare is high direct radiation with a low sun on that window:
+
+- `front = cos(sun azimuth − facing_deg)`. Glare is 0 unless the sun is at least 3 degrees up and `front > 0` (the sun is in front of the window).
+- `glare index = front × cos(sun elevation) × DNI / 1000`, where DNI is the Open-Meteo `direct_normal_irradiance` in W/m² (fetched with the daylight values of 7.4). `cos(elevation)` is the vertical-window term: a low sun in front of the window gives the most glare.
+- When the Open-Meteo data is missing or older than 6 h, DNI is taken as 1000 W/m² (clear sky), as DLS 1 does with missing cloud data.
+- Hysteresis: glare trips when the index reaches `glare_threshold` and releases only when it falls under 0.8 × `glare_threshold`.
+- The 0.35 starting threshold carries over from DLS 1. Shadow logs the index, DNI and sun position per curtain so the threshold can be tuned.
+
+**Command limits** (DLS 1, not configurable):
+
+- A curtain is commanded only when its target moved by at least 10 points since its last command, and at least 15 min have passed since that command.
+- All curtains together get at most 200 commands per local day. The count resets at local midnight.
+- A target held back by these limits is logged once per hold ("curtain held"), not every tick.
+
+**Commands.** Target 100 sends `OPEN`; target 0 sends `CLOSE`; any other target sends `SET_POSITION` with that position. Commands go through the actuator's send queue.
+
+**Away and night.** Curtains follow the same rules while the house is Away: they still close at `close_at` and open after `open_at`. Room occupancy and light state do not affect them.
+
+**Hand moves.** DLS reads no curtain position. A curtain moved by hand stays where it is until DLS's target next moves by 10 points or more (today's DLS 1 behaviour). See Open for owner (11.1).
+
+**Restart (OR16).** The last sent target and its time are saved when the command really goes out, not when it is queued. On start the module fast-forwards: it computes the present target and sends a command only if the limits above allow it against the saved last command. A restart never re-sends the same target. No state file: every curtain gets one command on the first tick, as DLS 1 did before 1.17.10.
+
+**Logging.** Each change of computed target (with the reason: night, glare index, open), each command, each hold and each skip go to the Loki `curtain` stream.
 
 ## 8. Review findings (R6)
 
@@ -547,11 +621,18 @@ Replay fixtures: trimmed, secret-free extracts of `greatroom-capture.csv` (12-02
 | J13 (v4) | `nopos_generic` | replaces the withdrawn Laundry golden. A `nopos` room: PIR rise with presence False; presence rise from clear with PIR False; both clearing; presence `None` → `True` | on, on, release, no on. Written by the judge author. |
 | J14 (v4.1) | `removed_and_unclassed_rejected` | a config carrying each key in 3.4, one at a time and at the wrong level; a sensor without `class`; `sensors` as a list; a sensor room without `hours` | the loader fails with an error naming the key or the missing field, no crash; the sensor room without `hours` loads (no fallback) |
 | J15 | `dls1_dls2_parity` | withdrawn (OA1: legacy consumer out of scope) | n/a |
-| J16 (v4.1) | `startup_reads_real_state` | DLS 2 starts: (a) lights on, `occupancy` True; (b) lights on, presence False; (c) lights off, `occupancy` True; (d) sensor never connects; (e) start at 06:30 inside the ramp; (f) start at 06:55 after a 06:45 wake, room quiet, no saved session; (g) start at 09:00 | (a) lit continues; (b) vacancy fade; (c) dark until a PIR rise; (d) down at start, fallback after 3 min; (e) the ramp's clock level, no fade replay; (f) the wake level, then the quiet end runs; (g) normal present-time state |
+| J16 (v4.1) | `startup_reads_real_state` | DLS 2 starts with no state file (4.3): (a) lights on, `occupancy` True; (b) lights on, presence False; (c) lights off, `occupancy` True; (d) sensor never connects; (e) start at 06:30 inside the ramp; (f) start at 06:55 after a 06:45 wake, room quiet, no saved session; (g) start at 09:00 | (a) lit continues; (b) vacancy fade; (c) dark until a PIR rise; (d) down at start, fallback after 3 min; (e) the ramp's clock level, no fade replay; (f) the wake level, then the quiet end runs; (g) normal present-time state |
 | J17 (v4) | `offline_light_back_in_line` | a light reports `-` during an occupied period, then returns at full | no command while unavailable; no override on return; moved to target |
 | J18 (v4.1) | `daylight_chain` | room lux present; room lux missing with fresh Open-Meteo values; room lux missing and Open-Meteo missing or older than 6 h | factor from room lux; then from the estimate (× 110); then from the sun-position curve; no station path exists |
 | J19 (v4) | `arrival_forces_home_15m` | `/arrival` while all phones read Away | household Home for 15 min, then the phone state; arrival lighting after dark |
 | J20 (v4) | `wake_quiet_end` | Upstairs wake 06:15-06:45; room vacant at 06:45; second case PIR at 06:50 then vacant at 07:00 | fade-out starts at 07:00 / 07:15 and lasts 5 min (v8 8.3) |
+| J21 (v4.3) | `restart_recover_fast_forward` | DLS 2 restarts with a state file: (a) December workday, 18:45, Living Room lights on in the Dinner scene, sensor clear, a 60 min `off_delay_held` running since 18:30; (b) the same, but the saved off delay ended while DLS 2 was down; (c) lights off now, saved state lit with a hand hold; (d) lights on, presence now, a saved hand hold; (e) saved fallback mode, sensor still down at the 30 s ceiling; (f) an unreadable state file; (g) shadow: a process restart, and separately a brain rebuild in the same process; (h) shadow: a walk-in (virtual 60, real 0), then a Control4 link drop and reconnect `SNAP` | (a) the Dinner scene holds until 19:30, then the vacancy fade, with no command before that; (b) vacancy fade at once, holds cleared; (c) not lit, hold cleared, no command; (d) lit, hold kept; (e) fallback at once, no new grace; (f) the v4.2 rules; (g) a fresh start after the process restart, in-memory state kept across the rebuild; (h) no hand hold is recorded and later shadow decisions for that room are not muted. No missed command is replayed in any case. |
+| J22 (v4.3) | `curtain_schedule` | a curtain with `open_at` `sunrise+15` and `close_at` `sunset+30`; a full day, Home and Away; Curtain Automation Off, then On; Automation switch off | closed before `open_at` and from `close_at`, open between (no glare); the same while Away; nothing sent while either switch is off |
+| J23 (v4.3) | `curtain_glare_dni` | west-facing curtain, afternoon: DNI 800 W/m² with a low sun in front; the same sun with DNI 100; sun behind the window; sun 2 degrees up; index between 0.8 × and 1 × threshold after a trip | `glare_position`; open; open; open; stays at `glare_position` (hysteresis), releases only under 0.8 × threshold |
+| J24 (v4.3) | `curtain_dni_missing` | Open-Meteo missing, and separately older than 6 h, with a low sun in front | glare index from the sun geometry with DNI 1000 (clear sky) |
+| J25 (v4.3) | `curtain_rate_limits` | a target change inside 15 min of the last command; a 5-point target change; 201 curtain commands due in one local day | nothing sent inside the cooldown, then one command; no command for under 10 points; exactly 200 sent, the rest held until local midnight; "curtain held" logged once per hold |
+| J26 (v4.3) | `curtain_restart` | restart with a saved last command equal to the present target; with a different target 20 min after the saved command; with a different target 5 min after it; no state file; shadow | nothing sent; one command; held until 15 min have passed; one command per curtain on the first tick; shadow sends nothing and logs would-be commands |
+| J27 (v4.3) | `curtain_commands` | targets 100, 0 and 25 | `OPEN`, `CLOSE`, `SET_POSITION` 25; the saved last command is written when the command is sent, not when queued |
 
 ## 10. Rollout (not part of the implementation task)
 
@@ -559,8 +640,10 @@ Replay fixtures: trimmed, secret-free extracts of `greatroom-capture.csv` (12-02
 - Sensor fixes in Appendix B marked "before go-live" are done by the owner.
 - Wire DLS 2 in shadow mode for at least two nights: log old and new occupancy and each hold reason to Loki; record the Open-Meteo estimate beside room lux to set `outdoor_estimate`.
 - Port task: copy the Living Room's DLS 1 schedule hours into house.yaml as its fallback `hours` (3.3).
+- Port task: copy each curtain's `facing_deg`, `open_at`, `close_at`, `glare_threshold` and `glare_position` from the live DLS 1 Rooms JSON into house.yaml (7.6).
+- In shadow the curtain module runs too and logs would-be commands and the glare index beside DLS 1's real curtain commands.
 - Deploy only through the Portainer stack path, after the owner says go.
-- **Go-live is whole house, go or no-go (OR15).** The v8 room-by-room cutover (v8 13 step 6) is replaced: all rooms move to DLS 2 in one change, after the shadow pass criteria hold for every room. Rollback is also whole house.
+- **Go-live is whole house, go or no-go (OR15, OR17).** The v8 room-by-room cutover (v8 13 step 6) is replaced: all rooms and both curtains move to DLS 2 in one change, after the shadow pass criteria hold for every room and curtain. DLS 1 is then retired completely; no DLS 1 room entry stays behind for the curtains. Rollback is also whole house.
 - Upstairs is a sensor room on `bedroom_epp` from go-live (OR14).
 
 ### 10.1 Cutover: two presence services side by side (OA9)
@@ -588,18 +671,23 @@ Port tasks:
 
 1. **Second API client check.** For each sensor (Bar EPP, Bedroom EPP, Laundry EP1), connect the DLS 2 instance while the legacy instance stays connected. Confirm that both clients get state updates, that neither client is dropped, and that the PIR timing budget (4.6) still holds on both. A sensor that refuses the second client is a sensor fix (Appendix B, S11), not a DLS workaround.
 2. **Repoint `/arrival`.** Point the Tailwind garage-close call and the phone shortcut at the DLS 2 instance's `/arrival`. The legacy endpoint is left as it is.
-3. **Retire at go-live.** At whole-house go-live (OR15) stop and remove the legacy instance from its Portainer stack. Rollback before retirement is to restart DLS 1 with the frozen instance as it was.
+3. **Curtain switch-over.** In the go-live change, set DLS 1's Curtain Automation Off and DLS 2's Curtain Automation On, so exactly one system drives the curtains at any time.
+4. **Retire at go-live.** At whole-house go-live (OR15) stop and remove the legacy instance from its Portainer stack, and retire DLS 1 completely, curtains included (OR17). Rollback before retirement is to restart DLS 1 with the frozen instance as it was, with DLS 1's Curtain Automation back On.
 
 ## 11. Owner questions
 
 ### 11.1 Open for owner
 
-None.
+These are DLS 1 curtain behaviours that look like workarounds for the device rather than owner-wanted rules (OR1, OR17). v4.3 does not port them as rules until the owner decides.
+
+1. **Curtain open and closed levels.** DLS 1 maps openness to a Control4 level between per-curtain `open_level` and `closed_level`, because "whether a level of 100 means open depends on the blind's calibration" (DLS 1 curtain notes). That is a calibration workaround. v4.3 sends openness as the position (100 open, 0 closed). Fix the calibration on the SwitchBot Curtains and drop the two keys, or keep them?
+2. **Hand moves and curtain position.** DLS 1 never reads a curtain's position (SwitchBot feedback arrives 3-5 s late), so a hand move simply stands until DLS's target next moves by 10 points. v4.3 ports that as it is (7.6). Should DLS 2 instead read the position and treat a hand move as a hold, like a light (v8 6)? If so, until when?
 
 ### 11.2 Answered
 
 - 2026-12-04 22:33 (OA1-OA8, section 0.3): all seven v4 open items (fallback hours, DLS 1 while a sensor is down, grace restore, return fade length, late start, no lux, multi-sensor rooms) and the four unilateral v4 decisions.
 - 2026-12-04 (OA9): two presence services side by side during the cutover; the legacy one frozen, the DLS 2 one new with no legacy code path (10.1).
+- 2026-12-05 (OR16-OR18, section 0.4): restart recovers saved timers and holds and fast-forwards (the December workday restart case, previously an xfail, is settled); curtains are in go-live scope; shadow records no false hand holds after a reconnect.
 - 2026-12-04: people enter from anywhere (no entry zones); PIR is required to turn an `xy` room on; no time caps on still people.
 - 2026-12-04: M1 is next to the cat perch beside the bar (treated as cats); M2 is open floor with no seat.
 - 2026-12-04: bedroom far end is the bath and closet doors south of the master (from the builder plan; wall unconfirmed; not used).

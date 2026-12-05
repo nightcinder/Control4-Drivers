@@ -1409,7 +1409,7 @@ a long glide down through the evening, near-dark nights.
    5. Read every Composer program that touches the room's lights. No program other than the rebound scene calls may write a light DLS 2 owns (section 9.5); remove or move any that do (owner approves). The brain cannot check this itself.
    6. Set the room's owner to `brain` and `enabled: true`.
    7. Watch for 10 minutes, including the Loki writer log (9.5): no `src=unknown` line that nobody caused.
-7. **Curtains.** Curtains 493 and 499 live inside the Downstairs room entry of the DLS Rooms JSON. When the lamps move, that entry keeps its curtains and loses its lights. **CHECK 5**: DLS accepts a room with curtains and no lights. If it does not, DLS gets a one-line 1.17.16 to allow it. Curtains become a separate small brain module after every light has moved; then DLS is retired.
+7. **Curtains. Withdrawn (owner ruling 2026-12-05, OR17 in `docs/presence-night-rewrite-spec.md`).** The curtains (Den West and Lounge) do not stay on DLS. They are in DLS 2 go-live scope as the curtain module (night-rewrite spec 7.6), and go-live retires DLS completely. CHECK 5 is withdrawn with this item.
 
 Rollback is per room: owner back to `dls`, lights back in the Rooms JSON,
 and scene programming back. The brain drops that room's saved state by itself.
@@ -1611,14 +1611,14 @@ brain against its own state. These rules apply to every test below.
 | 2 | Shortest safe gap between device commands | S1 for rooms with several lights |
 | 3 | What variables 1001 and 1110 do when a LIFX lamp is changed in its own app (one report or several), and during our ramp | LIFX hand detection |
 | 4 | Lowest level at which each Lutron load lights (`min_on`); the laundry lux sensor can measure 568 | wake and dusk first step |
-| 5 | DLS accepts a room with curtains and no lights | lamp cutover |
+| 5 | Withdrawn 2026-12-05 (curtains move to DLS 2, step 13.7) | n/a |
 | 7 | ESPHome lux units against the Control4 variable units | thresholds |
 | 8 | Night own-light table for the Living Room; lamp and TV light reaching the bar EPP | daylight factor |
 | 9 | Format of LIFX variable 1300 (kelvin range) on each colour lamp | the `R` line (9.1) |
 | 10 | On the EA-1: the order of connection-status edges against data, whether a second client is accepted while the first is open, and what `C4:CreateServer` returns on success | session handling (9.1), server lifecycle (11) |
 | 11 | The controller's Lua version is 5.1 (read `_VERSION` into the actuator's log at load) | number printing, c4sim runs |
 
-Checks 5, 7, 9 and 11 are reads. 1 to 4 need the actuator or send commands. 10
+Checks 7, 9 and 11 are reads (5 is withdrawn). 1 to 4 need the actuator or send commands. 10
 needs the actuator loaded but sends no light command (the connection-only test).
 
 ## 16. Owner decisions
