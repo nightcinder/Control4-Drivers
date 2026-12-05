@@ -125,7 +125,7 @@ The first LIFX driver from this project. LIFX LAN replaced it. Kept for referenc
 
 - `tools/build_c4z.py`: packages driver folders into `.c4z` files
 - `tools/rooms-json-editor/`: plain-language editor for the scheduler's Rooms JSON (single HTML file, works offline), plus `rooms.json`, the saved config
-- `tools/dls-presence/`: Home/Away reporter for the scheduler (Python). Reads a phone's Wi-Fi presence from UniFi Poller metrics in Prometheus and, optionally, Life360, and runs as a container on the home server (a systemd unit file is included too). See the docstring at the top of `dls_presence.py` for settings
+- `tools/dls-presence/`: the DLS 2 presence service (Python). Reads a phone's Wi-Fi presence from UniFi Poller metrics in Prometheus and, optionally, Life360, takes the `/arrival` trigger and the robot input, and connects the ESPHome room sensors for DLS 2. It has no DLS 1 path; the deployed copy that feeds the DLS 1 driver is a separate, frozen instance. See the docstring at the top of `dls_presence.py` for settings
 - `tools/moen-bridge/`: HomeKit-to-TCP bridge for the web view Moen driver (Python, systemd). See its README
 - `tools/roborock-bridge/`: Docker LAN HTTP bridge around python-roborock. See its README
 - `tools/smarthq-bridge/`: Docker LAN HTTP bridge around `gehomesdk`. See its README

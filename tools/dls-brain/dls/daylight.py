@@ -1,8 +1,9 @@
-"""Daylight estimate, factor, sun-elevation fallback, and 3-minute on-from-off timer (spec 4.2)."""
+"""Daylight factor (room lux, then the Open-Meteo estimate, then the sun curve), and the 3-minute on-from-off timer.
+
+Spec 4.2 and the night rewrite spec 7.4."""
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from statistics import median
@@ -10,6 +11,9 @@ from statistics import median
 from dls.config import DaylightConfig, HouseConfig, RoomConfig
 from dls.curve import DEFAULT_LOCATION, LocationConfig, sun_elevation, sun_times_for_date
 from dls.state import PersistedState
+
+
+ESTIMATE_MAX_AGE = timedelta(hours=6)  # the same cut-off DLS 1 uses for its cloud data (OA5)
 
 
 def clamp(val: float, lo: float, hi: float) -> float:
@@ -64,27 +68,12 @@ class DaylightTracker:
             if state is not None and rid in state.rooms else RoomDaylightState()
             for rid in config.rooms
         }
-        self.outdoor_reading: tuple[datetime, float] | None = None
-        self.outdoor_samples: deque[tuple[datetime, float]] = deque()
+        self.estimate: tuple[datetime, float] | None = None
 
-    def update_outdoor_sensor(self, sensor_id: str, now: datetime, lux: float) -> None:
-        if self.config.outdoor_lux is not None and sensor_id == self.config.outdoor_lux.sensor:
-            self.outdoor_reading = (now, lux)
-
-    def lose_outdoor_sensor(self, sensor_id: str) -> None:
-        if self.config.outdoor_lux is not None and sensor_id == self.config.outdoor_lux.sensor:
-            self.outdoor_reading = None
-            self.outdoor_samples.clear()
-
-    def sample_outdoor(self, now: datetime) -> None:
-        cutoff = now - timedelta(minutes=5)
-        if self.outdoor_reading is None or self.outdoor_reading[0] < cutoff:
-            self.outdoor_samples.clear()
-            return
-        while self.outdoor_samples and self.outdoor_samples[0][0] < cutoff:
-            self.outdoor_samples.popleft()
-        if not self.outdoor_samples or int(self.outdoor_samples[-1][0].timestamp()) // 10 < int(now.timestamp()) // 10:
-            self.outdoor_samples.append((now, self.outdoor_reading[1]))
+    def update_estimate(self, measured_at: datetime, lux: float) -> None:
+        """An Open-Meteo outdoor lux estimate (spec 7.4): the daylight source when a room has no lux of its own."""
+        if self.estimate is None or measured_at >= self.estimate[0]:
+            self.estimate = (measured_at, max(0.0, lux))
 
     def set_obscured(self, room_id: str, now: datetime, obscured: bool) -> None:
         st = self.rooms[room_id]
@@ -149,10 +138,10 @@ class DaylightTracker:
             )))
             result = (clamp((dl.bright - est) / (dl.bright - dl.dark), 0.0, 1.0), est, False)
         else:
-            outdoor = self.config.outdoor_lux
-            if outdoor is not None and self.outdoor_samples:
-                est = median(lux for _, lux in self.outdoor_samples)
-                result = (clamp((outdoor.bright - est) / (outdoor.bright - outdoor.dark), 0.0, 1.0), None, True)
+            outdoor = self.config.outdoor_estimate
+            if outdoor is not None and self.estimate is not None and timedelta(0) <= now - self.estimate[0] <= ESTIMATE_MAX_AGE:
+                est = self.estimate[1]
+                result = (clamp((outdoor.bright - est) / (outdoor.bright - outdoor.dark), 0.0, 1.0), est, True)
             else:
                 result = (sun_elevation_factor(now, location=self.config.location), None, True)
         if not walk_in:

@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
-"""DLS presence bridge v1.6.2 - feeds the Daylight Lighting Scheduler (Control4 EA-1) Home/Away and per-room occupancy.
+"""DLS 2 presence service v3.0.0: household Home/Away, `/arrival`, the robot input and the ESPHome sensor client.
 
-Household (PRESENCE, v1.3.0 behaviour):
-  unifi   - phone present in UniFi Poller metrics in Prometheus (stdlib only)
-  life360 - member's Life360 place/location says home (needs the `life360` + `aiohttp` packages, e.g. in a venv;
-            used as published, unmodified; the API is unofficial and may stop working at any time)
-Household is HOME if ANY person is home; a person is home if ANY of their known sources says so.
+This is the DLS 2 instance of the presence service (docs/presence-night-rewrite-spec.md v4.2, 7.1 and 10.1). It has no
+DLS 1 path: no OCC or PRESENCE lines, no EA-1 connection, no rooms.json and no per-room tracker. The deployed
+dls-presence that feeds DLS 1 is a separate, frozen instance and is not this code.
 
-Per-room occupancy (v1.4.0, spec docs/room-presence-dls-interface.md sections 3-9), only when ROOMS_FILE exists:
-  esp    - ESPHome binary_sensor via the native API (aioesphomeapi, imported lazily)
-  robot  - tools/roborock-bridge status (GET ROBOT_URL, JSON with state and current_room.name)
-  Sends `OCC <roomKey> 1|0 <src> <token>` lines, HELLO snapshots every OCC_REPEAT_SEC, resync and backoff.
+What it does:
+  household - phone present in UniFi Poller metrics in Prometheus (stdlib only) and/or a Life360 member at home
+              (needs the `life360` + `aiohttp` packages; the API is unofficial). A person is home if ANY source says so.
+              Each reading goes to DLS 2 as a phone event; DLS 2 owns the Away debounce.
+  /arrival  - POST with the arrival token (Tailwind garage close, phone shortcut). DLS 2 forces household Home for
+              15 min (OR9); arrival lighting follows by its own rules.
+  robot     - tools/roborock-bridge status (GET ROBOT_URL, JSON with state and current_room.name) -> DLS 2 robot rooms.
+  sensors   - the ESPHome native API client for the DLS 2 sensor adapter (`dls2rt/adapter.py`). It only reads: it
+              writes no number and presses no button on a sensor (OR12).
 
   python3 dls_presence.py --discover                # list matching UniFi series
-  python3 dls_presence.py --status                  # print each person/source once, no push
+  python3 dls_presence.py --status                  # print each person/source once
   python3 dls_presence.py --l360                    # Life360 members: place name, fix age, home? (no coordinates)
+  python3 dls_presence.py --esp-check               # connect to every DLS2_SENSOR_HOSTS device, print its binary_sensors
   python3 dls_presence.py --notify-test             # send a test alert through NOTIFY_SMTP/NOTIFY_TO
-  python3 dls_presence.py                           # run forever (systemd)
-Env:  PROM_URL (default http://localhost:9090)  EA1_HOST  EA1_PORT (8730)  DLS_TOKEN (REQUIRED, no default; must equal the driver's Presence Token property)
-      PHONE_NAME (default Pixel-11-Pro)  AWAY_AFTER_MIN (default 5)  POLL_SEC (default 30)
+  python3 dls_presence.py                           # run forever
+Env:  PROM_URL (default http://localhost:9090)  PHONE_NAME (default Pixel-11-Pro)  POLL_SEC (default 30)
       PEOPLE       optional JSON list, e.g. [{"name":"Nick","unifi":"Pixel-11-Pro","life360":"Nick"}]
                    default: one person built from PHONE_NAME (+ LIFE360_MEMBER if set)
       LIFE360_TOKEN   the LIFE360_AUTH_TOKEN cookie value (Bearer)
@@ -28,31 +31,24 @@ Env:  PROM_URL (default http://localhost:9090)  EA1_HOST  EA1_PORT (8730)  DLS_T
       LIFE360_POLL_SEC (default 120)  LIFE360_STALE_MIN (default 45: older fixes are ignored)
       NOTIFY_TO (e.g. idrac@mailrise.xyz; empty = no alerts)  NOTIFY_SMTP (default localhost:8025)  NOTIFY_FROM
       LIFE360_ALERT_AFTER_MIN (default 30: alert once Life360 has failed this long; repeats every 6 h, plus a recovery notice)
-      DLS_ALERT_AFTER_MIN (default 10: alert once the DLS link has refused/failed sends this long; repeats every 6 h, plus a recovery notice)
-      FRESH_PORT (default 8731, 0 = off)  FRESH_BIND (default 127.0.0.1)
-      ROOMS_FILE (default /etc/dls-presence.rooms.json; missing = no OCC lines, v1.3.0 behaviour)
-      OCC_REPEAT_SEC (60)  STUCK_ON_MIN (240)  SRC_UNKNOWN_SEC (180)  ESPHOME_PORT (6053)
-      ROBOT_URL (roborock-bridge, e.g. http://liesa:8788 or .../state; empty = no robot source)  ROBOT_POLL_SEC (15)
+      FRESH_PORT (default 8731, 0 = off)  FRESH_BIND (default 127.0.0.1)  ARRIVAL_TOKEN (required for /arrival and /state)
+      ESPHOME_PORT (6053)  ROBOT_URL (roborock-bridge, e.g. http://liesa:8788 or .../state; empty = no robot input)
+      ROBOT_POLL_SEC (15)
+      DLS2_* (config, state file, sensor hosts, actuator link, Loki): see dls2rt/runtime.py
   GET /health  -> JSON per source: seconds since last successful poll, poll interval, stale flag.
                   HTTP 200 when all sources are fresh, 503 if any is stale (older than 3x its poll interval).
-  GET /metrics -> v1.6.0 Prometheus gauges: dls_presence_lux{room,sensor,entity} (ESPHome sensors with unit lx),
-                  dls_presence_occupancy / dls_presence_motion{room,sensor,entity}, dls_presence_room_occupancy{room},
-                  dls_presence_sensor_up{sensor}, dls_presence_home. Unknown values are left out.
+  GET /metrics -> Prometheus gauges: dls_presence_up, dls_presence_home and the DLS 2 sensor view
+                  (dls2_sensor_down{sensor}, dls2_sensor_alert{name}).
 """
-import csv, json, math, os, re, smtplib, socket, sys, threading, time, urllib.parse, urllib.request
+import csv, json, math, os, smtplib, sys, threading, time, urllib.parse, urllib.request
 from contextlib import suppress
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.0.0"
+VERSION = "3.0.0"
 _dls2 = None
-# was 1.6.1:  # v1.6.1: UniFi with no client series is unknown (None), not away; _last_ok only on data
 PROM = os.environ.get("PROM_URL", "http://localhost:9090").rstrip("/")
-HOST = os.environ.get("EA1_HOST", "")
-PORT = int(os.environ.get("EA1_PORT", "8730"))
-TOKEN = os.environ.get("DLS_TOKEN", "").strip()  # required; no default on purpose
 PHONE = os.environ.get("PHONE_NAME", "Pixel-11-Pro")
-AWAY_AFTER = float(os.environ.get("AWAY_AFTER_MIN", "5")) * 60
 POLL = float(os.environ.get("POLL_SEC", "30"))
 LABELS = ("name", "hostname")
 
@@ -69,24 +65,11 @@ NOTIFY_TO = os.environ.get("NOTIFY_TO", "").strip()
 NOTIFY_SMTP = os.environ.get("NOTIFY_SMTP", "localhost:8025").strip()
 NOTIFY_FROM = os.environ.get("NOTIFY_FROM", "dls-presence@liesa").strip()
 L360_ALERT_AFTER = float(os.environ.get("LIFE360_ALERT_AFTER_MIN", "30")) * 60
-DLS_ALERT_AFTER = float(os.environ.get("DLS_ALERT_AFTER_MIN", "10")) * 60
 
-# v1.4.0 per-room occupancy
-ROOMS_FILE = os.environ.get("ROOMS_FILE", "/etc/dls-presence.rooms.json")
-OCC_REPEAT_SEC = float(os.environ.get("OCC_REPEAT_SEC", "60"))
-STUCK_ON_MIN = float(os.environ.get("STUCK_ON_MIN", "240"))
-SRC_UNKNOWN_SEC = float(os.environ.get("SRC_UNKNOWN_SEC", "180"))
-RESTORE_HOLD_SEC = 60.0  # v1.6.7: sustained motion needed to restore a night-rule trip; rooms.json "restoreHoldSec"
 ESPHOME_PORT = int(os.environ.get("ESPHOME_PORT", "6053"))
 ROBOT_URL = os.environ.get("ROBOT_URL", "").strip()
 ROBOT_POLL = float(os.environ.get("ROBOT_POLL_SEC", "15"))
-TICK_SEC = 0.5
 ROBOT_STALE = 180.0
-AUTH_RETRY_SEC = 60.0
-AUTH_ALERT_AFTER = 30 * 60.0
-BACKOFF = (5, 10, 20, 60)
-ALL_SOURCES = ("esp", "robot")
-KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 _warned = set()
 
@@ -94,12 +77,10 @@ EVENT_LOG = os.environ.get("EVENT_LOG", "")  # optional CSV timeline: source tra
 _fresh_lock = threading.Lock()
 FRESH_PORT = int(os.environ.get("FRESH_PORT", "8731"))
 FRESH_BIND = os.environ.get("FRESH_BIND", "127.0.0.1")
-# Arrival endpoint: an external trigger (Tailwind garage door close, phone shortcut) forces HOME when the
-# household is currently away. The hold covers the phone's slow Wi-Fi association after Android Auto.
+# Arrival endpoint: an external trigger (Tailwind garage door close, phone shortcut) tells DLS 2 to force household
+# Home for 15 min (OR9). The hold covers the phone's slow Wi-Fi association after Android Auto.
 ARRIVAL_TOKEN = os.environ.get("ARRIVAL_TOKEN", "").strip()
-FORCED_HOME_SEC = float(os.environ.get("FORCED_HOME_SEC", "900"))
-_force_home_until = 0.0
-_wake = threading.Event()
+_last_arrival = None  # epoch of the last accepted /arrival, for the status view only: DLS 2 owns the forced Home
 _last_state = None
 _started = time.time()
 _last_ok = {"unifi": None, "life360": None}  # time of last successful poll per source
@@ -429,7 +410,7 @@ def _status_snapshot():
     return {
         "ok": not any(v["stale"] for v in srcs.values()),
         "state": _last_state,
-        "forced_until": _force_home_until if _force_home_until > now else None,
+        "last_arrival": _last_arrival,
         "sources": srcs,
         "events": _tail_events(25),
         "generated": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now)),
@@ -454,8 +435,8 @@ def _status_html(snap):
     state = snap["state"] or "unknown"
     cls = {"HOME": "home", "AWAY": "away"}.get(state, "unknown")
     forced = ""
-    if snap["forced_until"]:
-        forced = f' <span class="muted">forced HOME for {int(snap["forced_until"] - time.time())}s</span>'
+    if snap["last_arrival"]:
+        forced = f' <span class="muted">last /arrival {int(time.time() - snap["last_arrival"])}s ago</span>'
     src_rows = "".join(
         f'<tr><td>{_esc(name)}</td><td class="{"ok" if h["ever_ok"] and not h["stale"] else "stale"}">'
         f'{"ok" if h["ever_ok"] and not h["stale"] else ("stale" if h["ever_ok"] else "never")}</td>'
@@ -477,23 +458,18 @@ def _status_html(snap):
 </body></html>"""
 
 
-_esp_watcher = None  # v1.6.0: the running EsphomeWatcher, for GET /metrics
 
 
-def _prom_esc(v):
-    return str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-
-
-def metrics_text(esp=None):
-    """v1.6.0: Prometheus exposition for GET /metrics (lux, occupancy, sensor links, household state)."""
-    esp = esp if esp is not None else _esp_watcher
+def metrics_text():
+    """Prometheus exposition for GET /metrics (household state and the DLS 2 sensor view)."""
     lines = ["# HELP dls_presence_up 1 while dls_presence is running.", "# TYPE dls_presence_up gauge",
              f'dls_presence_up{{version="{VERSION}"}} 1']
     if _last_state in ("HOME", "AWAY"):
-        lines += ["# HELP dls_presence_home Household presence last sent to DLS (1 HOME, 0 AWAY).",
+        lines += ["# HELP dls_presence_home Household presence as last read from the sources (1 HOME, 0 AWAY).",
                   "# TYPE dls_presence_home gauge", f"dls_presence_home {int(_last_state == 'HOME')}"]
-    if esp is not None:
-        lines += esp.metrics()
+    adapter = getattr(_dls2, "adapter", None)
+    if adapter is not None:
+        lines += adapter.metrics_text().splitlines()
     return "\n".join(lines) + "\n"
 
 
@@ -529,8 +505,7 @@ class _FreshHandler(BaseHTTPRequestHandler):
             if not self._token_ok():
                 self._json(403, {"ok": False, "error": "forbidden"})
                 return
-            self._json(200, {"ok": True, "state": _last_state,
-                             "forced_until": _force_home_until if _force_home_until > time.time() else None})
+            self._json(200, {"ok": True, "state": _last_state, "last_arrival": _last_arrival})
             return
         if path == "/status.json":
             self._json(200, _status_snapshot())
@@ -554,32 +529,28 @@ class _FreshHandler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
-        global _force_home_until
+        global _last_arrival
         if self.path.split("?")[0] != "/arrival":
             self.send_error(404)
             return
         if not self._token_ok():
             self._json(403, {"ok": False, "error": "forbidden"})
             return
-        now = time.time()
         try:
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(n) or b"{}") if n else {}
         except Exception:
             body = {}
-        if _dls2 is not None:
-            from dls.brain import ArrivalTriggerEvent
-
-            dls2_submit(ArrivalTriggerEvent())
-        if _last_state == "HOME":
-            record("trigger", source=self.client_address[0], value="noop", detail=json.dumps(body))
-            self._json(200, {"ok": True, "action": "noop", "state": "HOME"})
+        if _dls2 is None:
+            self._json(503, {"ok": False, "error": "DLS 2 is not running"})
             return
-        _force_home_until = now + FORCED_HOME_SEC
-        _wake.set()
-        print(time.strftime("%F %T"), f"arrival trigger: forced HOME for {FORCED_HOME_SEC:g}s", flush=True)
+        from dls.brain import ArrivalTriggerEvent
+
+        dls2_submit(ArrivalTriggerEvent())
+        _last_arrival = time.time()
+        print(time.strftime("%F %T"), "arrival trigger: DLS 2 forces household HOME for 15 min", flush=True)
         record("trigger", source=self.client_address[0], value="forced", detail=json.dumps(body))
-        self._json(200, {"ok": True, "action": "forced", "until": _force_home_until})
+        self._json(200, {"ok": True, "action": "forced"})
 
     def log_message(self, *args):
         pass
@@ -591,257 +562,6 @@ def start_freshness():
     srv = ThreadingHTTPServer((FRESH_BIND, FRESH_PORT), _FreshHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     print(f"freshness endpoint: http://{FRESH_BIND}:{FRESH_PORT}/health  arrival: POST /arrival", flush=True)
-
-
-# ---------------------------------------------------------------- EA-1
-def send(state):
-    with socket.create_connection((HOST, PORT), timeout=10) as s:
-        s.sendall(f"PRESENCE {state} {TOKEN}\r\n".encode())
-        s.settimeout(5)
-        try:
-            return s.recv(64).decode().strip()
-        except socket.timeout:
-            return "(no reply)"
-
-
-def ea1_batch(lines):
-    """Write all lines in one sendall, then read replies until DLS closes. Raises OSError on connection failure."""
-    payload = "".join(line + "\r\n" for line in lines).encode()
-    buf = b""
-    with socket.create_connection((HOST, PORT), timeout=10) as s:
-        s.sendall(payload)
-        s.settimeout(5)
-        while True:
-            # a complete reply (one newline-terminated line per line sent) ends the read even if the peer
-            # keeps the socket open, so a driver that does not close promptly costs no 5 s timeout
-            if buf.endswith(b"\n") and sum(1 for x in buf.split(b"\n") if x.strip()) >= len(lines):
-                break
-            chunk = s.recv(4096)
-            if not chunk:
-                break
-            buf += chunk
-    if buf and not buf.endswith(b"\n"):
-        raise OSError("truncated reply")
-    replies = [x.strip() for x in buf.decode(errors="replace").split("\n") if x.strip()]
-    if len(replies) < len(lines):
-        raise OSError(f"short reply ({len(replies)} of {len(lines)})")
-    return replies
-
-
-# ---------------------------------------------------------------- per-room config
-class RoomCfg:
-    def __init__(self, key, sources, stuck_min, esp, robot, night=None, restore_hold=RESTORE_HOLD_SEC):
-        self.key = key
-        # v1.6.2: optional night rule (from_min, to_min, stuck_min): inside the window an occupancy sensor that
-        # reads 1 with no motion (PIR or tracking) for stuck_min counts as vacant. Static mmWave alone held the
-        # Living Room "occupied" all night on 2026-11-26/27 with nobody there.
-        self.night = night
-        # v1.6.7: after the night rule forced 0, a night trip only restores after restore_hold seconds of
-        # continuous motion evidence; a single transient tracking/PIR edge no longer restores it. 0 disables.
-        self.restore_hold = float(restore_hold)
-        self.sources = list(sources)       # priority order, allow-list
-        self.stuck_min = float(stuck_min)  # 0 = never time out
-        self.esp = list(esp)               # [{"host", "key", "entity", "pir"}]
-        self.robot = list(robot)           # robot room names mapped to this room
-
-
-def _hhmm(v):
-    """v1.6.2: "HH:MM" -> minutes after midnight."""
-    h, m = str(v).split(":")
-    h, m = int(h), int(m)
-    if not (0 <= h < 24 and 0 <= m < 60):
-        raise ValueError(f"bad time {v!r}")
-    return h * 60 + m
-
-
-def in_night(cfg, now):
-    """v1.6.2: is local time inside the room's night window (may wrap midnight)?"""
-    if not getattr(cfg, "night", None):
-        return False
-    lt = time.localtime(now)
-    m = lt.tm_hour * 60 + lt.tm_min
-    fm, tm, _ = cfg.night
-    return (fm <= m < tm) if fm <= tm else (m >= fm or m < tm)
-
-
-def load_rooms(path, log=print):
-    """Rooms JSON -> {key: RoomCfg}. Missing file or no rooms = {} (no OCC lines). Bad rooms are skipped with a log line."""
-    if not path or not os.path.exists(path):
-        return {}
-    with open(path, encoding="utf-8") as f:
-        doc = json.load(f)
-    if not isinstance(doc, dict):
-        log("rooms: root JSON must be an object")
-        return {}
-    rooms_obj = doc.get("rooms")
-    if rooms_obj is None:
-        return {}
-    if not isinstance(rooms_obj, dict):
-        log("rooms: 'rooms' must be an object")
-        return {}
-    out = {}
-    for key, c in rooms_obj.items():
-        if not isinstance(key, str) or not KEY_RE.match(key):
-            log(f"rooms: skipped key {key!r} (1-32 chars of A-Z a-z 0-9 _ -)")
-            continue
-        if key.lower() in {k.lower() for k in out}:
-            log(f"rooms: skipped duplicate key {key!r}")
-            continue
-        if not isinstance(c, dict):
-            log(f"rooms: skipped {key!r} (entry must be an object)")
-            continue
-        src = c.get("sources", list(ALL_SOURCES))
-        if (not isinstance(src, list)
-                or any(not isinstance(s, str) or s not in ALL_SOURCES for s in src)
-                or len(set(src)) != len(src)):
-            log(f"rooms: {key}.sources invalid, using default")
-            src = list(ALL_SOURCES)
-        stuck = c.get("stuckOnMin", STUCK_ON_MIN)
-        if not isinstance(stuck, (int, float)) or isinstance(stuck, bool) or stuck < 0:
-            log(f"rooms: {key}.stuckOnMin invalid, using default")
-            stuck = STUCK_ON_MIN
-        raw_esp = c.get("esp")
-        esp = []
-        if raw_esp is not None:
-            if not isinstance(raw_esp, list):
-                log(f"rooms: {key}.esp invalid, ignoring")
-            else:
-                for d in raw_esp:
-                    if (isinstance(d, dict) and isinstance(d.get("host"), str) and d["host"].strip()
-                            and isinstance(d.get("entity"), str) and d["entity"].strip()
-                            and (d.get("key") is None or isinstance(d.get("key"), str))
-                            and (d.get("pir") is None or isinstance(d.get("pir"), str))
-                            and (d.get("track") is None or isinstance(d.get("track"), str))):
-                        esp.append(d)
-                    else:
-                        log(f"rooms: {key}.esp entry invalid, ignored")
-        raw_robot = c.get("robot")
-        robot = []
-        if raw_robot is not None:
-            if isinstance(raw_robot, list) and all(isinstance(r, str) and r.strip() for r in raw_robot):
-                robot = list(raw_robot)
-            else:
-                log(f"rooms: {key}.robot invalid, ignoring")
-        has_esp = "esp" in src and bool(esp)
-        has_robot = "robot" in src and bool(robot)
-        if not src or (("esp" in c or "robot" in c) and not (has_esp or has_robot)):
-            log(f"rooms: skipped {key!r} (no usable sources)")
-            continue
-        night = None
-        raw_night = c.get("night")
-        if raw_night is not None:
-            try:
-                fm, tm = _hhmm(raw_night["from"]), _hhmm(raw_night["to"])
-                ns = float(raw_night.get("stuckOnMin", 10))
-                if ns <= 0:
-                    raise ValueError("stuckOnMin must be > 0")
-                night = (fm, tm, ns)
-            except Exception as e:
-                log(f"rooms: {key}.night invalid ({e}), ignored")
-        # v1.6.7: sustained-motion hold for restoring a night-rule trip; 0 disables it.
-        hold = c.get("restoreHoldSec", RESTORE_HOLD_SEC)
-        if not isinstance(hold, (int, float)) or isinstance(hold, bool) or hold < 0:
-            log(f"rooms: {key}.restoreHoldSec invalid, using default")
-            hold = RESTORE_HOLD_SEC
-        out[key] = RoomCfg(key, src, stuck, esp, robot, night, hold)
-    return out
-
-
-# ---------------------------------------------------------------- room state
-class RoomTracker:
-    """Combines one room's sources into (state, src). Section 3 (src names), 9.1 (stuck), 9.2 (unknown), 9 (dock)."""
-
-    def __init__(self, cfg):
-        self.cfg = cfg
-        self.on_since = None
-        self.evidence = None
-        self.tripped = False
-        self.tripped_night = False   # v1.6.7: the trip came from the night rule, so the restore hold applies
-        self.restore_since = None    # v1.6.7: first moment of the current run of motion evidence while tripped
-        self.last_esp = None
-        self.last_pir = None
-        self.last_robot = None
-        self.unknown_since = None
-        self.last_out = None
-
-    def evaluate(self, now, esp, pir, robot, docked):
-        """esp, pir, robot: True/False/None. robot is None when the room does not use it. Returns a dict."""
-        stuck_event = False
-        was_tripped, untrip = self.tripped, False
-        night = in_night(self.cfg, now)   # v1.6.7: needed before the evidence block
-        hold = self.cfg.restore_hold
-        if esp is True and self.last_esp is not True:
-            self.on_since = now
-        if esp is not True:
-            self.on_since = None
-        if esp is False:
-            self.tripped = self.tripped_night = False
-            self.restore_since = None
-        # v1.6.7: after the night rule forced 0, only sustained motion restores the room. One transient tracking
-        # or PIR edge used to unlatch the night trip; the Bar EPP throws those edges in an empty room.
-        if self.tripped and self.tripped_night and hold > 0:
-            if pir is True:
-                if self.restore_since is None:
-                    self.restore_since = now
-                if now - self.restore_since >= hold:
-                    self.tripped, self.tripped_night, self.restore_since = False, False, None
-                    self.evidence, untrip = now, was_tripped
-            else:
-                self.restore_since = None
-        # other evidence (PIR rising edge, any robot edge in this room) restores a stuck sensor and resets the stuck timer
-        elif pir is True and self.last_pir is not True:
-            self.evidence, self.tripped = now, False
-            untrip = was_tripped   # v1.6.3: a stuck sensor was restored by a motion/tracking rising edge
-        elif pir is True and night:
-            self.evidence = now   # v1.6.2: at night, ongoing motion/tracking keeps the stuck timer reset
-        if robot is not None and self.last_robot is not None and robot != self.last_robot:
-            self.evidence, self.tripped = now, False
-        self.last_esp = esp
-        if pir is not None:
-            self.last_pir = pir
-        if robot is not None:
-            self.last_robot = robot
-
-        limit = self.cfg.night[2] if night else self.cfg.stuck_min   # v1.6.2
-        if limit > 0 and esp is True and not self.tripped and self.on_since is not None:
-            base = max(self.on_since, self.evidence or 0.0)
-            if now - base >= limit * 60:
-                self.tripped = True
-                self.tripped_night = night   # v1.6.7: only this kind of trip needs the sustained restore
-                self.restore_since = None
-                stuck_event = True
-        esp_eff = None if self.tripped else esp
-        rob_eff = robot if "robot" in self.cfg.sources else None
-        values = {"esp": esp_eff, "robot": rob_eff}
-        active = [s for s in self.cfg.sources if values.get(s) is True]
-
-        if active:
-            out = (1, ",".join(active))
-            self.unknown_since = None
-        else:
-            esp_unknown = ("esp" in self.cfg.sources and bool(self.cfg.esp)
-                           and esp_eff is None and not self.tripped)
-            none_all = esp_eff is None and rob_eff is None and not self.tripped
-            unknown = esp_unknown or none_all
-            if unknown:
-                if self.unknown_since is None:
-                    self.unknown_since = now
-            else:
-                self.unknown_since = None
-            if unknown and now - self.unknown_since < SRC_UNKNOWN_SEC:
-                out = self.last_out or (0, "unknown")  # sources unknown but not yet 3 min: hold last state
-            elif self.tripped:
-                out = (0, "stuck")
-            elif esp_unknown:
-                out = (0, "unknown")
-            elif docked and "robot" in self.cfg.sources:
-                out = (0, "dock")
-            elif none_all:
-                out = (0, "unknown")
-            else:
-                out = (0, "clear")
-        self.last_out = out
-        return {"state": out[0], "src": out[1], "stuck": stuck_event, "night": night, "untrip": untrip}
 
 
 def robot_state_url(url):
@@ -907,11 +627,10 @@ class RobotSource:
 
 
 class RobotWatcher:
-    def __init__(self, url, poll, robot, log=print, fetch=None, sleep=time.sleep, *, legacy=True, on_poll=None):
+    def __init__(self, url, poll, robot, log=print, fetch=None, sleep=time.sleep, *, on_poll=None):
         self.url, self.poll, self.robot, self.log = url, poll, robot, log
         self.fetch = fetch or self._default_fetch
         self.sleep = sleep
-        self.legacy = legacy
         self.on_poll = on_poll
 
     def _default_fetch(self):
@@ -930,13 +649,11 @@ class RobotWatcher:
                 body = self.fetch()
                 state, room = parse_robot_state(body)
                 self.robot.observe(time.time(), state, room)
-                if self.legacy:
-                    set_health("robot", True, self.poll)
+                set_health("robot", True, self.poll)
                 had_ok = True
                 warned = False
             except Exception as e:
-                if self.legacy:
-                    set_health("robot", False, self.poll)
+                set_health("robot", False, self.poll)
                 if not warned:
                     detail = f" ({str(e)[:200]})" if isinstance(e, ValueError) and str(e) else ""
                     prefix = "waiting for first poll: " if not had_ok else ""
@@ -956,43 +673,19 @@ class RobotWatcher:
 
 
 class EsphomeWatcher:
-    """One asyncio thread per ESPHome device (native API, push). Lost connection = None (unknown)."""
+    """The ESPHome native API client for the DLS 2 sensor adapter: one asyncio thread per device, push states.
 
-    def __init__(self, room_esp, port=ESPHOME_PORT, log=print):
+    It only reads. It writes no number and presses no button on a sensor (OR12): the radar settings live in the
+    device and survive a reboot. Every connect is reported to the listeners as on_up, then on_entities, then the
+    first states; a lost connection is on_down."""
+
+    def __init__(self, port=ESPHOME_PORT, log=print):
         self.port, self.log = port, log
-        self.lock = threading.Lock()
-        self.state = {}      # (host, object_id) -> True / False / None
-        self.lux = {}        # v1.6.0: (host, object_id) -> float lux / None (sensors with unit "lx"), for /metrics only
-        self.up = {}         # v1.6.0: host -> True while the native API connection is up
-        self.room_devs = {}  # roomKey -> [(host, entity, pir)]
-        self.room_tracks = {}  # v1.6.2: roomKey -> [(host, track entity)], combined with PIR as motion evidence
-        self.night_pir = set()  # v1.6.5: {(roomKey, host)} devices whose PIR is not motion evidence at night
-        self.room_static = {}  # v1.6.7: roomKey -> [host] devices with applyStatic, for the night static reset
-        self.static_pending = set()  # v1.6.7: hosts asked to re-write their static numbers and press apply
-        self.devs = {}       # host -> {"key": str, "objs": set}
+        self.devs = {}       # host -> {"key": str}
         self.listeners = []
-        for key, devs in room_esp.items():
-            self.room_devs[key] = []
-            for d in devs:
-                host = d["host"]
-                self.room_devs[key].append((host, d["entity"], d.get("pir")))
-                if d.get("nightPir") is False:
-                    self.night_pir.add((key, host))   # v1.6.5: PIR-only cat trigger, ignore it inside the night window
-                dev = self.devs.setdefault(host, {"key": d.get("key") or "", "objs": set()})
-                if d.get("applyStatic"):
-                    dev["apply"] = True   # v1.6.4: press the EPP static apply buttons after every connect
-                    self.room_static.setdefault(key, []).append(host)   # v1.6.7
-                if d.get("numbers"):
-                    dev.setdefault("numbers", {}).update(d["numbers"])   # v1.6.6: number entities set on every connect
-                dev["objs"].add(d["entity"])
-                if d.get("pir"):
-                    dev["objs"].add(d["pir"])
-                if d.get("track"):
-                    dev["objs"].add(d["track"])
-                    self.room_tracks.setdefault(key, []).append((host, d["track"]))
 
     def add_device(self, host, key=""):
-        device = self.devs.setdefault(host, {"key": key, "objs": set(), "runtime_only": True})
+        device = self.devs.setdefault(host, {"key": key})
         if not device["key"]:
             device["key"] = key
         elif device["key"] != key:
@@ -1013,69 +706,13 @@ class EsphomeWatcher:
         for host, dev in self.devs.items():
             threading.Thread(target=lambda h=host, d=dev: asyncio.run(self._device_loop(h, d)), daemon=True).start()
 
-    def _set_all(self, host, value):
-        with self.lock:
-            for (h, oid) in list(self.state):
-                if h == host:
-                    self.state[(h, oid)] = value
-            for (h, oid) in list(self.lux):
-                if h == host:
-                    self.lux[(h, oid)] = None
-            self.up[host] = False
-
-    def request_static_reset(self, key):
-        """v1.6.7: re-write a room's static ranges and press its static apply buttons. Used when the night rule
-        trips on a latched static_presence (the EPP static target holds 1 in an empty room). Returns the hosts."""
-        hosts = list(dict.fromkeys(self.room_static.get(key, ())))
-        if hosts:
-            with self.lock:
-                self.static_pending.update(hosts)
-        return hosts
-
-    def _take_static_reset(self, host):
-        with self.lock:
-            if host in self.static_pending:
-                self.static_pending.discard(host)
-                return True
-        return False
-
-    def _write_numbers(self, host, cli, nums):
-        """v1.6.6: nums is {object_id: (key, value)}; bad values are logged and skipped."""
-        written = []
-        for oid, (nkey, val) in (nums or {}).items():
-            try:
-                cli.number_command(nkey, float(val))
-                written.append(f"{oid}={val}")
-            except Exception as e:
-                self.log(f"esp {host}: number {oid}={val} failed: {type(e).__name__}")
-        if written:
-            self.log(f"esp {host}: numbers applied {', '.join(written)}")
-        return written
-
-    async def _press_static(self, host, cli, btns, delay=0.0, why="after connect"):
-        """v1.6.4/v1.6.7: press both EPP static apply buttons, shared by connect and the night reset."""
-        import asyncio   # v1.6.7: the module imports asyncio lazily; this method used it unimported
-        if delay:
-            await asyncio.sleep(delay)
-        pressed = []
-        for oid in ("apply_static_range_settings", "apply_static_sensitivity_settings"):
-            if oid in (btns or {}):
-                cli.button_command(btns[oid])
-                pressed.append(oid)
-                await asyncio.sleep(2)
-        if pressed:
-            self.log(f"esp {host}: pressed static apply buttons {why}")
-        return pressed
-
     async def _device_loop(self, host, dev):
         import asyncio
-        legacy = not dev.get("runtime_only")
         try:
-            import aioesphomeapi  # lazy: only needed when a room has esp devices
+            import aioesphomeapi
         except ImportError:
-            self.log(f"esp {host}: aioesphomeapi not installed; this device stays unknown")
-            if legacy:
-                set_health(f"esp:{host}", False, 60)
+            self.log(f"esp {host}: aioesphomeapi not installed; this device stays down")
+            set_health(f"esp:{host}", False, 60)
             self._tell("on_down", host)
             return
         delay = 5
@@ -1087,46 +724,17 @@ class EsphomeWatcher:
                 await cli.connect(login=True)
                 entities, _services = await cli.list_entities_services()
                 binary = {e.key: e.object_id for e in entities if type(e).__name__ == "BinarySensorInfo"}
-                keys = {key: oid for key, oid in binary.items() if oid in dev["objs"]}
-                btns, nums = {}, {}
-                if dev.get("apply") or dev.get("numbers"):
-                    btns = {e.object_id: e.key for e in entities if type(e).__name__ == "ButtonInfo"}
-                    nummap = {e.object_id: e.key for e in entities if type(e).__name__ == "NumberInfo"}
-                    absent = []
-                    for oid, val in dev.get("numbers", {}).items():
-                        if oid in nummap:
-                            nums[oid] = (nummap[oid], val)
-                        else:
-                            absent.append(oid)
-                    self._write_numbers(host, cli, nums)   # v1.6.6: ranges that must survive a device reboot
-                    if absent:
-                        have = sorted(e.object_id for e in entities if type(e).__name__ == "NumberInfo")
-                        self.log(f"esp {host}: no number {absent}; device has {have}")
-                if dev.get("apply"):   # v1.6.4: EPP static range/sensitivity reset to radar defaults after a reboot
-                    asyncio.ensure_future(self._press_static(host, cli, btns, 15))
-                missing = dev["objs"] - set(keys.values())
-                missing_reason = None
-                if missing:
-                    have = sorted(e.object_id for e in entities if type(e).__name__ == "BinarySensorInfo")
-                    self.log(f"esp {host}: no binary_sensor {sorted(missing)}; device has {have}")
-                    missing_reason = f"esp:{host} missing binary_sensor: {', '.join(sorted(missing))}"
-
-                # Legacy metrics use illuminance. Runtime listeners also receive numeric radar readings.
                 numeric = {}
                 for entity in entities:
                     if type(entity).__name__ == "SensorInfo":
-                        unit = getattr(entity, "unit_of_measurement", "") or ""
-                        if unit == "lx" or self.listeners:
-                            numeric[entity.key] = (entity.object_id, unit)
+                        numeric[entity.key] = (entity.object_id, getattr(entity, "unit_of_measurement", "") or "")
 
-                # The native API can deliver initial states before subscribe returns.
-                # Keep legacy updates immediate and defer listener states until on_up.
+                # The native API can deliver initial states before subscribe returns: hold them until on_up and
+                # on_entities have been told, so each is a baseline of this connection (spec 4.3).
                 initial_states = []
 
                 def tell_state(oid, value, unit):
                     self._tell("on_state", host, oid, value, unit)
-                    if value is None and unit in (None, "lx"):
-                        self._tell("on_missing", host, oid)
 
                 def listener_state(oid, value, unit):
                     if initial_states is None:
@@ -1134,34 +742,18 @@ class EsphomeWatcher:
                     else:
                         initial_states.append((oid, value, unit))
 
-                def on_state(st, keys=keys, numeric=numeric, binary=binary):
+                def on_state(st, numeric=numeric, binary=binary):
                     k = getattr(st, "key", None)
                     if k in numeric:
                         oid, unit = numeric[k]
                         v = getattr(st, "state", None)
                         ok = not getattr(st, "missing_state", False) and isinstance(v, (int, float)) and math.isfinite(v)
-                        val = float(v) if ok else None
-                        if legacy and unit == "lx":
-                            with self.lock:
-                                self.lux[(host, oid)] = val
-                        listener_state(oid, val, unit)
+                        listener_state(oid, float(v) if ok else None, unit)
                         return
-                    oid = keys.get(k)
-                    val = None if getattr(st, "missing_state", False) else bool(getattr(st, "state", False))
-                    if oid is not None:
-                        with self.lock:
-                            self.state[(host, oid)] = val
                     if k in binary:
+                        val = None if getattr(st, "missing_state", False) else bool(getattr(st, "state", False))
                         listener_state(binary[k], val, None)
 
-                if legacy:
-                    with self.lock:
-                        for oid in dev["objs"]:
-                            self.state.setdefault((host, oid), None)
-                        for oid, unit in numeric.values():
-                            if unit == "lx":
-                                self.lux.setdefault((host, oid), None)
-                        self.up[host] = True
                 res = cli.subscribe_states(on_state)
                 if asyncio.iscoroutine(res):
                     await res
@@ -1171,25 +763,15 @@ class EsphomeWatcher:
                 for state in initial_states:
                     tell_state(*state)
                 initial_states = None
+                set_health(f"esp:{host}", True, 60)
                 delay = 5
                 while cli.is_connected:
-                    if self.listeners:
-                        self._tell("on_tick", host)
-                    if legacy:
-                        set_health(f"esp:{host}", not missing, 60, reason=missing_reason)
-                    if dev.get("apply") and self._take_static_reset(host):   # v1.6.7: night rule hit a latched static target
-                        try:
-                            self._write_numbers(host, cli, nums)
-                            await self._press_static(host, cli, btns, 0, "to clear a latched static target")
-                        except Exception as e:
-                            self.log(f"esp {host}: static reset failed: {type(e).__name__}")
+                    self._tell("on_tick", host)
                     await asyncio.sleep(1)
                 raise ConnectionError("disconnected")
             except Exception as e:
                 failed = True
-                if legacy:
-                    self._set_all(host, None)
-                    set_health(f"esp:{host}", False, 60)
+                set_health(f"esp:{host}", False, 60)
                 self._tell("on_down", host)
                 self.log(f"esp {host}: {type(e).__name__}; retry in {delay} s")
             finally:
@@ -1202,344 +784,48 @@ class EsphomeWatcher:
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 60)
 
-    def readings(self, night_keys=None):
-        """{roomKey: (esp, pir)}: any device True = True; all unknown = None; else False.
-        v1.6.5: night_keys (rooms inside their night window) loses the PIR of "nightPir": false devices as motion
-        evidence; their tracking_presence still counts. Default None keeps the daytime rule."""
-        night_keys = frozenset(night_keys or ())
-        def combine(vals):
-            if any(v is True for v in vals):
-                return True
-            if all(v is None for v in vals):
-                return None
-            return False
-
-        out = {}
-        with self.lock:
-            for key, devs in self.room_devs.items():
-                esp = combine([self.state.get((h, e)) for h, e, _p in devs])
-                gated = key in night_keys
-                pir_vals = [self.state.get((h, p)) for h, _e, p in devs
-                            if p and not (gated and (key, h) in self.night_pir)]
-                pir_vals += [self.state.get(t) for t in self.room_tracks.get(key, [])]   # v1.6.2
-                out[key] = (esp, combine(pir_vals))
-        return out
-
-    def metrics(self):
-        """v1.6.0: Prometheus text lines. Unknown values (no connection, missing state) are left out."""
-        def lbl(**kw):
-            return "{" + ",".join(f'{k}="{_prom_esc(v)}"' for k, v in kw.items()) + "}"
-
-        lines = [
-            "# HELP dls_presence_lux ESPHome illuminance sensor reading (lx) per room and sensor.",
-            "# TYPE dls_presence_lux gauge",
-        ]
-        occ, pir, room_occ = [], [], []
-        with self.lock:
-            for room, devs in sorted(self.room_devs.items()):
-                for host in sorted({h for h, _e, _p in devs}):
-                    for (h, oid), v in sorted(self.lux.items()):
-                        if h == host and v is not None:
-                            lines.append(f"dls_presence_lux{lbl(room=room, sensor=host, entity=oid)} {v:g}")
-                for host, ent, p in devs:
-                    v = self.state.get((host, ent))
-                    if v is not None:
-                        occ.append(f"dls_presence_occupancy{lbl(room=room, sensor=host, entity=ent)} {int(v)}")
-                    if p:
-                        v = self.state.get((host, p))
-                        if v is not None:
-                            pir.append(f"dls_presence_motion{lbl(room=room, sensor=host, entity=p)} {int(v)}")
-            up = sorted(self.up.items())
-        for room, (esp, _pir) in sorted(self.readings().items()):
-            if esp is not None:
-                room_occ.append(f"dls_presence_room_occupancy{lbl(room=room)} {int(esp)}")
-        lines += ["# HELP dls_presence_occupancy ESPHome occupancy binary_sensor (1 occupied) per room and sensor.",
-                  "# TYPE dls_presence_occupancy gauge"] + occ
-        lines += ["# HELP dls_presence_motion ESPHome PIR binary_sensor (1 motion) per room and sensor.",
-                  "# TYPE dls_presence_motion gauge"] + pir
-        lines += ["# HELP dls_presence_room_occupancy ESPHome room occupancy as combined for DLS (any sensor 1).",
-                  "# TYPE dls_presence_room_occupancy gauge"] + room_occ
-        lines += ["# HELP dls_presence_sensor_up 1 while the ESPHome native API connection is up.",
-                  "# TYPE dls_presence_sensor_up gauge"]
-        lines += [f"dls_presence_sensor_up{lbl(sensor=h)} {int(bool(v))}" for h, v in up]
-        return lines
-
-
-# ---------------------------------------------------------------- OCC poller
-class Poller:
-    """Per-room OCC lines to DLS. Pure logic: sources, transport, notify, clock and log are injected."""
-
-    def __init__(self, rooms, *, token, transport, notify, log=print, clock=time.time,
-                 esp=None, robot=None, occ_repeat=None):
-        self.rooms = rooms
-        self.trackers = {k: RoomTracker(c) for k, c in rooms.items()}
-        self.token, self.transport, self.notify, self.log, self.clock = token, transport, notify, log, clock
-        self.esp, self.robot = esp, robot
-        self.occ_repeat = OCC_REPEAT_SEC if occ_repeat is None else occ_repeat
-        self.boot_id = int(clock())
-        self.presence = None
-        self.presence_pending = False
-        self._presence_lock = threading.Lock()
-        self.sent = {}  # roomKey -> (state, src) last accepted by DLS
-        self.need_snapshot = True
-        self.last_snapshot = None
-        self.next_try = 0.0
-        self.fail_idx = 0
-        self.link_since = None      # first failed send of the current outage
-        self.link_alerted = 0.0     # last time the outage email went out
-        self.link_down = False      # an outage email was sent and not yet recovered
-        self.auth_since = None
-        self.auth_alerted = False
-        self._logged = set()
-        self._gate_logged = {}   # v1.6.5: roomKey -> True while the night PIR gate has been announced
-
-    def set_presence(self, state):
-        with self._presence_lock:
-            if state != self.presence:
-                self.presence, self.presence_pending = state, True
-
-    def _once(self, key, msg):
-        if key not in self._logged:
-            self._logged.add(key)
-            self.log(msg)
-
-    def _pline(self, state=None):
-        if state is None:
-            with self._presence_lock:
-                state = self.presence
-        return f"PRESENCE {state} {self.token}"
-
-    def _occ(self, key, out):
-        return f"OCC {key} {out[0]} {out[1]} {self.token}"
-
-    def _snapshot_lines(self, cur, presence=None):
-        lines = [self._pline(presence)] if presence is not None else []
-        lines.append(f"HELLO {self.boot_id} {len(cur)} {self.token}")
-        lines += [self._occ(k, cur[k]) for k in self.trackers]
-        return lines
-
-    def _evaluate(self, now):
-        readings = {}
-        if self.esp is not None:
-            night_keys = {k for k, tr in self.trackers.items() if in_night(tr.cfg, now)}   # v1.6.5
-            readings = self.esp.readings(night_keys)
-            for k in sorted(night_keys):
-                hosts = sorted(h for kk, h in self.esp.night_pir if kk == k)
-                if hosts and self._gate_logged.get(k) is not True:
-                    self.log(f"{k}: night window, PIR gate on for {', '.join(hosts)} "
-                             "(PIR is not motion evidence until the window ends)")
-                    self._gate_logged[k] = True
-            for k in list(self._gate_logged):
-                if k not in night_keys:
-                    self._gate_logged[k] = False
-        cur = {}
-        for key, tr in self.trackers.items():
-            cfg = tr.cfg
-            esp, pir = readings.get(key, (None, None))
-            if "esp" not in cfg.sources:
-                esp = pir = None
-            rob, docked = None, False
-            if "robot" in cfg.sources and self.robot is not None:
-                rob = self.robot.room_value(now, cfg.robot)
-                docked = self.robot.docked(now)
-            r = tr.evaluate(now, esp, pir, rob, docked)
-            if r["stuck"] and r.get("night"):   # v1.6.2: expected at night, log only (no alert)
-                self.log(f"{key}: night rule, esp read 1 for {cfg.night[2]:g} min with no motion; sending 0 stuck")
-                if self.esp is not None:   # v1.6.7: clear a latched EPP static target
-                    hosts = self.esp.request_static_reset(key)
-                    if hosts:
-                        self.log(f"{key}: re-writing static ranges and pressing static apply on "
-                                 f"{', '.join(sorted(hosts))} to clear the latched static target")
-            elif r["stuck"]:
-                self.log(f"{key}: esp read 1 for {cfg.stuck_min:g} min with no motion; sending 0 stuck")
-                self.notify("DLS presence: sensor stuck on",
-                            f"{key}: occupancy sensor read 1 for {cfg.stuck_min:g} min with no PIR motion or other "
-                            "activity. Treated as vacant until it reads 0 again or motion is seen.")
-            if r.get("untrip") and r.get("night") and self.esp is not None:   # v1.6.3: diagnostics only
-                with self.esp.lock:
-                    pirs = {f"{h}:{p}": self.esp.state.get((h, p)) for h, _e, p in self.esp.room_devs.get(key, []) if p}
-                    trks = {f"{t[0]}:{t[1]}": self.esp.state.get(t) for t in self.esp.room_tracks.get(key, [])}
-                self.log(f"{key}: night stuck sensor restored by motion edge; pir={pirs} tracking={trks}")
-            cur[key] = (r["state"], r["src"])
-        return cur
-
-    def tick(self, now=None):
-        now = self.clock() if now is None else now
-        if not self.trackers:  # no rooms: presence only, same as v1.3.0
-            with self._presence_lock:
-                pending, pres = self.presence_pending, self.presence
-            if pending and now >= self.next_try:
-                self._send(now, [self._pline(pres)], {}, False, [], pres)
-            return
-        cur = self._evaluate(now)
-        if now < self.next_try:
-            return
-        snapshot = self.need_snapshot or self.last_snapshot is None or now - self.last_snapshot >= self.occ_repeat
-        if snapshot:
-            with self._presence_lock:
-                pres = self.presence
-            self._send(now, self._snapshot_lines(cur, pres), cur, True, list(cur), pres)
-            return
-        changed = [k for k in cur if cur[k] != self.sent.get(k)]
-        with self._presence_lock:
-            pending, pres = self.presence_pending, self.presence
-        sent_pres = pres if pending else None
-        lines = [self._pline(pres)] if pending else []
-        lines += [self._occ(k, cur[k]) for k in changed]
-        if lines:
-            self._send(now, lines, cur, False, changed, sent_pres)
-
-    def _fail(self, now, why):
-        self.need_snapshot = True
-        wait = BACKOFF[min(self.fail_idx, len(BACKOFF) - 1)]
-        self.fail_idx += 1
-        self.next_try = now + wait
-        self.log(f"DLS send {why}; retry in {wait} s with a full snapshot")
-        self.link_since = self.link_since or now
-        if now - self.link_since >= DLS_ALERT_AFTER and now - self.link_alerted >= 6 * 3600:
-            sent = self.notify(
-                "DLS presence: link down",
-                f"DLS has refused or not accepted presence lines for {int((now - self.link_since) / 60)} min "
-                f"({why}) at {HOST or 'EA-1'}:{PORT}.\n"
-                "DLS keeps the last presence and per-room state, then shows 'Presence feed lost' after 180 s. "
-                "Check the EA-1 is up and the DLS driver is running: the presence listener only opens after a clean "
-                "driver load, and a load error leaves it loaded but dead (see the driver's Status property).")
-            self.link_alerted = now
-            self.link_down = self.link_down or sent
-
-    def _send(self, now, lines, cur, snapshot, changed, sent_presence=None):
-        try:
-            replies = self.transport(lines)
-        except Exception as e:
-            return self._fail(now, f"failed ({type(e).__name__})")
-        if len(replies) < len(lines):
-            return self._fail(now, f"short reply ({len(replies)} of {len(lines)})")
-        self.fail_idx = 0
-        if self.link_down:
-            self.notify("DLS presence: link recovered",
-                        f"DLS is accepting presence lines again after {int((now - (self.link_since or now)) / 60)} min down.")
-        self.link_since, self.link_alerted, self.link_down = None, 0.0, False
-        auth = resync = False
-        for line, rep in zip(lines, replies):
-            head = line.split(" ", 1)[0]
-            rep = rep.strip()
-            key = line.split()[1] if head == "OCC" else None
-            if rep == "OK":
-                continue
-            if rep == "OK RESYNC":
-                resync = True
-            elif rep == "ERR AUTH":
-                auth = True
-            elif rep == "ERR ROOM":
-                self._once(f"room:{key}", f"DLS: room key {key} is not in Rooms JSON or has no presence")
-            elif head == "OCC" and rep == "ERR":
-                self._once("old", "DLS driver too old: plain ERR to OCC (needs DLS v1.11.0+); PRESENCE only")
-            else:
-                self._once(f"err:{head}:{rep}", f"DLS replied {rep!r} to {head}")
-        if auth:
-            self.need_snapshot = True
-            self.next_try = now + AUTH_RETRY_SEC
-            self._once("auth", "DLS rejected the Presence Token (ERR AUTH); retrying every 60 s")
-            self.auth_since = self.auth_since or now
-            if now - self.auth_since >= AUTH_ALERT_AFTER and not self.auth_alerted:
-                self.auth_alerted = True
-                self.notify("DLS presence: token rejected",
-                            "DLS has rejected the Presence Token for 30 min. Check DLS_TOKEN against the driver's "
-                            "Presence Token property. Room occupancy is not reaching DLS.")
-            return
-        self.auth_since, self.auth_alerted = None, False
-        if sent_presence is not None and any(line.startswith("PRESENCE ") for line in lines):
-            with self._presence_lock:
-                if self.presence == sent_presence:
-                    self.presence_pending = False
-        if snapshot:
-            self.need_snapshot = False
-            self.last_snapshot = now
-            self.sent.update(cur)
-        else:
-            for k in changed:
-                self.sent[k] = cur[k]
-        if resync and not snapshot and self.trackers:
-            self.need_snapshot = True
-            with self._presence_lock:
-                pres = self.presence
-            self._send(now, self._snapshot_lines(cur, pres), cur, True, list(cur), pres)
-
 
 # ---------------------------------------------------------------- main
-def presence_loop(poller):
-    """Household presence (v1.3.0 rules) on its own thread, so a slow Prometheus or Life360 call never delays OCC lines."""
-    global _force_home_until, _last_state
-    last, away_since = None, None
+def household_loop():
+    """Read the household sources every POLL seconds. Each reading goes to DLS 2 as a phone event inside
+    household(); DLS 2 owns the Away debounce and the forced Home of /arrival."""
+    global _last_state
     prev_detail = {}
+    last = None
     while True:
         try:
-            now = time.time()
-            src_home, detail = household()
+            here, detail = household()
             record_sources(detail, prev_detail)
-            forced = now < _force_home_until
-            if src_home is True:
-                _force_home_until = 0.0               # a real source agrees; drop the hold
-                forced = False
-            here = True if forced else src_home
             if here is None:
                 print("no presence source reachable:", detail, flush=True)
             else:
-                if here:
-                    away_since = None
-                    want = "HOME"
-                else:
-                    away_since = away_since or now
-                    want = "AWAY" if now - away_since >= AWAY_AFTER else last
-                if want and want != last:
-                    poller.set_presence(want)
-                    print(time.strftime("%F %T"), "->", want, detail, flush=True)
-                    last = want
-                    _last_state = want
-                    record("state", value=want, detail=json.dumps({"sources": detail, "forced": forced}))
+                want = "HOME" if here else "AWAY"
+                if want != last:
+                    print(time.strftime("%F %T"), "household ->", want, detail, flush=True)
+                    last = _last_state = want
+                    record("state", value=want, detail=json.dumps({"sources": detail}))
         except Exception as e:
-            print(f"presence loop: {type(e).__name__}: {e}", flush=True)
-        _wake.wait(POLL)
-        _wake.clear()
+            print(f"household loop: {type(e).__name__}: {e}", flush=True)
+        time.sleep(POLL)
 
 
-def room_sources(rooms):
-    global _esp_watcher, _dls2
-    esp_rooms = {k: c.esp for k, c in rooms.items() if c.esp}
-    esp = EsphomeWatcher(esp_rooms, log=print) if esp_rooms or _dls2 is not None else None
-    if _dls2 is not None:
-        try:
-            _dls2.attach_sensors(esp)
-        except Exception as exc:
-            _dls2_start_failure(f"sensor setup: {type(exc).__name__}")
-            with suppress(Exception):
-                _dls2.request_stop()
-            _dls2 = None
-            esp = EsphomeWatcher(esp_rooms, log=print) if esp_rooms else None
-    if esp is not None and esp.devs:
+def start_sensors():
+    """Connect the sensor adapter and the robot input to DLS 2. Returns the watcher and the robot source."""
+    esp = EsphomeWatcher(log=print)
+    _dls2.attach_sensors(esp)
+    if esp.devs:
         esp.start()
-    _esp_watcher = esp if esp_rooms else None
     robot = None
-    old_robot = any("robot" in c.sources and c.robot for c in rooms.values())
-    dls2_robot = _dls2.robot if _dls2 is not None and _dls2.robot and _dls2.robot.rooms else None
-    if ROBOT_URL and (old_robot or dls2_robot):
+    dls2_robot = _dls2.robot if _dls2.robot and _dls2.robot.rooms else None
+    if ROBOT_URL and dls2_robot:
         robot = RobotSource()
+
         def update():
             now = time.time()
             dls2_robot.update(lambda name: robot.room_value(now, (name,)))
 
-        RobotWatcher(robot_state_url(ROBOT_URL), ROBOT_POLL, robot,
-                     legacy=old_robot, on_poll=update if dls2_robot else None).start()
-    return _esp_watcher, robot if old_robot else None
-
-
-def run_rooms(rooms):
-    esp, robot = room_sources(rooms)
-    poller = Poller(rooms, token=TOKEN, transport=ea1_batch, notify=notify, log=print, esp=esp, robot=robot)
-    threading.Thread(target=presence_loop, args=(poller,), daemon=True).start()
-    while True:
-        poller.tick()
-        time.sleep(TICK_SEC)
+        RobotWatcher(robot_state_url(ROBOT_URL), ROBOT_POLL, robot, on_poll=update).start()
+    return esp, robot
 
 
 def discover():
@@ -1555,11 +841,16 @@ def discover():
 
 
 def esp_check():
-    """--esp-check: connect to every configured ESPHome device and print its binary_sensor object_ids and states."""
-    rooms = load_rooms(ROOMS_FILE)
-    devs = [(name, d) for name, c in rooms.items() for d in (c.esp or [])]
+    """--esp-check: connect to every DLS2_SENSOR_HOSTS device and print its binary_sensor object_ids and states.
+    It only reads, so it can run beside the live instance (the second-API-client check, spec 10.1)."""
+    raw = os.environ.get("DLS2_SENSOR_HOSTS", "")
+    try:
+        hosts = json.loads(raw) if raw else {}
+    except ValueError:
+        sys.exit("DLS2_SENSOR_HOSTS must be a JSON object")
+    devs = [(name, d) for name, d in hosts.items() if isinstance(d, dict) and d.get("host")]
     if not devs:
-        print(f"no esp devices configured in {ROOMS_FILE}")
+        print("no sensors in DLS2_SENSOR_HOSTS")
         return
     import asyncio
     try:
@@ -1576,12 +867,11 @@ def esp_check():
         try:
             await cli.connect(login=True)
             ents, _ = await cli.list_entities_services()
-            bins = [e for e in ents if type(e).__name__ == "BinarySensorInfo"]
-            print(f"{name} {host}: " + ", ".join(sorted(e.object_id for e in bins)))
-            want = {d.get("entity"), d.get("pir")} - {None}
+            bins = {e.key: e.object_id for e in ents if type(e).__name__ == "BinarySensorInfo"}
+            print(f"{name} {host}: " + ", ".join(sorted(bins.values())))
 
             def on_state(st):
-                oid = {e.key: e.object_id for e in bins}.get(getattr(st, "key", None))
+                oid = bins.get(getattr(st, "key", None))
                 if oid:
                     states[oid] = getattr(st, "state", None) if not getattr(st, "missing_state", False) else None
 
@@ -1589,7 +879,7 @@ def esp_check():
             if asyncio.iscoroutine(res):
                 await res
             await asyncio.sleep(2)
-            for oid in sorted(want):
+            for oid in sorted(bins.values()):
                 print(f"  {oid}: {states.get(oid, 'no state received')}")
         except Exception as e:
             print(f"{name} {host}: {type(e).__name__}: {e}")
@@ -1644,10 +934,9 @@ def _dls2_start_failure(detail):
             notify("DLS2 startup failed", message)
 
 
-def start_dls2(esp=None, robot=None):
+def start_dls2():
+    """Start the DLS 2 runtime in this process. This service has no other job, so a failure is fatal."""
     global _dls2
-    if os.environ.get("DLS2_ENABLE") != "1":
-        return None
     runtime = None
     try:
         from dls2rt.runtime import Runtime, ShadowRequiredError
@@ -1659,8 +948,6 @@ def start_dls2(esp=None, robot=None):
             _dls2_start_failure(str(exc))
             return None
         handle = Dls2Handle(runtime, runtime.start_thread())
-        if esp is not None:
-            runtime.attach_sensors(esp)
     except Exception as exc:
         _dls2_start_failure(type(exc).__name__)
         if runtime is not None:
@@ -1687,52 +974,19 @@ def main():
         here, detail = household()
         print("household:", {True: "HOME", False: "AWAY", None: "UNKNOWN"}[here], detail)
         return
-    if not TOKEN:
-        sys.exit("DLS_TOKEN is not set: export it in /etc/dls-presence.env (must match the driver's Presence Token)")
-    if not HOST:
-        sys.exit("set EA1_HOST to the EA-1 IP address")
     handle = start_dls2()
-    if handle is not None:
-        def terminate(_signum, _frame):
-            handle.stop()
-            raise SystemExit(0)
+    if handle is None:
+        sys.exit("DLS 2 did not start")
 
-        signal.signal(signal.SIGTERM, terminate)
+    def terminate(_signum, _frame):
+        handle.stop()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, terminate)
     start_freshness()
     print(f"dls_presence v{VERSION} starting", flush=True)
-    rooms = load_rooms(ROOMS_FILE)
-    if rooms:
-        print(f"per-room occupancy: {len(rooms)} room(s) from {ROOMS_FILE}", flush=True)
-        return run_rooms(rooms)
-    print("no rooms file: household PRESENCE only (v1.3.0 behaviour)", flush=True)
-    if _dls2 is not None:
-        room_sources({})
-    global _last_state
-    last_sent, away_since = None, None
-    prev_detail = {}
-    while True:
-        here, detail = household()
-        record_sources(detail, prev_detail)
-        if here is None:
-            print("no presence source reachable:", detail, flush=True)
-            time.sleep(POLL)
-            continue
-        now = time.time()
-        if here:
-            away_since = None
-            want = "HOME"
-        else:
-            away_since = away_since or now
-            want = "AWAY" if now - away_since >= AWAY_AFTER else last_sent
-        if want and want != last_sent:
-            try:
-                print(time.strftime("%F %T"), "->", want, send(want), detail, flush=True)
-                last_sent = want
-                _last_state = want
-                record("state", value=want, detail=json.dumps({"sources": detail}))
-            except Exception as e:
-                print("EA-1 send failed, will retry:", e, flush=True)
-        time.sleep(POLL)
+    start_sensors()
+    household_loop()
 
 
 if __name__ == "__main__":

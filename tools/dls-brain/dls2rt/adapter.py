@@ -1,6 +1,6 @@
 """Convert the shared ESPHome subscription into independent core inputs."""
 
-from collections import defaultdict, deque
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 import json
 import math
@@ -8,7 +8,7 @@ import re
 import time
 from typing import Protocol
 
-from dls.brain import RobotEvent, SensorEvent, SensorLostEvent
+from dls.brain import RobotEvent, SensorEvent, SensorLinkEvent, SensorLostEvent, SensorUnknownEvent
 
 TARGET_ENTITY = re.compile(r"(?:^|_)target_?([1-3])_(x|y|speed)$")
 POSITION_SCALE = {"": 0.001, "mm": 0.001, "cm": 0.01, "m": 1}
@@ -38,74 +38,37 @@ def sensor_hosts_from_env(raw):
 
 @dataclass
 class RadarTarget:
+    """LD2450 target readings, kept only for the `ld2450_target` Loki line (tuning evidence, spec 7.2).
+    Targets are never an occupancy input."""
+
     readings: dict = field(default_factory=dict)
-    positions: deque = field(default_factory=deque)
-    movement_origin: float = float("-inf")
     last_log: float = float("-inf")
     speed_unit: str = ""
-
-    def reset_motion(self):
-        self.positions.clear()
-        self.movement_origin = float("-inf")
-
-    def sample(self, now, cutoff, distance):
-        position = (self.readings.get("x"), self.readings.get("y"))
-        if None in position or position == (0, 0):
-            self.reset_motion()
-            return False
-        while self.positions and self.positions[0][0] < cutoff:
-            self.positions.popleft()
-        if self.positions and self.positions[-1][1] == position:
-            self.positions[-1] = (now, position)
-        else:
-            for at, previous in reversed(self.positions):
-                if at <= self.movement_origin:
-                    break
-                if round(math.dist(position, previous), 9) > distance:
-                    self.movement_origin = at
-                    break
-            self.positions.append((now, position))
-        return self.movement_origin >= cutoff
-
-
-@dataclass
-class Radar:
-    targets: dict = field(default_factory=dict)
-    occupancy: bool | None = None
-    track: bool | None = None
-    moving: bool = False
-
-    def reset_motion(self):
-        self.moving = False
-        for target in self.targets.values():
-            target.reset_motion()
-
-    def readings(self):
-        occupancy = True if self.track else self.occupancy
-        if occupancy is None:
-            occupancy = self.track
-        return {"occupancy": occupancy, "track": self.track and self.moving}
 
 
 @dataclass
 class Device:
-    fields: dict
-    values: dict
-    missing: set
+    fields: dict            # object_id -> [field names] ("occupancy", "pir")
+    values: dict            # field -> last forwarded value (a lux value for "lux")
+    missing: set            # declared object ids the device lacks on this connection
     lux_entities: set
-    lost: bool = False
-    radar: Radar | None = None
+    link: str = "unseen"    # unseen | down | up (a connection is up from on_up)
+    unknown: set = field(default_factory=set)   # declared object ids that read unknown
+    targets: dict = field(default_factory=dict)
 
 
 class SensorAdapter(SensorSource):
+    """ESPHome states -> brain sensor events (spec 4.3, 4.4, 7.2).
+
+    Every connect is announced with a SensorLinkEvent before any state of that connection, whatever order the
+    transport delivers `on_up`, the entity list and the first states. Each declared entity is forwarded on its own:
+    a value as SensorEvent, `missing_state` as SensorUnknownEvent. A disconnect is a SensorLostEvent, sent once.
+    The presence core decides what they mean; this module holds no occupancy rule."""
+
     def __init__(self, config, sensor_hosts, emit, *, alert=lambda message, active: None,
-                 log_target=lambda **fields: None, monotonic=time.monotonic,
-                 track_distance_m=0.3, track_window_s=60):
-        if not all(math.isfinite(value) and value > 0 for value in (track_distance_m, track_window_s)):
-            raise ValueError("DLS2 tracking distance and window must be finite and positive")
+                 log_target=lambda **fields: None, monotonic=time.monotonic):
         self.emit, self.alert = emit, alert
         self.log_target, self.monotonic = log_target, monotonic
-        self.track_distance_m, self.track_window_s = track_distance_m, track_window_s
         self.alerts = set()
         self.hosts = {}
         self.by_host = defaultdict(dict)
@@ -124,10 +87,10 @@ class SensorAdapter(SensorSource):
             self.hosts[sid] = host
             config.sensors[sid] = replace(sensor, host=host)
             fields = defaultdict(list)
-            for name, oid in (("occupancy", sensor.presence), ("pir", sensor.pir), ("track", sensor.track)):
+            for name, oid in (("occupancy", sensor.presence), ("pir", sensor.pir)):
                 if oid:
                     fields[oid].append(name)
-            self.by_host[host][sid] = Device(fields, {}, set(), set(), radar=Radar() if sensor.track else None)
+            self.by_host[host][sid] = Device(fields, {}, set(), set())
 
     def attach(self, watcher):
         for host, key in self.host_keys.items():
@@ -143,58 +106,94 @@ class SensorAdapter(SensorSource):
             self.alerts.discard(message)
         self.alert(message, active)
 
+    @staticmethod
+    def _down_alert(sid):
+        return f"presence_sensor_down{{sensor={sid}}}"
+
+    @staticmethod
+    def _missing_alert(sid):
+        return f"presence_capability_missing{{sensor={sid}}}"
+
+    def _refresh_down_alert(self, sid, device):
+        self._set_alert(self._down_alert(sid), device.link != "up" or bool(device.missing) or bool(device.unknown))
+
+    def metrics_text(self):
+        """Read-only view for the sensor metrics scrape. It changes no state."""
+        lines = []
+        for host in sorted(self.by_host):
+            for sid in sorted(self.by_host[host]):
+                device = self.by_host[host][sid]
+                down = device.link != "up" or bool(device.missing) or bool(device.unknown)
+                lines.append(f'dls2_sensor_down{{sensor="{sid}"}} {int(down)}')
+        lines.extend(
+            f'dls2_sensor_alert{{name="{message}"}} 1' for message in sorted(self.alerts)
+            if message.startswith("presence_capability_missing")
+        )
+        return "\n".join(lines) + "\n"
+
     def on_up(self, host):
-        for device in self.by_host.get(host, {}).values():
-            device.values.clear()
-            device.missing.clear()
-            device.lux_entities.clear()
-            device.lost = False
-            if device.radar is not None:
-                device.radar.occupancy = device.radar.track = None
-                device.radar.reset_motion()
-                for target in device.radar.targets.values():
-                    target.readings.clear()
+        for sid, device in self.by_host.get(host, {}).items():
+            self._begin_connect(sid, device)
+
+    def _begin_connect(self, sid, device):
+        device.values.clear()
+        device.missing.clear()
+        device.unknown.clear()
+        device.lux_entities.clear()
+        device.targets.clear()
+        device.link = "up"
+        self.emit(SensorLinkEvent(sid, True, None))
+        # a connect with no inventory yet is not proven good: the down alert stays until the inventory or a
+        # first state arrives
 
     def on_entities(self, host, binary_entities, lux_entities):
         for sid, device in self.by_host.get(host, {}).items():
+            if device.link != "up":
+                self._begin_connect(sid, device)
             device.lux_entities = set(lux_entities)
             self._set_alert(f"Sensor {sid} has multiple lx entities", len(lux_entities) > 1)
-            device.missing = device.fields.keys() - binary_entities
-            if device.missing:
-                self._lose(sid, device)
-
-    def _lose(self, sid, device):
-        if not device.lost:
-            device.lost = True
-            self.emit(SensorLostEvent(sid))
+            device.missing = set(device.fields.keys() - set(binary_entities))
+            present = frozenset(
+                name for oid, names in device.fields.items() if oid in binary_entities for name in names
+            )
+            self._set_alert(self._missing_alert(sid), bool(device.missing))
+            self.emit(SensorLinkEvent(sid, True, present))
+            self._refresh_down_alert(sid, device)
 
     def on_down(self, host):
         for sid, device in self.by_host.get(host, {}).items():
             device.values.clear()
-            self._lose(sid, device)
+            device.unknown.clear()
+            device.missing.clear()
+            was = device.link
+            device.link = "down"
+            self._set_alert(self._missing_alert(sid), False)
+            self._set_alert(self._down_alert(sid), True)
+            if was != "down":
+                self.emit(SensorLostEvent(sid))
 
     def on_missing(self, host, object_id):
         target_entity = TARGET_ENTITY.search(object_id)
         for sid, device in self.by_host.get(host, {}).items():
-            if target_entity and device.radar is not None:
+            if target_entity:
                 slot, axis = target_entity.groups()
-                target = device.radar.targets.get(slot)
+                target = device.targets.get(slot)
                 if target is not None:
                     target.readings.pop(axis, None)
-                    if axis != "speed":
-                        target.reset_motion()
                 continue
             if object_id not in device.fields and device.lux_entities != {object_id}:
                 continue
-            device.missing.add(object_id)
-            for name in device.fields.get(object_id, ("lux",)):
+            if device.link == "down":
+                continue   # a stray update after a disconnect gives nothing (spec 4.4)
+            if device.link == "unseen":
+                self._begin_connect(sid, device)
+            names = tuple(device.fields.get(object_id, ("lux",)))
+            for name in names:
                 device.values.pop(name, None)
-                if device.radar is not None and name in ("occupancy", "track"):
-                    setattr(device.radar, name, None)
-                    if name == "track":
-                        device.radar.reset_motion()
-                        device.values.pop("occupancy", None)
-            self._lose(sid, device)
+            if object_id in device.fields:
+                device.unknown.add(object_id)
+                self._refresh_down_alert(sid, device)
+            self.emit(SensorUnknownEvent(sid, names))
 
     def on_state(self, host, object_id, value, unit):
         target_entity = TARGET_ENTITY.search(object_id)
@@ -203,93 +202,64 @@ class SensorAdapter(SensorSource):
                 self.on_missing(host, object_id)
             return
         for sid, device in self.by_host.get(host, {}).items():
-            if target_entity and device.radar is not None:
+            if target_entity:
+                # tuning evidence only (Loki ld2450_target), never an occupancy input
                 if not isinstance(value, (int, float)) or not math.isfinite(value):
-                    self.on_missing(host, object_id)
-                    return
+                    continue
                 slot, axis = target_entity.groups()
-                if slot not in device.radar.targets:
-                    device.radar.targets[slot] = RadarTarget()
-                target = device.radar.targets[slot]
+                target = device.targets.setdefault(slot, RadarTarget())
                 if axis == "speed":
                     target.speed_unit = unit or ""
+                    target.readings[axis] = value
                 else:
                     scale = POSITION_SCALE.get(unit or "")
-                    if scale is None:
-                        self.on_missing(host, object_id)
-                        return
-                    value_in_m = value * scale
-                    target.readings[axis] = value_in_m
-                    if target.readings.get("x") == target.readings.get("y") == 0:
-                        target.reset_motion()
-                    continue
-                target.readings[axis] = value
+                    if scale is not None:
+                        target.readings[axis] = value * scale
                 continue
             if unit == "lx":
                 if not isinstance(value, (int, float)) or not math.isfinite(value):
                     continue
+                if device.link == "down":
+                    continue
+                if device.link == "unseen":
+                    self._begin_connect(sid, device)
                 device.lux_entities.add(object_id)
                 if len(device.lux_entities) > 1:
                     self._set_alert(f"Sensor {sid} has multiple lx entities", True)
-                    device.missing.difference_update(device.lux_entities - device.fields.keys())
                     if device.values.pop("lux", None) is not None:
-                        self._lose(sid, device)
-                    self._update(sid, device, {})
+                        self.emit(SensorUnknownEvent(sid, ("lux",)))
                     continue
-                fields, value = ("lux",), float(value)
-            else:
-                if unit is not None:
-                    continue
-                fields = device.fields.get(object_id, ())
-                if not fields:
-                    continue
-            device.missing.discard(object_id)
-            readings = {}
-            for name in fields:
-                if device.radar is not None and name in ("occupancy", "track"):
-                    setattr(device.radar, name, value)
-                    if name == "track" and not value:
-                        device.radar.reset_motion()
-                    readings.update(device.radar.readings())
-                else:
-                    readings[name] = value
-            self._update(sid, device, readings)
+                self._update(sid, device, {"lux": float(value)})
+                continue
+            if unit is not None:
+                continue
+            fields = device.fields.get(object_id, ())
+            if not fields:
+                continue   # undeclared entity (static_presence, tracking_presence, ...): ignored
+            if device.link == "down":
+                continue
+            if device.link == "unseen":
+                self._begin_connect(sid, device)
+            device.unknown.discard(object_id)
+            self._update(sid, device, {name: bool(value) for name in fields})
+            self._refresh_down_alert(sid, device)
 
     def on_tick(self, host):
         now = self.monotonic()
-        cutoff = now - self.track_window_s
         for sid, device in self.by_host.get(host, {}).items():
-            radar = device.radar
-            if radar is None:
-                continue
-            moving = False
-            for slot, target in radar.targets.items():
-                if radar.track and target.sample(now, cutoff, self.track_distance_m):
-                    moving = True
+            for slot, target in device.targets.items():
                 if target.readings and now - target.last_log >= TARGET_LOG_INTERVAL_S:
                     target.last_log = now
                     self.log_target(sensor=sid, input="ld2450_target", target=slot,
                                     x_m=target.readings.get("x"), y_m=target.readings.get("y"),
                                     speed=target.readings.get("speed"), speed_unit=target.speed_unit)
-            if moving != radar.moving:
-                radar.moving = moving
-                self._update(sid, device, radar.readings())
 
     def _update(self, sid, device, readings):
-        updated = {}
         for name, reading in readings.items():
-            if reading is None:
-                continue
             old = device.values.get(name)
             if old is None or (round(abs(reading - old), 9) >= 1 if name == "lux" else reading != old):
-                device.values[name] = updated[name] = reading
-        if device.lost:
-            if device.missing:
-                return
-            device.lost = False
-            updated = device.values
-        for name, reading in updated.items():
-            self.emit(SensorEvent(sid, **{name: reading}))
+                device.values[name] = reading
+                self.emit(SensorEvent(sid, **{name: reading}))
 
 
 class RobotAdapter:

@@ -1,0 +1,410 @@
+"""Shared presence core for the night-path rewrite (docs/presence-night-rewrite-spec.md v4.2, sections 3 and 4).
+
+Pure module: no I/O, no wall-clock reads, no coordinates or radar targets. DLS 2 (`dls.occupancy` through
+`dls2rt.adapter`) feeds it the declared PIR and presence binaries of each sensor, the link state of each sensor and
+the real light state at start-up, and publishes the edges it returns.
+
+Rules:
+- ON-1: a PIR rise (a known False followed by True) turns a room on, any hour (`xy`, `nopos`).
+- ON-2: a presence rise (known False to True) turns a `nopos` / `nopos-nopir` room on. Never an `xy` room.
+- The first value of each declared entity after a connect (or after an unknown) is a baseline, never an edge.
+- Inside a lit period the room holds while any up sensor reports PIR or presence True and releases at the
+  instant every up sensor reports every declared entity False.
+- A sensor is down when its link is down (or never came up), when a declared entity is missing from its device, or
+  when a declared entity reads unknown. A down sensor gives no on, no hold and no release. A room whose sensors
+  are all down keeps its present state for GRACE_S (reason `link_down` / `unknown`), then enters fallback mode
+  (`to_fallback`). When a sensor returns the room goes straight back to sensor rules (`to_sensor`).
+- The only timer is that drop grace. `tick()` never emits an on.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable
+
+SENSOR_CLASSES = ("xy", "nopos", "nopos-nopir")
+GRACE_S = 180.0
+
+
+class _Unseen:
+    """Marker for an entity with no value since the connect (or since it last read unknown)."""
+
+    _instance = None
+
+    def __new__(cls):
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+        return cls._instance
+
+    def __repr__(self) -> str:
+        return "UNSEEN"
+
+
+UNSEEN = _Unseen()
+
+
+@dataclass(frozen=True)
+class SensorSpec:
+    sensor_id: str
+    sensor_class: str  # "xy" | "nopos" | "nopos-nopir"
+    pir: str | None = None
+    presence: str | None = None
+
+
+@dataclass(frozen=True)
+class RoomSpec:
+    room_id: str
+    sensors: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RoomVerdict:
+    mode: str  # "sensor" | "fallback"
+    occupied: bool
+    reason: str  # "pir" | "presence" | "link_down" | "unknown" | "fallback" | "vacant"
+
+
+@dataclass(frozen=True)
+class Edge:
+    room: str
+    kind: str  # "on" | "release" | "to_fallback" | "to_sensor"
+    reason: str
+    t: float
+
+
+class _Sensor:
+    def __init__(self, spec: SensorSpec) -> None:
+        if spec.sensor_class not in SENSOR_CLASSES:
+            raise ValueError(f"sensor {spec.sensor_id}: unknown class {spec.sensor_class!r}")
+        self.spec = spec
+        # link: "unseen" (never connected), "down", "connecting" (link up, inventory not yet known), "up"
+        self.link = "unseen"
+        self.missing: set[str] = set()
+        self.values: dict[str, object] = {}
+        self.reset()
+
+    def roles(self) -> list[str]:
+        out = []
+        if self.spec.pir and self.spec.sensor_class != "nopos-nopir":
+            out.append("pir")
+        if self.spec.presence:
+            out.append("presence")
+        return out
+
+    def entity(self, role: str) -> str | None:
+        return self.spec.pir if role == "pir" else self.spec.presence
+
+    def reset(self) -> None:
+        self.values = {role: UNSEEN for role in self.roles()}
+
+    def role_of(self, entity: str) -> str | None:
+        for role in self.roles():
+            if self.entity(role) == entity:
+                return role
+        return None
+
+    @property
+    def unknown(self) -> bool:
+        return any(v is None for v in self.values.values())
+
+    @property
+    def down(self) -> bool:
+        return self.link != "up" or bool(self.missing) or self.unknown
+
+    def can_turn_on(self, role: str) -> bool:
+        # PIR rises always; a presence rise only for classes with a presence on path (never `xy`).
+        return role == "pir" or self.spec.sensor_class in ("nopos", "nopos-nopir")
+
+
+class _Room:
+    def __init__(self, spec: RoomSpec) -> None:
+        self.spec = spec
+        self.lit = False
+        self.mode = "sensor"
+        self.started = False
+        self.down_since: float | None = None
+        self.pending_on: str | None = None  # an on-edge seen before the room's start-up completed
+
+
+class PresenceCore:
+    """Room occupancy from declared PIR and presence entities. Every input takes `t` (seconds, nondecreasing)."""
+
+    def __init__(
+        self,
+        rooms: dict[str, RoomSpec] | list[RoomSpec],
+        sensors: dict[str, SensorSpec] | list[SensorSpec],
+        *,
+        log: Callable[[str], None] | None = None,
+    ) -> None:
+        room_list = list(rooms.values()) if isinstance(rooms, dict) else list(rooms)
+        sensor_list = list(sensors.values()) if isinstance(sensors, dict) else list(sensors)
+        self._log = log or (lambda _msg: None)
+        self._sensors: dict[str, _Sensor] = {spec.sensor_id: _Sensor(spec) for spec in sensor_list}
+        self._rooms: dict[str, _Room] = {}
+        self._sensor_rooms: dict[str, list[str]] = {sid: [] for sid in self._sensors}
+        for room in room_list:
+            for sid in room.sensors:
+                if sid not in self._sensors:
+                    raise ValueError(f"room {room.room_id}: unknown sensor {sid!r}")
+                self._sensor_rooms[sid].append(room.room_id)
+            self._rooms[room.room_id] = _Room(RoomSpec(room.room_id, tuple(room.sensors)))
+        self._began = False
+        self._capability: set[str] = set()
+
+    # ------------------------------------------------------------------ inputs
+    def begin(self, t: float) -> None:
+        """First call at start-up: a sensor that has never connected is down from now (spec 4.3 step 4)."""
+        if self._began:
+            return
+        self._began = True
+        for sensor in self._sensors.values():
+            if sensor.link == "unseen":
+                sensor.link = "down"
+        self._refresh_down_since(t)
+
+    def start(self, rooms_lit: dict[str, bool], t: float) -> list[Edge]:
+        """Start-up from real state (spec 4.3, OR7). `rooms_lit` maps a room to "some light is on".
+
+        May be called again for rooms not yet started (the brain starts a room when its snapshot and sensors
+        have reported). A room that is already started is left alone."""
+        self.begin(t)
+        edges: list[Edge] = []
+        for rid, flag in rooms_lit.items():
+            room = self._rooms.get(rid)
+            if room is None or room.started:
+                continue
+            room.started = True
+            edges.extend(self._resume(room, bool(flag), t))
+            room.pending_on = None
+        return edges
+
+    def resume(self, room_id: str, lights_on: bool, t: float) -> list[Edge]:
+        """Apply the start-up rule again for one room (after a return from fallback)."""
+        room = self._rooms.get(room_id)
+        return self._resume(room, lights_on, t) if room is not None else []
+
+    def on_binary(self, sensor: str, entity: str, value: bool | None, t: float) -> list[Edge]:
+        edges: list[Edge] = []
+        st = self._sensors.get(sensor)
+        role = st.role_of(entity) if st is not None else None
+        if st is None or role is None:
+            return edges
+        if st.link == "down" or st.link == "unseen" or st.missing:
+            return edges
+        if st.link == "connecting":
+            st.link = "up"  # a state before the inventory: the connect is usable
+        value = None if value is None else bool(value)
+        previous = st.values.get(role, UNSEEN)
+        st.values[role] = value
+        # None -> known and UNSEEN -> known are baselines: only a known False -> True is a rise.
+        rising = previous is False and value is True
+        self._refresh_down_since(t)
+        for rid in self._sensor_rooms[sensor]:
+            room = self._rooms[rid]
+            if room.mode == "fallback":
+                edges.extend(self._maybe_return(room, t))
+                continue
+            if rising and not st.down and st.can_turn_on(role) and not room.lit:
+                if room.started:
+                    room.lit = True
+                    edges.append(Edge(rid, "on", self._hold_reason(room) or ("pir" if role == "pir" else "presence"), t))
+                else:
+                    room.pending_on = role
+            if room.started:
+                edges.extend(self._maybe_release(room, t))
+        return edges
+
+    def on_link(self, sensor: str, up: bool, entities: set[str] | frozenset[str] | None, t: float) -> list[Edge]:
+        edges: list[Edge] = []
+        st = self._sensors.get(sensor)
+        if st is None:
+            return edges
+        cap = f"presence_capability_missing{{sensor={sensor}}}"
+        if not up:
+            st.link = "down"
+            st.missing = set()
+            st.reset()
+            self._capability.discard(cap)
+        elif entities is None:
+            # a new connection whose inventory has not arrived yet
+            st.link = "connecting"
+            st.missing = set()
+            st.reset()
+            self._capability.discard(cap)
+        else:
+            if st.link != "connecting":
+                st.reset()  # an inventory with no preceding connect call is a fresh connection
+            have = set(entities)
+            st.missing = {role for role in st.roles() if st.entity(role) not in have}
+            st.link = "up"
+            if st.missing:
+                if cap not in self._capability:
+                    self._capability.add(cap)
+                    names = ",".join(sorted(st.entity(role) or role for role in st.missing))
+                    self._log(
+                        f"presence_capability_missing sensor={sensor} missing={names}: "
+                        f"the sensor is down for this connection"
+                    )
+            else:
+                self._capability.discard(cap)
+        self._refresh_down_since(t)
+        for rid in self._sensor_rooms[sensor]:
+            room = self._rooms[rid]
+            if room.mode == "fallback":
+                edges.extend(self._maybe_return(room, t))
+            elif room.started:
+                edges.extend(self._maybe_release(room, t))
+        return edges
+
+    def tick(self, t: float) -> list[Edge]:
+        """Advance the drop grace. Never emits an on."""
+        edges: list[Edge] = []
+        for room in self._rooms.values():
+            if room.mode != "sensor" or room.down_since is None:
+                continue
+            if t - room.down_since >= GRACE_S:
+                at = room.down_since + GRACE_S
+                room.mode = "fallback"
+                room.lit = False
+                room.pending_on = None
+                edges.append(Edge(room.spec.room_id, "to_fallback", "fallback", at))
+        return edges
+
+    # ------------------------------------------------------------------ outputs (read-only)
+    def verdict(self, room_id: str) -> RoomVerdict:
+        room = self._rooms.get(room_id)
+        if room is None:
+            return RoomVerdict("sensor", False, "vacant")
+        if room.mode == "fallback":
+            return RoomVerdict("fallback", False, "fallback")
+        if not room.lit:
+            return RoomVerdict("sensor", False, "vacant")
+        reason = self._hold_reason(room)
+        return RoomVerdict("sensor", True, reason or "vacant")
+
+    def verdicts(self) -> dict[str, RoomVerdict]:
+        return {rid: self.verdict(rid) for rid in self._rooms}
+
+    @property
+    def alerts(self) -> set[str]:
+        out = set(self._capability)
+        out.update(f"presence_sensor_down{{sensor={sid}}}" for sid, st in self._sensors.items() if self._alert_down(st))
+        return out
+
+    def is_lit(self, room: str) -> bool:
+        r = self._rooms.get(room)
+        return bool(r and r.lit)
+
+    def mode(self, room: str) -> str:
+        return self._rooms[room].mode
+
+    def started(self, room: str) -> bool:
+        return self._rooms[room].started
+
+    def room_ready(self, room_id: str) -> bool:
+        """Start-up is complete for a room when every declared entity of every sensor has reported a value, or the
+        sensor is down (spec 4.3 step 5)."""
+        room = self._rooms.get(room_id)
+        if room is None:
+            return True
+        for sid in room.spec.sensors:
+            st = self._sensors[sid]
+            if st.link == "connecting" or (not st.down and any(v is UNSEEN for v in st.values.values())):
+                return False
+        return True
+
+    def sensor_down(self, sensor: str) -> bool:
+        return self._sensors[sensor].down
+
+    def room_down_since(self, room: str) -> float | None:
+        return self._rooms[room].down_since
+
+    def sensor_values(self, sensor: str) -> dict[str, bool | None]:
+        """Known declared values (`None` when unseen or unknown)."""
+        st = self._sensors[sensor]
+        return {role: (v if isinstance(v, bool) else None) for role, v in st.values.items()}
+
+    # ------------------------------------------------------------------ internals
+    def _alert_down(self, st: _Sensor) -> bool:
+        # A sensor never seen before begin() is not yet reported (it may be about to connect).
+        if st.link == "unseen":
+            return False
+        return st.down
+
+    def _up_sensors(self, room: _Room) -> list[_Sensor]:
+        return [self._sensors[sid] for sid in room.spec.sensors if not self._sensors[sid].down]
+
+    def _all_down(self, room: _Room) -> bool:
+        return all(self._sensors[sid].down for sid in room.spec.sensors)
+
+    def _refresh_down_since(self, t: float) -> None:
+        for room in self._rooms.values():
+            if not self._began:
+                room.down_since = None
+                continue
+            if self._all_down(room):
+                if room.down_since is None:
+                    room.down_since = t
+            else:
+                room.down_since = None
+
+    def _present(self, room: _Room) -> str | None:
+        """`pir` / `presence` while any up sensor reports it True."""
+        up = self._up_sensors(room)
+        if any(st.values.get("pir") is True for st in up):
+            return "pir"
+        if any(st.values.get("presence") is True for st in up):
+            return "presence"
+        return None
+
+    def _pending(self, room: _Room) -> bool:
+        """An up sensor has a declared entity that has not reported yet."""
+        return any(v is UNSEEN for st in self._up_sensors(room) for v in st.values.values())
+
+    def _fault_reason(self, room: _Room) -> str:
+        sensors = [self._sensors[sid] for sid in room.spec.sensors]
+        if any(st.link != "up" or st.missing for st in sensors):
+            return "link_down"
+        return "unknown"
+
+    def _hold_reason(self, room: _Room) -> str | None:
+        """Reason a lit room is held, or None when nothing holds it."""
+        present = self._present(room)
+        if present is not None:
+            return present
+        if not self._up_sensors(room):
+            return self._fault_reason(room)
+        if self._pending(room):
+            return "unknown"
+        return None
+
+    def _maybe_release(self, room: _Room, t: float) -> list[Edge]:
+        if room.mode != "sensor" or not room.lit:
+            return []
+        if self._hold_reason(room) is None:
+            room.lit = False
+            return [Edge(room.spec.room_id, "release", "vacant", t)]
+        return []
+
+    def _maybe_return(self, room: _Room, t: float) -> list[Edge]:
+        """In fallback mode: any sensor of the room back up returns it to sensor rules."""
+        if room.mode == "fallback" and self._up_sensors(room):
+            room.mode = "sensor"
+            room.lit = False
+            room.down_since = None
+            return [Edge(room.spec.room_id, "to_sensor", "sensor", t)]
+        return []
+
+    def _resume(self, room: _Room, lights_on: bool, t: float) -> list[Edge]:
+        """The start-up rule (4.3): lights on and presence continue the lit period without an edge."""
+        edges: list[Edge] = []
+        room.lit = False
+        if room.mode != "sensor":
+            return edges
+        present = self._present(room)
+        if lights_on and self._hold_reason(room) is not None:
+            room.lit = True
+        elif not lights_on and room.pending_on is not None and present is not None:
+            room.lit = True
+            edges.append(Edge(room.spec.room_id, "on", present, t))
+        return edges

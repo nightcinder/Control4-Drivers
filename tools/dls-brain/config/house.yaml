@@ -1,7 +1,9 @@
 shadow: false
 wake: { workday: "06:45", weekend: "08:00" }
 home_if_occupied: [living_room]
-# outdoor_lux: { sensor: <station>, dark: <lux>, bright: <lux> }
+# Open-Meteo daylight estimate (spec 7.4): outdoor lux = shortwave radiation (W/m2) x 110. Thresholds are set
+# from shadow-mode data; leave unset until then (the sun-position curve is the fallback).
+# outdoor_estimate: { dark: <lux>, bright: <lux> }
 
 profiles:
   living:
@@ -10,7 +12,6 @@ profiles:
     off_delay: 20m
     off_delay_held: 60m
     off_delay_night: 3m
-    uncertain_off: 60m
     fade_in: 2s
     night_glide_from: "23:30"
     curve: [["00:00", 5], ["wake-30", 5], ["wake", 30], ["sunrise+120", 70],
@@ -39,7 +40,8 @@ rooms:
     profile: living
     source: sensor
     sensors: [bar_epp]
-    daylight: { lux: bar_epp, dark: 2, bright: 12, own_light: [[0,0],[25,1.7],[50,5.1],[100,13.3]] }
+    # hours: "<DLS 1 hours>"   # fallback schedule while the sensor is down: copied at port time (spec 3.3)
+    daylight: { dark: 2, bright: 12, own_light: [[0,0],[25,1.7],[50,5.1],[100,13.3]] }
     lights: [331, 333, 335]
     arrival: true
     dls_key: LivingRoom
@@ -47,21 +49,22 @@ rooms:
     profile: utility
     source: sensor
     sensors: [laundry_ep1]
-    robot: { name: Laundry, lux: laundry_ep1, dark: 18, level: 35 }
+    robot: { name: Laundry, dark: 18, level: 35 }
     lights: [568]
     dls_key: Laundry
   downstairs_lamps:
     profile: lamps
     source: assumed
     hours: "sunset-60..23:30"
-    lights: [{ id: 480, enabled: false }, 478, 476]     # 480 assumed to be the broken Living Room lamp: confirm
+    lights: [480, 478, 476]
     away_lamp: { light: 478, level: 30, until: "22:30" }
     end_fade_raise: 1h
     dls_key: Downstairs
   upstairs:
     profile: bedroom
-    source: assumed
-    hours: "sunset-60..22:30"
+    source: sensor
+    sensors: [bedroom_epp]
+    hours: "sunset-60..22:30"          # fallback schedule while the sensor is down
     lights: [{ id: 337, max: 30 }]
     wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45" }
     end_fade_raise: stay
@@ -82,9 +85,10 @@ scenes:
     Dinner:  { 480: 50, 478: 75, 476: 50 }
     "Off":   { 480: 0, 476: 0 }          # 478 is left as it is, as today (ignore_room_off)
 
+# Presence night-path rewrite v4.2 (docs/presence-night-rewrite-spec.md): every sensor declares its class.
+# xy = only a PIR rise turns the room on; nopos = a PIR rise or a presence rise; PIR or the presence entity holds
+# the room; both False releases it. No room is an exception (OR5).
 sensors:
-  bar_epp:     { host: <bar_epp_ip>, presence: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, evidence: [track] }
-  bedroom_epp: { host: <bedroom_epp_ip>, presence: occupancy, pir: motion, track: tracking_presence, night_pir: ignore, evidence: [track] }
-  laundry_ep1: { host: <laundry_ep1_ip>, presence: mmwave, pir: pir }
-sensor_night: { from: "23:00", to: "07:00", stuck: 10m }
-on_evidence: { agree_window: 5s, night_gate: 60s }
+  bar_epp:     { host: <bar_epp_ip>, class: xy, pir: motion, presence: occupancy }
+  bedroom_epp: { host: <bedroom_epp_ip>, class: xy, pir: motion, presence: occupancy }
+  laundry_ep1: { host: <laundry_ep1_ip>, class: nopos, pir: pir, presence: mmwave }

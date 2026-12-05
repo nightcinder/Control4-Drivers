@@ -20,6 +20,7 @@ from dls.state import (
 
 # Priority order matching spec section 7 table (higher index = lower priority)
 TRANSITION_PRIORITY: dict[str, int] = {
+    "return": 1,
     "grace_restore": 1,
     "walk_in": 2,
     "re_on": 3,
@@ -213,7 +214,7 @@ class Sender:
     ) -> bool:
         lid = light.id
         room = self.config.rooms[light.room_id]
-        if not room.enabled or not light.enabled or (
+        if not room.enabled or (
             not self.config.shadow and (not self.volatile.automation_enabled or room.owner != "brain")
         ):
             return False
@@ -234,11 +235,8 @@ class Sender:
         if ov is not None and (colour or (not glide and not held_fade and transition not in ("scene", "grace_restore"))):
             return False
         rep = self.volatile.latest_reports.get(lid)
-        if rep is not None and rep.level is None and (colour or transition in BLIND_CHECK_TRANSITIONS):
-            return False
-        rs = self.state.rooms[room.id]
-        if rs.degraded and transition != "vacancy":
-            return transition == "drift" and target > 0 and self.current_known_level(lid) > 0
+        if rep is not None and rep.level is None:
+            return False  # an offline light is unavailable: it is sent nothing (spec 7.5)
         return True
 
     def _colour_target(self, light_id: int, target: int | None) -> int | None:
@@ -294,6 +292,11 @@ class Sender:
         interval = ramp / level
         fade = min(interval, timedelta(seconds=60))
         elapsed = now - start
+        # A late start (spec 4.3, OA7) comes up at the clock level for this moment with a short fade; a missed ramp
+        # is never replayed.
+        clock = level if elapsed >= ramp else round_half_up(level * (elapsed / ramp))
+        if clock - current >= 2:
+            return clock, 1000
         completed = elapsed // interval if interval else level
         step = min(level, completed + 1)
         end = start + interval * step
@@ -309,9 +312,7 @@ class Sender:
             return max(1000, min(60000, explicit_ms))
         room = self.config.rooms[light.room_id]
         profile = self.config.profiles[room.profile]
-        if transition == "grace_restore":
-            ms = 1000
-        elif transition == "walk_in":
+        if transition == "walk_in":
             ms = int(profile.fade_in.total_seconds() * 1000)
         elif transition == "re_on":
             ms = 1000
@@ -321,7 +322,7 @@ class Sender:
             ms = 3000
         elif transition == "robot_on":
             ms = 2000
-        elif transition in ("robot_off", "people_to_robot", "vacancy", "on_from_off", "drift"):
+        elif transition in ("robot_off", "people_to_robot", "vacancy", "on_from_off", "drift", "return", "grace_restore"):
             ms = 30000
         elif transition == "wake":
             ms = 60000
@@ -357,7 +358,7 @@ class Sender:
             light.id, now, self.state, self.volatile, shadow=self.config.shadow,
         ):
             return []
-        if target == 0 and transition not in ("scene", "re_on") and room_state.occupancy in ("people", "clearing", "uncertain"):
+        if target == 0 and transition not in ("scene", "re_on") and room_state.occupancy in ("people", "clearing"):
             return []
         if not ignore_dead_band and abs(target - curr) < 1:
             return []
@@ -366,7 +367,7 @@ class Sender:
             return []
 
         fade_ms = self.transition_fade_ms(light, transition, target, explicit_fade_ms)
-        priority = transition in ("grace_restore", "walk_in")
+        priority = transition == "walk_in"
         cmds: list[Command] = []
 
         # A preface is allowed with the same readiness and lane as its SET.
@@ -468,7 +469,7 @@ class Sender:
         if transition == "home_away_edge" and rs.occupancy == "vacant":
             room = self.config.rooms[light.room_id]
             return room.away_lamp is not None and room.away_lamp.light_id == lid
-        return rs.occupancy in ("people", "uncertain", "clearing", "wake", "robot")
+        return rs.occupancy in ("people", "clearing", "wake", "robot")
 
     def _retry(self, lid: int, pending: PendingConfirm, now: datetime, fade_ms: int) -> Command:
         self.volatile.cmd_seq += 1

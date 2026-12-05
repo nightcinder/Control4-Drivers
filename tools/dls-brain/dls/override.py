@@ -114,7 +114,7 @@ def has_held_on_override(
         now, profile.night_glide_from, config
     ):
         return False
-    for lt in room.enabled_lights:
+    for lt in room.lights:
         ov = state.overrides.get(lt.id)
         if ov is not None and not ov.is_off and ov.level > 0:
             return True
@@ -220,7 +220,7 @@ def expire_assumed_overrides(
             config.wake_workday, config.wake_weekend, location=config.location,
         )
     cleared: list[int] = []
-    for lt in room.enabled_lights:
+    for lt in room.lights:
         ov = state.overrides.get(lt.id)
         if ov is None or ov.kind in ("hand_outside_hours", "end_fade_raise"):
             continue
@@ -273,7 +273,7 @@ def take_vacancy_snapshot(
     )
     ov_copy: dict[int, OverrideRecord] = {}
     levels_copy: dict[int, int] = {}
-    for lt in room.enabled_lights:
+    for lt in room.lights:
         levels_copy[lt.id] = current_levels.get(lt.id, 0)
         if lt.id in state.overrides:
             ov = state.overrides[lt.id]

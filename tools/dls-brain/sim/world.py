@@ -19,6 +19,7 @@ from dls.brain import (
     RobotEvent,
     SceneEvent,
     SensorEvent,
+    SensorLinkEvent,
     SnapEvent,
 )
 from dls.config import HouseConfig
@@ -110,15 +111,21 @@ def run_scenario(
     current_phones: dict[str, bool] = {"owner": init_phone}
     init_events: list[BrainEvent] = [PhoneEvent(phone_id="owner", home=init_phone)]
 
+    def link_event(sid: str) -> SensorLinkEvent:
+        """The adapter announces a connect, with the device's declared entities, before any state of it."""
+        cfg = config.sensors.get(sid)
+        fields = {"occupancy"} | ({"pir"} if cfg is not None and cfg.pir else set())
+        return SensorLinkEvent(sid, True, frozenset(fields))
+
     current_sensors: dict[str, dict[str, Any]] = {}
     for sid, sinit in (scenario.get("initial_sensors") or {}).items():
         current_sensors[sid] = dict(sinit)
+        init_events.append(link_event(sid))
         init_events.append(
             SensorEvent(
                 sensor_id=sid,
                 occupancy=sinit.get("occupancy"),
                 pir=sinit.get("pir"),
-                track=sinit.get("track"),
                 lux=sinit.get("lux"),
             )
         )
@@ -167,12 +174,12 @@ def run_scenario(
             for pid, pval in current_phones.items():
                 tick_events.append(PhoneEvent(phone_id=pid, home=pval))
             for sid, svals in current_sensors.items():
+                tick_events.append(link_event(sid))
                 tick_events.append(
                     SensorEvent(
                         sensor_id=sid,
                         occupancy=svals.get("occupancy"),
                         pir=svals.get("pir"),
-                        track=svals.get("track"),
                         lux=svals.get("lux"),
                     )
                 )
@@ -189,7 +196,7 @@ def run_scenario(
             if etype == "sensor":
                 sid = str(sev["sensor_id"])
                 sdict = current_sensors.setdefault(sid, {})
-                for k in ("occupancy", "pir", "track", "lux"):
+                for k in ("occupancy", "pir", "lux"):
                     if k in sev:
                         sdict[k] = sev[k]
                 tick_events.append(
@@ -197,7 +204,6 @@ def run_scenario(
                         sensor_id=sid,
                         occupancy=sev.get("occupancy"),
                         pir=sev.get("pir"),
-                        track=sev.get("track"),
                         lux=sev.get("lux"),
                     )
                 )

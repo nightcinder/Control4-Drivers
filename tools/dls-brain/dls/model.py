@@ -125,7 +125,7 @@ def desired(
     profile = config.profiles[room.profile]
     cct = desired_cct(light, now, config)
 
-    if not room.enabled or not light.enabled:
+    if not room.enabled:
         return DesiredTarget(level=0, cct=cct)
 
     if occupancy_state == "vacant":
@@ -151,7 +151,7 @@ def desired(
         lvl = min(room.robot.level, light.max_level, profile.max_level)
         return DesiredTarget(level=lvl, cct=cct)
 
-    # Occupancy is people, clearing, or uncertain
+    # Occupancy is people or clearing
     if profile.fixed_while_occupied and walk_in_level is not None:
         raw_curve = float(walk_in_level)
     else:

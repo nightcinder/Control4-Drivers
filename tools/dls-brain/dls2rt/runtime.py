@@ -10,7 +10,10 @@ import threading
 import time
 import traceback
 
-from dls.brain import Brain, PhoneEvent, RobotEvent, SensorEvent, SensorLostEvent
+from dls.brain import (
+    Brain, OutdoorEstimateEvent, PhoneEvent, RobotEvent, SensorEvent, SensorLinkEvent, SensorLostEvent,
+    SensorUnknownEvent,
+)
 from dls.config import load_config
 
 from .adapter import FP300Source, RobotAdapter, SensorAdapter, sensor_hosts_from_env
@@ -18,9 +21,15 @@ from .alerts import KumaPush, Mailrise, push_alerts
 from .introspect import BrainLog
 from .link import ActuatorLink
 from .shadowlog import LokiSink, logfmt
+from . import weather
 
 LOG = logging.getLogger(__name__)
 STEP_FAILURE_PREFIX = "DLS2 step failed: "
+# Settings of mechanisms the night rewrite removed (spec 3.4). A set variable is logged and ignored.
+# A sensor that has not connected yet is down from the start of the brain (spec 4.3). It is not reported outward
+# for this long, so a restart does not send a down and a back message for every healthy sensor.
+STARTUP_SENSOR_GRACE_S = 30.0
+REMOVED_ENV = ("DLS2_TRACK_DISTANCE_M", "DLS2_TRACK_WINDOW_S", "UNKNOWN_DEGRADED_SEC", "DEGRADED_VACANT_AFTER")
 
 
 class ShadowRequiredError(RuntimeError):
@@ -39,13 +48,11 @@ class Runtime:
     """The injected link factory receives watch_ids, on_event and shadow by keyword."""
 
     def __init__(self, config_path, state_path, *, link_factory=None, sinks=(), clock=None,
-                 brain_factory=Brain, sensor_hosts=None, kuma=None, notify=None,
-                 track_distance_m=0.3, track_window_s=60):
+                 brain_factory=Brain, sensor_hosts=None, kuma=None, notify=None):
         self.config_path, self.state_path = config_path, Path(state_path)
         self.link_factory, self.clock, self.brain_factory = link_factory, clock or Clock(), brain_factory
         self.sinks = tuple(sinks) if isinstance(sinks, (list, tuple)) else (sinks,)
         self.sensor_hosts = sensor_hosts
-        self.track_distance_m, self.track_window_s = track_distance_m, track_window_s
         self.kuma = kuma
         self.mail = Mailrise(notify, monotonic=self.clock.monotonic) if notify else None
         self.config = self.adapter = self.robot = self.link = None
@@ -58,6 +65,7 @@ class Runtime:
         self._thread_stop = threading.Event()
         self._started = self.clock.monotonic()
         self._last_step = None
+        self._brain_started = float("-inf")
         self._prepared = False
         self._feedback_lines = 0
 
@@ -65,6 +73,9 @@ class Runtime:
     def from_env(cls, notify):
         level = os.environ.get("DLS2_LOG_LEVEL", "INFO").upper()
         logging.basicConfig(level=getattr(logging, level, logging.INFO), stream=sys.stdout)
+        for name in REMOVED_ENV:
+            if name in os.environ:
+                LOG.info("%s was removed by the presence night-path rewrite and is ignored", name)
         return cls(
             os.environ.get("DLS2_CONFIG") or "/config/house.yaml",
             os.environ.get("DLS2_STATE_FILE") or "/data/dls2-state.json",
@@ -72,12 +83,10 @@ class Runtime:
             sensor_hosts=os.environ.get("DLS2_SENSOR_HOSTS", ""),
             kuma=KumaPush(os.environ.get("DLS2_KUMA_PUSH_URL")),
             notify=notify,
-            track_distance_m=float(os.environ.get("DLS2_TRACK_DISTANCE_M", "0.3")),
-            track_window_s=float(os.environ.get("DLS2_TRACK_WINDOW_S", "60")),
         )
 
     def prepare(self):
-        """Resolve shared devices before the legacy watcher starts its threads."""
+        """Resolve shared devices before the ESPHome client starts its threads."""
         if self._prepared:
             return
         try:
@@ -103,8 +112,7 @@ class Runtime:
                 hosts = {}
             self.adapter = SensorAdapter(
                 self.config, hosts, self.submit, alert=self.set_alert, log_target=self._log_target,
-                monotonic=self.clock.monotonic, track_distance_m=self.track_distance_m,
-                track_window_s=self.track_window_s,
+                monotonic=self.clock.monotonic,
             )
         self.robot = RobotAdapter(self.config, self.submit)
 
@@ -131,12 +139,25 @@ class Runtime:
         at = self.clock.now()
         with self._lock:
             if isinstance(event, SensorLostEvent):
-                for field in ("occupancy", "pir", "track", "lux"):
+                for field in ("occupancy", "pir", "lux"):
                     self._latest.pop(("sensor", event.sensor_id, field), None)
+                self._latest.pop(("link", event.sensor_id), None)
                 self._latest[("lost", event.sensor_id)] = event
+            elif isinstance(event, SensorLinkEvent):
+                # A link-up comes before the states it covers: replay orders every link event first (see
+                # `_replay`). A connect with no inventory yet starts a new connection, so the old states are void;
+                # the inventory that follows it belongs to the same connection and keeps the states.
+                self._latest.pop(("lost", event.sensor_id), None)
+                if event.entities is None:
+                    for field in ("occupancy", "pir", "lux"):
+                        self._latest.pop(("sensor", event.sensor_id, field), None)
+                self._latest[("link", event.sensor_id)] = event
+            elif isinstance(event, SensorUnknownEvent):
+                for field in event.fields:
+                    self._latest[("sensor", event.sensor_id, field)] = SensorUnknownEvent(event.sensor_id, (field,))
             elif isinstance(event, SensorEvent):
                 self._latest.pop(("lost", event.sensor_id), None)
-                for field in ("occupancy", "pir", "track", "lux"):
+                for field in ("occupancy", "pir", "lux"):
                     value = getattr(event, field)
                     if value is not None:
                         self._latest[("sensor", event.sensor_id, field)] = SensorEvent(
@@ -146,7 +167,17 @@ class Runtime:
                 self._latest[("phone", event.phone_id)] = event
             elif isinstance(event, RobotEvent):
                 self._latest[("robot", event.room_id)] = event
+            elif isinstance(event, OutdoorEstimateEvent):
+                self._latest[("weather",)] = event
             self._enqueue((event, at))
+
+    def _replay(self):
+        """The latest inputs for a rebuilt brain. A link-up (or loss) is ordered before every state of that
+        connection, so the states are baselines and never edges (spec 4.3)."""
+        at = self.clock.now()
+        events = list(self._latest.values())
+        links = [e for e in events if isinstance(e, (SensorLinkEvent, SensorLostEvent))]
+        return [(event, at) for event in links + [e for e in events if e not in links]]
 
     def phone(self, name, home):
         event = PhoneEvent(name, home)
@@ -183,6 +214,14 @@ class Runtime:
         if direction == "received" and line.startswith("L "):
             self._feedback_lines += 1
 
+    async def _run_weather(self):
+        """Fetch the Open-Meteo radiation sample (spec 7.4); a failed fetch leaves the sun curve in charge."""
+        while True:
+            event = await asyncio.to_thread(weather.fetch, self.config.location)
+            if event is not None:
+                self.submit(event)
+            await asyncio.sleep(weather.FETCH_INTERVAL_S)
+
     async def _report_feedback_rate(self):
         while True:
             await asyncio.sleep(60)
@@ -194,6 +233,8 @@ class Runtime:
             alerts = self._source_alerts | self._run_alerts
         if brain is not None:
             alerts.update(brain.alerts)
+            if self.clock.monotonic() - self._brain_started < STARTUP_SENSOR_GRACE_S:
+                alerts = {a for a in alerts if not a.startswith("presence_sensor_down")}
         if self.link is not None:
             alerts.update(self.link.alerts)
         if alerts == self.alerts:
@@ -227,10 +268,7 @@ class Runtime:
 
     async def _sleep_until_step(self, brain):
         now = self.clock.now()
-        deadline = brain.next_deadline()
         delay = 1 - now.microsecond / 1_000_000
-        if deadline is not None:
-            delay = min(delay, (deadline - now).total_seconds())
         items = []
         if self._queue.empty():
             try:
@@ -246,10 +284,11 @@ class Runtime:
 
     async def _run_brain(self):
         brain = self._make_brain()
+        self._brain_started = self.clock.monotonic()
         logger = BrainLog(self.config, self._emit)
         with self._lock:
             self._queue = asyncio.Queue()
-            replayed = [(event, self.clock.now()) for event in self._latest.values()]
+            replayed = self._replay()
         self.link = self._make_link()
         link_task = asyncio.create_task(self.link.run())
         failures = 0
@@ -321,6 +360,8 @@ class Runtime:
             else:
                 self._feedback_lines = 0
                 workers.append(asyncio.create_task(self._report_feedback_rate()))
+                if self.config.outdoor_estimate is not None:
+                    workers.append(asyncio.create_task(self._run_weather()))
             while self.config is not None and not self._stop.is_set():
                 try:
                     await self._run_brain()

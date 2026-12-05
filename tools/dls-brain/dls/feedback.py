@@ -82,7 +82,7 @@ def handle_scene_event(
         if room is None or not room.enabled or not (config.shadow or room.owner == "brain"):
             continue
         volatile.scene_windows[rid] = (scene_name, now)
-        for lt in room.enabled_lights:
+        for lt in room.lights:
             cancel_pending(lt.id, volatile)
             ov = state.overrides.get(lt.id)
             if ov is not None and ov.kind == "hand" and now - ov.set_time <= timedelta(seconds=5):
@@ -90,7 +90,7 @@ def handle_scene_event(
 
     for lid, lvl in scene.levels.items():
         lt = lights_by_id.get(lid)
-        if lt is None or not lt.enabled:
+        if lt is None:
             continue
         room = config.rooms.get(lt.room_id)
         if room is None or not room.enabled or not (config.shadow or room.owner == "brain") or lt.room_id not in scene.rooms:
@@ -115,7 +115,7 @@ def close_expired_scene_windows(
             room = config.rooms.get(rid)
             if room is None or not room.enabled or not (config.shadow or room.owner == "brain"):
                 continue
-            for lt in room.enabled_lights:
+            for lt in room.lights:
                 existing = state.overrides.get(lt.id)
                 if existing is not None and existing.kind == "scene" and existing.set_time >= started:
                     continue
@@ -151,6 +151,13 @@ def handle_light_report(
     volatile.latest_reports[lid] = report
     level = reported_target(report)
     if level is None:
+        return
+    if previous is not None and previous.level is None:
+        # An offline light is back (spec 7.5): its report is not a hand. The brain puts it back in line.
+        confirm_report(report, volatile)
+        cancel_pending(lid, volatile)
+        volatile.pending_reconcile.discard(lid)
+        volatile.returned_lights.add(lid)
         return
     colour_pending = volatile.pending_colour_confirms.get(lid)
     confirm_report(report, volatile)
@@ -261,7 +268,7 @@ def apply_hand_change(
         if level > 0:
             rs.walk_in_level = level
             record_override(light, level, "hand", now, config, state)
-        elif rs.occupancy in ("people", "uncertain"):
+        elif rs.occupancy == "people":
             state.overrides.pop(lid, None)
             volatile.pending_re_on[lid] = now + timedelta(seconds=2)
         elif rs.occupancy == "clearing":

@@ -163,7 +163,7 @@ class VacancySnapshot:
 class RoomPersistedState:
     """Persisted per-room fields from Section 5 rows 4-9, 11."""
 
-    occupancy: str = "vacant"  # vacant | clearing | people | uncertain | robot | wake
+    occupancy: str = "vacant"  # vacant | clearing | people | robot | wake
     since: datetime | None = None
     last_people_time: datetime | None = None
     snapshot: VacancySnapshot | None = None
@@ -177,16 +177,10 @@ class RoomPersistedState:
     wake_session_day: str | None = None
     wake_ended_day: str | None = None
     wake_quiet_since: datetime | None = None
-    degraded: bool = False
-    degraded_since: datetime | None = None
     clearing_delay: timedelta | None = None
-    motion_evidence_at: datetime | None = None
-    stuck_tripped: bool = False
     robot_present: bool = False
     robot_since: datetime | None = None
     lux_samples: list[tuple[datetime, float, float]] = field(default_factory=list)
-    static_since: dict[str, datetime] = field(default_factory=dict)
-    static_distrusted: set[str] = field(default_factory=set)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -203,25 +197,21 @@ class RoomPersistedState:
             "wake_session_day": self.wake_session_day,
             "wake_ended_day": self.wake_ended_day,
             "wake_quiet_since": _dt_to_iso(self.wake_quiet_since),
-            "degraded": self.degraded,
-            "degraded_since": _dt_to_iso(self.degraded_since),
             "clearing_delay": (
                 self.clearing_delay.total_seconds() if self.clearing_delay is not None else None
             ),
-            "motion_evidence_at": _dt_to_iso(self.motion_evidence_at),
-            "stuck_tripped": self.stuck_tripped,
             "robot_present": self.robot_present,
             "robot_since": _dt_to_iso(self.robot_since),
             "lux_samples": [(at.isoformat(), lux, level) for at, lux, level in self.lux_samples],
-            "static_since": {sensor: at.isoformat() for sensor, at in self.static_since.items()},
-            "static_distrusted": sorted(self.static_distrusted),
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> RoomPersistedState:
         snap_raw = d.get("snapshot")
         occupancy = d.get("occupancy", "vacant")
-        if occupancy not in ("vacant", "clearing", "people", "uncertain", "robot", "wake"):
+        if occupancy == "uncertain":
+            occupancy = "vacant"  # the state was removed by the night rewrite; start-up judges the room (4.3)
+        if occupancy not in ("vacant", "clearing", "people", "robot", "wake"):
             raise ValueError("invalid room occupancy")
         return cls(
             occupancy=occupancy,
@@ -243,23 +233,15 @@ class RoomPersistedState:
             wake_session_day=d.get("wake_session_day"),
             wake_ended_day=d.get("wake_ended_day"),
             wake_quiet_since=_iso_to_dt(d.get("wake_quiet_since")),
-            degraded=bool(d.get("degraded", False)),
-            degraded_since=_iso_to_dt(d.get("degraded_since")),
             clearing_delay=(
                 timedelta(seconds=d["clearing_delay"]) if d.get("clearing_delay") is not None else None
             ),
-            motion_evidence_at=_iso_to_dt(d.get("motion_evidence_at")),
-            stuck_tripped=bool(d.get("stuck_tripped", d.get("occupancy") == "uncertain")),
             robot_present=bool(d.get("robot_present", d.get("occupancy") == "robot" and not d.get("robot_gone_time"))),
             robot_since=_iso_to_dt(d.get("robot_since")),
             lux_samples=[
                 (datetime.fromisoformat(at), _finite_number(lux), _finite_number(level))
                 for at, lux, level in d.get("lux_samples", [])
             ],
-            static_since={
-                sensor: datetime.fromisoformat(at) for sensor, at in d.get("static_since", {}).items()
-            },
-            static_distrusted=set(d.get("static_distrusted", [])),
         )
 
 
@@ -272,6 +254,7 @@ class HousePersistedState:
     presence_latch: bool = False
     presence_latch_at: datetime | None = None
     phone_came_home_while_latched: bool = False
+    forced_home_until: datetime | None = None  # /arrival forces household Home until then (OR9)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -280,6 +263,7 @@ class HousePersistedState:
             "presence_latch": self.presence_latch,
             "presence_latch_at": _dt_to_iso(self.presence_latch_at),
             "phone_came_home_while_latched": self.phone_came_home_while_latched,
+            "forced_home_until": _dt_to_iso(self.forced_home_until),
         }
 
     @classmethod
@@ -292,6 +276,7 @@ class HousePersistedState:
             phone_came_home_while_latched=bool(
                 d.get("phone_came_home_while_latched", False)
             ),
+            forced_home_until=_iso_to_dt(d.get("forced_home_until")),
         )
 
 
@@ -421,6 +406,7 @@ class VolatileState:
     kelvin_ranges: dict[int, tuple[int, int]] = field(default_factory=dict)
     pending_reconcile: set[int] = field(default_factory=set)
     unadopted_lights: set[int] = field(default_factory=set)
+    returned_lights: set[int] = field(default_factory=set)   # offline lights that just reported a level (7.5)
     startup_off_lights: set[int] = field(default_factory=set)
     not_responding: set[int] = field(default_factory=set)
     refused_lights: dict[int, str] = field(default_factory=dict)

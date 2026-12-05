@@ -50,8 +50,6 @@ class FakeActuator:
         self._delayed_queue: list[tuple[datetime, LightReport]] = []
 
         for lid, lt in config.lights_by_id.items():
-            if not lt.enabled:
-                continue
             room = config.rooms[lt.room_id]
             profile = config.profiles[room.profile]
             is_lifx = profile.cct is not None
