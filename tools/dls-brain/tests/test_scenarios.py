@@ -103,11 +103,6 @@ def december_workday(house_config):
     return run_scenario(house_config, _load_scenario("december_workday"))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="needs owner ruling: restart at 18:45 mid off delay under a held Dinner scene, sensor clear. "
-    "v4.2 4.3/OR7 judges the room vacant and fades it off; this test expects the held off delay to survive the restart.",
-)
 def test_scenario_december_workday(house_config, tmp_path: Path, december_workday) -> None:
     res = december_workday
     assert_spec_invariants(res, house_config)
@@ -136,6 +131,27 @@ def test_scenario_december_workday(house_config, tmp_path: Path, december_workda
     min_midnight = next(m for m in res.minutes if m.time == datetime(2026, 12, 3, 0, 0, tzinfo=HOME_TZ))
     assert min_midnight.levels[478] == 0 and min_midnight.levels[476] == 0
 
+    # OR16: leave the room empty after the 18:32 release to see the full held delay.
+    no_return = _load_scenario("december_workday")
+    no_return["duration_hours"] = 20
+    no_return["events"] = [
+        event for event in no_return["events"]
+        if not (event["at"] == "19:00" and event.get("sensor_id") == "bar_epp")
+    ]
+    restart = datetime(2026, 12, 2, 18, 45, tzinfo=HOME_TZ)
+    expiry = datetime(2026, 12, 2, 19, 32, tzinfo=HOME_TZ)
+    held = run_scenario(house_config, no_return, restart_times=[restart], state_path=tmp_path / "held.json")
+    living_commands = [e for e in held.commands if e.room_id == "living_room" and e.time >= restart]
+    assert not [e for e in living_commands if e.time < expiry], "restart cut the held Dinner scene short"
+    held_minutes = [m for m in held.minutes if restart <= m.time < expiry]
+    assert len(held_minutes) == 47
+    assert all(m.occupancies["living_room"] == "clearing" for m in held_minutes)
+    assert all(m.levels[lid] == 60 for m in held_minutes for lid in (331, 333, 335))
+    assert {
+        (e.command.light_id, e.command.value, e.command.fade_ms, e.command.transition)
+        for e in living_commands if e.time == expiry
+    } == {(lid, 0, 30_000, "vacancy") for lid in (331, 333, 335)}
+
     # Inject 3 restarts: mid-ramp (06:25), mid-drift (17:40), mid-clearing (18:45)
     _assert_restart_equivalence(
         house_config,
@@ -143,7 +159,7 @@ def test_scenario_december_workday(house_config, tmp_path: Path, december_workda
         [
             datetime(2026, 12, 2, 6, 25, tzinfo=HOME_TZ),
             datetime(2026, 12, 2, 17, 40, tzinfo=HOME_TZ),
-            datetime(2026, 12, 2, 18, 45, tzinfo=HOME_TZ),
+            restart,
         ],
         tmp_path,
         base_1=res,

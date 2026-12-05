@@ -725,7 +725,7 @@ def test_j16_sensor_connects_after_snap(rig_factory, present):
 
 
 @pytest.mark.parametrize("hold", ["hand", "scene"])
-def test_j16_restart_during_off_delay_clears_hold_on_vacancy(rig_factory, hold):
+def test_j16_restart_after_off_delay_clears_hold_on_vacancy(rig_factory, hold):
     doc = H.house()
     doc["rooms"][ROOM]["dls_key"] = "Judge"
     held_level = 30
@@ -745,11 +745,14 @@ def test_j16_restart_during_off_delay_clears_hold_on_vacancy(rig_factory, hold):
     rig.advance(5)
     assert rig.level() == held_level and not rig.commands(released), "light must still be held in the off delay"
 
-    restarted = rig.t
-    rig.restart(levels={LIGHT: held_level}, states={SENSOR: CLEAR})
-    rig.at(released + H.OFF_DELAY + 35, step=1)
+    boot = rig.now + timedelta(seconds=H.OFF_DELAY)
+    restarted = boot.timestamp()
+    rig.restart(levels={LIGHT: held_level}, states={SENSOR: CLEAR}, at=boot)
+    rig.advance(35)
     off = [cmd for cmd in rig.commands(restarted, delivered=True) if cmd.value == 0]
-    assert off and off[0].fade_ms == 30_000, f"{hold} hold blocked the restart vacancy fade"
+    assert off and off[0].time == boot and off[0].fade_ms == 30_000, (
+        f"expired {hold} hold blocked the restart vacancy fade"
+    )
     assert rig.level() == 0 and rig.reason() == "vacant", "vacancy must finish with the light off"
 
     rig.advance(180, step=10)  # Wait out the vacancy restore window before a new visit.

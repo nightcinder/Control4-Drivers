@@ -339,8 +339,12 @@ class Dls2Rig(Rig):
             self.inject(OutdoorEstimateEvent(measured_at, radiation, radiation / 2, radiation / 2, radiation))
         # The baseline has no weather input. Observe its command with that data absent.
 
-    def restart(self, *, levels, states):
-        self.brain.save()
+    def restart(self, *, levels, states, at=None, save=True):
+        if save:
+            self.brain.save()
+        if at is not None:
+            assert at.timestamp() >= self.t
+            self.t = at.timestamp()  # No ticks while DLS 2 is down.
         for lid, level in levels.items():
             self.actuator.set_level(lid, level)
         self.brain = Brain.from_state_file(self.config, self.state_path, restarted_at=self.now)

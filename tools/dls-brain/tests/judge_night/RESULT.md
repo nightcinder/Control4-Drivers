@@ -1,4 +1,26 @@
-# v4.2 night judge result
+# v4.3 night judge result
+
+On `36f432e` with the judge changes, **242 cases passed and 21 new cases failed**. Pytest reported zero errors or skips. The December workday scenario also failed its new OR16 assertion after the strict xfail was removed.
+
+| Target | Scripted coverage | Result on `36f432e` |
+|---|---|---|
+| J21 a–b | Dinner hold at 18:45 with a 19:30 expiry, expired delay, and a fresh visit after expiry | The expired-delay control fades at boot and clears the hold. The active delay fades at 18:45. |
+| J21 c–f | Dark SNAP with a prior hand hold, live presence with a prior hold, fallback at the sensor ceiling, and unreadable state | The dark, present and unreadable-file controls pass. Saved fallback starts a new grace period. |
+| J21 g | Same-process rebuild and cold boot in a separate process | The cold boot logs a vacancy fade and writes no state. The rebuild also logs a vacancy fade because it loses the held delay. |
+| J21 h | Virtual 60%, physical 0%, link drop and reconnect, then a scheduled drift step | The uninterrupted control logs 62%. Reconnect suppresses that drift. |
+| J22 | Sunrise and sunset crossings while Home and Away, default Curtain Automation Off, both switch gates | Two cases fail because the loader refuses `curtains`. |
+| J23 | High and low DNI, sun behind the window and below 3°, glare hysteresis | The loader refuses `curtains`. |
+| J24 | Missing and over-six-hour DNI, with the applied clear-sky index in shadow logs | Two cases fail because the loader refuses `curtains`. |
+| J25 | 26% feedback after 25%, hand moves and hold expiry at the schedule boundary, glare suppression, 5-point changes and more than 200 sends | Four cases fail because the loader refuses `curtains`. |
+| J26 | Saved equal and different targets, retained and expired holds, cold baseline, shadow logging | Six cases fail because the loader refuses `curtains`. |
+| J27 | `OPEN`, `CLOSE`, `SET_POSITION` 25, persistence at send, rejection of `open_level` | The valid config and the config containing `open_level` both fail at the top-level `curtains` key. |
+| December workday | Restart at 18:45, 60% on all three Dinner lights until the 19:32 deadline after the scripted 18:32 release | The room starts fading at 18:45:01, when the sensor baseline arrives. The uninterrupted no-return replay holds through 19:31 and starts all three 30 s vacancy fades at 19:32. |
+
+The curtain assertions beyond config loading await a product implementation. The judge's assumed Python boundary is recorded in [INTERFACE.md](INTERFACE.md).
+
+The judge and December case used the requested Python environment. The Windows verification used a unique temporary directory and inherited its access permissions because pytest's default temporary root was inaccessible. `tools/check_public.py` passed for the tracked tree and the two new test modules. `git diff --check` passed.
+
+## v4.2 history
 
 Baseline `ce217d0` on `night-rewrite-spec` ran **235 cases** with **216 failures and 19 passes**.
 Pytest reported zero errors and skips. The native core is absent at this revision.

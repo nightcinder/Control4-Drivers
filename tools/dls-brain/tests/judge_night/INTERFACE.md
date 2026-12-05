@@ -1,6 +1,6 @@
 # Night rewrite judge interface
 
-The v4.2 judge drives the pure core and the DLS 2 brain with scripted clocks, sensor inputs, phone events and simulated Control4 feedback. It compares published verdicts, occupancy events, alerts and light commands with the scenario and the recorded sensor changes. J15 is withdrawn.
+The v4.3 judge drives the pure core and the DLS 2 brain with scripted clocks, sensor inputs, phone events and simulated Control4 feedback. It checks public occupancy events, alerts, actuator commands and diagnostic logs. Scripted inputs provide the expected behavior for J21–J27. Earlier replay cases use recorded sensor changes. J15 is withdrawn.
 
 ## Pure core
 
@@ -52,8 +52,30 @@ Use `dls2rt.adapter.SensorAdapter(config, sensor_hosts, emit, alert=callback, mo
 - `dls.brain.OutdoorEstimateEvent(measured_at, shortwave_radiation, direct_radiation, diffuse_radiation, direct_normal_irradiance)` is the input at the Open-Meteo fetch boundary. Radiation values are W/m² and the sample time is aware. The judge supplies raw readings and judges the resulting delivered level. The implementation chooses the fetch transport and cadence.
 - The existing `tests/judge/judge_actuator.py` mock receives returned commands and feeds reports and ACKs back. Tests use command time, light ID, level, fade duration, priority and the simulated physical level. J1, J2 and J7 check the published edge within 0.5 s and the first delivered light command within 2 s when the light needs to rise.
 - J16 delivers the boot SNAP with a lit room and no sensor data. The first baseline arrives 3 s later. A clear baseline starts the 30 s vacancy fade without waiting for the 20 min off delay. A present baseline continues the lit period with no new edge or command and no prior `people` verdict. The existing never-connected case still checks fallback at 3 min.
-- The J16 held-light restart cases create holds through a physical dimmer report or a `SceneEvent` before the room clears. The restart happens inside the off delay. With no one returning, the delivered 30 s fade takes the held light to zero by vacancy. After the restore window expires, a fresh PIR rise reaches the normal target.
-- J21 aligns the 3 min sensor grace deadline with the v8 5 min Away debounce. The assumed room's off command confirms the Away edge on the same step as the sensor room's published `to_fallback` edge. The dark sensor room must receive no SET and stay dark.
+- J16 creates a hold through a physical dimmer report or `SceneEvent` before the room clears. The off delay expires while the brain is down. The first tick after restart starts the 30 s vacancy fade. After the restore window, a fresh PIR rise reaches the normal target.
+- The same-step Away regression aligns the 3 min sensor grace with the 5 min Away debounce. The assumed room's off command confirms the Away edge. The sensor room enters fallback on the same tick and stays dark.
+
+### J21 restart recovery
+
+The judge creates state through sensor input, scene or hand feedback, and the ordinary `Brain.save()` path. It advances the injected clock across downtime without a brain tick, then supplies a physical SNAP and the current sensor baselines. The unreadable-file case writes malformed JSON before loading. The assertions cover the original Dinner deadline, expiry while down, dark and present SNAPs with prior hand holds, and the 30 s sensor ceiling with and without saved fallback.
+
+The shadow lifecycle case starts `Runtime.run()` with an injected clock, fake link, weather stub and `MemorySink`. A scripted link worker failure forces the real runtime to rebuild its brain. The cold boot starts the brain in a separate Python process with the same state path. The tests inspect emitted `would` commands and check that shadow creates no state file. The reconnect case sends `LinkDownEvent`, `AutomationEvent(True)` and a reconcile SNAP with physical zero after a virtual 60% walk-in. At the next curve change, the normal drift step is 62% with or without the reconnect.
+
+### J22–J27 curtains
+
+The spec defines curtain behavior and leaves Python event names and wire framing open. The judge uses the following proposed public adapter boundary in `test_curtains.py`. If the product chooses different names, adapt the bridge there and keep the scenarios and expected outputs.
+
+| Boundary | Judge interface |
+|---|---|
+| Config | Pass the spec's top-level `curtains` mapping to `load_config_dict`. Keys name the Control4 devices. |
+| Automation | Pass `AutomationEvent(enabled)` and `CurtainAutomationEvent(enabled)` to `Brain.step`. The fixture leaves Curtain Automation untouched when it checks the default. |
+| Feedback | Pass `CurtainReportEvent(curtain, level)` at the step time. Startup feedback gives the reported baseline. The fixture also supplies an ordinary startup SNAP. |
+| Weather and time | Pass `OutdoorEstimateEvent` with scripted DNI and sample time. Use the fixture's location and aware clock. The schedule oracle uses Astral sunrise and sunset. Glare oracles use fixed times, radiation values and expected outputs. |
+| Queue | Read returned commands through `kind`, `curtain`, `seq`, and `value` for `SET_POSITION`. The fake actuator posts `CurtainSentEvent(seq)` at the actual scripted send time. J27 holds a command in the queue and restarts before and after that receipt. |
+| Observability | `BrainLog.step` emits `curtain` records keyed by `curtain`. J24 reads applied `dni` and `glare_index`. J26 reads would-be command records with `would=1`, `kind` and `value`. |
+| Restart | Follow `Brain.from_state_file` when the file exists. Check the resulting command or silence. The judge leaves the state file format to the product. |
+
+The shadow cases inspect published logs and require an empty actuator queue. These cases exercise the brain-to-queue boundary with a simulated actuator. They do not exercise a curtain wire protocol or a physical device.
 
 ## Replay and baseline
 
