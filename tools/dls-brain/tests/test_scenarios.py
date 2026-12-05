@@ -271,13 +271,33 @@ def test_scenario_night_visit(house_config, tmp_path: Path) -> None:
 def test_upstairs_restart_holds_until_fallback(house_config, tmp_path, name, restart) -> None:
     scenario = _load_scenario(name)
     start = datetime.fromisoformat(f"{scenario['date']}T{scenario['start']}").replace(tzinfo=HOME_TZ)
+    # The Upstairs sensor never connects, so fallback is already active at restart.
+    fallback_at = restart + timedelta(seconds=30)
     grace_end = restart + timedelta(minutes=3)
     scenario["duration_hours"] = (grace_end - start).total_seconds() / 3600
     result = run_scenario(house_config, scenario, restart_times=[restart], state_path=tmp_path / "state.json")
-    assert not [
-        e for e in result.commands
+    assert result.final_brain.state.rooms["upstairs"].fallback_since == fallback_at
+    # A ramp can wait until its next step to send a level after fallback resumes.
+    set_times = [
+        e.time for e in result.commands
         if e.command.light_id == 337 and e.command.kind == "SET" and restart <= e.time < grace_end
     ]
+    assert set_times and set_times[0] >= fallback_at
+
+
+def test_upstairs_restart_honors_grace_without_saved_fallback(house_config, tmp_path) -> None:
+    scenario = _load_scenario("december_workday")
+    # Start during the wake ramp and restart before the missing sensor's first grace ends.
+    start = datetime(2026, 12, 2, 6, 24, tzinfo=HOME_TZ)
+    scenario["start"] = start.strftime("%H:%M")
+    restart = start + timedelta(minutes=1)
+    grace_end = restart + timedelta(minutes=3)
+    scenario["duration_hours"] = (grace_end - start).total_seconds() / 3600
+    result = run_scenario(house_config, scenario, restart_times=[restart], state_path=tmp_path / "state.json")
+    assert [
+        e.time for e in result.commands
+        if e.command.light_id == 337 and e.command.kind == "SET" and e.time >= restart
+    ] == [grace_end]
 
 
 def test_scenario_parents_home(house_config, tmp_path: Path) -> None:
