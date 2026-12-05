@@ -371,6 +371,11 @@ def reconcile_light(
     room = config.rooms[light.room_id]
     rs = state.rooms[room.id]
     last = state.last_level_cmds.get(lid)
+    if config.shadow and last is not None:
+        # Shadow's last command is virtual and was never sent: after a reconnect the real level differing from it
+        # is not a hand (OR18). Only the first-start reconcile (no last command) runs.
+        volatile.pending_reconcile.discard(lid)
+        return False
     if last is None:
         if first_start and room.source == "sensor" and not occupancy_known:
             return False

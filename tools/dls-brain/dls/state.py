@@ -180,6 +180,7 @@ class RoomPersistedState:
     clearing_delay: timedelta | None = None
     robot_present: bool = False
     robot_since: datetime | None = None
+    fallback_since: datetime | None = None  # the room runs in fallback mode (4.4) since then; restart resumes it
     lux_samples: list[tuple[datetime, float, float]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -202,6 +203,7 @@ class RoomPersistedState:
             ),
             "robot_present": self.robot_present,
             "robot_since": _dt_to_iso(self.robot_since),
+            "fallback_since": _dt_to_iso(self.fallback_since),
             "lux_samples": [(at.isoformat(), lux, level) for at, lux, level in self.lux_samples],
         }
 
@@ -238,6 +240,7 @@ class RoomPersistedState:
             ),
             robot_present=bool(d.get("robot_present", d.get("occupancy") == "robot" and not d.get("robot_gone_time"))),
             robot_since=_iso_to_dt(d.get("robot_since")),
+            fallback_since=_iso_to_dt(d.get("fallback_since")),
             lux_samples=[
                 (datetime.fromisoformat(at), _finite_number(lux), _finite_number(level))
                 for at, lux, level in d.get("lux_samples", [])
@@ -281,6 +284,39 @@ class HousePersistedState:
 
 
 @dataclass
+class CurtainPersistedState:
+    """Per curtain (spec 7.6, OR19): the last target DLS really sent, when, any hand hold and its end boundary,
+    and the glare hysteresis state."""
+
+    last_sent: int | None = None
+    last_sent_time: datetime | None = None
+    hold_end: datetime | None = None
+    glare: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "last_sent": self.last_sent,
+            "last_sent_time": _dt_to_iso(self.last_sent_time),
+            "hold_end": _dt_to_iso(self.hold_end),
+            "glare": self.glare,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> CurtainPersistedState:
+        if not isinstance(d, dict):
+            raise ValueError("curtain state must be a mapping")
+        last = d.get("last_sent")
+        if last is not None and (type(last) is not int or not 0 <= last <= 100):
+            raise ValueError("invalid curtain level")
+        return cls(
+            last_sent=last,
+            last_sent_time=_iso_to_dt(d.get("last_sent_time")),
+            hold_end=_iso_to_dt(d.get("hold_end")),
+            glare=bool(d.get("glare", False)),
+        )
+
+
+@dataclass
 class PersistedState:
     """Complete persisted state matching Section 5."""
 
@@ -290,6 +326,7 @@ class PersistedState:
     rooms: dict[str, RoomPersistedState] = field(default_factory=dict)
     house: HousePersistedState = field(default_factory=HousePersistedState)
     colour_holds: dict[int, ColourHold] = field(default_factory=dict)
+    curtains: dict[str, CurtainPersistedState] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -306,13 +343,14 @@ class PersistedState:
                 str(lid): [hold.kelvin, hold.set_time.isoformat(), hold.end_time.isoformat()]
                 for lid, hold in self.colour_holds.items()
             },
+            "curtains": {name: curtain.to_dict() for name, curtain in self.curtains.items()},
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> PersistedState:
         if not isinstance(d, dict):
             raise ValueError("state must be a mapping")
-        for key in ("overrides", "last_level_cmds", "last_colour_cmds", "rooms", "house", "colour_holds"):
+        for key in ("overrides", "last_level_cmds", "last_colour_cmds", "rooms", "house", "colour_holds", "curtains"):
             if key in d and not isinstance(d[key], dict):
                 raise ValueError(f"state {key} must be a mapping")
         return cls(
@@ -336,6 +374,9 @@ class PersistedState:
             colour_holds={
                 int(lid): ColourHold(int(kelvin), datetime.fromisoformat(start), datetime.fromisoformat(end))
                 for lid, (kelvin, start, end) in (d.get("colour_holds") or {}).items()
+            },
+            curtains={
+                str(name): CurtainPersistedState.from_dict(v) for name, v in (d.get("curtains") or {}).items()
             },
         )
 

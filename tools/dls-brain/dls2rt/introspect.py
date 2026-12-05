@@ -77,6 +77,11 @@ class BrainLog:
                     room=event.room_id, state=event.state, reason=event.reason, edge=event.edge,
                 ))
             occupancy.clear()
+        curtains = getattr(brain, "curtains", None)
+        if curtains is not None:
+            for at, fields in curtains.log:
+                self.emit("curtain", at, logfmt(**fields))
+            curtains.log.clear()
         if not (commands or writers or sampled):
             return
         for command in commands:
@@ -97,6 +102,9 @@ class BrainLog:
         minute = int(now.timestamp()) // 60
         periodic = minute != self.minute
         self.minute = minute
+        if periodic and curtains is not None:
+            for fields in curtains.readings():
+                self.emit("curtain", now, logfmt(**fields))
         for rid, state in brain.state.rooms.items():
             changed = self.occupancy.get(rid) != state.occupancy
             if periodic or changed:

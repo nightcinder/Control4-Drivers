@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from datetime import time, timedelta
+from datetime import date, time, timedelta
 import logging
 from pathlib import Path
 import re
@@ -18,6 +18,7 @@ from dls.curve import (
     LocationConfig,
     parse_hhmm,
     parse_time_expr,
+    resolve_time_expr,
     validate_curve_year,
 )
 
@@ -43,6 +44,7 @@ _TOP_KEYS = {
     "scenes",
     "sensors",
     "outdoor_estimate",
+    "curtains",
 }
 
 _PROFILE_KEYS = {
@@ -113,6 +115,10 @@ _REMOVED_DAYLIGHT = _REMOVED_KEYS | {"lux"}
 _REMOVED_ROBOT = _REMOVED_KEYS | {"lux"}
 _REMOVED_LIGHT = _REMOVED_KEYS | {"enabled"}
 _OUTDOOR_ESTIMATE_KEYS = {"dark", "bright"}
+# v4.3 (OR19): a curtain's openness is the Control4 level, 1:1. The level mapping keys are refused.
+_REMOVED_CURTAIN = {"open_level", "closed_level"}
+_CURTAIN_KEYS = {"facing_deg", "open_at", "close_at", "glare_threshold", "glare_position"}
+CURTAIN_DEFAULTS = {"open_at": "sunrise+15", "close_at": "sunset+30", "glare_threshold": 0.35, "glare_position": 25}
 
 
 class ConfigError(ValueError):
@@ -250,6 +256,18 @@ class SensorConfig:
 
 
 @dataclass(frozen=True)
+class CurtainConfig:
+    """A curtain driven by the curtain module (spec 7.6). `name` is the curtain's Control4 name."""
+
+    name: str
+    facing_deg: float  # compass direction the window faces
+    open_at: str = CURTAIN_DEFAULTS["open_at"]  # HH:MM or sunrise+-min / sunset+-min
+    close_at: str = CURTAIN_DEFAULTS["close_at"]
+    glare_threshold: float = CURTAIN_DEFAULTS["glare_threshold"]
+    glare_position: int = CURTAIN_DEFAULTS["glare_position"]
+
+
+@dataclass(frozen=True)
 class OutdoorEstimateConfig:
     """Open-Meteo outdoor lux estimate thresholds (spec 7.4): factor = (bright - estimate) / (bright - dark)."""
 
@@ -279,6 +297,7 @@ class HouseConfig:
     location: LocationConfig = DEFAULT_LOCATION
     shadow: bool = False
     outdoor_estimate: OutdoorEstimateConfig | None = None
+    curtains: dict[str, CurtainConfig] = field(default_factory=dict)
 
     @property
     def lights_by_id(self) -> dict[int, LightConfig]:
@@ -621,6 +640,39 @@ def _parse_room(
     )
 
 
+def _parse_curtain(name: str, raw: Any, wake_workday: time, wake_weekend: time, location: LocationConfig) -> CurtainConfig:
+    if not isinstance(raw, dict):
+        raise ConfigError("must be a mapping")
+    _check_keys(raw, _CURTAIN_KEYS, f"curtain {name}")
+    facing = raw.get("facing_deg")
+    if type(facing) not in (int, float) or not 0 <= facing <= 360:
+        raise ConfigError("facing_deg must be a compass direction from 0 to 360")
+    values = {**CURTAIN_DEFAULTS, **{k: v for k, v in raw.items() if k != "facing_deg"}}
+    for key in ("open_at", "close_at"):
+        expr = str(values[key])
+        try:
+            kind, _ = parse_time_expr(expr)
+        except CurveError as exc:
+            raise ConfigError(f"{key}: {exc}") from None
+        if kind == "wake":
+            raise ConfigError(f"{key} must be HH:MM or sunrise/sunset plus or minus minutes")
+        values[key] = expr
+    threshold, position = values["glare_threshold"], values["glare_position"]
+    if type(threshold) not in (int, float) or not 0 < threshold < float("inf"):
+        raise ConfigError("glare_threshold must be a positive number")
+    if type(position) is not int or not 0 <= position <= 100:
+        raise ConfigError("glare_position must be an integer from 0 to 100")
+    # `close_at` must be later than `open_at` on the same day, all year (times do not wrap past midnight).
+    day = date(2027, 1, 1)
+    for _ in range(0, 366, 4):
+        opens = resolve_time_expr(values["open_at"], day, wake_workday, wake_weekend, location=location)
+        closes = resolve_time_expr(values["close_at"], day, wake_workday, wake_weekend, location=location)
+        if not (opens.date() == day == closes.date() and opens < closes):
+            raise ConfigError(f"close_at must be later than open_at on {day.isoformat()}")
+        day += timedelta(days=4)
+    return CurtainConfig(name, float(facing), values["open_at"], values["close_at"], float(threshold), position)
+
+
 def load_config_dict(
     data: dict[str, Any],
     location: LocationConfig = DEFAULT_LOCATION,
@@ -639,6 +691,10 @@ def load_config_dict(
     for pid, praw in (data.get("profiles") or {}).items():
         _reject_removed(praw, _REMOVED_BLOCKS, f"profile {pid}")
     _check_keys(data, _TOP_KEYS, "root")
+    if data.get("curtains") is not None and not isinstance(data["curtains"], dict):
+        raise ConfigError("curtains must be a mapping")
+    for cname, craw in (data.get("curtains") or {}).items():
+        _reject_removed(craw, _REMOVED_CURTAIN, f"curtain {cname}")
 
     shadow = data.get("shadow", False)
     if not isinstance(shadow, bool):
@@ -666,6 +722,12 @@ def load_config_dict(
     wake_weekend = parse_hhmm(str(wake_raw["weekend"]))
 
     alerts: list[str] = []
+    curtains: dict[str, CurtainConfig] = {}
+    for cname, craw in (data.get("curtains") or {}).items():
+        try:
+            curtains[str(cname)] = _parse_curtain(str(cname), craw, wake_workday, wake_weekend, location)
+        except (ConfigError, ValueError) as exc:
+            alerts.append(f"Refused curtain {cname}: {exc}")
     sensors: dict[str, SensorConfig] = {}
     host_owner: dict[str, str] = {}
     for sid, sraw in (data.get("sensors") or {}).items():
@@ -778,6 +840,7 @@ def load_config_dict(
         location=location,
         shadow=shadow,
         outdoor_estimate=outdoor_estimate,
+        curtains=curtains,
     )
 
 

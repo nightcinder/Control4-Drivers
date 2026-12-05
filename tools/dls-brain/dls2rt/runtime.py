@@ -68,6 +68,7 @@ class Runtime:
         self._brain_started = float("-inf")
         self._prepared = False
         self._feedback_lines = 0
+        self._shadow_state = None
 
     @classmethod
     def from_env(cls, notify):
@@ -262,6 +263,15 @@ class Runtime:
         )
 
     def _make_brain(self):
+        if self.config.shadow:
+            # Shadow keeps no state file: its state lives in memory across a brain rebuild (OR16). A new process
+            # starts fresh.
+            if self._shadow_state is None:
+                brain = self.brain_factory(self.config, state_path=self.state_path)
+            else:
+                brain = self.brain_factory(self.config, state=self._shadow_state, restarted_at=self.clock.now())
+            self._shadow_state = brain.state
+            return brain
         if self.state_path.exists():
             return self.brain_factory.from_state_file(self.config, self.state_path, restarted_at=self.clock.now())
         return self.brain_factory(self.config, state_path=self.state_path)

@@ -9,6 +9,13 @@ from pathlib import Path
 from typing import Union
 
 from dls.config import HouseConfig, LightConfig, RoomConfig
+from dls.curtains import (
+    CurtainAutomationEvent,
+    CurtainCommand,
+    CurtainModule,
+    CurtainReportEvent,
+    CurtainSentEvent,
+)
 from dls.curve import evaluate_curve, resolve_time_expr, round_half_up
 from dls.daylight import DaylightTracker, own_light_lux
 from dls.feedback import (
@@ -173,6 +180,9 @@ BrainEvent = Union[
     LinkDownEvent,
     AckEvent,
     SnapEvent,
+    CurtainAutomationEvent,
+    CurtainReportEvent,
+    CurtainSentEvent,
 ]
 
 
@@ -207,7 +217,8 @@ class Brain:
         self._state_read_alert: str | None = None
         self._state_write_alert: str | None = None
         if config.shadow:
-            self.state = PersistedState()
+            # Shadow keeps no state file; the runtime hands its in-memory state to a rebuilt brain (OR16).
+            self.state = state if state is not None else PersistedState()
         elif state is not None:
             self.state = state
         elif self.state_path is not None:
@@ -252,6 +263,19 @@ class Brain:
             and config.profiles[config.rooms[rid].profile].daylight
         )
         self.state.prune_unowned(owned_rooms, owned_lights)
+        # Saved timers a restart carries on (OR16, spec 4.3): the running off delay and the fallback mode of each
+        # sensor room. None when there is no restart or the state could not be read (the v4.2 start).
+        self._saved_clearing: dict[str, tuple[datetime, timedelta]] = {}
+        self._saved_fallback: set[str] = set()
+        if restarted_at is not None and self._state_read_alert is None:
+            for rid in owned_rooms:
+                rs = self.state.rooms.get(rid)
+                if rs is None or config.rooms[rid].source != "sensor":
+                    continue
+                if rs.occupancy == "clearing" and rs.since is not None and rs.clearing_delay is not None:
+                    self._saved_clearing[rid] = (rs.since, rs.clearing_delay)
+                if rs.fallback_since is not None:
+                    self._saved_fallback.add(rid)
         for rid in owned_rooms:
             self.state.rooms.setdefault(rid, RoomPersistedState())
 
@@ -265,6 +289,7 @@ class Brain:
                 rid for rid in self.sensor_rooms
             }
 
+        self.curtains = CurtainModule(config, self.state, next_seq=self._next_curtain_seq)
         self.daylight = DaylightTracker(config, self.state)
         if restarted_at is not None:
             for rid in self.daylight_rooms:
@@ -272,9 +297,19 @@ class Brain:
                 room_daylight = self.daylight.rooms[rid]
                 room_daylight.restart_warmup = len(room_daylight.samples) < 3
         self.occupancy = OccupancyManager(config, self.state)
+        self.occupancy.core.expect_fallback(self._saved_fallback)
         self.sender = Sender(config, self.state, self.volatile)
         self._last_saved_snapshot: dict | None = None
         self._last_save_check: datetime | None = None
+
+    def _next_curtain_seq(self) -> int:
+        self.volatile.cmd_seq += 1
+        return self.volatile.cmd_seq
+
+    def _curtain_gate(self) -> bool:
+        """Curtains are commanded only while the main Automation switch and Curtain Automation are both On. Shadow
+        runs the module regardless: it sends nothing and only logs the would-be commands (OR19)."""
+        return self.config.shadow or (self.volatile.automation_enabled and self.curtains.switch)
 
     @classmethod
     def from_state_file(
@@ -455,11 +490,13 @@ class Brain:
                     self._automation_walk_in.update(self.sensor_rooms)
                 elif not ev.enabled:
                     self._automation_off()
+                    self.curtains.drop_queue()
                     commands.clear()
                     scene_commands.clear()
                 self.volatile.automation_enabled = ev.enabled
             elif isinstance(ev, LinkDownEvent):
                 self._automation_off()
+                self.curtains.drop_queue()
                 self.volatile.latest_commands.clear()
                 self.volatile.pending_reconcile.clear()
                 self._reconcile_next_snapshot = True
@@ -488,6 +525,13 @@ class Brain:
                         rs.robot_dark_latch = True
             elif isinstance(ev, OutdoorEstimateEvent):
                 self.daylight.update_estimate(ev.measured_at, ev.shortwave_radiation * RADIATION_TO_LUX)
+                self.curtains.update_weather(ev.measured_at, ev.direct_normal_irradiance)
+            elif isinstance(ev, CurtainAutomationEvent):
+                self.curtains.set_switch(ev.enabled)
+            elif isinstance(ev, CurtainReportEvent):
+                self.curtains.report(ev.curtain, ev.level, now, gate_open=self._curtain_gate())
+            elif isinstance(ev, CurtainSentEvent):
+                self.curtains.sent(ev.seq, now)
             elif isinstance(ev, (SensorEvent, SensorLostEvent, SensorLinkEvent, SensorUnknownEvent)):
                 if ev.sensor_id not in self.occupancy.sensor_readings:
                     continue
@@ -604,11 +648,14 @@ class Brain:
 
         commands.extend(self.sender.process_confirm_timeouts(now))
 
+        curtain_commands = self.curtains.step(now, gate_open=self._curtain_gate())
         if self.state_path is not None and (
             self._last_save_check is None or now - self._last_save_check >= SAVE_INTERVAL
+            or self.curtains.dirty
         ):
             self.save()
             self._last_save_check = now
+        self.curtains.dirty = False
 
         if self.config.shadow:
             self.shadow_log.extend(commands)
@@ -619,7 +666,7 @@ class Brain:
                     LOGGER.debug("Shadow %s %s actual=%s command=%s", room_id,
                                  self.state.rooms[room_id].occupancy, report.level if report else None, command)
             return []
-        return commands
+        return [*commands, *curtain_commands]
 
     def _sample_daylight(self, now: datetime) -> None:
         if not self.daylight_rooms or not self.daylight.in_daylight_window(now):
@@ -682,9 +729,13 @@ class Brain:
                 continue
             room = self.config.rooms[rid]
             self._started_rooms.add(rid)
+            self.state.rooms[rid].fallback_since = None  # a room starts in sensor mode; the core re-enters fallback
             lights_on = any(levels.get(lt.id, 0) > 0 for lt in room.lights)
-            self.occupancy.start_room(room, lights_on, now)
-            if lights_on and not self.occupancy.core.is_lit(rid):
+            self.occupancy.start_room(room, lights_on, now, self._saved_clearing.get(rid))
+            if (
+                lights_on and not self.occupancy.core.is_lit(rid)
+                and self.state.rooms[rid].occupancy != "clearing"
+            ):
                 self._unlit_at_start.add(rid)  # lights on and nothing holds the room: vacancy fade (4.3)
 
     def _return_lights(self, now: datetime, commands: list[Command]) -> None:
@@ -756,6 +807,7 @@ class Brain:
     ) -> None:
         """All sensors down for 3 min: the room runs as an assumed room with its `hours` (spec 4.4)."""
         rs = self.state.rooms[room.id]
+        rs.fallback_since = now  # saved, so a restart resumes fallback at once (OR16)
         if room.hours is not None:
             # The assumed rules reconcile first (as `_step_fallback_room` does): a room started in this very step
             # (a long gap since the start-up ceiling) must settle its pending reads before it is sent anything.
@@ -777,6 +829,7 @@ class Brain:
 
     def _return_to_sensor(self, room: RoomConfig, now: datetime, commands: list[Command]) -> None:
         """A sensor is back: straight to sensor rules by the start-up rule of 4.3."""
+        self.state.rooms[room.id].fallback_since = None
         self.occupancy.resume_room(room, self._lights_on(room), now)
         self._fade_off_unlit(room, now, commands)
 

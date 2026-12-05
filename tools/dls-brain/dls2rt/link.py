@@ -17,6 +17,8 @@ UNREACHABLE = "DLS2 actuator unreachable"
 AUTH_REFUSED = "actuator refused AUTH"
 WATCH_REFUSED = "actuator refused WATCH"
 SHADOW_COMMAND = "DLS2 shadow blocked an actuator command"
+CURTAIN_KINDS = ("OPEN", "CLOSE", "SET_POSITION")
+CURTAIN_UNWIRED = "DLS2 curtain command not sent: the actuator protocol has no curtain line yet"
 UNSTABLE_LEVELS = "DLS2 actuator levels did not stabilize after reboot"
 
 
@@ -367,6 +369,7 @@ class ActuatorLink(ActuatorMonitor):
         super().__init__(host, port, token, watched_light_ids=watch_ids, timings=timings,
                          on_event=on_event, log=log, on_alert=on_alert, trace=trace, now=now)
         self.shadow = shadow
+        self._curtain_unwired = False
 
     def send(self, commands):
         if not commands:
@@ -379,6 +382,13 @@ class ActuatorLink(ActuatorMonitor):
                 or self._writer.is_closing()):
             return
         for command in commands:
+            if command.kind in CURTAIN_KINDS:
+                # Protocol 1 has no curtain line yet (the wire framing is open, spec 7.6): nothing goes out, so no
+                # send receipt follows and the saved last command is not written.
+                if not self._curtain_unwired:
+                    self._curtain_unwired = True
+                    self.log(CURTAIN_UNWIRED)
+                continue
             if command.kind not in ("SET", "CCT"):
                 raise ValueError("unknown actuator command kind")
             suffix = " P" if command.priority else ""

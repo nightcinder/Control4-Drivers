@@ -92,3 +92,11 @@ sensors:
   bar_epp:     { host: <bar_epp_ip>, class: xy, pir: motion, presence: occupancy }
   bedroom_epp: { host: <bedroom_epp_ip>, class: xy, pir: motion, presence: occupancy }
   laundry_ep1: { host: <laundry_ep1_ip>, class: nopos, pir: pir, presence: mmwave }
+
+# Curtains (spec 7.6, OR17, OR19): keyed by the curtain's Control4 name. Openness is sent as the Control4 level, 1:1
+# (no open_level / closed_level). PLACEHOLDERS: the port task copies facing_deg, open_at, close_at, glare_threshold
+# and glare_position from the live DLS 1 Rooms JSON. Times are HH:MM or sunrise/sunset +- minutes. Curtain
+# Automation is a separate switch and stays Off until go-live.
+curtains:
+  Den West: { facing_deg: 270, open_at: "sunrise+15", close_at: "sunset+30", glare_threshold: 0.35, glare_position: 25 }
+  Lounge:   { facing_deg: 270, open_at: "sunrise+15", close_at: "sunset+30", glare_threshold: 0.35, glare_position: 25 }

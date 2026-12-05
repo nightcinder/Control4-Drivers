@@ -334,12 +334,17 @@ class OccupancyManager:
         rs.walk_in_level = None
         return OccupancyTransition(room.id, old, "vacant", reason)
 
-    def start_room(self, room: RoomConfig, lights_on: bool, now: datetime) -> list[Edge]:
-        """Start-up from the real light level and the real sensor presence (spec 4.3, OR7). Nothing saved is used:
-        lights on with presence continue the lit period (no edge); anything else is not lit."""
+    def start_room(
+        self, room: RoomConfig, lights_on: bool, now: datetime,
+        saved_clearing: tuple[datetime, timedelta] | None = None,
+    ) -> list[Edge]:
+        """Start-up from the real light level and the real sensor presence (spec 4.3, OR16). The saved state never
+        says a room is lit: lights on with presence continue the lit period (no edge); anything else is not lit.
+        `saved_clearing` (start, length) is the off delay the saved state had running: with lights on and no
+        presence it continues for its remaining time, holds included."""
         edges = self.core.start({room.id: lights_on}, now.timestamp())
         self._collect(edges)
-        self._settle_room(room, now)
+        self._settle_room(room, now, saved_clearing if lights_on else None)
         return edges
 
     def resume_room(self, room: RoomConfig, lights_on: bool, now: datetime) -> list[Edge]:
@@ -349,7 +354,9 @@ class OccupancyManager:
         self._settle_room(room, now)
         return edges
 
-    def _settle_room(self, room: RoomConfig, now: datetime) -> None:
+    def _settle_room(
+        self, room: RoomConfig, now: datetime, saved_clearing: tuple[datetime, timedelta] | None = None,
+    ) -> None:
         """Set the saved room state from the core's verdict after a start or a return (no edge, no transition)."""
         rs = self.state.rooms[room.id]
         rs.clearing_delay = None
@@ -364,6 +371,12 @@ class OccupancyManager:
         elif rs.occupancy == "robot" and room.robot is not None and rs.robot_present:
             # The robot is still in the room (saved robot state, spec 4.3 OR7): its light stays on.
             self._publish(room.id, now, "robot", "robot")
+        elif saved_clearing is not None and now < saved_clearing[0] + saved_clearing[1]:
+            # The saved off delay is still running at the current time (OR16): it goes on for its remaining time
+            # with its holds. A presence rise in that time returns the room to `people` (4.2).
+            rs.occupancy = "clearing"
+            rs.since, rs.clearing_delay = saved_clearing
+            self._publish(room.id, now, "clearing", "vacant")
         else:
             if rs.occupancy in ("people", "clearing", "robot", "wake"):
                 rs.occupancy = "vacant"

@@ -125,6 +125,7 @@ class _Room:
         self.started = False
         self.down_since: float | None = None
         self.pending_on: str | None = None  # an on-edge seen before the room's start-up completed
+        self.saved_fallback = False  # the saved state had the room in fallback: no new grace at the ceiling
 
 
 class PresenceCore:
@@ -162,6 +163,15 @@ class PresenceCore:
         self._began = True
         self._began_at = t
         self._refresh_down_since(t)
+
+    def expect_fallback(self, room_ids) -> None:
+        """The saved state had these rooms in fallback mode (OR16, spec 4.3 step 5). While none of a room's sensors
+        has connected, its 3 min grace counts as already served, so the room resumes fallback when its sensors are
+        found down at the start-up ceiling."""
+        for rid in room_ids:
+            room = self._rooms.get(rid)
+            if room is not None:
+                room.saved_fallback = True
 
     def _expire_unseen(self, t: float) -> None:
         """At the ceiling a sensor that never connected is down. Its 3 min grace counts from boot (J16: a sensor
@@ -363,9 +373,11 @@ class PresenceCore:
                 continue
             if self._all_down(room):
                 if room.down_since is None:
-                    room.down_since = t
+                    room.down_since = t - GRACE_S if room.saved_fallback else t
             else:
                 room.down_since = None
+                if any(self._sensors[sid].link == "up" for sid in room.spec.sensors):
+                    room.saved_fallback = False
 
     def _present(self, room: _Room) -> str | None:
         """`pir` / `presence` while any up sensor reports it True."""
