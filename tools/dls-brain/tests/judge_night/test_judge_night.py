@@ -1,884 +1,859 @@
-"""Independent judge test suite for the presence night-path rewrite (J1-J16, spec v3 section 9).
+"""Spec v4.2 scenarios. Expectations come from the script and replay inputs."""
 
-Run from repo root:
-    python -m pytest tools/dls-brain/tests/judge_night -q
-
-Rules enforced by every test (spec 9.0 & NEON-BRIEF.md):
-- Drive only public inputs (`presence_core` API, legacy `EsphomeWatcher` callbacks with mock
-  `APIClient` + `Poller.tick()`, DLS 2 `adapter.on_state` + `Brain.step()`).
-- Assert only published outputs (`RoomVerdict`, `edges`, OCC lines on recording transport,
-  `OccupancyEvent`s, delivered actuator light commands, published alerts/logs).
-- Never read private fields.
-- Scripted ground truth only; replay expectations come directly from CSV rows, never from code output.
-- Injected clocks throughout; no placeholder data and no invented replay timestamps.
-"""
-
-from __future__ import annotations
-
-import copy
-from datetime import timedelta
-import json
-import logging
-from pathlib import Path
-import tempfile
-from typing import Any
+from datetime import datetime, timedelta
+import re
 
 import pytest
 
 import judge_night_harness as H
-import make_j13_golden as J13
+from judge_night_harness import CLEAR, LEVEL, LIGHT, PIR, PRESENCE, ROOM, SENSOR
+from dls.brain import ArrivalTriggerEvent, PhoneEvent, RobotEvent, SceneEvent
+from dls.config import ConfigError, load_config_dict
 
 
-# --------------------------------------------------------------------------- helpers
-def _assert_on_timing(rig: Any, room: str, event_t: float, *, check_wake: bool = True) -> None:
-    """Enforce R1/G7 timing budget: core edge <= +0.5 s; OCC=1 / people / light <= +2.0 s."""
-    edges = [e for e in rig.edges_for(room, since=event_t) if e.kind == "on"]
-    assert edges, f"[{rig.target}] expected 'on' edge for {room} after PIR rise at {event_t}"
-    edge_dt = edges[0].t - event_t
-    assert 0.0 <= edge_dt <= 0.5, (
-        f"[{rig.target}] on-edge latency {edge_dt:.3f}s exceeds 0.5 s budget"
-    )
-    out_t = rig.first_on_output_time(room, since=event_t)
-    assert out_t is not None, f"[{rig.target}] no published ON output (OCC=1 / light command) for {room}"
-    out_dt = out_t - event_t
-    assert 0.0 <= out_dt <= 2.0, (
-        f"[{rig.target}] first ON output latency {out_dt:.3f}s exceeds 2.0 s budget"
-    )
-    if rig.target == "legacy" and check_wake:
-        assert rig.woke_on_last_binary(), (
-            "[legacy] EsphomeWatcher callback did not set _wake on PIR on-edge (spec 4.5)"
-        )
+def _edges(rig, room=ROOM):
+    return [(edge.t, edge.kind) for edge in rig.edges(room) if edge.kind in ("on", "release")]
 
 
-def _feed_replay_span(
-    rig: Any,
-    rows: list[H.ReplayRow],
-    *,
-    sensor_filter: set[str] | None = None,
-) -> None:
-    """Feed CSV change rows in timestamp order, advancing the injected clock to each row."""
-    for row in rows:
-        if sensor_filter is not None and row.sensor not in sensor_filter:
-            continue
-        rig.set_binary(row.sensor, row.entity, row.value, at=row.ts)
+def _edge(rig, t, kind, room=ROOM):
+    matching = [(at, name) for at, name in _edges(rig, room) if name == kind and t <= at <= t + 0.5]
+    assert matching, f"{room} did not publish {kind} within 0.5 s of input at {t}"
 
 
-# --------------------------------------------------------------------------- J1
-def test_j01_night_pir_on_2s(target: str, rig_factory) -> None:
-    """J1: 02:00, living vacant and dark, bar PIR rises -> core on <= 0.5 s; light/OCC <= 2.0 s."""
-    t0 = H.local_dt(2026, 12, 3, 1, 59, 0)
-    rig = rig_factory(target, t0)
-    assert not rig.is_occupied("living_room")
-
-    ev_dt = H.local_dt(2026, 12, 3, 2, 0, 0)
-    rig.advance_to(ev_dt)
-    ev_t = rig.now_epoch
-    rig.set_binary("bar_epp", "motion", True)
-
-    _assert_on_timing(rig, "living_room", ev_t)
-    assert rig.is_occupied("living_room")
-    assert rig.current_reason("living_room") == "pir"
+def _lit(rig, sid=SENSOR, *, hold=True):
+    """Script a walk-in, then a still person if requested."""
+    rig.advance(1)
+    rig.binary(sid, PIR, True)
+    if hold:
+        rig.binary(sid, PRESENCE, True)
+    rig.advance(3)
 
 
-# --------------------------------------------------------------------------- J2
-def test_j02_day_pir_on_2s(target: str, rig_factory) -> None:
-    """J2: 15:00, living vacant and dark, bar PIR rises, person sits with occupancy True ->
-    on <= 0.5 s, light/OCC <= 2.0 s; published reason transitions 'pir' -> 'presence'."""
-    t0 = H.local_dt(2026, 12, 3, 14, 59, 0)
-    rig = rig_factory(target, t0)
-    assert not rig.is_occupied("living_room")
-
-    ev_dt = H.local_dt(2026, 12, 3, 15, 0, 0)
-    rig.advance_to(ev_dt)
-    ev_t = rig.now_epoch
-    rig.set_binary("bar_epp", "motion", True)
-
-    _assert_on_timing(rig, "living_room", ev_t)
-    assert rig.is_occupied("living_room")
-    assert rig.current_reason("living_room") == "pir"
-
-    # Person sits: occupancy True, then PIR falls
-    rig.advance_by(5.0)
-    rig.set_binary("bar_epp", "occupancy", True)
-    rig.advance_by(15.0)
-    rig.set_binary("bar_epp", "motion", False)
-
-    assert rig.is_occupied("living_room"), f"[{target}] room dropped when person sat with occupancy=True"
-    assert rig.current_reason("living_room") == "presence", (
-        f"[{target}] expected reason 'presence', got {rig.current_reason('living_room')!r}"
-    )
+def _first_on(rig, t):
+    if isinstance(rig, H.Dls2Rig):
+        rig.advance(2)
+        on = [cmd for cmd in rig.commands(t, delivered=True) if cmd.value > 0]
+        assert on and on[0].time.timestamp() <= t + 2, "entry did not start the light within 2 s"
+    _edge(rig, t, "on")
 
 
-# --------------------------------------------------------------------------- J3
-def test_j03_radar_static_never_on(target: str, rig_factory) -> None:
-    """J3: (a) Vacant room at every hour 00:00..23:00: occupancy, static_presence,
-    tracking_presence rise with no PIR -> never on, plus multi-hour static no-timer check;
-    (b) CSV replay 2026-12-02 23:00 -> 23:25 (ghost, no PIR until 23:24 PIR rise);
-    (c) CSV replay of a latched-static night span with no PIR -> zero on edges."""
-    # Part (a): all 24 hours 00:00 through 23:00
-    day = H.local_dt(2026, 12, 3, 0, 0, 0)
-    rig = rig_factory(target, day)
+def _dark(rig, room=ROOM):
+    if isinstance(rig, H.Dls2Rig):
+        assert rig.level() == 0, f"{room} lit without a qualifying on source"
+        assert not any(cmd.value > 0 for cmd in rig.commands()), f"{room} received an unqualified light-on command"
+    assert not rig.people(room)
+    assert not [edge for edge in rig.edges(room) if edge.kind == "on"]
+
+
+def _replay_edges(rig, expected, room=ROOM):
+    seen = _edges(rig, room)
+    assert len(seen) == len(expected), f"{room} published {len(seen)} edges, expected {len(expected)}"
+    for (seen_time, seen_kind), (expected_time, expected_kind) in zip(seen, expected):
+        assert seen_kind == expected_kind
+        assert 0 <= seen_time - expected_time <= 0.5
+
+
+def test_j01_night_pir_on_2s(target, rig_factory):
+    rig = rig_factory(target, H.clock(1, 59))
+    rig.at(H.clock(2))
+    _dark(rig)
+    t = rig.t
+    rig.binary(SENSOR, PIR, True)
+    _first_on(rig, t)
+
+
+def test_j02_day_pir_on_2s(target, rig_factory):
+    rig = rig_factory(target, H.clock(14, 59))
+    rig.at(H.clock(15))
+    t = rig.t
+    rig.binary(SENSOR, PIR, True)
+    _first_on(rig, t)
+    assert rig.people() and rig.reason() == "pir"
+    rig.binary(SENSOR, PRESENCE, True)
+    rig.binary(SENSOR, PIR, False)
+    assert rig.people() and rig.reason() == "presence"
+
+
+def test_j03_radar_static_never_on(target, rig_factory):
+    rig = rig_factory(target, H.clock(0))
     for hour in range(24):
-        t_h = H.local_dt(2026, 12, 3, hour, 0, 0)
-        rig.advance_to(t_h, step_s=300.0 if target != "dls2" else 30.0)
-        rig.set_binary("bar_epp", "occupancy", True)
-        rig.set_binary("bar_epp", "static_presence", True)
-        rig.set_binary("bar_epp", "tracking_presence", True)
-        rig.advance_by(30.0, step_s=10.0)
-        assert not rig.is_occupied("living_room"), (
-            f"[{target}] vacant room turned on at {hour:02d}:00 without PIR"
-        )
-        # Clear before next hour so every hour tests a fresh rising edge
-        rig.set_binary("bar_epp", "occupancy", False)
-        rig.set_binary("bar_epp", "static_presence", False)
-        rig.set_binary("bar_epp", "tracking_presence", False)
-
-    # No-timer check: advance 4 hours with static occupancy=True and PIR=False -> zero edges
-    rig.set_binary("bar_epp", "occupancy", True)
-    rig.set_binary("bar_epp", "static_presence", True)
-    rig.advance_by(4 * 3600.0, step_s=300.0 if target != "dls2" else 60.0)
-    assert not rig.edges_for("living_room"), (
-        f"[{target}] spurious edges without PIR across 24h + 4h static: {rig.edges_for('living_room')}"
-    )
-    assert not rig.is_occupied("living_room")
-
-    # Part (b): CSV replay 2026-12-02 23:00 -> 23:25 (ghost with no PIR until 23:24 PIR rise)
-    rows = H.load_replay_csv()
-    s_ghost = H.local_dt(2026, 12, 2, 23, 0, 0)
-    e_ghost = H.local_dt(2026, 12, 2, 23, 25, 0)
-    carried, span = H.slice_replay(rows, start=s_ghost, end=e_ghost, sensors={"bar_epp"})
-    bar_init = carried.get("bar_epp", {"motion": False, "occupancy": False})
-    pir_rises = [
-        r for r in span
-        if r.sensor == "bar_epp" and r.entity == "motion" and r.value is True
-    ]
-    assert pir_rises, "CSV 2026-12-02 23:00..23:25 must contain the 23:24 bar PIR rise"
-    first_pir_rise = pir_rises[0]
-    assert first_pir_rise.ts.hour == 23 and first_pir_rise.ts.minute in (23, 24, 25), (
-        f"Unexpected first PIR rise in 23:00..23:25 replay: {first_pir_rise.ts}"
-    )
-
-    rig_b = rig_factory(target, s_ghost, initial_states={"bar_epp": bar_init})
-    _feed_replay_span(rig_b, span, sensor_filter={"bar_epp"})
-    ons = [e for e in rig_b.edges_for("living_room") if e.kind == "on"]
-    assert ons, f"[{target}] expected 'on' at the 23:24 PIR rise"
-    assert all(e.t >= first_pir_rise.epoch for e in ons), (
-        f"[{target}] room turned on before the 23:24 PIR rise: {ons[0]} vs {first_pir_rise.ts}"
-    )
-    assert ons[0].t - first_pir_rise.epoch <= 0.5, (
-        f"[{target}] first on delayed past 0.5 s after 23:24 PIR rise"
-    )
-
-    # Part (c): CSV replay of a latched-static night span with zero PIR rises
-    # Find a night span (>= 15 min) in the CSV where occupancy or static_presence is True with no PIR True
-    s_latched, e_latched = _find_latched_no_pir_night_span(rows)
-    carried_c, span_c = H.slice_replay(rows, start=s_latched, end=e_latched, sensors={"bar_epp"})
-    bar_init_c = dict(carried_c.get("bar_epp", {}))
-    bar_init_c["motion"] = False
-    rig_c = rig_factory(target, s_latched, initial_states={"bar_epp": bar_init_c})
-    _feed_replay_span(rig_c, span_c, sensor_filter={"bar_epp"})
-    rig_c.advance_to(e_latched, step_s=300.0 if target != "dls2" else 60.0)
-    assert not [e for e in rig_c.edges_for("living_room") if e.kind == "on"], (
-        f"[{target}] latched-static night with no PIR must never turn on"
-    )
-    assert not rig_c.is_occupied("living_room")
-
-
-def _find_latched_no_pir_night_span(rows: list[H.ReplayRow]):
-    """Locate the longest night span (23:00-07:00) on bar_epp with latched occupancy/static and no PIR."""
-    cur_pir = False
-    cur_occ = False
-    cur_stat = False
-    best_span = None
-    best_dur = 0.0
-    span_start = None
-    for r in rows:
-        if r.sensor != "bar_epp":
-            continue
-        if r.entity == "motion":
-            cur_pir = bool(r.value)
-        elif r.entity == "occupancy":
-            cur_occ = bool(r.value)
-        elif r.entity == "static_presence":
-            cur_stat = bool(r.value)
-        is_night = r.ts.hour >= 23 or r.ts.hour < 7
-        qualifies = is_night and (not cur_pir) and (cur_occ or cur_stat)
-        if qualifies and span_start is None:
-            span_start = r.ts
-        elif not qualifies and span_start is not None:
-            dur = (r.ts - span_start).total_seconds()
-            if dur > best_dur:
-                best_dur = dur
-                best_span = (span_start, r.ts - timedelta(seconds=1))
-            span_start = None
-    assert best_span is not None and best_dur >= 600.0, (
-        "Could not find a >= 10 min latched-static no-PIR night span in replay CSV"
-    )
-    return best_span
-
-
-# --------------------------------------------------------------------------- J4
-def test_j04_napper_presence_holds_hours(target: str, rig_factory) -> None:
-    """J4: 14:00 PIR on; person lies down; occupancy True for 3 h (and 5 h no-timer check),
-    no PIR -> stays occupied the whole time with reason 'presence', zero edges from time alone."""
-    t0 = H.local_dt(2026, 12, 3, 13, 59, 0)
-    rig = rig_factory(target, t0)
-
-    t_on = H.local_dt(2026, 12, 3, 14, 0, 0)
-    rig.advance_to(t_on)
-    rig.set_binary("bar_epp", "motion", True)
-    rig.set_binary("bar_epp", "occupancy", True)
-    assert rig.is_occupied("living_room")
-
-    # Person lies still at 14:01
-    t_still = H.local_dt(2026, 12, 3, 14, 1, 0)
-    rig.advance_to(t_still)
-    rig.set_binary("bar_epp", "motion", False)
-    since_still = rig.now_epoch
-    assert rig.is_occupied("living_room")
-    assert rig.current_reason("living_room") == "presence"
-
-    # Check continuously across 3 hours (spec J4) plus 2 extra hours (5 h > old 4 h stuck cap)
-    for mins in (30, 60, 120, 180, 245, 300):
-        rig.advance_to(t_still + timedelta(minutes=mins), step_s=300.0 if target != "dls2" else 60.0)
-        assert rig.is_occupied("living_room"), (
-            f"[{target}] napper dropped after {mins} min with occupancy=True"
-        )
-        assert rig.current_reason("living_room") == "presence", (
-            f"[{target}] expected reason 'presence' at +{mins}m, got {rig.current_reason('living_room')!r}"
-        )
-        assert not rig.edges_for("living_room", since=since_still), (
-            f"[{target}] time alone emitted an edge during 5 h static hold: "
-            f"{rig.edges_for('living_room', since=since_still)}"
-        )
-
-
-# --------------------------------------------------------------------------- J5
-def test_j05_bedroom_replay_follows_sensor(target: str, rig_factory) -> None:
-    """J5: Bedroom replay 12-02 22:38 -> 12-03 07:30 and 12-03 22:40 -> 12-04 08:04.
-    Occupied while PIR or occupancy is True; releases whenever both read False; re-ons only on PIR rise."""
-    rows = H.load_replay_csv()
-    windows = [
-        (H.local_dt(2026, 12, 2, 22, 38, 0), H.local_dt(2026, 12, 3, 7, 30, 0)),
-        (H.local_dt(2026, 12, 3, 22, 40, 0), H.local_dt(2026, 12, 4, 8, 4, 0)),
-    ]
-    for start, end in windows:
-        carried, span = H.slice_replay(rows, start=start, end=end, sensors={"bedroom_epp"})
-        init = carried.get("bedroom_epp", {"motion": False, "occupancy": False})
-        expected = H.expected_xy_edges_from_csv(init, span, sensor="bedroom_epp", initially_lit=False)
-        assert expected, f"Bedroom replay window {start}..{end} has no expected PIR/release edges in CSV"
-
-        rig = rig_factory(
-            target,
-            start,
-            include_bedroom=True,
-            initial_states={"bar_epp": {"motion": False, "occupancy": False}, "bedroom_epp": init},
-        )
-        _feed_replay_span(rig, span, sensor_filter={"bedroom_epp"})
-        got = [(e.t, e.kind) for e in rig.edges_for("bedroom")]
-        assert len(got) == len(expected), (
-            f"[{target}] bedroom edge count mismatch in {start}..{end}: got {len(got)}, expected {len(expected)}"
-        )
-        for (gt, gk), (et, ek) in zip(got, expected):
-            assert gk == ek, f"[{target}] bedroom edge kind mismatch at {et}: got {gk}, expected {ek}"
-            assert 0.0 <= gt - et <= 0.5, (
-                f"[{target}] bedroom edge {ek} timing drift {gt - et:.3f}s exceeds 0.5 s"
-            )
-
-
-# --------------------------------------------------------------------------- J6
-def test_j06_release_when_both_false(target: str, rig_factory) -> None:
-    """J6: (a) Lit room: PIR False (holds on occupancy), then occupancy False -> release at the
-    instant both are False; consumer off delay then runs; PIR rise inside delay returns to occupied.
-    (b) One-sample occupancy False while PIR False -> releases immediately; subsequent occupancy
-    re-rise with no PIR does NOT turn the room back on."""
-    t0 = H.local_dt(2026, 12, 3, 20, 0, 0)
-    rig = rig_factory(target, t0)
-
-    # Light the room via PIR + occupancy
-    rig.advance_by(5.0)
-    rig.set_binary("bar_epp", "motion", True)
-    rig.set_binary("bar_epp", "occupancy", True)
-    assert rig.is_occupied("living_room")
-
-    # PIR falls while occupancy stays True -> MUST HOLD
-    rig.advance_by(10.0)
-    rig.set_binary("bar_epp", "motion", False)
-    assert rig.is_occupied("living_room"), f"[{target}] released early while occupancy=True"
-    assert rig.current_reason("living_room") == "presence"
-
-    # Occupancy falls while PIR is False -> RELEASE at that exact instant
-    rig.advance_by(10.0)
-    t_rel = rig.now_epoch
-    rig.set_binary("bar_epp", "occupancy", False)
-    rels = [e for e in rig.edges_for("living_room", since=t_rel) if e.kind == "release"]
-    assert rels and 0.0 <= rels[0].t - t_rel <= 0.5, (
-        f"[{target}] expected immediate release when both False, got {rels}"
-    )
-    assert not rig.is_occupied("living_room")
-    if target == "legacy":
-        assert rig.current_reason("living_room") == "vacant", (
-            f"[legacy] expected OCC src 'vacant' on release, got {rig.current_reason('living_room')!r}"
-        )
-    if target == "dls2":
-        assert rig.current_state("living_room") == "clearing", (
-            f"[dls2] expected 'clearing' (off delay) after release, got {rig.current_state('living_room')!r}"
-        )
-        # Still lit during the 20m day off delay (check at +30 s)
-        rig.advance_by(30.0)
-        assert rig.light_level("living_room") > 0, "[dls2] lights turned off before off_delay expired"
-
-    # PIR rise inside the off delay -> returns immediately to occupied
-    rig.advance_by(15.0)
-    t_re = rig.now_epoch
-    rig.set_binary("bar_epp", "motion", True)
-    rig.set_binary("bar_epp", "occupancy", True)
-    _assert_on_timing(rig, "living_room", t_re)
-    assert rig.is_occupied("living_room")
-    assert rig.current_reason("living_room") == "pir"
-
-    # Part (b): one-sample occupancy False with PIR False
-    rig.advance_by(10.0)
-    rig.set_binary("bar_epp", "motion", False)
-    assert rig.is_occupied("living_room")
-
-    rig.advance_by(10.0)
-    t_dip = rig.now_epoch
-    rig.set_binary("bar_epp", "occupancy", False)
-    dip_rels = [e for e in rig.edges_for("living_room", since=t_dip) if e.kind == "release"]
-    assert dip_rels and 0.0 <= dip_rels[0].t - t_dip <= 0.5, (
-        f"[{target}] one-sample occupancy=False with PIR=False must release immediately"
-    )
-    assert not rig.is_occupied("living_room")
-
-    # Occupancy re-rises 1 s later with NO PIR -> MUST NOT turn room back on (spec 4.2 / O3)
-    rig.advance_by(1.0)
-    t_rerise = rig.now_epoch
-    rig.set_binary("bar_epp", "occupancy", True)
-    rig.advance_by(10.0)
-    assert not [e for e in rig.edges_for("living_room", since=t_rerise) if e.kind == "on"], (
-        f"[{target}] occupancy re-rise without PIR after release must never turn room on"
-    )
-    assert not rig.is_occupied("living_room")
-
-
-# --------------------------------------------------------------------------- J7
-def test_j07_pir_only_cat_burst(target: str, rig_factory) -> None:
-    """J7: Replay 2026-12-03 23:30 -> 2026-12-04 02:10 (cat PIR bursts with presence False).
-    Each PIR rise -> on <= 0.5 s (OCC/light <= 2.0 s); releases when PIR falls; off after off_delay."""
-    rows = H.load_replay_csv()
-    start = H.local_dt(2026, 12, 3, 23, 30, 0)
-    end = H.local_dt(2026, 12, 4, 2, 10, 0)
-    carried, span = H.slice_replay(rows, start=start, end=end, sensors={"bar_epp"})
-    init = carried.get("bar_epp", {"motion": False, "occupancy": False})
-    expected = H.expected_xy_edges_from_csv(init, span, sensor="bar_epp", initially_lit=False)
-    expected_ons = [t for t, k in expected if k == "on"]
-    expected_rels = [t for t, k in expected if k == "release"]
-    assert len(expected_ons) >= 5, f"Expected >= 5 cat PIR bursts in CSV window, found {len(expected_ons)}"
-
-    rig = rig_factory(target, start, initial_states={"bar_epp": init})
-    for row in span:
-        rig.set_binary(row.sensor, row.entity, row.value, at=row.ts)
-        if row.entity == "motion" and row.value is True and row.epoch in expected_ons:
-            _assert_on_timing(rig, "living_room", row.epoch)
-
-    got = [(e.t, e.kind) for e in rig.edges_for("living_room")]
-    assert len(got) == len(expected), (
-        f"[{target}] cat burst edge count mismatch: got {len(got)}, expected {len(expected)}"
-    )
-    for (gt, gk), (et, ek) in zip(got, expected):
-        assert gk == ek
-        assert 0.0 <= gt - et <= 0.5
-
-    # After the last release, advance past night off_delay (3 min) + fade -> lights off in DLS 2
-    rig.advance_to(end + timedelta(minutes=5), step_s=10.0)
-    assert not rig.is_occupied("living_room")
-    if target == "dls2":
-        assert rig.light_level("living_room") == 0.0, "[dls2] lights still on after night off_delay"
-
-
-# --------------------------------------------------------------------------- J8
-def test_j08_ghost_after_real_period_stays_lit(target: str, rig_factory) -> None:
-    """J8: Bar replay 2026-12-02 23:00 -> 2026-12-03 21:45.
-    Dark until 23:24 PIR rise; then lit while PIR or occupancy is True (accepted behaviour 6.1);
-    release ONLY when both are False."""
-    rows = H.load_replay_csv()
-    start = H.local_dt(2026, 12, 2, 23, 0, 0)
-    end = H.local_dt(2026, 12, 3, 21, 45, 0)
-    carried, span = H.slice_replay(rows, start=start, end=end, sensors={"bar_epp"})
-    init = carried.get("bar_epp", {"motion": False, "occupancy": False})
-    expected = H.expected_xy_edges_from_csv(init, span, sensor="bar_epp", initially_lit=False)
-    assert expected and expected[0][1] == "on", "Expected first edge in J8 span to be the 23:24 PIR on"
-
-    rig = rig_factory(target, start, initial_states={"bar_epp": init})
-    _feed_replay_span(rig, span, sensor_filter={"bar_epp"})
-
-    got = [(e.t, e.kind) for e in rig.edges_for("living_room")]
-    assert len(got) == len(expected), (
-        f"[{target}] J8 edge count mismatch: got {len(got)}, expected {len(expected)}"
-    )
-    for (gt, gk), (et, ek) in zip(got, expected):
-        assert gk == ek
-        assert 0.0 <= gt - et <= 0.5
-
-
-# --------------------------------------------------------------------------- J9
-def test_j09_reconnect_latched_ghost_no_on(target: str, rig_factory) -> None:
-    """J9: Vacant room; reconnect delivers occupancy=True, static_presence=True, PIR=False
-    (and separately PIR=True as initial state) -> no on edge; legacy presses connect-time static apply."""
-    t0 = H.local_dt(2026, 12, 3, 2, 0, 0)
-    rig = rig_factory(target, t0, apply_static=True)
-    assert not rig.is_occupied("living_room")
-
-    # Disconnect and reconnect with latched ghost (occupancy=True, static_presence=True, motion=False)
-    rig.advance_by(30.0)
-    rig.link_down("bar_epp")
-    rig.advance_by(10.0)
-    rig.link_up(
-        "bar_epp",
-        {"occupancy": True, "static_presence": True, "motion": False, "tracking_presence": False},
-    )
-    rig.advance_by(30.0)
-    assert not rig.is_occupied("living_room"), (
-        f"[{target}] reconnect with latched ghost turned vacant room on"
-    )
-    assert not rig.edges_for("living_room"), f"[{target}] reconnect emitted edges: {rig.edges_for('living_room')}"
-
-    if target == "legacy":
-        presses = rig.button_presses("bar_epp")
-        assert "apply_static_range_settings" in presses, (
-            f"[legacy] connect-time static apply button press not seen on mock APIClient: {presses}"
-        )
-
-    # Also verify initial PIR=True on reconnect never makes an edge (spec 4.1)
-    rig.advance_by(10.0)
-    rig.link_down("bar_epp")
-    rig.advance_by(10.0)
-    rig.link_up("bar_epp", {"occupancy": True, "motion": True})
-    rig.advance_by(10.0)
-    assert not rig.is_occupied("living_room"), (
-        f"[{target}] initial PIR=True on reconnect must not emit an on-edge (spec 4.1)"
-    )
-
-
-# --------------------------------------------------------------------------- J10
-def test_j10_link_drop_while_lit(target: str, rig_factory) -> None:
-    """J10: Lit room; (a) link drops for 10 min -> stays occupied ('link_down'), on link up
-    stays occupied if occupancy=True and releases only when both are False;
-    (b) separately occupancy goes unknown (None) -> stays occupied ('unknown');
-    (c) consumers degrade to vacant after 2 h (DEGRADED_VACANT_AFTER = 7200 s) link down."""
-    t0 = H.local_dt(2026, 12, 3, 20, 0, 0)
-    rig = rig_factory(target, t0)
-
-    # Light the room and settle to presence hold
-    rig.advance_by(5.0)
-    rig.set_binary("bar_epp", "motion", True)
-    rig.set_binary("bar_epp", "occupancy", True)
-    rig.advance_by(10.0)
-    rig.set_binary("bar_epp", "motion", False)
-    assert rig.is_occupied("living_room")
-
-    # Part (a): Link drops for 10 min (600 s > 3 min UNKNOWN_DEGRADED_SEC, < 2 h DEGRADED_VACANT_AFTER)
-    rig.advance_by(5.0)
-    t_drop = rig.now_epoch
-    rig.link_down("bar_epp")
-    for mins in (1, 4, 10):
-        rig.advance_to(t_drop + mins * 60.0, step_s=30.0)
-        assert rig.is_occupied("living_room"), (
-            f"[{target}] dropped lit room during {mins} min link outage"
-        )
-        assert rig.current_reason("living_room") == "link_down", (
-            f"[{target}] expected reason 'link_down' at +{mins}m, got {rig.current_reason('living_room')!r}"
-        )
-
-    # Link returns with occupancy=True, motion=False -> MUST STAY OCCUPIED (no release)
-    rig.link_up("bar_epp", {"occupancy": True, "motion": False})
-    assert rig.is_occupied("living_room"), f"[{target}] released on reconnect even though occupancy=True"
-    assert rig.current_reason("living_room") == "presence"
-
-    # Link drops briefly, returns with BOTH False -> MUST RELEASE
-    rig.advance_by(10.0)
-    rig.link_down("bar_epp")
-    rig.advance_by(30.0)
-    t_up_clear = rig.now_epoch
-    rig.link_up("bar_epp", {"occupancy": False, "motion": False})
-    rels = [e for e in rig.edges_for("living_room", since=t_up_clear) if e.kind == "release"]
-    assert rels, f"[{target}] expected release when link came up with both False"
-    assert not rig.is_occupied("living_room")
-
-    # Part (b): Separately, while lit, occupancy goes unknown (None) while PIR is False
-    rig.advance_by(10.0)
-    rig.set_binary("bar_epp", "motion", True)
-    rig.set_binary("bar_epp", "occupancy", True)
-    rig.advance_by(10.0)
-    rig.set_binary("bar_epp", "motion", False)
-    rig.advance_by(5.0)
-    rig.set_missing("bar_epp", "occupancy")
-    rig.advance_by(10 * 60.0, step_s=30.0)
-    assert rig.is_occupied("living_room"), f"[{target}] dropped lit room when occupancy went unknown"
-    assert rig.current_reason("living_room") == "unknown", (
-        f"[{target}] expected reason 'unknown', got {rig.current_reason('living_room')!r}"
-    )
-
-    # Occupancy returns False -> now both known False -> release
-    t_known_false = rig.now_epoch
-    rig.set_binary("bar_epp", "occupancy", False)
-    assert [e for e in rig.edges_for("living_room", since=t_known_false) if e.kind == "release"]
-    assert not rig.is_occupied("living_room")
-
-    # Part (c): Consumer degraded-vacant after > 2 h (7200 s) link down (consumers only; core has no timer)
-    if target in ("legacy", "dls2"):
-        rig.advance_by(10.0)
-        rig.set_binary("bar_epp", "motion", True)
-        rig.set_binary("bar_epp", "occupancy", True)
-        rig.advance_by(10.0)
-        rig.set_binary("bar_epp", "motion", False)
-        rig.link_down("bar_epp")
-        rig.advance_by(7200.0 + 300.0, step_s=60.0)
-        assert not rig.is_occupied("living_room"), (
-            f"[{target}] dead-sensor degraded-vacant did not trigger after > 2 h link down"
-        )
-
-
-# --------------------------------------------------------------------------- J11
-def test_j11_link_down_vacant_and_missing_entity(target: str, rig_factory, caplog) -> None:
-    """J11: (a) Link down at night while vacant -> no on, presence_sensor_down alert;
-    (b) EPP connects without 'occupancy' -> PIR-only on and hold, one presence_capability_missing
-    log/alert, tracking_presence never holds; scraping metrics 100 times never duplicates the log."""
-    caplog.set_level(logging.INFO)
-    t0 = H.local_dt(2026, 12, 3, 2, 0, 0)
-    rig = rig_factory(target, t0)
-
-    # Part (a): Link down at night while vacant
-    rig.advance_by(10.0)
-    rig.link_down("bar_epp")
-    rig.advance_by(60.0, step_s=10.0)
-    assert not rig.is_occupied("living_room")
-    assert not rig.edges_for("living_room")
-    alerts_down = rig.alerts()
-    assert any("presence_sensor_down" in a and ("bar_epp" in a or "bar-epp" in a) for a in alerts_down), (
-        f"[{target}] missing presence_sensor_down alert for bar_epp: {alerts_down}"
-    )
-
-    # Part (b): Reconnect WITHOUT 'occupancy' (only motion and tracking_presence present)
-    rig.advance_by(10.0)
-    caplog.clear()
-    logs_before = len(rig.logs())
-    rig.link_up(
-        "bar_epp",
-        {"motion": False, "tracking_presence": True},
-        entities={"motion", "tracking_presence"},
-    )
-    assert not rig.is_occupied("living_room")
-
-    # Scrape metrics / verdicts 100 times -> must remain strictly read-only
-    rig.scrape_metrics(100)
-
-    combined_logs = rig.logs()[logs_before:] + [rec.getMessage() for rec in caplog.records]
-    cap_lines = [ln for ln in combined_logs if "presence_capability_missing" in ln]
-    alerts_missing = rig.alerts()
-    assert any("presence_capability_missing" in a for a in alerts_missing), (
-        f"[{target}] missing presence_capability_missing alert: {alerts_missing}"
-    )
-    assert len(cap_lines) == 1, (
-        f"[{target}] expected exactly 1 presence_capability_missing log line after 100 scrapes, "
-        f"got {len(cap_lines)}: {cap_lines}"
-    )
-
-    # PIR-only on and hold; tracking_presence=True MUST NEVER hold once PIR falls
-    rig.advance_by(5.0)
-    t_pir = rig.now_epoch
-    rig.set_binary("bar_epp", "motion", True)
-    _assert_on_timing(rig, "living_room", t_pir)
-    assert rig.is_occupied("living_room")
-    assert rig.current_reason("living_room") == "pir"
-
-    rig.advance_by(10.0)
-    rig.set_binary("bar_epp", "tracking_presence", True)
-    t_fall = rig.now_epoch
-    rig.set_binary("bar_epp", "motion", False)
-    rels = [e for e in rig.edges_for("living_room", since=t_fall) if e.kind == "release"]
-    assert rels, f"[{target}] tracking_presence illegally held room when occupancy entity was missing"
-    assert not rig.is_occupied("living_room")
-
-
-# --------------------------------------------------------------------------- J12
-def test_j12_dst_and_midnight(target: str, rig_factory) -> None:
-    """J12: (a) Lit room across DST fall-back (2026-11-01 01:00..02:00 EDT->EST) and across
-    midnight (23:59 -> 00:00) -> zero edges, stays occupied;
-    (b) Vacant room with latched occupancy across 06:59 -> 07:01 and 22:59 -> 23:01 -> zero edges."""
-    # Part (a): Lit room across DST fall-back (2026-11-01 00:50 EDT -> 02:15 EST = 3h 25m elapsed)
-    tz = H.home_tz()
-    t_dst_start = H.local_dt(2026, 11, 1, 0, 50, 0, fold=0, tz=tz)
-    rig_a = rig_factory(target, t_dst_start)
-    rig_a.advance_by(10.0)
-    rig_a.set_binary("bar_epp", "motion", True)
-    rig_a.set_binary("bar_epp", "occupancy", True)
-    rig_a.advance_by(10.0)
-    rig_a.set_binary("bar_epp", "motion", False)
-    since_lit = rig_a.now_epoch
-    assert rig_a.is_occupied("living_room")
-
-    # Step through 01:30 EDT (fold=0), 01:30 EST (fold=1), to 02:15 EST (total ~3.5 hours)
-    rig_a.advance_by(3 * 3600 + 25 * 60, step_s=300.0 if target != "dls2" else 60.0)
-    assert rig_a.is_occupied("living_room"), f"[{target}] lit room dropped across DST fall-back"
-    assert rig_a.current_reason("living_room") == "presence"
-    assert not rig_a.edges_for("living_room", since=since_lit)
-
-    # Lit room across midnight 23:55 -> 00:05
-    t_mid = H.local_dt(2026, 12, 2, 23, 55, 0)
-    rig_m = rig_factory(target, t_mid)
-    rig_m.advance_by(10.0)
-    rig_m.set_binary("bar_epp", "motion", True)
-    rig_m.set_binary("bar_epp", "occupancy", True)
-    rig_m.advance_by(10.0)
-    rig_m.set_binary("bar_epp", "motion", False)
-    since_m = rig_m.now_epoch
-    rig_m.advance_to(H.local_dt(2026, 12, 3, 0, 5, 0), step_s=30.0)
-    assert rig_m.is_occupied("living_room"), f"[{target}] lit room dropped across midnight"
-    assert not rig_m.edges_for("living_room", since=since_m)
-
-    # Part (b): Vacant room with latched occupancy=True across 06:59->07:01 and 22:59->23:01
-    for boundary in (
-        (H.local_dt(2026, 12, 3, 6, 55, 0), H.local_dt(2026, 12, 3, 7, 5, 0)),
-        (H.local_dt(2026, 12, 3, 22, 55, 0), H.local_dt(2026, 12, 3, 23, 5, 0)),
-    ):
-        rig_v = rig_factory(
-            target,
-            boundary[0],
-            initial_states={"bar_epp": {"motion": False, "occupancy": True}},
-        )
-        rig_v.advance_to(boundary[1], step_s=30.0)
-        assert not rig_v.is_occupied("living_room"), (
-            f"[{target}] vacant room with latched occupancy turned on across {boundary[0]}..{boundary[1]}"
-        )
-        assert not rig_v.edges_for("living_room")
-
-
-# --------------------------------------------------------------------------- J13
-def test_j13_laundry_unchanged(consumer: str, j13_golden: dict, rig_factory) -> None:
-    """J13: Laundry inputs (hallway PIR rise with no radar; radar and PIR together; both clearing).
-    Legacy matches frozen golden outputs from legacy_ref; DLS 2 keeps radar+PIR agreement
-    (v3 PIR-only rule is NOT applied to laundry). Expected to PASS on current tree."""
-    if consumer == "legacy":
-        dp = H.load_legacy_module()
-        got = J13.run_j13_legacy(dp)
-        assert got["notes"] == j13_golden["notes"], (
-            f"[legacy] J13 Laundry notifications changed: got {got['notes']}, want {j13_golden['notes']}"
-        )
-        assert got["occ_lines"] == j13_golden["occ_lines"], (
-            f"[legacy] J13 Laundry OCC lines differ from legacy_ref golden:\n"
-            f"  got:  {got['occ_lines']}\n"
-            f"  want: {j13_golden['occ_lines']}"
-        )
-        assert got["lines"] == j13_golden["lines"], (
-            f"[legacy] J13 Laundry full transport lines differ from legacy_ref golden"
-        )
-        return
-
-    # DLS 2 consumer: same three phases on laundry_ep1 (light 568)
-    t0 = H.local_dt(2026, 12, 3, 12, 0, 0)
-    rig = rig_factory("dls2", t0)
-
-    # Phase 1: Hallway PIR rise with no radar -> MUST NOT light 568
-    rig.advance_by(10.0)
-    rig.set_binary("laundry_ep1", "pir", True)
-    rig.advance_by(10.0)
-    rig.set_binary("laundry_ep1", "pir", False)
-    rig.advance_by(10.0)
-    assert not rig.light_on_commands("laundry"), (
-        "[dls2] J13 Laundry turned on from hallway PIR alone (v3 PIR-only rule must NOT apply to laundry)"
-    )
-
-    # Phase 2: Radar + PIR together -> light 568 turns on
-    t_both = rig.now_epoch
-    rig.set_binary("laundry_ep1", "mmwave", True)
-    rig.set_binary("laundry_ep1", "pir", True)
-    rig.advance_by(5.0)
-    assert rig.light_on_commands("laundry", since=t_both), (
-        "[dls2] J13 Laundry failed to turn on when mmwave + PIR agreed"
-    )
-    assert rig.light_level("laundry") > 0
-
-    # PIR falls while mmwave holds -> stays lit
-    rig.advance_by(15.0)
-    rig.set_binary("laundry_ep1", "pir", False)
-    rig.advance_by(20.0)
-    assert rig.light_level("laundry") > 0
-
-    # Phase 3: Both clearing -> turns off after laundry off_delay (60 s) + fade
-    rig.set_binary("laundry_ep1", "mmwave", False)
-    rig.advance_by(120.0, step_s=5.0)
-    assert rig.light_level("laundry") == 0.0, "[dls2] J13 Laundry did not turn off after both cleared"
-
-
-# --------------------------------------------------------------------------- J14
-def test_j14_removed_keys_rejected(consumer: str, tmp_path: Path) -> None:
-    """J14: A config carrying each removed key in spec section 3.4, one at a time,
-    must fail to load with an error naming the key."""
-    if consumer == "legacy":
-        dp = H.load_legacy_module()
-        base = {
-            "rooms": {
-                "LivingRoom": {
-                    "sources": ["esp"],
-                    "esp": [{"host": "bar-epp.test", "class": "xy", "pir": "motion", "presence": "occupancy"}],
-                }
-            }
-        }
-        cases: list[tuple[str, Any]] = [
-            ("night.stuckOnMin", lambda d: d["rooms"]["LivingRoom"].update({"night": {"from": "23:00", "to": "07:00", "stuckOnMin": 10}})),
-            ("restoreHoldSec", lambda d: d["rooms"]["LivingRoom"].update({"restoreHoldSec": 60})),
-            ("nightPir", lambda d: d["rooms"]["LivingRoom"]["esp"][0].update({"nightPir": False})),
-        ]
-        failures: list[str] = []
-        for label, mut in cases:
-            doc = copy.deepcopy(base)
-            mut(doc)
-            p = tmp_path / f"rooms_{label.replace('.', '_')}.json"
-            p.write_text(json.dumps(doc), encoding="utf-8")
-            try:
-                dp.load_rooms(str(p), log=lambda *_: None)
-            except Exception as exc:
-                msg = str(exc)
-                key_leaf = label.split(".")[-1]
-                if label not in msg and key_leaf not in msg:
-                    failures.append(f"{label}: raised {type(exc).__name__}({msg!r}) without naming key")
-            else:
-                failures.append(f"{label}: load_rooms accepted removed key instead of raising")
-        assert not failures, "[legacy] J14 removed-key rejections failed:\n  " + "\n  ".join(failures)
-        return
-
-    # DLS 2 consumer: load_config_dict must reject every removed key in spec 3.4
-    try:
-        from dls.config import ConfigError, load_config_dict
-    except Exception as exc:
-        pytest.fail(f"dls.config not importable ({type(exc).__name__}: {exc})", pytrace=False)
-
-    base_v3 = H.build_v3_house_dict()
-    dls2_cases: list[tuple[str, Any]] = [
-        # Pre-v1
-        ("on_evidence", lambda d: d.update({"on_evidence": {"agree_window": "5s"}})),
-        ("agree_window", lambda d: d.update({"on_evidence": {"agree_window": "5s"}})),
-        ("night_gate", lambda d: d.update({"on_evidence": {"night_gate": "60s"}})),
-        ("sensor_night", lambda d: d.update({"sensor_night": {"from": "23:00", "to": "07:00", "stuck": "10m"}})),
-        ("night_pir", lambda d: d["sensors"]["bar_epp"].update({"night_pir": "ignore"})),
-        ("evidence", lambda d: d["sensors"]["bar_epp"].update({"evidence": ["track"]})),
-        ("static_trust", lambda d: d["sensors"]["bar_epp"].update({"static_trust": "10m"})),
-        # v1
-        ("entry_zones", lambda d: d["rooms"]["living_room"].update({"entry_zones": []})),
-        ("day_on", lambda d: d["rooms"]["living_room"].update({"day_on": "pir"})),
-        ("probe", lambda d: d["rooms"]["living_room"].update({"probe": "30s"})),
-        ("unconfirmed_max", lambda d: d["rooms"]["living_room"].update({"unconfirmed_max": "5m"})),
-        ("still_max", lambda d: d["rooms"]["living_room"].update({"still_max": "2h"})),
-        ("mask_dwell", lambda d: d["rooms"]["living_room"].update({"mask_dwell": "10m"})),
-        ("exit_grace_s", lambda d: d["rooms"]["living_room"].update({"exit_grace_s": 30})),
-        # v2 top-level presence block + each key inside it
-        ("presence", lambda d: d.update({"presence": {}})),
-        ("night", lambda d: d.update({"presence": {"night": {"from": "23:00", "to": "07:00"}}})),
-        ("frame_ms", lambda d: d.update({"presence": {"frame_ms": 250}})),
-        ("jump_max_m", lambda d: d.update({"presence": {"jump_max_m": 1.5}})),
-        ("pir_pair_s", lambda d: d.update({"presence": {"pir_pair_s": 5}})),
-        ("confirm_travel_m", lambda d: d.update({"presence": {"confirm_travel_m": 0.5}})),
-        ("reacq_radius_m", lambda d: d.update({"presence": {"reacq_radius_m": 1.0}})),
-        ("handoff_s", lambda d: d.update({"presence": {"handoff_s": 10}})),
-        ("moving_min_m", lambda d: d.update({"presence": {"moving_min_m": 0.4}})),
-        ("move_window_s", lambda d: d.update({"presence": {"move_window_s": 10}})),
-        ("no_evidence_grace_s", lambda d: d.update({"presence": {"no_evidence_grace_s": 30}})),
-        ("position_missing_s", lambda d: d.update({"presence": {"position_missing_s": 60}})),
-        ("long_hold_alert", lambda d: d.update({"presence": {"long_hold_alert": "4h"}})),
-        # v2 per-sensor & per-room
-        ("static", lambda d: d["sensors"]["bar_epp"].update({"static": "static_presence"})),
-        ("targets", lambda d: d["sensors"]["bar_epp"].update({"targets": 3})),
-        ("ghost_masks", lambda d: d["rooms"]["living_room"].update({"presence": {"ghost_masks": []}})),
-    ]
-
-    failures = []
-    for key_name, mut in dls2_cases:
-        doc = copy.deepcopy(base_v3)
-        mut(doc)
-        try:
-            load_config_dict(doc)
-        except ConfigError as exc:
-            msg = str(exc)
-            if key_name not in msg and "presence" not in msg:
-                failures.append(f"{key_name}: raised ConfigError({msg!r}) without naming key")
-        except Exception as exc:
-            failures.append(f"{key_name}: raised {type(exc).__name__} instead of ConfigError: {exc}")
+        rig.at(H.clock(hour))
+        for entity in (PRESENCE, "static_presence", "tracking_presence", "mmwave_presence"):
+            rig.binary(SENSOR, entity, True)
+        rig.advance(60, step=10)
+        _dark(rig)
+        for entity in (PRESENCE, "static_presence", "tracking_presence", "mmwave_presence"):
+            rig.binary(SENSOR, entity, False)
+
+
+def test_j03_replay_first_on_is_2324_pir(target, rig_factory):
+    start = H.local_dt(2026, 12, 2, 23)
+    end = H.local_dt(2026, 12, 2, 23, 25)
+    initial, rows = H.replay(start, end)
+    expected = H.replay_edges(initial, rows)
+    assert len(expected) == 1 and expected[0][1] == "on"
+    t, _ = expected[0]
+    assert datetime.fromtimestamp(t, H.HOME_TZ).strftime("%H:%M") == "23:24"
+    ghost = rig_factory(target, start, states={SENSOR: initial})
+    ghost.replay(row for row in rows if row.epoch < t)
+    _dark(ghost)
+    ghost.replay(row for row in rows if row.epoch >= t)
+    if isinstance(ghost, H.Dls2Rig):
+        ghost.advance(1)
+        assert any(cmd.value > 0 and cmd.time.timestamp() <= t + 2
+                   for cmd in ghost.commands(t, delivered=True)), "recorded PIR did not start the light"
+    _replay_edges(ghost, expected)
+
+
+def test_j03_replay_latched_night_stays_dark(target, rig_factory):
+    # Start during the recorded latch and replay a night span without PIR.
+    start = H.local_dt(2026, 12, 3, 0, 30)
+    end = H.local_dt(2026, 12, 3, 4, 30)
+    initial, rows = H.replay(start, end)
+    assert initial[PRESENCE] is True and initial[PIR] is False
+    assert not any(row.entity == PIR and row.value for row in rows)
+    latched = rig_factory(target, start, states={SENSOR: initial})
+    latched.replay(rows)
+    latched.at(end)
+    _dark(latched)
+
+
+def test_j04_napper_presence_holds_hours(target, rig_factory):
+    rig = rig_factory(target, H.clock(13, 59, 59))
+    _lit(rig)
+    rig.binary(SENSOR, PIR, False)
+    still = rig.t
+    for minutes in (0, 30, 60, 120, 180, 245, 300):
+        rig.at(still + minutes * 60)
+        assert rig.people(), f"still sitter dropped after {minutes} min of presence"
+        if isinstance(rig, H.Dls2Rig):
+            assert rig.level() == LEVEL
+    assert not [edge for edge in rig.edges() if edge.t >= still]
+    assert rig.reason() == "presence"
+
+
+@pytest.mark.parametrize("night", [2, 3])
+def test_j05_bedroom_replay_follows_sensor(target, rig_factory, night):
+    hours = {2: (22, 38, 7, 30), 3: (22, 40, 8, 4)}
+    hour, minute, end_hour, end_minute = hours[night]
+    start = H.local_dt(2026, 12, night, hour, minute)
+    end = H.local_dt(2026, 12, night + 1, end_hour, end_minute)
+    sid, room = "bedroom_epp", "upstairs"
+    initial, rows = H.replay(start, end, sid)
+    expected = H.replay_edges(initial, rows)
+    assert {"on", "release"} == {kind for _, kind in expected}
+    doc = H.house(room=room, sensors={sid: H.sensor(sid)})
+    rig = rig_factory(target, start, document=doc, states={sid: initial})
+    rig.replay(rows)
+    _replay_edges(rig, expected, room)
+
+
+@pytest.mark.parametrize("pulse", [False, True], ids=["clear", "one-sample-clear"])
+def test_j06_release_when_both_false(target, rig_factory, pulse):
+    rig = rig_factory(target, H.clock(14))
+    _lit(rig)
+    rig.binary(SENSOR, PIR, False)
+    assert rig.people(), "PIR clear alone released a present room"
+    t = rig.t
+    rig.binary(SENSOR, PRESENCE, False)
+    if pulse:
+        rig.advance(1)
+        rig.binary(SENSOR, PRESENCE, True)
+    if isinstance(rig, H.Dls2Rig):
+        rig.at(t + H.OFF_DELAY - 1)
+        assert rig.level() == LEVEL, "light dropped before the off delay"
+        rig.at(t + H.OFF_DELAY + 1)
+        assert any(cmd.value == 0 for cmd in rig.commands(t)), "off delay did not lead to vacancy fade"
+    assert not rig.people(), "presence-only re-rise cancelled the release"
+    _edge(rig, t, "release")
+
+
+@pytest.mark.parametrize("phase", ["at-target", "below-target", "vacancy-fade", "100s-after-fade"])
+def test_j06_gradual_return(rig_factory, phase):
+    doc = H.house(lifx=True)
+    if phase == "below-target":
+        doc["profiles"]["judge"]["fade_in"] = "20s"
+    rig = rig_factory("dls2", H.clock(14), document=doc)
+    _lit(rig)
+    rig.binary(SENSOR, PIR, False)
+    rig.binary(SENSOR, PRESENCE, False)
+    if phase in ("vacancy-fade", "100s-after-fade"):
+        rig.advance(H.OFF_DELAY + 1)
+        fades = [cmd for cmd in rig.commands(delivered=True) if cmd.value == 0]
+        assert fades, "no vacancy fade after the off delay"
+        if phase == "100s-after-fade":
+            fade_end = fades[0].time.timestamp() + fades[0].fade_ms / 1000
+            rig.at(fade_end + 100)
         else:
-            failures.append(f"{key_name}: load_config_dict accepted removed key instead of raising ConfigError")
+            rig.advance(10)
+    else:
+        rig.advance(1)
+    before = rig.level()
+    t = rig.t
+    rig.binary(SENSOR, PIR, True)
+    rig.binary(SENSOR, PRESENCE, True)
+    rig.advance(2)
+    cmds = rig.commands(t)
+    if phase == "at-target":
+        assert before == LEVEL
+        assert cmds == [], "return sent a redundant command to an at-target light"
+    else:
+        assert before < LEVEL
+        assert [(cmd.value, cmd.fade_ms, bool(cmd.priority)) for cmd in cmds] == [(LEVEL, 30_000, False)]
+        rig.advance(30)
+        assert rig.level() == LEVEL
+    assert rig.people()
+    _edge(rig, t, "on")
 
-    assert not failures, "[dls2] J14 removed-key rejections failed:\n  " + "\n  ".join(failures)
+
+def test_j07_pir_only_cat_burst(target, rig_factory):
+    start = H.local_dt(2026, 12, 3, 23, 30)
+    end = H.local_dt(2026, 12, 4, 2, 10)
+    initial, rows = H.replay(start, end)
+    expected = H.replay_edges(initial, rows)
+    assert sum(kind == "on" for _, kind in expected) >= 5
+    doc = H.house()
+    doc["profiles"]["judge"]["night_glide_from"] = "23:30"
+    rig = rig_factory(target, start, document=doc, states={SENSOR: initial})
+    rig.replay(rows)
+    rig.at(end)
+    if isinstance(rig, H.Dls2Rig):
+        last_release = float("-inf")
+        for t, kind in expected:
+            if kind == "release":
+                last_release = t
+            # When an earlier vacancy fade has finished, the new rise must
+            # start a dark light. Otherwise the occupancy edge is sufficient.
+            elif t >= last_release + 61:
+                assert any(
+                    cmd.value > 0 and cmd.time.timestamp() <= t + 2
+                    for cmd in rig.commands(t, delivered=True)
+                ), "cat PIR did not start a dark light within 2 s"
+        assert rig.level() == 0, "light did not go off after the last cat burst"
+    _replay_edges(rig, expected)
 
 
-# --------------------------------------------------------------------------- J15
-def test_j15_dls1_dls2_parity(rig_factory) -> None:
-    """J15: Full 2026-12-02 20:14 -> 2026-12-04 08:04 CSV replay through both consumers
-    (and presence_core) -> identical on/release edge sequences per room."""
-    rows = H.load_replay_csv()
-    start = H.local_dt(2026, 12, 2, 20, 14, 0)
-    end = H.local_dt(2026, 12, 4, 8, 4, 0)
-    carried, span = H.slice_replay(rows, start=start, end=end, sensors={"bar_epp", "bedroom_epp"})
-    init = {
-        "bar_epp": carried.get("bar_epp", {"motion": False, "occupancy": False}),
-        "bedroom_epp": carried.get("bedroom_epp", {"motion": False, "occupancy": False}),
+def test_j07_scripted_pir_only_bursts(target, rig_factory):
+    # The capture also reports occupancy highs. Use separate scripted PIR-only
+    # bursts at the five times named in the table, with presence held False.
+    times = [H.clock(23, 40), H.clock(23, 43)] + [
+        H.local_dt(2026, 12, 4, hour, minute)
+        for hour, minute in ((1, 36), (2, 0), (2, 1))
+    ]
+    doc = H.house()
+    doc["profiles"]["judge"]["night_glide_from"] = "23:30"
+    rig = rig_factory(target, H.clock(23, 30), document=doc)
+    for when in times:
+        rig.at(when)
+        rise = rig.t
+        rig.binary(SENSOR, PIR, True)
+        _first_on(rig, rise)
+        rig.at(rise + 5)
+        rig.binary(SENSOR, PIR, False)
+        _edge(rig, rise + 5, "release")
+        if isinstance(rig, H.Dls2Rig):
+            rig.at(rise + 34)
+            assert rig.level() == LEVEL
+            rig.at(rise + 36, step=1)
+            assert any(cmd.value == 0 for cmd in rig.commands(rise + 35))
+            # The later 02:01 burst can arrive as the 30 s vacancy fade ends.
+
+
+def test_j08_ghost_after_real_period_stays_lit(target, rig_factory):
+    start = H.local_dt(2026, 12, 2, 23)
+    end = H.local_dt(2026, 12, 3, 21, 45)
+    initial, rows = H.replay(start, end)
+    expected = H.replay_edges(initial, rows)
+    assert expected and expected[0][1] == "on"
+    rig = rig_factory(target, start, states={SENSOR: initial})
+    for check in (H.local_dt(2026, 12, 3, 0, 30), H.local_dt(2026, 12, 3, 12), end):
+        rig.replay(row for row in rows if rig.t <= row.epoch <= check.timestamp())
+        rig.at(check)
+        assert rig.people(), "a real lit period ended despite asserted presence"
+        if isinstance(rig, H.Dls2Rig):
+            assert rig.level() == LEVEL
+    _replay_edges(rig, expected)
+
+
+@pytest.mark.parametrize("inventory", [True, None], ids=["latched-ghost", "up-before-inventory"])
+def test_j09_reconnect_latched_ghost_no_on(target, rig_factory, inventory):
+    rig = rig_factory(target, H.clock(14))
+    rig.advance(5)
+    rig.down(SENSOR)
+    rig.advance(2)
+    if inventory:
+        rig.connect(SENSOR, {PRESENCE: True, "static_presence": True, PIR: False})
+    else:
+        rig.connect(SENSOR, {PIR: True, PRESENCE: True}, entities=None)
+    rig.advance(75)
+    # Prove baseline suppression while still accepting the next real transition.
+    _dark(rig)
+    rig.binary(SENSOR, PIR, False)
+    t = rig.t
+    rig.binary(SENSOR, PIR, True)
+    _first_on(rig, t)
+
+
+@pytest.mark.parametrize("fault", ["link", "unknown"])
+@pytest.mark.parametrize("recover_after", [120, 600])
+def test_j10_sensor_down_grace_then_fallback(target, rig_factory, fault, recover_after):
+    doc = H.house(hours="18:00..22:00")
+    rig = rig_factory(target, H.clock(14), document=doc)
+    _lit(rig)
+    rig.binary(SENSOR, PIR, False)
+    dropped = rig.t
+    if fault == "link":
+        rig.down(SENSOR)
+    else:
+        rig.binary(SENSOR, PRESENCE, None)
+    rig.at(dropped + min(recover_after, 179))
+    assert rig.people(), "the lit room did not survive the 3 min grace"
+    grace_reason = rig.reason()
+    if isinstance(rig, H.Dls2Rig):
+        assert rig.level() == LEVEL
+    if recover_after == 600:
+        rig.at(dropped + 180)
+        if isinstance(rig, H.CoreRig):
+            assert rig.mode() == "fallback"
+        if isinstance(rig, H.Dls2Rig):
+            rig.advance(60)
+            assert rig.level() == 0, "after 3 min the known outside-hours schedule must take over"
+        assert [(e.t, e.kind) for e in rig.edges() if e.kind == "to_fallback"] == [
+            (dropped + 180, "to_fallback")
+        ]
+    else:
+        assert not [e for e in rig.edges() if e.kind == "to_fallback"]
+    rig.at(dropped + recover_after)
+    if fault == "link":
+        rig.connect(SENSOR, {PIR: False, PRESENCE: True})
+    else:
+        rig.binary(SENSOR, PRESENCE, True)
+    if recover_after == 120:
+        assert rig.people(), "healthy sensor failed to resume its pre-drop hold"
+        assert rig.reason() == "presence"
+    else:
+        assert any(e.t == dropped + recover_after and e.kind == "to_sensor" for e in rig.edges())
+        if isinstance(rig, H.CoreRig):
+            assert rig.mode() == "sensor"
+        if isinstance(rig, H.Dls2Rig):
+            assert rig.level() == 0 and not rig.people(), "dark recovery needs a new PIR edge"
+    assert grace_reason == ("link_down" if fault == "link" else "unknown")
+    assert not any("presence_sensor_down" in a for a in rig.alerts())
+
+
+@pytest.mark.parametrize("start_level", [0, LEVEL])
+def test_j10_no_hours_leaves_light_alone(rig_factory, start_level):
+    sid, room = "laundry_ep1", "laundry"
+    doc = H.house(room=room, sensors={sid: H.sensor(sid, "nopos", "pir", "mmwave")})
+    doc["rooms"][room]["robot"] = {"name": "Laundry", "dark": 18, "level": 35}
+    doc["rooms"][room]["dls_key"] = "Laundry"
+    doc["scenes"] = {"Laundry": {"rooms": [room], "Low": {LIGHT: 25}}}
+    states = {sid: {"pir": False, "mmwave": start_level > 0}}
+    rig = rig_factory("dls2", H.clock(20), document=doc, states=states, levels={LIGHT: start_level})
+    rig.advance(4)
+    dropped = rig.t
+    rig.down(sid)
+    rig.advance(181, step=10)
+    rig.inject(RobotEvent(room, True))
+    rig.advance(2 * 3600 + 60, step=30)
+    assert rig.commands(dropped) == [], "without hours, sensor loss and robot may not change this light"
+    assert rig.level() == start_level
+    rig.inject(SceneEvent("Laundry", "Low"))
+    rig.advance(4)
+    assert rig.level() == 25, "manual keypad scene must still work in fallback"
+    assert any(e.kind == "to_fallback" and e.t == dropped + 180 for e in rig.edges(room)), (
+        "no-hours room did not publish fallback at 3 min"
+    )
+
+
+def test_j10_fused_room_uses_healthy_sensor(target, rig_factory):
+    other = "second_epp"
+    doc = H.house(hours="18:00..22:00", sensors={SENSOR: H.sensor(), other: H.sensor(other)})
+    rig = rig_factory(target, H.clock(14), document=doc)
+    _lit(rig)
+    rig.binary(SENSOR, PIR, False)
+    rig.binary(other, PRESENCE, True)
+    rig.down(SENSOR)
+    rig.advance(240, step=10)
+    assert rig.people(), "a healthy second sensor kept seeing the person"
+    assert not any(edge.kind == "to_fallback" for edge in rig.edges())
+    release = rig.t
+    rig.binary(other, PRESENCE, False)
+    _edge(rig, release, "release")
+    rig.binary(other, PIR, True)
+    _edge(rig, rig.t, "on")
+    rig.down(other)
+    start = rig.t
+    rig.advance(180)
+    assert any(e.kind == "to_fallback" and e.t == start + 180 for e in rig.edges())
+
+@pytest.mark.parametrize("sensor_class", ["xy", "nopos-nopir"])
+@pytest.mark.parametrize("lit", [False, True], ids=["vacant", "lit"])
+def test_j11_missing_declared_entity_is_down(target, rig_factory, sensor_class, lit):
+    pir = PIR if sensor_class == "xy" else None
+    doc = H.house(sensors={SENSOR: H.sensor(sensor_class=sensor_class, pir=pir)})
+    initial = {} if pir is None else {pir: False}
+    rig = rig_factory(
+        target, H.clock(2), document=doc,
+        states={SENSOR: {**initial, PRESENCE: lit}},
+        levels={LIGHT: LEVEL} if lit else {},
+    )
+    rig.advance(5)
+    start = rig.t
+    rig.connect(SENSOR, {**initial, "tracking_presence": True}, entities=set(initial) | {"tracking_presence"})
+    if pir is not None:
+        rig.binary(SENSOR, PIR, True)
+        rig.binary(SENSOR, PIR, False)
+    if lit:
+        assert not any(e.kind == "release" and e.t >= start for e in rig.edges())
+        if isinstance(rig, H.Dls2Rig):
+            assert rig.level() == LEVEL
+    else:
+        _dark(rig)
+
+    capability = f"presence_capability_missing{{sensor={SENSOR}}}"
+    down = f"presence_sensor_down{{sensor={SENSOR}}}"
+    assert {capability, down} <= rig.alerts(), "missing entity did not mark the sensor down"
+    before = list(rig.edges())
+    # These are read-only scrapes at one clock instant. The down grace still
+    # has to expire at the original deadline after the scrapes.
+    if isinstance(rig, H.Dls2Rig):
+        samples = [rig.scrape_metrics() for _ in range(100)]
+        assert all(sample == samples[0] for sample in samples)
+        assert str(samples[0]).count(capability) == 1
+    else:
+        assert all({capability, down} <= rig.alerts() for _ in range(100))
+    assert rig.edges() == before
+    rig.at(start + 180)
+    assert any(e.kind == "to_fallback" and e.t == start + 180 for e in rig.edges())
+    if isinstance(rig, H.Dls2Rig):
+        assert rig.alert_changes.count((capability, True)) == 1
+    rig.connect(SENSOR, {**initial, PRESENCE: False, "tracking_presence": True})
+    if isinstance(rig, H.Dls2Rig):
+        rig.advance(60)
+        assert rig.level() == 0, "tracking presence held the light with both declared roles clear"
+    assert not rig.people(), "tracking presence held a room with all declared roles clear"
+    assert not {capability, down} & rig.alerts()
+
+
+@pytest.mark.parametrize("present", [False, True], ids=["clear-on-return", "present-on-return"])
+def test_j11_down_vacant_uses_hours_only_after_grace(rig_factory, present):
+    doc = H.house(hours="01:00..03:00")
+    rig = rig_factory("dls2", H.clock(2), document=doc)
+    rig.advance(1)
+    t = rig.t
+    rig.down(SENSOR)
+    rig.at(t + 179)
+    _dark(rig)
+    rig.at(t + 180)
+    rig.advance(5)
+    assert rig.level() == LEVEL, "vacant dropped room did not turn on during fallback hours"
+    assert any(e.kind == "to_fallback" and e.t == t + 180 for e in rig.edges())
+    assert f"presence_sensor_down{{sensor={SENSOR}}}" in rig.alerts()
+    assert not any("sensors unavailable" in message.lower() for message in rig.alerts())
+    t = rig.t
+    rig.connect(SENSOR, {PIR: False, PRESENCE: present})
+    rig.advance(60)
+    assert rig.level() == (LEVEL if present else 0), "recovering sensor did not take over from lit schedule"
+    assert rig.people() is present
+    assert not [e for e in rig.edges() if e.kind == "on" and e.t >= t]
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "lit"),
+    [
+        (H.local_dt(2026, 11, 1, 1, 59, 40), H.local_dt(2026, 11, 1, 1, 1, fold=1), True),
+        (H.clock(23, 59), H.local_dt(2026, 12, 4, 0, 1), True),
+        (H.clock(6, 59), H.clock(7, 1), False),
+        (H.clock(22, 59), H.clock(23, 1), False),
+    ],
+    ids=["dst-fold", "midnight", "07-boundary", "23-boundary"],
+)
+def test_j12_dst_and_midnight(target, rig_factory, start, end, lit):
+    rig = rig_factory(target, start, states={SENSOR: {PIR: False, PRESENCE: True}},
+                      levels={LIGHT: LEVEL} if lit else {})
+    rig.at(end)
+    assert rig.people() is lit
+    assert not rig.edges(), "time-of-day change produced a sensor edge"
+    if isinstance(rig, H.Dls2Rig):
+        assert rig.level() == (LEVEL if lit else 0)
+
+
+@pytest.mark.parametrize("trigger", ["pir", "presence", "unknown"])
+def test_j13_nopos_generic(target, rig_factory, trigger):
+    sid, room = "utility_sensor", "workshop"
+    doc = H.house(room=room, sensors={sid: H.sensor(sid, "nopos", "pir", "present")})
+    rig = rig_factory(target, H.clock(14), document=doc)
+    rig.advance(1)
+    entity = "pir" if trigger == "pir" else "present"
+    if trigger == "unknown":
+        rig.binary(sid, entity, None)
+    t = rig.t
+    rig.binary(sid, entity, True)
+    if trigger == "unknown":
+        rig.advance(2)
+        _dark(rig, room)
+        # Recovery to a high baseline must not poison the next true rise.
+        rig.binary(sid, entity, False)
+        rig.advance(1)
+        t = rig.t
+        rig.binary(sid, entity, True)
+    if isinstance(rig, H.Dls2Rig):
+        rig.advance(2)
+        assert rig.level() > 0, f"nopos {trigger} input did not light a dark room on its real rise"
+    assert rig.people(room)
+    _edge(rig, t, "on", room)
+    rig.advance(1)
+    t = rig.t
+    rig.binary(sid, entity, False)
+    _edge(rig, t, "release", room)
+    if isinstance(rig, H.Dls2Rig):
+        rig.advance(H.OFF_DELAY + 31)
+        assert rig.level() == 0
+
+
+def test_j13_nopos_without_pir(target, rig_factory):
+    doc = H.house(sensors={SENSOR: H.sensor(sensor_class="nopos-nopir", pir=None)})
+    rig = rig_factory(target, H.clock(14), document=doc, states={SENSOR: {PRESENCE: True}})
+    _dark(rig)
+    rig.advance(1)
+    rig.binary(SENSOR, PRESENCE, False)
+    rig.advance(1)
+    t = rig.t
+    rig.binary(SENSOR, PRESENCE, True)
+    _first_on(rig, t)
+    rig.advance(1)
+    rig.binary(SENSOR, PRESENCE, False)
+    _edge(rig, rig.t, "release")
+
+
+REMOVED_KEYS = {
+    "on_evidence": {"agree_window": "5s"},
+    "agree_window": "5s", "night_gate": "60s",
+    "sensor_night": {"from": "23:00", "to": "07:00", "stuck": "10m"},
+    "stuck": "10m", "night_pir": "ignore", "evidence": ["pir"], "static_trust": "5m", "track": "tracking",
+    "entry_zones": [], "day_on": {}, "probe": {}, "unconfirmed_max": "5s", "still_max": "15m",
+    "mask_dwell": "3s", "exit_grace_s": "30s",
+    "night": {}, "frame_ms": 100, "jump_max_m": 1, "pir_pair_s": 2, "confirm_travel_m": 1,
+    "reacq_radius_m": 1, "handoff_s": 2, "moving_min_m": 1, "move_window_s": 8,
+    "no_evidence_grace_s": 10, "position_missing_s": 10, "long_hold_alert": "3h",
+    "static": "static_presence", "targets": [], "ghost_masks": [],
+    "uncertain_off": "60m", "outdoor_lux": {"sensor": "station", "dark": 5, "bright": 30},
+}
+
+
+def _rejection(doc, key, *, sensor_key=False):
+    try:
+        config = load_config_dict(doc, location=H.LOCATION)
+    except ConfigError as exc:
+        diagnostics = [str(exc)]
+    else:
+        # Scoped refusal is allowed by 3.2. It still needs a specific diagnostic.
+        diagnostics = config.alerts
+        assert ROOM not in config.rooms, f"loader accepted {key!r} in a live room: {diagnostics}"
+        if sensor_key:
+            assert SENSOR not in config.sensors
+    assert any(
+        re.search(rf"\b{re.escape(key)}\b", message, re.IGNORECASE) and "removed" in message.lower()
+        for message in diagnostics
+    ), f"loader did not identify removed key {key!r}: {diagnostics}"
+
+
+@pytest.mark.parametrize("key", REMOVED_KEYS)
+@pytest.mark.parametrize("level", ["root", "sensor", "room", "profile"])
+def test_j14_removed_keys_rejected(level, key):
+    doc = H.house()
+    if not H.NATIVE_CORE:
+        doc = H.baseline_document(doc)
+    blocks = {"root": doc, "sensor": doc["sensors"][SENSOR],
+              "room": doc["rooms"][ROOM], "profile": doc["profiles"]["judge"]}
+    blocks[level][key] = REMOVED_KEYS[key]
+    _rejection(doc, key, sensor_key=level == "sensor")
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "value"),
+    [("daylight", "lux", SENSOR), ("robot", "lux", SENSOR), ("lights", "enabled", False),
+     ("root", "presence", {"frame_ms": 100}), ("room", "presence", {"ghost_masks": []}),
+     ("profile", "presence", {"ghost_masks": []})],
+    ids=["daylight.lux", "robot.lux", "light.enabled", "presence", "room.presence", "profile.presence"],
+)
+def test_j14_removed_context_keys_rejected(section, key, value):
+    doc = H.house()
+    if not H.NATIVE_CORE:
+        doc = H.baseline_document(doc)
+    room = doc["rooms"][ROOM]
+    if section == "root":
+        doc[key] = value
+    elif section == "room":
+        room[key] = value
+    elif section == "profile":
+        doc["profiles"]["judge"][key] = value
+    elif section == "lights":
+        room[section] = [{"id": LIGHT, key: value}]
+    else:
+        room[section] = {"dark": 2, key: value}
+        room[section].update({"bright": 12} if section == "daylight" else {"name": "Workshop", "level": 35})
+    _rejection(doc, key)
+
+
+@pytest.mark.parametrize("container", ["sensors", "rooms"])
+def test_j14_bad_container_reports_config_error(container):
+    doc = H.house()
+    doc[container] = ["malformed"]
+    try:
+        load_config_dict(doc, location=H.LOCATION)
+    except ConfigError as exc:
+        assert container in str(exc)
+    except (AttributeError, TypeError) as exc:
+        pytest.fail(f"{container} list caused {type(exc).__name__} instead of a configuration error", pytrace=False)
+    else:
+        pytest.fail(f"loader accepted a list for {container}", pytrace=False)
+
+
+@pytest.mark.parametrize("problem", ["class", "host"])
+def test_j14_invalid_declaration_refuses_room_only(problem):
+    doc = H.house()
+    doc["sensors"]["good"] = H.sensor("good")
+    doc["rooms"]["good_room"] = {"profile": "judge", "source": "sensor", "lights": [102], "sensors": ["good"]}
+    if problem == "class":
+        doc["sensors"][SENSOR].pop("class")
+    else:
+        doc["sensors"]["duplicate"] = H.sensor("duplicate")
+        doc["sensors"]["duplicate"]["host"] = doc["sensors"][SENSOR]["host"]
+        doc["rooms"]["duplicate_room"] = {**doc["rooms"][ROOM], "sensors": ["duplicate"], "lights": [103]}
+    if not H.NATIVE_CORE:
+        doc = H.baseline_document(doc)
+    try:
+        config = load_config_dict(doc, location=H.LOCATION)
+    except ConfigError as exc:
+        assert problem == "host" and "host" in str(exc).lower()
+        return
+    assert "good_room" in config.rooms
+    if problem == "class":
+        assert SENSOR not in config.sensors and ROOM not in config.rooms
+    else:
+        assert len({SENSOR, "duplicate"} & config.sensors.keys()) <= 1
+        assert len({ROOM, "duplicate_room"} & config.rooms.keys()) <= 1
+    assert any(problem in message and ("duplicate" in message or SENSOR in message) for message in config.alerts)
+
+
+def test_j14_sensor_room_may_omit_hours():
+    doc = H.house()
+    if not H.NATIVE_CORE:
+        doc = H.baseline_document(doc)
+    config = load_config_dict(doc, location=H.LOCATION)
+    assert ROOM in config.rooms, f"valid sensor room without hours was refused: {config.alerts}"
+    assert config.rooms[ROOM].hours is None
+
+
+@pytest.mark.parametrize(
+    "name", ["DLS2_TRACK_DISTANCE_M", "DLS2_TRACK_WINDOW_S", "UNKNOWN_DEGRADED_SEC", "DEGRADED_VACANT_AFTER"],
+)
+def test_j14_removed_environment_setting_is_logged_and_ignored(name, caplog, monkeypatch):
+    from dls2rt.runtime import Runtime
+
+    monkeypatch.setenv(name, "not-a-number")
+    with caplog.at_level("INFO"):
+        try:
+            Runtime.from_env(notify=lambda *args: None)
+        except ValueError as exc:
+            pytest.fail(f"{name} was parsed instead of ignored: {exc}", pytrace=False)
+    assert any(name in rec.message and "removed" in rec.message.lower() for rec in caplog.records), (
+        f"runtime did not log {name} as removed"
+    )
+
+@pytest.mark.parametrize(
+    ("level", "present"),
+    [(LEVEL, True), (LEVEL, False), (0, True)],
+    ids=["lit-present", "lit-vacant", "dark-present"],
+)
+def test_j16_startup_reads_real_state(rig_factory, level, present):
+    rig = rig_factory("dls2", H.clock(14), levels={LIGHT: level}, states={SENSOR: {PIR: False, PRESENCE: present}})
+    rig.advance(60)
+    if level and present:
+        assert rig.level() == level and rig.people(), "a lit, present room failed to continue its lit period"
+        assert rig.reason() == "presence"
+        assert not _edges(rig), "continuation after SNAP is not a fresh PIR edge"
+    elif level:
+        assert rig.level() == 0 and not rig.people(), "startup did not fade the vacant lit room off"
+        assert any(cmd.value == 0 and cmd.fade_ms == 30_000 for cmd in rig.commands())
+    else:
+        _dark(rig)
+        t = rig.t
+        rig.binary(SENSOR, PIR, True)
+        _first_on(rig, t)
+
+
+def test_j16_restart_uses_snap_over_prior_lit_period(rig_factory):
+    rig = rig_factory("dls2", H.clock(14), persist=True)
+    _lit(rig)
+    assert rig.level() == LEVEL
+    rig.binary(SENSOR, PIR, False)
+    t = rig.t
+    # Lamps lost power while the brain was down. A persisted visit must not
+    # re-light them when physical state disagrees and radar is still high.
+    rig.restart(levels={LIGHT: 0}, states={SENSOR: {PIR: False, PRESENCE: True}})
+    rig.advance(60)
+    assert rig.level() == 0 and not rig.people(), "saved visit overrode a dark physical SNAP"
+    assert not any(cmd.value > 0 for cmd in rig.commands(t))
+
+
+def test_j16_never_connected_is_down_from_startup(rig_factory):
+    doc = H.house(hours="14:00..16:00")
+    rig = rig_factory("dls2", H.clock(14), document=doc, states={})
+    started = rig.t
+    initial_alerts = rig.alerts()
+    rig.advance(179, step=10)
+    _dark(rig)
+    rig.advance(6)
+    assert rig.level() == LEVEL, "sensor absent at boot did not start its 3 min grace at boot"
+    assert f"presence_sensor_down{{sensor={SENSOR}}}" in initial_alerts
+    assert any(e.kind == "to_fallback" and e.t == started + 180 for e in rig.edges())
+
+
+@pytest.mark.parametrize(
+    ("hour", "minute", "level"),
+    [(6, 30, 8), (6, 55, 15), (9, 0, 0)],
+    ids=["mid-ramp", "quiet-after-wake", "outside-window"],
+)
+def test_j16_late_start_wake_uses_clock_level(rig_factory, hour, minute, level):
+    sid, room = "bedroom_epp", "upstairs"
+    doc = H.house(room=room, sensors={sid: H.sensor(sid)}, wake=True, lifx=True)
+    rig = rig_factory("dls2", H.clock(hour, minute), document=doc)
+    rig.advance(2)
+    assert rig.level() == level, f"late start at {hour:02}:{minute:02} did not come up at {level}%"
+    if level:
+        first = rig.commands(delivered=True)[0]
+        assert first.value == level and first.fade_ms <= 1000, "startup replayed a missed wake fade"
+    else:
+        _dark(rig, room)
+    if hour == 6 and minute == 55:
+        rig.at(H.clock(6, 59, 59))
+        assert rig.level() == 15
+        rig.at(H.clock(7, 15, 1), step=1)
+        assert rig.level() == 0, "late wake did not run its quiet end"
+
+
+def test_j17_offline_light_back_in_line(rig_factory):
+    doc = H.house(lifx=True)
+    doc["rooms"][ROOM]["lights"] = [LIGHT, LIGHT + 1]
+    doc["profiles"]["judge"].update(
+        interp="step", curve=[["00:00", 40], ["14:01", LEVEL], ["20:00", 40]],
+    )
+    rig = rig_factory("dls2", H.clock(14), document=doc)
+    _lit(rig)
+    rig.binary(SENSOR, PIR, False)
+    rig.advance(1)
+    assert rig.level() == 40, "scripted occupied light must start at the old curve level"
+    went_offline = rig.t
+    rig.physical_report(LIGHT, None)
+    rig.advance(300, step=5)
+    # The peer shows drift is active and the target rose while the light was offline.
+    assert rig.level(LIGHT + 1) > 40
+    assert rig.commands(went_offline) == [] and rig.commands(went_offline, kind="CCT") == []
+    returned = rig.t
+    rig.physical_report(LIGHT, 100)
+    rig.advance(2)
+    assert [cmd.value for cmd in rig.commands(returned)] == [LEVEL], (
+        "the report at 100% was treated as a hand or failed to converge to the room target immediately"
+    )
+    rig.advance(35)
+    assert rig.level() == LEVEL
+
+
+@pytest.mark.parametrize("source", ["room-lux", "fresh-weather", "missing-weather", "stale-weather"])
+def test_j18_daylight_chain(rig_factory, source):
+    from astral import Observer
+    from astral.sun import elevation
+
+    doc = H.house()
+    doc["outdoor_estimate"] = {"dark": 0, "bright": 22_000}
+    doc["rooms"][ROOM]["daylight"] = {"dark": 2, "bright": 12}
+    doc["profiles"]["judge"]["daylight"] = True
+    rig = rig_factory("dls2", H.clock(8, 30), document=doc)
+    if source == "room-lux":
+        rig.weather(rig.now, 140)
+        rig.lux(7)
+        expected = 30  # Room factor (12 - 7) / (12 - 2), on a 60% curve.
+    elif source == "fresh-weather":
+        rig.weather(rig.now, 140)
+        expected = 18  # Outdoor factor (22,000 - 140 * 110) / 22,000.
+    else:
+        expected = None
+    rig.advance(31)
+    if source == "stale-weather":
+        rig.weather(rig.now - timedelta(hours=5, minutes=59), 140)
+        _walk_in_at_daylight_level(rig, 18, "sample before expiry")
+        rig.binary(SENSOR, PIR, False)
+        rig.binary(SENSOR, PRESENCE, False)
+        rig.advance(210)  # Expire the weather sample and the vacancy-restore window.
+        assert rig.level() == 0
+    if expected is None:
+        angle = elevation(Observer(40, -75), rig.now, with_refraction=False)
+        assert 0 < angle < 20, "the test time must distinguish a sun factor from 0 and 1"
+        expected = int(LEVEL * (1 - angle / 20) + 0.5)
+    _walk_in_at_daylight_level(rig, expected, source)
+
+
+def _walk_in_at_daylight_level(rig, expected, source):
+    t = rig.t
+    rig.binary(SENSOR, PIR, True)
+    # Pair with actual presence here so old entry gating does not hide daylight behavior.
+    rig.binary(SENSOR, PRESENCE, True)
+    rig.advance(2)
+    values = [cmd.value for cmd in rig.commands(t, delivered=True) if cmd.value > 0]
+    assert values and values[0] == pytest.approx(expected, abs=1), f"{source} should yield {expected}%: {values}"
+
+
+def test_j19_arrival_forces_home_15m(rig_factory):
+    doc = H.house()
+    doc["rooms"][ROOM]["arrival"] = True
+    doc["rooms"]["scheduled"] = {
+        "profile": "judge", "owner": "brain", "source": "assumed", "hours": "18:00..23:00",
+        "lights": [LIGHT + 1],
     }
+    rig = rig_factory("dls2", H.clock(20), document=doc, home=False)
+    rig.advance(6 * 60, step=10)
+    assert rig.level() == rig.level(LIGHT + 1) == 0
+    arrived = rig.t
+    rig.inject(ArrivalTriggerEvent())
+    rig.advance(5)
+    assert rig.level() == LEVEL, "after-dark arrival did not light the arrival room"
+    assert rig.level(LIGHT + 1) == LEVEL, "arrival did not turn household Home"
+    for elapsed in (60, 300, 600, 899):
+        rig.at(arrived + elapsed)
+        rig.inject(PhoneEvent("phone", False))
+        assert rig.level(LIGHT + 1) == LEVEL, f"phone Away took over after {elapsed}s inside forced Home"
+    rig.at(arrived + 21 * 60 + 1, step=1)
+    assert any(
+        cmd.value == 0 and cmd.time.timestamp() <= arrived + 20 * 60
+        for cmd in rig.commands(arrived + 15 * 60, lid=LIGHT + 1)
+    ), "the assumed room did not begin fading by the end of any normal Away debounce"
+    assert rig.level(LIGHT + 1) == 0, "phone Away did not take over after forced Home and normal debounce"
 
-    rigs = {
-        name: rig_factory(name, start, include_bedroom=True, initial_states=init)
-        for name in ("core", "legacy", "dls2")
-    }
-    for rig in rigs.values():
-        _feed_replay_span(rig, span, sensor_filter={"bar_epp", "bedroom_epp"})
 
-    for room in ("living_room", "bedroom"):
-        seqs = {
-            name: [(round(e.t, 1), e.kind) for e in rig.edges_for(room)]
-            for name, rig in rigs.items()
-        }
-        assert seqs["legacy"] == seqs["dls2"], (
-            f"J15 parity mismatch for {room}:\n  legacy={seqs['legacy']}\n  dls2={seqs['dls2']}"
-        )
-        assert seqs["core"] == seqs["legacy"], (
-            f"J15 core vs legacy mismatch for {room}:\n  core={seqs['core']}\n  legacy={seqs['legacy']}"
-        )
-
-
-# --------------------------------------------------------------------------- J16
-def test_j16_dls2_restart_keeps_lit(rig_factory) -> None:
-    """J16: DLS 2 restarts while living is lit with occupancy=True -> stays occupied;
-    second case while living is vacant with occupancy=True -> stays vacant."""
-    # Case 1: Lit before restart
-    t0 = H.local_dt(2026, 12, 3, 21, 0, 0)
-    rig1 = rig_factory("dls2", t0)
-    rig1.advance_by(5.0)
-    rig1.set_binary("bar_epp", "motion", True)
-    rig1.set_binary("bar_epp", "occupancy", True)
-    rig1.advance_by(10.0)
-    rig1.set_binary("bar_epp", "motion", False)
-    assert rig1.is_occupied("living_room")
-    assert rig1.light_level("living_room") > 0
-
-    rig1.restart(
-        downtime_s=5.0,
-        reconnect_states={"bar_epp": {"occupancy": True, "motion": False}},
-    )
-    rig1.advance_by(60.0, step_s=5.0)
-    assert rig1.is_occupied("living_room"), "[dls2] J16 case 1: lit room lost occupancy across restart"
-    assert rig1.current_reason("living_room") == "presence"
-    assert rig1.light_level("living_room") > 0, "[dls2] J16 case 1: lights turned off after restart"
-
-    # Case 2: Vacant before restart, sensor reconnects with occupancy=True, motion=False
-    rig2 = rig_factory("dls2", t0)
-    assert not rig2.is_occupied("living_room")
-    rig2.restart(
-        downtime_s=5.0,
-        reconnect_states={"bar_epp": {"occupancy": True, "motion": False}},
-    )
-    rig2.advance_by(60.0, step_s=5.0)
-    assert not rig2.is_occupied("living_room"), (
-        "[dls2] J16 case 2: vacant room turned on after restart from occupancy=True without PIR"
-    )
-    assert rig2.light_level("living_room") == 0.0, (
-        "[dls2] J16 case 2: lights turned on after restart in vacant room"
-    )
+@pytest.mark.parametrize("walk_in", [False, True], ids=["quiet-at-wake", "quiet-at-07"])
+def test_j20_wake_quiet_end(rig_factory, walk_in):
+    sid, room = "bedroom_epp", "upstairs"
+    doc = H.house(room=room, sensors={sid: H.sensor(sid)}, wake=True, lifx=True)
+    doc["profiles"]["judge"].update(curve=[["00:00", 15], ["12:00", 15]], off_delay="20s")
+    rig = rig_factory("dls2", H.clock(6, 14), document=doc)
+    rig.at(H.clock(6, 45), step=5)
+    assert rig.level() == 15
+    if walk_in:
+        rig.at(H.clock(6, 50))
+        rig.binary(sid, PIR, True)
+        rig.binary(sid, PRESENCE, True)
+        rig.at(H.clock(6, 59, 40))
+        rig.binary(sid, PIR, False)
+        rig.binary(sid, PRESENCE, False)
+    fade = H.clock(7, 15 if walk_in else 0).timestamp()
+    rig.at(fade - 1)
+    assert rig.level() == 15, "wake ended before 15 minutes of vacancy"
+    rig.at(fade + 3, step=1)
+    assert any(cmd.value < 15 for cmd in rig.commands(fade, delivered=True)), "5 min wake fade did not start at quiet end"
+    rig.at(fade + 150, step=5)
+    assert 0 < rig.level() < 15, "wake fade did not progress gradually"
+    rig.at(fade + 301, step=5)
+    assert rig.level() == 0, "wake fade did not finish in 5 min"

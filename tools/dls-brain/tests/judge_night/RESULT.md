@@ -1,100 +1,142 @@
-STATUS: BLOCKED
+# v4.2 night judge result
 
-## Blockers
+Baseline `ce217d0` on `night-rewrite-spec` ran **235 cases** with **216 failures and 19 passes**.
+Pytest reported zero errors and skips. The native core is absent at this revision.
+Both labels use the existing DLS 2 baseline when the core is absent. An absent edge, reason or alert is a missing product output.
 
-1. **Missing replay CSV fixture (`tools/dls-brain/tests/judge_night/fixtures/greatroom-presence-replay.csv`)**:
-   - Required by `NEON-BRIEF.md` item 3 and used by J3 (replay sub-parts), J5, J7, J8, and J15.
-   - Commit `a272ed6` ("Neon judge brief, replay fixture and frozen legacy reference for night-rewrite J1-J16") committed `NEON-BRIEF.md` and `legacy_ref/dls_presence_current.py` only; `fixtures/greatroom-presence-replay.csv` is absent from the repository.
-   - Per the brief's rule ("No placeholder data and no invented numbers: every replay span comes from the CSV"), no fake CSV or invented timestamps were created. All five replay tests load `fixtures/greatroom-presence-replay.csv` at runtime and fail with an explicit missing-fixture message until the real CSV is placed there.
-2. **Missing DLS 2 Python dependencies (`astral`, `tzdata`) in the local environment**:
-   - `tools/dls-brain/requirements.txt` pins `astral==3.2`, `pytest==9.2.0`, `PyYAML==6.0.4`, and `tzdata==2026.6`.
-   - This checkout has no `.venv`, the available system Python (`3.15.1`) has `pytest` and `PyYAML` but neither `astral` nor `tzdata`, and network access is disallowed.
-   - Consequently, `dls2` consumer cases cannot import `dls.config` / `dls.brain` on this machine until run inside a venv with `tools/dls-brain/requirements.txt` installed. (A local `pytest.ini` was placed in `tools/dls-brain/tests/judge_night/` so `python -m pytest tools/dls-brain/tests/judge_night -q` collects cleanly without failing on parent `tools/dls-brain/tests/conftest.py`'s eager `dls.config` import and without inheriting its `_link_sends_a_on_after_auth` autouse monkeypatch.)
+Run from the checkout root.
 
----
-
-## Deliverables Created
-
-All files live under `tools/dls-brain/tests/judge_night/` (nothing outside was modified):
-
-- `INTERFACE.md`: complete public contract for `dls.presence_core`, legacy `dls_presence.py`, and DLS 2 (`dls2rt.adapter`, `dls.config`, `dls.occupancy`, `dls.brain`, `dls.state`), plus CSV schema and fixture hooks.
-- `pytest.ini`: isolates `tests/judge_night` as a standalone pytest rootdir.
-- `conftest.py`: parametrized `target` (`core`, `legacy`, `dls2`), `consumer` (`legacy`, `dls2`), `rig_factory`, and `j13_golden` fixtures.
-- `judge_night_harness.py`: injected-clock rigs (`CoreRig`, `LegacyRig`, `Dls2Rig`), fake `aioesphomeapi` (`APIClient` + binary/sensor/button/number entities), CSV replay loader and ground-truth edge extractor, and v3 house config builder.
-- `test_judge_night.py`: J1–J16 (16 test functions, 42 parametrized cases total).
-- `make_j13_golden.py` and `fixtures/j13_golden.json`: golden Laundry outputs generated from frozen `legacy_ref/dls_presence_current.py` (VERSION `2.0.1`).
-- `RESULT.md`: this report.
-
----
-
-## Pytest Command & Collection Check
-
-Command:
-```
-python -m pytest tools/dls-brain/tests/judge_night -v --tb=line -p no:cacheprovider
+```powershell
+& .venv/Scripts/python.exe -m pytest tools/dls-brain/tests/judge_night -q -p no:cacheprovider --basetemp=.tmp-judge
 ```
 
-Collection: **42 items collected** (16 test functions J1–J16; J1–J12 parametrized over `core`, `legacy`, `dls2`; J13–J14 over `legacy`, `dls2`; J15 parity across all three; J16 on `dls2`).
+## Baseline by case
 
----
+Items with both labels share the result shown below. The J14 placement matrix follows the main table.
 
-## Results on Current Tree (41 failed, 1 passed)
-
-Harness fallbacks recorded on current tree:
-- `legacy load_rooms did not accept v3 class/presence schema; fell back to legacy RoomCfg`
-- `legacy EsphomeWatcher has no clock= kwarg; constructed without clock`
-
-| Test | `core` | `legacy` | `dls2` |
+| Case | Target | Spec | Baseline result |
 |---|---|---|---|
-| J1 `test_j01_night_pir_on_2s` | FAIL — `dls.presence_core` not importable | FAIL (behavioural) — PIR rise at 02:00 emits no `OCC LivingRoom 1` | FAIL (env) — missing `astral` |
-| J2 `test_j02_day_pir_on_2s` | FAIL — `dls.presence_core` not importable | FAIL (behavioural) — PIR rise at 15:00 emits no `OCC LivingRoom 1` | FAIL (env) — missing `astral` |
-| J3 `test_j03_radar_static_never_on` | FAIL — `dls.presence_core` not importable | FAIL (behavioural) — vacant room turned on at 00:00 without PIR (replay sub-parts also blocked on missing CSV) | FAIL (env) — missing `astral` |
-| J4 `test_j04_napper_presence_holds_hours` | FAIL — `dls.presence_core` not importable | FAIL (behavioural) — published `src` is `'esp'` instead of `'presence'` (also trips stuck at 240 min) | FAIL (env) — missing `astral` |
-| J5 `test_j05_bedroom_replay_follows_sensor` | FAIL (blocked) — missing replay CSV | FAIL (blocked) — missing replay CSV | FAIL (blocked) — missing replay CSV |
-| J6 `test_j06_release_when_both_false` | FAIL — `dls.presence_core` not importable | FAIL (behavioural) — published `src` is `'esp'` instead of `'presence'` (and emits `'clear'` not `'vacant'`, re-triggers on occupancy without PIR) | FAIL (env) — missing `astral` |
-| J7 `test_j07_pir_only_cat_burst` | FAIL (blocked) — missing replay CSV | FAIL (blocked) — missing replay CSV | FAIL (blocked) — missing replay CSV |
-| J8 `test_j08_ghost_after_real_period_stays_lit` | FAIL (blocked) — missing replay CSV | FAIL (blocked) — missing replay CSV | FAIL (blocked) — missing replay CSV |
-| J9 `test_j09_reconnect_latched_ghost_no_on` | FAIL — `dls.presence_core` not importable | FAIL (behavioural) — reconnect with latched ghost (`occupancy=True, motion=False`) turned vacant room on | FAIL (env) — missing `astral` |
-| J10 `test_j10_link_drop_while_lit` | FAIL — `dls.presence_core` not importable | FAIL (behavioural) — published `src` stayed `'esp'` instead of `'link_down'` (and old `SRC_UNKNOWN_SEC=180` drops at 3 min) | FAIL (env) — missing `astral` |
-| J11 `test_j11_link_down_vacant_and_missing_entity` | FAIL — `dls.presence_core` not importable | FAIL (behavioural) — no `presence_sensor_down` alert raised for `bar_epp` | FAIL (env) — missing `astral` |
-| J12 `test_j12_dst_and_midnight` | FAIL — `dls.presence_core` not importable | FAIL (behavioural) — lit room dropped across DST fall-back (old 10 min night stuck rule tripped) | FAIL (env) — missing `astral` |
-| J13 `test_j13_laundry_unchanged` | n/a (laundry out of core scope) | **PASS** (expected on current tree — identical to `fixtures/j13_golden.json` from `legacy_ref`) | FAIL (env) — missing `astral` (expected to PASS once `astral`/`tzdata` are installed) |
-| J14 `test_j14_removed_keys_rejected` | n/a (config loaders) | FAIL (behavioural) — `load_rooms` silently accepted `night.stuckOnMin`, `restoreHoldSec`, `nightPir` | FAIL (env) — missing `astral` |
-| J15 `test_j15_dls1_dls2_parity` | — | FAIL (blocked) — missing replay CSV (single parity test) | — |
-| J16 `test_j16_dls2_restart_keeps_lit` | — | — | FAIL (env) — missing `astral` |
+| J1 `night_pir_on_2s` | core, dls2 | 4.1, 4.6 | Fail. PIR did not start the light within 2 s. |
+| J2 `day_pir_on_2s` | core, dls2 | 4.1, 4.6 | Fail. PIR did not start the light within 2 s. |
+| J3 `radar_static_never_on` | core, dls2 | 2.4, 4.1, 6.1 | Pass. Dark at each hour without a PIR rise. |
+| J3 `replay_first_on_is_2324_pir` | core, dls2 | 2.4, 4.1, 6.1 | Fail. Recorded PIR did not start the light. |
+| J3 `replay_latched_night_stays_dark` | core, dls2 | 2.4, 4.1, 6.1 | Pass. A dark room stays dark through the latch. |
+| J4 `napper_presence_holds_hours` | core, dls2 | 4.2 | Fail. The room drops the still sitter at the 245 min checkpoint. |
+| J5 `bedroom_replay_follows_sensor[2]` | core, dls2 | 4.1–4.2, 5 | Fail. The capture gives 38 edges. The baseline publishes none. |
+| J5 `bedroom_replay_follows_sensor[3]` | core, dls2 | 4.1–4.2, 5 | Fail. The capture gives 11 edges. The baseline publishes none. |
+| J6 `release_when_both_false[clear]` | core, dls2 | 4.2, OA3–OA4 | Fail. The light fades after the delay but there is no published release edge. |
+| J6 `release_when_both_false[one-sample-clear]` | core, dls2 | 4.2, OA3–OA4 | Fail. A presence-only rise cancels vacancy after the first clear. |
+| J6 `gradual_return[at-target]` | dls2 | 4.2, OA3–OA4 | Fail. There is no redundant SET, but no published PIR return edge. |
+| J6 `gradual_return[below-target]` | dls2 | 4.2, OA3–OA4 | Fail. There is no 30 s SET to the below-target light. |
+| J6 `gradual_return[vacancy-fade]` | dls2 | 4.2, OA3–OA4 | Fail. Return sends a 1 s priority SET. |
+| J6 `gradual_return[100s-after-fade]` | dls2 | 4.2, OA3–OA4 | Fail. Return sends a 1 s priority SET. |
+| J7 `pir_only_cat_burst` | core, dls2 | 4.1–4.2, 6.2 | Fail. The replay gives 14 on/release edges. The baseline publishes none. |
+| J7 `scripted_pir_only_bursts` | core, dls2 | 4.1–4.2, 6.2 | Fail. PIR did not start the light within 2 s. |
+| J8 `ghost_after_real_period_stays_lit` | core, dls2 | 4.2, 6.1 | Fail. A real lit period ended despite asserted presence. |
+| J9 `reconnect_latched_ghost_no_on[latched-ghost]` | core, dls2 | 4.1, 4.3, 8.2 | Fail. The latch stays dark. The following real PIR rise does not light the room. |
+| J9 `reconnect_latched_ghost_no_on[up-before-inventory]` | core, dls2 | 4.1, 4.3, 8.2 | Fail. First high states on the new connection light the room. |
+| J10 `sensor_down_grace_then_fallback[120-link]` | core, dls2 | 3.1, 4.3–4.4, 5 | Fail. The light stays on, but no presence reason is published when readings return. |
+| J10 `sensor_down_grace_then_fallback[120-unknown]` | core, dls2 | 3.1, 4.3–4.4, 5 | Fail. The light stays on, but no presence reason is published when readings return. |
+| J10 `sensor_down_grace_then_fallback[600-link]` | core, dls2 | 3.1, 4.3–4.4, 5 | Fail. After grace the light stays on outside its fallback hours. |
+| J10 `sensor_down_grace_then_fallback[600-unknown]` | core, dls2 | 3.1, 4.3–4.4, 5 | Fail. After grace the light stays on outside its fallback hours. |
+| J10 `no_hours_leaves_light_alone[0]` | dls2 | 3.1, 4.3–4.4, 5 | Fail. The light stays dark and keypad control works. The 3 min fallback edge is absent. |
+| J10 `no_hours_leaves_light_alone[60]` | dls2 | 3.1, 4.3–4.4, 5 | Fail. The baseline commands a lit room during the long outage. |
+| J10 `fused_room_uses_healthy_sensor` | core, dls2 | 3.1, 4.3–4.4, 5 | Fail. A healthy peer holds the room, but clearing it publishes no release. |
+| J11 `missing_declared_entity_is_down[vacant-xy]` | core, dls2 | 3.2, 4.4, 8.1 | Fail. Missing entity did not mark the sensor down. |
+| J11 `missing_declared_entity_is_down[vacant-nopos-nopir]` | core, dls2 | 3.2, 4.4, 8.1 | Fail. Missing entity did not mark the sensor down. |
+| J11 `missing_declared_entity_is_down[lit-xy]` | core, dls2 | 3.2, 4.4, 8.1 | Fail. Missing entity did not mark the sensor down. |
+| J11 `missing_declared_entity_is_down[lit-nopos-nopir]` | core, dls2 | 3.2, 4.4, 8.1 | Fail. Missing entity did not mark the sensor down. |
+| J11 `down_vacant_uses_hours_only_after_grace[clear-on-return]` | dls2 | 3.2, 4.4, 8.1 | Fail. Vacant dropped room did not turn on during fallback hours. |
+| J11 `down_vacant_uses_hours_only_after_grace[present-on-return]` | dls2 | 3.2, 4.4, 8.1 | Fail. Vacant dropped room did not turn on during fallback hours. |
+| J12 `dst_and_midnight[dst-fold]` | core, dls2 | 4.2, 6.2 | Pass. The lit room holds through the repeated hour without a time edge. |
+| J12 `dst_and_midnight[midnight]` | core, dls2 | 4.2, 6.2 | Pass. The lit room holds through midnight without a time edge. |
+| J12 `dst_and_midnight[07-boundary]` | core, dls2 | 4.2, 6.2 | Pass. The latent high reading stays dark across the hour boundary. |
+| J12 `dst_and_midnight[23-boundary]` | core, dls2 | 4.2, 6.2 | Pass. The latent high reading stays dark across the hour boundary. |
+| J13 `nopos_generic[pir]` | core, dls2 | 3.2, 4.1–4.2, 5 | Fail. Nopos pir input did not light a dark room on its real rise. |
+| J13 `nopos_generic[presence]` | core, dls2 | 3.2, 4.1–4.2, 5 | Fail. Nopos presence input did not light a dark room on its real rise. |
+| J13 `nopos_generic[unknown]` | core, dls2 | 3.2, 4.1–4.2, 5 | Fail. Nopos unknown input did not light a dark room on its real rise. |
+| J13 `nopos_without_pir` | core, dls2 | 3.2, 4.1–4.2, 5 | Fail. The presence rise did not start the light within 2 s. |
+| J14 `removed_context_keys_rejected[daylight.lux]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The loader keeps the room active with the removed key. |
+| J14 `removed_context_keys_rejected[robot.lux]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The loader keeps the room active with the removed key. |
+| J14 `removed_context_keys_rejected[light.enabled]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The loader keeps the room active with the removed key. |
+| J14 `removed_context_keys_rejected[presence]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The loader omits the removal diagnostic. |
+| J14 `removed_context_keys_rejected[room.presence]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The loader omits the removal diagnostic. |
+| J14 `removed_context_keys_rejected[profile.presence]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The loader omits the removal diagnostic. |
+| J14 `bad_container_reports_config_error[sensors]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. Sensors list caused AttributeError instead of a configuration error. |
+| J14 `bad_container_reports_config_error[rooms]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. Rooms list caused AttributeError instead of a configuration error. |
+| J14 `invalid_declaration_refuses_room_only[class]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The loader accepts a sensor without a class and runs its room. |
+| J14 `invalid_declaration_refuses_room_only[host]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The loader accepts both conflicting declarations. |
+| J14 `sensor_room_may_omit_hours` | dls2 | 3.2–3.4, 7.2, 8.2 | Pass. The v8 schema also permits sensor rooms without hours. |
+| J14 `removed_environment_setting_is_logged_and_ignored[DLS2_TRACK_DISTANCE_M]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The runtime parses the removed value as a float. |
+| J14 `removed_environment_setting_is_logged_and_ignored[DLS2_TRACK_WINDOW_S]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. The runtime parses the removed value as a float. |
+| J14 `removed_environment_setting_is_logged_and_ignored[UNKNOWN_DEGRADED_SEC]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. Runtime did not log UNKNOWN_DEGRADED_SEC as removed. |
+| J14 `removed_environment_setting_is_logged_and_ignored[DEGRADED_VACANT_AFTER]` | dls2 | 3.2–3.4, 7.2, 8.2 | Fail. Runtime did not log DEGRADED_VACANT_AFTER as removed. |
+| J15 parity | | 9, OA1 | Withdrawn. |
+| J16 `startup_reads_real_state[lit-present]` | dls2 | 4.3–4.4, OR7, OA7 | Fail. The light stays on, but the brain publishes no startup presence reason. |
+| J16 `startup_reads_real_state[lit-vacant]` | dls2 | 4.3–4.4, OR7, OA7 | Pass. The baseline sends the vacancy fade. |
+| J16 `startup_reads_real_state[dark-present]` | dls2 | 4.3–4.4, OR7, OA7 | Fail. The room stays dark at boot, then misses the normal PIR-started on. |
+| J16 `restart_uses_snap_over_prior_lit_period` | dls2 | 4.3–4.4, OR7, OA7 | Fail. Saved visit overrode a dark physical SNAP. |
+| J16 `never_connected_is_down_from_startup` | dls2 | 4.3–4.4, OR7, OA7 | Fail. Sensor absent at boot did not start its 3 min grace at boot. |
+| J16 `late_start_wake_uses_clock_level[mid-ramp]` | dls2 | 4.3–4.4, OR7, OA7 | Fail. Late start at 06:30 did not come up at 8%. |
+| J16 `late_start_wake_uses_clock_level[quiet-after-wake]` | dls2 | 4.3–4.4, OR7, OA7 | Pass. The room starts at 15% at 06:55 and ends by 07:15. |
+| J16 `late_start_wake_uses_clock_level[outside-window]` | dls2 | 4.3–4.4, OR7, OA7 | Pass. The room stays dark at 09:00. |
+| J17 `offline_light_back_in_line` | dls2 | 7.5, OR11 | Fail. The report at 100% was treated as a hand or failed to converge to the room target immediately. |
+| J18 `daylight_chain[room-lux]` | dls2 | 7.4, OA5 | Pass. Room lux yields 30%. The native case also supplies conflicting weather. |
+| J18 `daylight_chain[fresh-weather]` | dls2 | 7.4, OA5 | Fail. The baseline yields 22% from the solar curve. The radiation sample calls for 18%. |
+| J18 `daylight_chain[missing-weather]` | dls2 | 7.4, OA5 | Pass. The existing solar curve gives the expected level. |
+| J18 `daylight_chain[stale-weather]` | dls2 | 7.4, OA5 | Fail. The baseline cannot use the sample before expiry. The native case also checks the sun curve after expiry. |
+| J19 `arrival_forces_home_15m` | dls2 | 4.1, 7.3, OR9 | Fail. Phone Away took over after 600s inside forced Home. |
+| J20 `wake_quiet_end[quiet-at-wake]` | dls2 | 7.3 | Pass. The existing quiet-end path starts the five-minute fade at 07:00. |
+| J20 `wake_quiet_end[quiet-at-07]` | dls2 | 7.3 | Fail. 5 min wake fade did not start at quiet end. |
 
-Note on J13: J13 is the one test expected to PASS on the current tree (spec section 5, `NEON-BRIEF.md` item 4). `test_j13_laundry_unchanged[legacy]` passes identically against `fixtures/j13_golden.json` on the current tree. `test_j13_laundry_unchanged[dls2]` will likewise pass once `astral` and `tzdata` are available.
+### J14 removed keys (§3.4)
 
----
+Each cell is one pytest item. **A** means the loader accepts the removed key. **U** means it rejects the key without identifying its removal.
 
-## Spec Clarifications & Interface Choices Made
+| Key | Root | Sensor | Room | Profile |
+|---|---|---|---|---|
+| `on_evidence` | Fail A | Fail U | Fail U | Fail U |
+| `agree_window` | Fail U | Fail U | Fail U | Fail U |
+| `night_gate` | Fail U | Fail U | Fail U | Fail U |
+| `sensor_night` | Fail A | Fail U | Fail U | Fail U |
+| `stuck` | Fail U | Fail U | Fail U | Fail U |
+| `night_pir` | Fail U | Fail A | Fail U | Fail U |
+| `evidence` | Fail U | Fail A | Fail U | Fail U |
+| `static_trust` | Fail U | Fail A | Fail U | Fail U |
+| `track` | Fail U | Fail A | Fail U | Fail U |
+| `entry_zones` | Fail U | Fail U | Fail U | Fail U |
+| `day_on` | Fail U | Fail U | Fail U | Fail U |
+| `probe` | Fail U | Fail U | Fail U | Fail U |
+| `unconfirmed_max` | Fail U | Fail U | Fail U | Fail U |
+| `still_max` | Fail U | Fail U | Fail U | Fail U |
+| `mask_dwell` | Fail U | Fail U | Fail U | Fail U |
+| `exit_grace_s` | Fail U | Fail U | Fail U | Fail U |
+| `night` | Fail U | Fail U | Fail U | Fail U |
+| `frame_ms` | Fail U | Fail U | Fail U | Fail U |
+| `jump_max_m` | Fail U | Fail U | Fail U | Fail U |
+| `pir_pair_s` | Fail U | Fail U | Fail U | Fail U |
+| `confirm_travel_m` | Fail U | Fail U | Fail U | Fail U |
+| `reacq_radius_m` | Fail U | Fail U | Fail U | Fail U |
+| `handoff_s` | Fail U | Fail U | Fail U | Fail U |
+| `moving_min_m` | Fail U | Fail U | Fail U | Fail U |
+| `move_window_s` | Fail U | Fail U | Fail U | Fail U |
+| `no_evidence_grace_s` | Fail U | Fail U | Fail U | Fail U |
+| `position_missing_s` | Fail U | Fail U | Fail U | Fail U |
+| `long_hold_alert` | Fail U | Fail U | Fail U | Fail U |
+| `static` | Fail U | Fail U | Fail U | Fail U |
+| `targets` | Fail U | Fail U | Fail U | Fail U |
+| `ghost_masks` | Fail U | Fail U | Fail U | Fail U |
+| `uncertain_off` | Fail U | Fail U | Fail U | Fail A |
+| `outdoor_lux` | Fail A | Fail U | Fail U | Fail U |
 
-1. **`PresenceCore` constructor & method signatures (spec 3.1)**:
-   - Spec names `on_binary(sensor, entity, value, t)`, `on_link(sensor, up, t)`, `tick(t)`, `RoomVerdict(occupied, reason)`, and `edges`, but leaves exact class/dataclass names open.
-   - Chosen simplest contract in `INTERFACE.md`: `SensorSpec`, `RoomSpec`, `RoomVerdict`, `Edge`, `PresenceCore(rooms, sensors, *, initial_lit=None, log=None)`; `on_binary`/`on_link`/`tick` return `list[Edge]` matching `core.edges`; `on_link` accepts optional `entities: set[str] | None` for connect-time capability checks; `verdict(room)`, `verdicts()`, `alerts`, `is_lit(room)` are read-only views.
-2. **Initial states on connect / reconnect (spec 4.1, 4.3, J9)**:
-   - On startup and every `on_link(sensor, True, t)`, each entity's previous state resets to *unseen* (not `False`). The first `on_binary` for an entity after connect sets the baseline and never emits an `on` edge (even if `True`). If the room is already lit (reconnect while lit or `initial_lit`), hold/release resumes once fresh states arrive (holding as `unknown` while any declared entity is still unseen/None, releasing only once all declared entities are known `False`).
-3. **Legacy `OCC` off-delay boundary (spec 4.2, 7.1, J6)**:
-   - In DLS 1, the Control4 Lua driver owns the room off-delay timer; `dls_presence.py` publishes `OCC <roomKey> 0 vacant <token>` immediately on core `release` (and `OCC <roomKey> 1 pir <token>` immediately if PIR rises again). DLS 2 runs its own `clearing` off delay (`off_delay` / `off_delay_night`) before turning lights off, verified in J6 and J7.
-4. **Legacy degraded-vacant timing on link drop while lit (spec 4.3, J10)**:
-   - Spec 4.3 states: "not released in under 3 min (`UNKNOWN_DEGRADED_SEC`), degraded-vacant after 2 h (`DEGRADED_VACANT_AFTER`)", and J10 requires holding occupied across a 10 min link drop (`reason == "link_down"`). The current `legacy_ref` drops at 3 min (`SRC_UNKNOWN_SEC = 180`). `INTERFACE.md` and J10 require both consumers to hold occupied across the 10 min drop and degrade to vacant after 2 h (`7200 s`).
-5. **Legacy `load_rooms` error semantics for removed keys (spec 3.4, J14)**:
-   - Current `load_rooms` logs and ignores invalid keys. Spec 3.4 requires the loader to fail with an error naming each removed key (`night.stuckOnMin`, `restoreHoldSec`, `nightPir`). `INTERFACE.md` specifies raising `ValueError` (or a subclass).
-6. **DLS 2 published `OccupancyEvent` and `SensorAdapter` unknown/entities hooks (spec 7.2, 9.0)**:
-   - Defined `dls.occupancy.OccupancyEvent(time, room_id, state, reason, edge)` exposed via append-only `brain.occupancy_events`, and `SensorAdapter.on_entities(host, binary_ids, lux_ids)` (already called by `EsphomeWatcher`) so tests assert only published outputs and never read private state.
-7. **DLS 2 `bedroom_epp` room mapping for J5 / J15 (spec 3.3, 10)**:
-   - Until `bedroom_epp` is mapped in production `house.yaml`, J5 and J15 configure `upstairs` in memory as `source: sensor, sensors: [bedroom_epp]` (with `off_delay: 10m`, `off_delay_night: 3m`) to exercise the bedroom replay through DLS 2.
+## Spec conflicts and test choices
 
----
-
-## Spec Questions (Nothing Weakened)
-
-- **J10 legacy fault timing vs current `SRC_UNKNOWN_SEC = 180`**: Spec 4.3 and J10 both say "consumer degraded timings as today" AND require holding occupied for a 10 min link drop ("not released in under 3 min (`UNKNOWN_DEGRADED_SEC`), degraded-vacant after 2 h (`DEGRADED_VACANT_AFTER`)"). Today's legacy poller drops at 3 min (`SRC_UNKNOWN_SEC = 180`), while DLS 2 holds until 2 h (`DEGRADED_VACANT_AFTER = 7200`). J10 enforces the 10 min hold and 2 h degraded-vacant on both consumers as written in spec 4.3 / J10; confirm whether legacy should indeed align with DLS 2's 2 h degraded-vacant window.
-- **J3 latched-static night span**: Because `fixtures/greatroom-presence-replay.csv` is missing, J3 locates the longest night span (23:00–07:00) on `bar` with latched `occupancy`/`static_presence` and no PIR programmatically from the CSV once present. Once the CSV is added, verify this selects the intended span and confirm exact CSV timestamp/value formatting.
-
----
-
-## Untested / Pending Once Blockers Clear
-
-1. Inspect `fixtures/greatroom-presence-replay.csv` once committed, verify CSV timestamp/value parsing and exact J3/J5/J7/J8/J15 spans, and confirm J3 (replay), J5, J7, J8, J15 fail for behavioural reasons on the current tree.
-2. Run the full suite in a Python environment with `tools/dls-brain/requirements.txt` (`astral`, `tzdata`, `PyYAML`, `pytest`) installed to confirm all `dls2` consumer tests fail for behavioural reasons on the current tree (except J13 passing).
+- The §9 introduction says DLS 2 only. The brief requires both `core` and `dls2`, and §9.0 names core inputs. Shared sensor cases run on both targets. Lighting, configuration and runtime cases use DLS 2.
+- J7 describes the cat capture as PIR-only with presence false. The capture contains occupancy highs during the named bursts. Replay follows the recorded readings under O1 and §4.2. A separate script holds presence false and drives PIR at the five listed times.
+- OA3 says 120 s of vacancy. §4.2 and the v8 transition place the 120 s window after the vacancy fade and also allow returns during the fade. J6 uses that timing.
+- J11 applies the no-on rule to the sensor inputs and grace phase. §4.4 allows a schedule to light the room after grace and a clear sensor to release the scheduled light upon recovery.
+- §3.2 permits scoped refusal so other rooms run. J14 checks whether a bad sensor or room is refused and the diagnostic names the cause. Contextual removed keys are checked in their old sections. Sensor-level `presence` remains a valid declared role.
+- Living Room's live fallback hours are a port task in §3.3. The judge uses fixed hours in fixtures. The Laundry fixtures exercise the generic no-hours rule with robot and keypad inputs.
+- For a quiet 06:55 start with no saved wake session, J16 checks 15% and completion by 07:15. The spec leaves unobserved quiet time before boot unspecified. J20 fixes observed vacancy times and checks both exact fade starts.
+- J19 injects the public brain event emitted by `/arrival`. An immediate Away transition or normal v8 debounce after expiry satisfies the test. HTTP routing, live input providers and the second-client check belong to cutover in §10.1.
+- J18 injects raw radiation readings at the fetch boundary. OA5 retains the solar curve as the final source. Provider requests and live measurements are outside this deterministic run.
