@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE.parents[1]), str(HERE.parent / "judge")]
+sys.path[:0] = [str(HERE), str(HERE.parents[1]), str(HERE.parent / "judge"), str(HERE.parent)]
 
 import judge_night_harness as H
 

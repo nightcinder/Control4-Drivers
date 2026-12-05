@@ -30,7 +30,8 @@ Core tests cover effects observable at this boundary. The DLS 2 cases check what
 
 - `dls.config.load_config_dict(document, location=LocationConfig(...))` loads the v4.2 house document. The judge supplies a fictional location, declared sensor classes and explicit `owner: brain`. Sensor rooms can omit `hours`.
 - `dls.config.ConfigError` reports malformed top-level mappings. A refused sensor or room can use the existing scoped refusal path through `HouseConfig.alerts`. Removed keys have a diagnostic naming the key and its removal. A valid room without `hours` loads with `RoomConfig.hours is None`.
-- `dls2rt.runtime.Runtime.from_env(notify=callback)` logs and ignores the four removed environment variables. The judge constructs the runtime without starting its threads, fetching weather or connecting to hardware.
+- `dls2rt.runtime.Runtime.from_env(notify=callback)` logs and ignores the four removed environment variables. J14 constructs the runtime without starting its threads or connecting to hardware.
+- The J18 shadow case runs `Runtime.run()` with an injected clock, fake actuator link and in-memory log sink. It replaces `dls2rt.weather.fetch(location)` with a fixture that returns one scripted `OutdoorEstimateEvent`. The real runtime must fetch that sample and deliver it to the real brain with or without `outdoor_estimate` thresholds. The shadow `daylight` stream must include the four named radiation values and their derived outdoor lux together. The shadow `would` stream must show the solar walk-in level without thresholds and the estimate-based level with thresholds. The fixture supplies no room lux and makes no network requests.
 
 ### ESPHome adapter
 
@@ -50,6 +51,9 @@ Use `dls2rt.adapter.SensorAdapter(config, sensor_hosts, emit, alert=callback, mo
 - `dls.brain.ArrivalTriggerEvent()` is the public brain input emitted by the DLS 2 `/arrival` route. J19 injects that input and uses an assumed room's light to observe effective Home. It also checks the separate after-dark arrival light. HTTP transport, shortcut routing and two-client cutover are port checks in §10.1.
 - `dls.brain.OutdoorEstimateEvent(measured_at, shortwave_radiation, direct_radiation, diffuse_radiation, direct_normal_irradiance)` is the input at the Open-Meteo fetch boundary. Radiation values are W/m² and the sample time is aware. The judge supplies raw readings and judges the resulting delivered level. The implementation chooses the fetch transport and cadence.
 - The existing `tests/judge/judge_actuator.py` mock receives returned commands and feeds reports and ACKs back. Tests use command time, light ID, level, fade duration, priority and the simulated physical level. J1, J2 and J7 check the published edge within 0.5 s and the first delivered light command within 2 s when the light needs to rise.
+- J16 delivers the boot SNAP with a lit room and no sensor data. The first baseline arrives 3 s later. A clear baseline starts the 30 s vacancy fade without waiting for the 20 min off delay. A present baseline continues the lit period with no new edge or command and no prior `people` verdict. The existing never-connected case still checks fallback at 3 min.
+- The J16 held-light restart cases create holds through a physical dimmer report or a `SceneEvent` before the room clears. The restart happens inside the off delay. With no one returning, the delivered 30 s fade takes the held light to zero by vacancy. After the restore window expires, a fresh PIR rise reaches the normal target.
+- J21 aligns the 3 min sensor grace deadline with the v8 5 min Away debounce. The assumed room's off command confirms the Away edge on the same step as the sensor room's published `to_fallback` edge. The dark sensor room must receive no SET and stay dark.
 
 ## Replay and baseline
 

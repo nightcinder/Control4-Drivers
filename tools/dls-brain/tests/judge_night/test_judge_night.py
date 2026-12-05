@@ -699,6 +699,64 @@ def test_j16_restart_uses_snap_over_prior_lit_period(rig_factory):
     assert not any(cmd.value > 0 for cmd in rig.commands(t))
 
 
+@pytest.mark.parametrize("present", [False, True], ids=["vacant", "present"])
+def test_j16_sensor_connects_after_snap(rig_factory, present):
+    doc = H.house()
+    doc["profiles"]["judge"]["off_delay"] = "20m"
+    rig = rig_factory("dls2", H.clock(14), document=doc, states={}, levels={LIGHT: LEVEL})
+    rig.advance(3)
+    connected = rig.t
+    assert rig.level() == LEVEL and not rig.commands(), "startup changed the light before the sensor reported"
+    rig.connect(SENSOR, {PIR: False, PRESENCE: present})
+
+    if present:
+        rig.advance(20 * 60 + 35, step=10)
+        assert rig.level() == LEVEL and rig.people() and rig.reason() == "presence"
+        assert not rig.commands() and not _edges(rig), "continuing the lit period must not send a command or edge"
+        assert not any(
+            ev.room_id == ROOM and ev.state == "people" and ev.time.timestamp() < connected
+            for ev in rig.brain.occupancy_events
+        ), "startup continued the lit period before reading the late sensor"
+    else:
+        rig.advance(35)
+        off = [cmd for cmd in rig.commands(connected, delivered=True) if cmd.value == 0]
+        assert off and off[0].fade_ms == 30_000, "late clear baseline must start the 30 s vacancy fade"
+        assert rig.level() == 0 and not rig.people(), "startup vacancy must fade off within 35 s of baseline"
+
+
+@pytest.mark.parametrize("hold", ["hand", "scene"])
+def test_j16_restart_during_off_delay_clears_hold_on_vacancy(rig_factory, hold):
+    doc = H.house()
+    doc["rooms"][ROOM]["dls_key"] = "Judge"
+    held_level = 30
+    doc["scenes"] = {"Judge": {"rooms": [ROOM], "Low": {LIGHT: held_level}}}
+    rig = rig_factory("dls2", H.clock(14), document=doc, persist=True)
+    _lit(rig)
+    assert rig.level() == LEVEL
+    if hold == "hand":
+        rig.physical_report(LIGHT, held_level)
+    else:
+        rig.inject(SceneEvent("Judge", "Low"))
+    rig.advance(5)
+    rig.binary(SENSOR, PIR, False)
+    released = rig.t
+    rig.binary(SENSOR, PRESENCE, False)
+    _edge(rig, released, "release")
+    rig.advance(5)
+    assert rig.level() == held_level and not rig.commands(released), "light must still be held in the off delay"
+
+    restarted = rig.t
+    rig.restart(levels={LIGHT: held_level}, states={SENSOR: CLEAR})
+    rig.at(released + H.OFF_DELAY + 35, step=1)
+    off = [cmd for cmd in rig.commands(restarted, delivered=True) if cmd.value == 0]
+    assert off and off[0].fade_ms == 30_000, f"{hold} hold blocked the restart vacancy fade"
+    assert rig.level() == 0 and rig.reason() == "vacant", "vacancy must finish with the light off"
+
+    rig.advance(180, step=10)  # Wait out the vacancy restore window before a new visit.
+    _lit(rig)
+    assert rig.level() == LEVEL, f"{hold} hold survived vacancy and blocked the next visit's target"
+
+
 def test_j16_never_connected_is_down_from_startup(rig_factory):
     doc = H.house(hours="14:00..16:00")
     rig = rig_factory("dls2", H.clock(14), document=doc, states={})
@@ -857,3 +915,29 @@ def test_j20_wake_quiet_end(rig_factory, walk_in):
     assert 0 < rig.level() < 15, "wake fade did not progress gradually"
     rig.at(fade + 301, step=5)
     assert rig.level() == 0, "wake fade did not finish in 5 min"
+
+
+def test_j21_fallback_entry_uses_same_step_away(rig_factory):
+    doc = H.house(hours="14:00..16:00")
+    scheduled_light = LIGHT + 1
+    doc["rooms"]["scheduled"] = {
+        "profile": "judge", "owner": "brain", "source": "assumed", "hours": "14:00..16:00",
+        "lights": [scheduled_light],
+    }
+    rig = rig_factory("dls2", H.clock(14), document=doc)
+    rig.advance(5)
+    assert rig.level() == 0 and rig.level(scheduled_light) == LEVEL
+    away = rig.t + 300  # The v8 Away debounce runs for five minutes.
+    rig.inject(PhoneEvent("phone", False))
+    rig.at(away - 180)  # The sensor grace expires on the same tick as the debounce.
+    rig.down(SENSOR)
+    rig.at(away - 1)
+    assert rig.level(scheduled_light) == LEVEL
+    assert not rig.commands() and not rig.edges(), "the room must stay dark during sensor grace"
+
+    rig.at(away)
+    assert any(cmd.value == 0 for cmd in rig.commands(away, lid=scheduled_light)), "house did not go Away on cue"
+    assert any(edge.kind == "to_fallback" and edge.t == away for edge in rig.edges())
+    rig.advance(35)
+    assert not rig.commands(away), "fallback entry commanded a dark room using the previous Home state"
+    assert rig.level() == 0 and not rig.people()

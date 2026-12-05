@@ -82,7 +82,7 @@ def test_S5_two_processes_give_identical_commands(day, tmp_path):
 S6_RESTARTS = 6
 S6_CASES = [
     ("december_workday", 11),
-    ("december_workday", 29),
+    # Exclude december_workday-29. A vacant restart clears the scene hold (spec 4.3).
     ("december_workday", 56),
     ("december_workday", 13),
     ("june_saturday", 7),

@@ -4,10 +4,30 @@ Baseline `ce217d0` on `night-rewrite-spec` ran **235 cases** with **216 failures
 Pytest reported zero errors and skips. The native core is absent at this revision.
 Both labels use the existing DLS 2 baseline when the core is absent. An absent edge, reason or alert is a missing product output.
 
-Run from the checkout root.
+## Post-Opus additions
+
+On `b9e060d` with the judge changes, all **235 existing cases passed** and all **7 new variants failed** on their behavior assertions. Pytest reported zero errors and skips. The weather cases ran the shadow runtime and real brain with a fake fetch and actuator link.
+
+| Case | Spec | Result on `b9e060d` |
+|---|---|---|
+| J16 `sensor_connects_after_snap[vacant]` | 4.3 | No vacancy fade follows the late clear baseline. |
+| J16 `sensor_connects_after_snap[present]` | 4.3 | Startup publishes `people` before the sensor reports. The light stays on without a command. |
+| J16 `restart_during_off_delay_clears_hold_on_vacancy[hand]` | 4.3, v8 vacancy | The held light receives no vacancy fade after restart. |
+| J16 `restart_during_off_delay_clears_hold_on_vacancy[scene]` | 4.3, v8 vacancy | The held light receives no vacancy fade after restart. |
+| J18 `shadow_fetch_logs_and_gates_estimate[uncalibrated]` | 7.4, 10 | The runtime does not fetch Open-Meteo without thresholds. |
+| J18 `shadow_fetch_logs_and_gates_estimate[calibrated]` | 7.4, 10 | The brain uses the estimate for the expected 18% target. The daylight log omits the radiation sample. |
+| J21 `fallback_entry_uses_same_step_away` | 4.4, v8 8.2 | At the Away edge, fallback entry sends a SET to 60% using the previous Home state. |
+
+An injected weather sample without thresholds yielded the expected 22% solar target in a separate brain check. J16 still checks that a sensor which never connects enters fallback after 3 min.
+
+S6 excludes `december_workday-29` because §4.3 clears scene holds when restart finds a vacant room. All nine remaining S6 restart cases passed.
+
+Run the night judge from the checkout root.
 
 ```powershell
-& .venv/Scripts/python.exe -m pytest tools/dls-brain/tests/judge_night -q -p no:cacheprovider --basetemp=.tmp-judge
+$env:PYTHONDONTWRITEBYTECODE = '1'
+$judgeTemp = Join-Path $env:TEMP ('night-judge-' + [guid]::NewGuid().ToString('N'))
+& 'C:\Users\Nick\agent-bakeoff\judge-night\.venv\Scripts\python.exe' -m pytest tools/dls-brain/tests/judge_night -q -p no:cacheprovider --basetemp=$judgeTemp
 ```
 
 ## Baseline by case
