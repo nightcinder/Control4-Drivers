@@ -103,6 +103,11 @@ def december_workday(house_config):
     return run_scenario(house_config, _load_scenario("december_workday"))
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="needs owner ruling: restart at 18:45 mid off delay under a held Dinner scene, sensor clear. "
+    "v4.2 4.3/OR7 judges the room vacant and fades it off; this test expects the held off delay to survive the restart.",
+)
 def test_scenario_december_workday(house_config, tmp_path: Path, december_workday) -> None:
     res = december_workday
     assert_spec_invariants(res, house_config)

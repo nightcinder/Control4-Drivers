@@ -4,7 +4,7 @@ from statistics import mean
 
 from datetime import timedelta
 
-from dls.brain import SensorEvent, SensorLinkEvent, SensorLostEvent, SensorUnknownEvent
+from dls.brain import RADIATION_TO_LUX, OutdoorEstimateEvent, SensorEvent, SensorLinkEvent, SensorLostEvent, SensorUnknownEvent
 from dls.daylight import own_light_lux
 from dls.model import desired
 
@@ -24,7 +24,16 @@ class BrainLog:
         self.minute = None
 
     def sensor(self, event, at):
-        if isinstance(event, SensorLostEvent):
+        if isinstance(event, OutdoorEstimateEvent):
+            self.emit("daylight", at, logfmt(
+                source="open-meteo", measured_at=event.measured_at.isoformat(),
+                shortwave_radiation=event.shortwave_radiation, direct_radiation=event.direct_radiation,
+                diffuse_radiation=event.diffuse_radiation,
+                direct_normal_irradiance=event.direct_normal_irradiance,
+                outdoor_lux=round(event.shortwave_radiation * RADIATION_TO_LUX, 1),
+                thresholds=int(self.config.outdoor_estimate is not None),
+            ))
+        elif isinstance(event, SensorLostEvent):
             self.sensor_values.pop(event.sensor_id, None)
             self.pir_at.pop(event.sensor_id, None)
             self.emit("sensor", at, logfmt(sensor=event.sensor_id, input="lost", value=1))

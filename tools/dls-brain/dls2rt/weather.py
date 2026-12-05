@@ -36,7 +36,7 @@ def parse_current(payload) -> OutdoorEstimateEvent | None:
         values = [float(current[name]) for name in FIELDS]
     except (KeyError, TypeError, ValueError):
         return None
-    if any(value != value or value < 0 for value in values):
+    if any(value != value or value < 0 or value == float("inf") for value in values):
         return None
     return OutdoorEstimateEvent(measured_at, *values)
 

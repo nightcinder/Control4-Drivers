@@ -24,6 +24,7 @@ from typing import Callable
 
 SENSOR_CLASSES = ("xy", "nopos", "nopos-nopir")
 GRACE_S = 180.0
+STARTUP_CEILING_S = 30.0  # a sensor not connected by then is down (v8 start-up wait)
 
 
 class _Unseen:
@@ -149,18 +150,32 @@ class PresenceCore:
                 self._sensor_rooms[sid].append(room.room_id)
             self._rooms[room.room_id] = _Room(RoomSpec(room.room_id, tuple(room.sensors)))
         self._began = False
+        self._began_at: float | None = None
         self._capability: set[str] = set()
 
     # ------------------------------------------------------------------ inputs
     def begin(self, t: float) -> None:
-        """First call at start-up: a sensor that has never connected is down from now (spec 4.3 step 4)."""
+        """First call at start-up. A sensor that has not connected yet gets STARTUP_CEILING_S to do so; it is not
+        down, and its room is not ready, until then (spec 4.3 step 4, v8 30 s ceiling)."""
         if self._began:
             return
         self._began = True
+        self._began_at = t
+        self._refresh_down_since(t)
+
+    def _expire_unseen(self, t: float) -> None:
+        """At the ceiling a sensor that never connected is down. Its 3 min grace counts from boot (J16: a sensor
+        absent at boot starts its grace at boot), so the room falls back 3 min after start."""
+        if self._began_at is None or t - self._began_at < STARTUP_CEILING_S:
+            return
+        at = self._began_at
+        changed = False
         for sensor in self._sensors.values():
             if sensor.link == "unseen":
                 sensor.link = "down"
-        self._refresh_down_since(t)
+                changed = True
+        if changed:
+            self._refresh_down_since(at)
 
     def start(self, rooms_lit: dict[str, bool], t: float) -> list[Edge]:
         """Start-up from real state (spec 4.3, OR7). `rooms_lit` maps a room to "some light is on".
@@ -256,9 +271,13 @@ class PresenceCore:
                 edges.extend(self._maybe_release(room, t))
         return edges
 
-    def tick(self, t: float) -> list[Edge]:
-        """Advance the drop grace. Never emits an on."""
+    def tick(self, t: float, *, grace: bool = True) -> list[Edge]:
+        """Expire the start-up ceiling, then advance the drop grace (`grace=False` skips it, so the caller can
+        start rooms before a grace that ran out during a long gap between steps). Never emits an on."""
         edges: list[Edge] = []
+        self._expire_unseen(t)
+        if not grace:
+            return edges
         for room in self._rooms.values():
             if room.mode != "sensor" or room.down_since is None:
                 continue
@@ -309,7 +328,7 @@ class PresenceCore:
             return True
         for sid in room.spec.sensors:
             st = self._sensors[sid]
-            if st.link == "connecting" or (not st.down and any(v is UNSEEN for v in st.values.values())):
+            if st.link in ("connecting", "unseen") or (not st.down and any(v is UNSEEN for v in st.values.values())):
                 return False
         return True
 
@@ -326,16 +345,16 @@ class PresenceCore:
 
     # ------------------------------------------------------------------ internals
     def _alert_down(self, st: _Sensor) -> bool:
-        # A sensor never seen before begin() is not yet reported (it may be about to connect).
-        if st.link == "unseen":
-            return False
-        return st.down
+        # A sensor not connected by the start-up ceiling is down for the room logic, but it is reported from boot
+        # (the runtime holds the alert back during its own start-up grace).
+        return st.down and (st.link != "unseen" or self._began)
 
     def _up_sensors(self, room: _Room) -> list[_Sensor]:
         return [self._sensors[sid] for sid in room.spec.sensors if not self._sensors[sid].down]
 
     def _all_down(self, room: _Room) -> bool:
-        return all(self._sensors[sid].down for sid in room.spec.sensors)
+        """Every sensor is down. One that has not connected yet is not down before the start-up ceiling."""
+        return all(self._sensors[sid].down and self._sensors[sid].link != "unseen" for sid in room.spec.sensors)
 
     def _refresh_down_since(self, t: float) -> None:
         for room in self._rooms.values():

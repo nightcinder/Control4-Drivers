@@ -167,11 +167,11 @@ class OccupancyManager:
         if sid in self.core_sensors:
             self._collect(self.core.on_link(sid, up, set(entities) if entities is not None else None, now.timestamp()))
 
-    def tick(self, now: datetime) -> None:
-        """Begin the start-up grace once and advance the 3 min drop grace."""
+    def tick(self, now: datetime, *, grace: bool = True) -> None:
+        """Begin the start-up wait once, expire its ceiling and advance the 3 min drop grace."""
         t = now.timestamp()
         self.core.begin(t)
-        self._collect(self.core.tick(t))
+        self._collect(self.core.tick(t, grace=grace))
 
     # ------------------------------------------------------------------ room queries
     def room_mode(self, room: RoomConfig) -> str:
@@ -287,6 +287,10 @@ class OccupancyManager:
                 if rid not in self.state.rooms or not room.arrival or room.source != "sensor":
                     continue
                 rs = self.state.rooms[rid]
+                if rid in self.core_room_ids and (
+                    self.core.mode(rid) == "fallback" or not self.core.started(rid)
+                ):
+                    continue  # a room in fallback runs the assumed rules; one not started has no state yet
                 if rs.occupancy == "vacant":
                     rs.occupancy = "people"
                     rs.since = now
@@ -335,7 +339,7 @@ class OccupancyManager:
         lights on with presence continue the lit period (no edge); anything else is not lit."""
         edges = self.core.start({room.id: lights_on}, now.timestamp())
         self._collect(edges)
-        self._settle_room(room, now, keep_holds=lights_on)
+        self._settle_room(room, now)
         return edges
 
     def resume_room(self, room: RoomConfig, lights_on: bool, now: datetime) -> list[Edge]:
@@ -345,7 +349,7 @@ class OccupancyManager:
         self._settle_room(room, now)
         return edges
 
-    def _settle_room(self, room: RoomConfig, now: datetime, keep_holds: bool = False) -> None:
+    def _settle_room(self, room: RoomConfig, now: datetime) -> None:
         """Set the saved room state from the core's verdict after a start or a return (no edge, no transition)."""
         rs = self.state.rooms[room.id]
         rs.clearing_delay = None
@@ -365,9 +369,8 @@ class OccupancyManager:
                 rs.occupancy = "vacant"
                 rs.since = now
                 rs.walk_in_level = None
-            if not keep_holds:
-                # Scenes and hand holds survive a restart while the room's lights are still lit.
-                clear_room_overrides(room, self.state)
+            # A room judged vacant clears its holds; the vacancy fade then follows (spec 4.3).
+            clear_room_overrides(room, self.state)
             self._publish(room.id, now, rs.occupancy, "vacant")
 
     def enter_fallback(

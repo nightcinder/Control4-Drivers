@@ -360,8 +360,7 @@ class Runtime:
             else:
                 self._feedback_lines = 0
                 workers.append(asyncio.create_task(self._report_feedback_rate()))
-                if self.config.outdoor_estimate is not None:
-                    workers.append(asyncio.create_task(self._run_weather()))
+                workers.append(asyncio.create_task(self._run_weather()))  # shadow collects it before thresholds exist
             while self.config is not None and not self._stop.is_set():
                 try:
                     await self._run_brain()

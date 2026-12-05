@@ -365,9 +365,6 @@ def reconcile_light(
     level = reported_target(report)
     if level is None:
         return False
-    if config.shadow:
-        volatile.pending_reconcile.discard(lid)
-        return False
     if lid in state.overrides:
         volatile.pending_reconcile.discard(lid)
         return False

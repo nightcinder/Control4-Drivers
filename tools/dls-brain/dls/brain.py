@@ -260,7 +260,7 @@ class Brain:
             self.volatile.drift_ticks[lid] = cmd.sent_time
         for lid, ccmd in self.state.last_colour_cmds.items():
             self.volatile.colour_drift_ticks[lid] = ccmd.sent_time
-        if restarted_at is not None and not config.shadow:
+        if restarted_at is not None:
             self.volatile.rooms_awaiting_sensor_reread = {
                 rid for rid in self.sensor_rooms
             }
@@ -270,7 +270,7 @@ class Brain:
             for rid in self.daylight_rooms:
                 self.daylight.prune(rid, restarted_at)
                 room_daylight = self.daylight.rooms[rid]
-                room_daylight.restart_warmup = not config.shadow and len(room_daylight.samples) < 3
+                room_daylight.restart_warmup = len(room_daylight.samples) < 3
         self.occupancy = OccupancyManager(config, self.state)
         self.sender = Sender(config, self.state, self.volatile)
         self._last_saved_snapshot: dict | None = None
@@ -541,11 +541,12 @@ class Brain:
                         self._log_writer(report, now, periodic=True)
                         handle_light_report(report, now, self.config, self.state, self.volatile, periodic=True)
 
-        self.occupancy.tick(now)
+        self.occupancy.tick(now, grace=False)  # rooms start before a grace that ran out in a long gap
         for rid in sorted(self.volatile.rooms_awaiting_sensor_reread):
             if self.occupancy.core.room_ready(rid):
                 self.volatile.rooms_awaiting_sensor_reread.discard(rid)
         self._start_rooms(now)
+        self.occupancy.tick(now)
 
         for lid, level in scene_commands:
             self._emit(commands, self.config.lights_by_id[lid], level, "scene", now)
@@ -559,7 +560,7 @@ class Brain:
 
         current_levels = self._current_levels()
         self._return_lights(now, commands)
-        fallback_rooms: list[RoomConfig] = []
+        fallback_rooms: list = []
         for rid in self.sensor_rooms:
             self._step_sensor_room(
                 self.config.rooms[rid], now, current_levels, commands, deferred_fallback=fallback_rooms,
@@ -571,8 +572,8 @@ class Brain:
         )
         new_eff = self.occupancy.effectively_home()
         # A room in fallback runs the assumed-room rules, so it sees this tick's Home/Away edge (spec 4.4).
-        for room in fallback_rooms:
-            self._step_fallback_room(room, now, current_levels, commands)
+        for step_deferred in fallback_rooms:
+            step_deferred()
         for aev in house_events:
             room = self.config.rooms[aev.room_id]
             fac, _, _ = self.daylight.factor(room.id, now)
@@ -673,7 +674,7 @@ class Brain:
     def _start_rooms(self, now: datetime) -> None:
         """Start each sensor room from the real light levels and sensor presence once its snapshot and sensors
         have reported (spec 4.3). Nothing saved says a room is lit."""
-        if not self._has_snapshot and not self.config.shadow:
+        if not self._has_snapshot:
             return
         levels = self._current_levels()
         for rid in self.sensor_rooms:
@@ -755,6 +756,10 @@ class Brain:
     ) -> None:
         """All sensors down for 3 min: the room runs as an assumed room with its `hours` (spec 4.4)."""
         rs = self.state.rooms[room.id]
+        if room.hours is not None:
+            # The assumed rules reconcile first (as `_step_fallback_room` does): a room started in this very step
+            # (a long gap since the start-up ceiling) must settle its pending reads before it is sent anything.
+            self._reconcile_room(room, now, commands, effectively_home=self.occupancy.effectively_home())
         for oev in self.occupancy.enter_fallback(room, now, current_levels):
             if oev.new_state == "people" and oev.old_state != "people":
                 # A room that was already lit keeps its lights; the assumed-room drift carries on from them.
@@ -781,20 +786,33 @@ class Brain:
         now: datetime,
         current_levels: dict[int, int],
         commands: list[Command],
-        deferred_fallback: list[RoomConfig] | None = None,
+        deferred_fallback: list | None = None,
     ) -> None:
-        rs = self.state.rooms[room.id]
         if room.id not in self._started_rooms:
             return
+        self._run_room_edges(room, now, current_levels, commands, self.occupancy.take_edges(room.id), deferred_fallback)
 
+    def _run_room_edges(
+        self, room: RoomConfig, now: datetime, current_levels: dict[int, int], commands: list[Command],
+        edges: list, deferred_fallback: list | None,
+    ) -> None:
+        """`deferred_fallback` collects work that must see this step's Home/Away state: entering fallback and
+        stepping a room in fallback both run after the house update (spec 4.4)."""
+        rs = self.state.rooms[room.id]
         batch = []
-        for edge in self.occupancy.take_edges(room.id):
+        for i, edge in enumerate(edges):
             if edge.kind not in ("to_fallback", "to_sensor"):
                 batch.append(edge)
                 continue
             if batch:
                 self._step_sensor_room_edges(room, now, current_levels, commands, batch)
                 batch = []
+            if edge.kind == "to_fallback" and deferred_fallback is not None:
+                rest = edges[i:]
+                deferred_fallback.append(
+                    lambda rest=rest: self._run_room_edges(room, now, current_levels, commands, rest, None)
+                )
+                return
             if edge.kind == "to_fallback":
                 self._enter_fallback(room, now, current_levels, commands)
             else:
@@ -802,7 +820,7 @@ class Brain:
             self.occupancy.publish_mode_edge(room.id, rs.occupancy, edge)
         if self.occupancy.room_mode(room) == "fallback":
             if deferred_fallback is not None:
-                deferred_fallback.append(room)
+                deferred_fallback.append(lambda: self._step_fallback_room(room, now, current_levels, commands))
             else:
                 self._step_fallback_room(room, now, current_levels, commands)
         else:

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 import json
 import math
 import re
+import threading
 import time
 from typing import Protocol
 
@@ -70,6 +71,7 @@ class SensorAdapter(SensorSource):
         self.emit, self.alert = emit, alert
         self.log_target, self.monotonic = log_target, monotonic
         self.alerts = set()
+        self._alerts_lock = threading.Lock()  # one thread per device, plus the metrics scrape
         self.hosts = {}
         self.by_host = defaultdict(dict)
         self.host_keys = {}
@@ -98,12 +100,13 @@ class SensorAdapter(SensorSource):
         watcher.listeners.append(self)
 
     def _set_alert(self, message, active):
-        if active == (message in self.alerts):
-            return
-        if active:
-            self.alerts.add(message)
-        else:
-            self.alerts.discard(message)
+        with self._alerts_lock:
+            if active == (message in self.alerts):
+                return
+            if active:
+                self.alerts.add(message)
+            else:
+                self.alerts.discard(message)
         self.alert(message, active)
 
     @staticmethod
@@ -125,8 +128,10 @@ class SensorAdapter(SensorSource):
                 device = self.by_host[host][sid]
                 down = device.link != "up" or bool(device.missing) or bool(device.unknown)
                 lines.append(f'dls2_sensor_down{{sensor="{sid}"}} {int(down)}')
+        with self._alerts_lock:
+            current = sorted(self.alerts)
         lines.extend(
-            f'dls2_sensor_alert{{name="{message}"}} 1' for message in sorted(self.alerts)
+            f'dls2_sensor_alert{{name="{message}"}} 1' for message in current
             if message.startswith("presence_capability_missing")
         )
         return "\n".join(lines) + "\n"

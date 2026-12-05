@@ -13,6 +13,7 @@ from dls.curve import DEFAULT_LOCATION, LocationConfig, sun_elevation, sun_times
 from dls.state import PersistedState
 
 
+ESTIMATE_SKEW = timedelta(minutes=15)  # Open-Meteo `current.time` is a 15 min slot; a slot start is never future
 ESTIMATE_MAX_AGE = timedelta(hours=6)  # the same cut-off DLS 1 uses for its cloud data (OA5)
 
 
@@ -139,7 +140,7 @@ class DaylightTracker:
             result = (clamp((dl.bright - est) / (dl.bright - dl.dark), 0.0, 1.0), est, False)
         else:
             outdoor = self.config.outdoor_estimate
-            if outdoor is not None and self.estimate is not None and timedelta(0) <= now - self.estimate[0] <= ESTIMATE_MAX_AGE:
+            if outdoor is not None and self.estimate is not None and -ESTIMATE_SKEW <= now - self.estimate[0] <= ESTIMATE_MAX_AGE:
                 est = self.estimate[1]
                 result = (clamp((outdoor.bright - est) / (outdoor.bright - outdoor.dark), 0.0, 1.0), est, True)
             else:

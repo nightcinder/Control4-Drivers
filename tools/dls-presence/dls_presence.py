@@ -40,7 +40,7 @@ Env:  PROM_URL (default http://localhost:9090)  PHONE_NAME (default Pixel-11-Pro
   GET /metrics -> Prometheus gauges: dls_presence_up, dls_presence_home and the DLS 2 sensor view
                   (dls2_sensor_down{sensor}, dls2_sensor_alert{name}).
 """
-import csv, json, math, os, smtplib, sys, threading, time, urllib.parse, urllib.request
+import csv, hmac, json, math, os, smtplib, sys, threading, time, urllib.parse, urllib.request
 from contextlib import suppress
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -481,7 +481,7 @@ class _FreshHandler(BaseHTTPRequestHandler):
         if not got:
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             got = (q.get("token") or [""])[0]
-        return got == ARRIVAL_TOKEN
+        return hmac.compare_digest(got.encode(), ARRIVAL_TOKEN.encode())
 
     def _json(self, code, obj):
         body = json.dumps(obj).encode()
