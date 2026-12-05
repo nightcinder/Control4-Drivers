@@ -1,10 +1,14 @@
 # Presence night-path rewrite: design spec
 
-Status: design only (no code), v4. Branch `night-rewrite-spec` from `dls2-core` b5deb13. Date 2026-12-04.
+Status: design only (no code), v4.1. Branch `night-rewrite-spec` from `dls2-core` b5deb13. Date 2026-12-04.
+
+v4.1 applies the owner's answers of 2026-12-04 22:33 to the v4 open items (OA1-OA8, section 0.3).
 
 v4 applies the owner rulings of 2026-12-04 (second set, OR1-OR15 below) and removes every sensor workaround that the DLS 2 workaround audit found still alive in the night build (Appendix C). Where v4 and v3 differ, v4 wins. Build A of the night A/B goes forward; the spec ambiguities that its blind review found are resolved in 4.3, 4.4 and 8.2.
 
 ## Changes from v3
+
+Where an item below names DLS 1, rooms.json or "both consumers", v4.1 replaces it (see Changes in v4.1).
 
 1. New standing rule: DLS follows the sensors. A sensor problem is fixed on the sensor, never worked around in DLS. No per-room special case in code (OR1).
 2. Laundry exception removed. The old section 5 is gone. Laundry follows its sensor class like every room. EP1 problems go to the sensor fix list (OR5, Appendix B).
@@ -24,6 +28,17 @@ v4 applies the owner rulings of 2026-12-04 (second set, OR1-OR15 below) and remo
 16. Neon review of Build A: the BLOCKER and the two MAJOR link findings are resolved as rules (8.2).
 17. J13 Laundry golden is withdrawn; the judge author replaces it with a generic `nopos` test (9).
 
+## Changes in v4.1
+
+1. DLS 1 is out of scope. Every requirement on the legacy OCC consumer is removed: its room rules, rooms.json classes, alerts, `0 schedule`, fault clocks and DLS 1/DLS 2 parity. dls-presence stays only where DLS 2 depends on it: household Home/Away, `/arrival` (forced Home 15 min) and the robot input (OA1, 7.1).
+2. OR6 now covers house.yaml only. The rooms.json `sensors` block is dropped (OA1, OA8).
+3. Fallback schedules: Laundry has none; while its sensor is down DLS 2 does nothing automatic there. Living Room falls back to its DLS 1 schedule hours, copied into house.yaml at port time. The loader no longer requires `hours` on a sensor room; a sensor room without `hours` has no fallback (OA2, 4.4, 5).
+4. General rule: lights coming back for a returning person always fade gradually, with the 30 s drift fade. This covers the off-delay return and the v8 grace restore (no 1 s jump) (OA3, OA4, 4.2).
+5. Daylight chain: room lux, then the Open-Meteo radiation estimate, then the sun-position curve computed locally. The "factor 1.0" proposal is withdrawn (OA5, 7.4).
+6. A room's sensors are one fused source. The room goes to its schedule only when all its sensors are down (OA6, 4.4).
+7. Late start inside the wake window comes up at the wake level for that moment, with no fade replay. The "skip today's wake" text is removed (OA7, 4.3).
+8. Judge cases that test only the legacy consumer are withdrawn (9). The Open for owner list is empty (11.1).
+
 ## 0. Owner rulings
 
 ### 0.1 Rulings of 2026-12-04, second set (binding)
@@ -35,7 +50,7 @@ v4 applies the owner rulings of 2026-12-04 (second set, OR1-OR15 below) and remo
 | OR3 | Only these may turn a light on: presence; the robot; power recovery; schedules (wake included); Lutron dimmers and keypads (manual). Arrival lighting stays (OR9). Scenes may come later as a full hold until disabled; that is future work and is not built now. |
 | OR4 | A presence-only sensor class (no PIR) may turn lights on from a presence rise. Kept generic; no such sensor is owned today. |
 | OR5 | Laundry has no exception anywhere. It follows its sensor class. EP1 problems (slow, PIR sees the hallway) are sensor fixes. |
-| OR6 | Every sensor declares its class. Unclassed rooms and sensors are refused, in house.yaml and in rooms.json. |
+| OR6 | Every sensor declares its class. Unclassed rooms and sensors are refused in house.yaml. (The rooms.json half is dropped by OA1.) |
 | OR7 | At startup, restart and power recovery there is no saved lit flag and no guessing. DLS reads the real light levels and the real sensor presence. Lights on and presence: the lit period continues. Otherwise the room is not lit and needs a normal start. After a late start, the house comes up in the state that is right for the current time. A missed wake fade is never replayed. |
 | OR8 | A dropped sensor gets a 3 min grace. Then its room runs its scheduled lighting, as a room without a sensor does. When the sensor returns, the room goes straight back to sensor rules. |
 | OR9 | Keep the `/arrival` endpoint (Tailwind garage close, phone shortcut). It forces household Home for 15 min. Keep arrival lighting. A phone takes minutes to join the house Wi-Fi; a BLE proxy may replace this later. |
@@ -52,14 +67,26 @@ v4 applies the owner rulings of 2026-12-04 (second set, OR1-OR15 below) and remo
 - O2: a ghost target, or a static latch that holds a room, is a sensor tuning problem (Appendix A). DLS has no ghost handling and adds no timers or caps on top of the sensor.
 - O3: for `xy` rooms only a PIR rise turns lights on, day and night. Radar and static never turn a room on. No time caps. No timer drops a still person. No entry zones. No position-specific rules in DLS. (The v3 Laundry carve-out in O3 is withdrawn by OR5.)
 
+### 0.3 Owner answers of 2026-12-04 22:33 (binding)
+
+| ID | Answer |
+|----|--------|
+| OA1 | DLS 1 is out of scope entirely. No requirement on the legacy OCC consumer. dls-presence is kept only where DLS 2 depends on it: household Home/Away, `/arrival` forced Home 15 min, and the robot input. |
+| OA2 | Laundry has no fallback schedule. While its sensor is down DLS 2 does nothing automatic there: no on, lights left as they are; keypads still work. Living Room falls back to its old (DLS 1) schedule. A sensor room without `hours` simply has no fallback. |
+| OA3 | Lights coming back for a returning person always fade gradually. This includes the v8 grace restore (return within 120 s of vacancy). No 1 s jump on any presence return. |
+| OA4 | The return fade is the 30 s drift fade. |
+| OA5 | Daylight chain: room lux, then the Open-Meteo radiation estimate, then the sun-position curve. The sun curve is a local calculation, never missing, and is not a sensor workaround. (As in DLS 1, which uses the sun curve when cloud data is missing or older than 6 h.) |
+| OA6 | A room's sensors are one fused source. The room falls back to its schedule only when the fused source cannot answer (all its sensors down). While any sensor is up, the room uses the sensors that are up. |
+| OA7 | Late start: come up in the state that is right for the current time. A restart inside the wake window comes up at the wake level for that moment, with no fade replay. Outside it, the normal present-time state. |
+| OA8 | Kept: an unknown declared entity makes the sensor down; the Automation-on walk-in counts as a presence on. Dropped: `hours` required on every sensor room; the rooms.json `sensors` block. |
+
 ## Scope
 
-The room-occupancy decision for every sensor room in both consumers:
+The room-occupancy decision for every sensor room in DLS 2: `tools/dls-brain/dls/occupancy.py`, the shared core `tools/dls-brain/dls/presence_core.py`, the ESPHome adapter `tools/dls-brain/dls2rt/adapter.py`, and the DLS 2 parts that OR7, OR8, OR9, OR11 and OR13 touch (startup, fallback, arrival, lights, daylight).
 
-- legacy `tools/dls-presence/dls_presence.py` (feeds DLS 1 over OCC lines today), and
-- DLS 2 `tools/dls-brain/dls/occupancy.py`, the ESPHome adapter `tools/dls-brain/dls2rt/adapter.py`, and the DLS 2 parts that OR7, OR8, OR9, OR11 and OR13 touch (startup, fallback, arrival, lights, daylight).
+Out of scope (OA1): DLS 1 and the room-occupancy (OCC) path of `tools/dls-presence/dls_presence.py`. dls-presence is in scope only for what DLS 2 takes from it: household Home/Away, `/arrival`, and the robot input (7.1).
 
-This is a rewrite. It replaces the night stuck rule, the night trip latch and its 60 s restore hold, the night PIR gate, the night static reset, DLS 2 `on_evidence` (`agree_window`, `night_gate`), the stuck and `uncertain` path, static trust, the degraded holds and timeouts, and the legacy fallback tracker. The 2.0.1/2.0.2 patches (1546f7d, 5b97844) are not a base for this work. No rule here delays an on.
+This is a rewrite. It replaces the night stuck rule, the night trip latch and its 60 s restore hold, the night PIR gate, the night static reset, DLS 2 `on_evidence` (`agree_window`, `night_gate`), the stuck and `uncertain` path, static trust, and the degraded holds and timeouts. The 2.0.1/2.0.2 patches (1546f7d, 5b97844) are not a base for this work. No rule here delays an on.
 
 ## 1. Requirements
 
@@ -74,10 +101,10 @@ This is a rewrite. It replaces the night stuck rule, the night trip latch and it
 | R4 | No timer drops a person sitting or lying still. | 4.2, J4, J5 |
 | R5 | No per-room special case in code. Every room follows its sensor class. | 3.2, 5, J13 |
 | R6 | Every 2.0.1 and 2.0.2 review finding designed out, ruled, or moot. Every surviving audit workaround removed or moved to a sensor fix. | 8, Appendix C |
-| R7 | Both consumers; DLS 2 `night_gate 60s` replaced. | 7, J15 |
+| R7 | DLS 2 only (OA1); DLS 2 `night_gate 60s` replaced. | 7 |
 | R8 | Works with today's sensors and grows with new ones (FP300, presence-only, BLE proxy later). | 3.2, 5 |
 | R9 | Startup and power recovery read real state; nothing is saved to guess with. | 4.3, J16 |
-| R10 | A dropped sensor never holds lights; its room runs its schedule after 3 min. | 4.4, J10 |
+| R10 | A dropped sensor never holds lights; when all of a room's sensors are down for 3 min, the room runs its schedule, or nothing automatic if it has none. | 4.4, J10 |
 | R11 | Every v8 lighting behaviour the owner asked for is kept: wake with the 15 min quiet end, fades, schedules, hand overrides, robot rules, household Away. | 7.3 |
 | G1-G8 | Binding gap fixes from the brief check. | G1 moot (no Laundry exception), 6 (G2), 3.2 (G3, G4), G5 moot (no entry zones), 7.2 (G6), 9 (G7), RESULT.md (G8) |
 
@@ -136,9 +163,9 @@ Bedroom far end (4.5-6 m from the shelf): from the builder plan notes the master
 
 ## 3. Architecture
 
-### 3.1 One shared core
+### 3.1 The core
 
-A pure module `tools/dls-brain/dls/presence_core.py`. No I/O and no wall-clock reads: every call takes `now`. The liesa `dls-presence` folder already carries the `dls` package, so both consumers import the same file.
+A pure module `tools/dls-brain/dls/presence_core.py`, used by DLS 2. No I/O and no wall-clock reads: every call takes `now`.
 
 - Inputs (the only way state changes):
   - `on_binary(sensor, entity, value, t)` for the declared PIR and presence entities (value `True`, `False` or `None` for unknown);
@@ -146,16 +173,17 @@ A pure module `tools/dls-brain/dls/presence_core.py`. No I/O and no wall-clock r
   - `start(rooms_lit, t)` once at startup, with the real light state per room (4.3);
   - `tick(t)` (it only ends the 3 min drop grace of 4.4; it never emits an on).
 - Output per room: `RoomVerdict(mode, occupied, reason)`.
-  - `mode` is `sensor` or `schedule` (4.4).
-  - `reason` is one of `pir`, `presence`, `link_down`, `unknown`, `schedule`, `vacant`.
-  - An `edges` list (`on`, `release`, `to_schedule`, `to_sensor`) that the caller publishes at once.
+  - `mode` is `sensor` or `fallback` (4.4).
+  - `reason` is one of `pir`, `presence`, `link_down`, `unknown`, `fallback`, `vacant`.
+  - An `edges` list (`on`, `release`, `to_fallback`, `to_sensor`) that the caller publishes at once.
+- The core fuses a room's sensors into one source (OA6): an on-edge from any up sensor counts; the room holds while any up sensor reports PIR or presence True; it releases when every up sensor reports both False.
 - The core takes no coordinates and no target numbers.
 - The core has one timer: the 3 min drop grace (OR8). It is a fault rule, not a stillness timer.
-- Both consumers keep their own transport, off delay, robot, arrival, wake and Home/Away logic.
+- DLS 2 keeps its own transport, off delay, robot, arrival, wake and Home/Away logic around the core.
 
 ### 3.2 Sensor classes (OR4, OR6, R8)
 
-Every sensor declares its class in config. The class is never inferred. A sensor without a class, or a room that lists such a sensor, is refused at load (house.yaml and rooms.json). The loader logs and alerts the reason; the other rooms run.
+Every sensor declares its class in house.yaml. The class is never inferred. A sensor without a class, or a room that lists such a sensor, is refused at load. The loader logs and alerts the reason; the other rooms run.
 
 | Class | Sensors | Required entities | On path | Hold entities |
 |-------|---------|-------------------|---------|---------------|
@@ -168,11 +196,11 @@ Every sensor declares its class in config. The class is never inferred. A sensor
 - Presence entity for EPPs: `occupancy`, not `static_presence`. `occupancy` is the device's own combined room verdict with the owner-tunable occupancy timeout, and it is the entity the evidence in 2.3-2.5 was measured on. The entity is a per-sensor config value, so the owner can switch to `static_presence` without a code change.
 - A future BLE proxy (OR2) joins as a new class with its own declared entity. v4 builds no hook for it.
 
-**Missing entity (replaces the v3 PIR-only fallback).** On every connect the adapter checks the device's entity list against the declaration. If any declared entity is missing, the sensor is **down** for this connection: it gives no on and no hold, `presence_capability_missing{sensor}` is raised once per connect, and the room follows the dropped-sensor rule (4.4). The core never falls back to `tracking_presence`, `mmwave_presence` or a partial set of roles. A sensor with no usable role therefore can never release a lit room on its own (Neon BLOCKER, 8.2).
+**Missing entity (replaces the v3 PIR-only fallback).** On every connect the adapter checks the device's entity list against the declaration. If any declared entity is missing, the sensor is **down** for this connection: it gives no on and no hold, `presence_capability_missing{sensor}` is raised once per connect, and the room follows the dropped-sensor rule (4.4). The same holds when a declared entity reports unknown (OA8). The core never falls back to `tracking_presence`, `mmwave_presence` or a partial set of roles. A sensor with no usable role therefore can never release a lit room on its own (Neon BLOCKER, 8.2).
 
-**One declaration per sensor.** A sensor is declared once, by ID, and rooms reference it by ID. The loader refuses two declarations with the same host. Alerts and logs name the sensor ID in both consumers.
+**One declaration per sensor.** A sensor is declared once, by ID, and rooms reference it by ID. The loader refuses two declarations with the same host. Alerts and logs name the sensor ID.
 
-### 3.3 Config shape (house.yaml; rooms.json carries the same `sensors` block)
+### 3.3 Config shape (house.yaml)
 
 ```yaml
 sensors:
@@ -183,7 +211,7 @@ rooms:
   living_room:
     source: sensor
     sensors: [bar_epp]
-    hours: <owner>            # schedule used while the sensor is down (4.4)
+    hours: <DLS 1 hours>      # fallback while all sensors are down (4.4); copied at port time
     daylight: { dark: 2, bright: 12, own_light: [...] }   # lux from bar_epp; no lux key
   upstairs:
     source: sensor            # was assumed in v8 (OR14)
@@ -192,15 +220,15 @@ rooms:
     wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45" }
   laundry:
     source: sensor
-    sensors: [laundry_ep1]
-    hours: <owner>
+    sensors: [laundry_ep1]    # no hours: no fallback (OA2)
     robot: { name: Laundry, dark: 18, level: 35 }          # lux from laundry_ep1; no lux key
 outdoor_estimate: { dark: <lux>, bright: <lux> }           # Open-Meteo (7.4)
 ```
 
-- Every `source: sensor` room must declare `hours`. The loader refuses a sensor room without it, because the room has no defined behaviour while its sensor is down (4.4).
+- `hours` on a `source: sensor` room is optional. With `hours`, the room runs that schedule while all its sensors are down. Without `hours`, the room has no fallback (4.4).
+- **Port task:** Living Room fallback hours = its DLS 1 schedule hours, to be copied into house.yaml at port time. They were not found in the repo's DLS 1 driver or c4sim configs (only test fixtures, which are not the live Rooms JSON).
 - Lights are listed as in v8, without `enabled: false` for broken lights (7.5).
-- The core has no tunable values. Off delays stay in the consumers (DLS 2 profile `off_delay` / `off_delay_night` / `off_delay_held`; DLS 1 room settings).
+- The core has no tunable values. Off delays stay in DLS 2 (profile `off_delay` / `off_delay_night` / `off_delay_held`).
 
 ### 3.4 Removed keys and mechanisms
 
@@ -210,10 +238,9 @@ The config loader rejects each key below with an error that names the key and sa
 - house.yaml, v1: `entry_zones`, `day_on`, `probe`, `unconfirmed_max`, `still_max`, `mask_dwell`, `exit_grace_s`.
 - house.yaml, v2: the whole top-level `presence:` block and each of its keys (`night`, `frame_ms`, `jump_max_m`, `pir_pair_s`, `confirm_travel_m`, `reacq_radius_m`, `handoff_s`, `moving_min_m`, `move_window_s`, `no_evidence_grace_s`, `position_missing_s`, `long_hold_alert`); per-sensor `static` and `targets`; per-room `presence.ghost_masks`.
 - house.yaml, v4: profile `uncertain_off`; `outdoor_lux`; `daylight.lux`; `robot.lux`; a light's `enabled` key.
-- rooms.json: `night` (with `stuckOnMin`), `stuckOnMin`, `restoreHoldSec`, `nightPir`, per-device `numbers`, `applyStatic`, `track`, and any ESP entry without `class`.
-- Environment: `DLS2_TRACK_DISTANCE_M`, `DLS2_TRACK_WINDOW_S`, `STUCK_ON_MIN`, `SRC_UNKNOWN_SEC`, `DEGRADED_VACANT_SEC`, `UNKNOWN_DEGRADED_SEC`, `DEGRADED_VACANT_AFTER`. A set variable is logged as removed and ignored.
+- Environment (DLS 2): `DLS2_TRACK_DISTANCE_M`, `DLS2_TRACK_WINDOW_S`, `UNKNOWN_DEGRADED_SEC`, `DEGRADED_VACANT_AFTER`. A set variable is logged as removed and ignored.
 
-Removed mechanisms (listed once here): tracks, trust and birth classes, frame pairing, slot handoff, still anchors, adoption, visit confirmation, moving-exit and exit-evidence close rules, the no-evidence grace, the long-hold alert, the cross-room handoff hook (C-3), ghost masks, entry zones, position_missing handling, the fresh-static rule, the `PROBE` / `STILL` phases; and in v4: the Laundry room-ID exception and its frozen constants, the agreement window, the night gate, the stuck timers and trip, the `uncertain` state and `uncertain_off`, static trust and its radar re-stamp, the second-signal evidence list, the whole-device missing-state gate, the PIR-only capability fallback, the lit hold on link loss or unknown, the 180 s degraded step, the 2 h degraded vacancy, the persisted lit flag, the legacy fallback tracker (OR of ESP entities, `sources`, stuck trip, cross-source untrip, `SRC_UNKNOWN` hold), the connect-time `numbers` replay and Apply presses, the outdoor station and sun-angle daylight fallbacks, and per-light `enabled: false`.
+Removed mechanisms (listed once here): tracks, trust and birth classes, frame pairing, slot handoff, still anchors, adoption, visit confirmation, moving-exit and exit-evidence close rules, the no-evidence grace, the long-hold alert, the cross-room handoff hook (C-3), ghost masks, entry zones, position_missing handling, the fresh-static rule, the `PROBE` / `STILL` phases; and in v4: the Laundry room-ID exception and its frozen constants, the agreement window, the night gate, the stuck timers and trip, the `uncertain` state and `uncertain_off`, static trust and its radar re-stamp, the second-signal evidence list, the whole-device missing-state gate, the PIR-only capability fallback, the lit hold on link loss or unknown, the 180 s degraded step, the 2 h degraded vacancy, the persisted lit flag, the outdoor station daylight fallback, and per-light `enabled: false`. (The sun-position curve stays as the last step of the daylight chain, OA5. The legacy fallback tracker and connect-time radar replay live in the out-of-scope DLS 1 path, 7.1.)
 
 ## 4. Event rules
 
@@ -227,7 +254,7 @@ Only the sources in this table may turn a light on. Any other path that turns a 
 | Arrival | the `/arrival` endpoint and the house Away to Home edge after dark (OR9, 7.3) |
 | Robot | robot on in a dark room (v8 8.5) |
 | Power recovery | the startup rule (4.3) and a light that returns from offline (7.5) |
-| Schedules | wake (v8 8.3), hours start in an assumed room, and the schedule of a room whose sensor is down (4.4) |
+| Schedules | wake (v8 8.3), hours start in an assumed room, and the fallback `hours` of a sensor room whose sensors are all down (4.4) |
 | Manual | Lutron dimmers and keypads, including keypad scene calls and the `hand: level` re-on (v8 6) |
 | Scenes (future) | a scene as a full hold until disabled. Not built in v4. |
 
@@ -259,50 +286,57 @@ A **lit period** starts at an on-edge and ends at the release edge.
 | RELEASE | inside a lit period, PIR False and the presence entity False | emit `release`; the core room is vacant |
 | no hold outside | no lit period | PIR True alone does nothing until it rises; presence True does nothing until it rises from clear (`nopos`, `nopos-nopir`) or ever (`xy`) |
 
-- After `release` the consumer runs its normal off delay (DLS 2 `clearing` with `off_delay` / `off_delay_night` / `off_delay_held`; DLS 1 off handling).
-- **Return during the off delay (OR10).** An on-edge during `clearing` returns the room to `people` at once. The lights do not jump. A light already at its target gets no command. A light below its target rises to it by one gradual fade on the normal lane (default: the 30 s drift fade). A held light keeps its hold. This replaces Build A's re-sent `SET` of `max(target, current)`.
+- After `release` DLS 2 runs its normal off delay (`clearing` with `off_delay` / `off_delay_night` / `off_delay_held`).
+- **A returning person: lights always fade back gradually (OR10, OA3, OA4).** This is a general rule for every presence return: an on-edge during `clearing`, and the v8 grace restore (a person seen during the vacancy fade or within 120 s after it). The room returns to `people` at once, but no light jumps:
+  - a light already at its target gets no command;
+  - a light below its target rises to it by one 30 s fade (the drift fade) on the normal lane;
+  - the grace restore keeps its v8 choice of level (snapshot, or the current target when the curve moved more than 10 points) and its re-adopted overrides; only its fade changes, from 1 s to 30 s;
+  - a held light keeps its hold.
+  This replaces Build A's re-sent `SET` of `max(target, current)` and the v8 1 s grace restore fade. A walk-in into a vacant room outside the grace window keeps its v8 `fade_in`.
 - A presence re-rise with no PIR after release does not turn an `xy` room on. The sensor said vacant; O3 forbids a non-PIR on there.
-- The core adds no stillness timer. The only time values are the sensor's own timeouts (PIR motion timeout, device occupancy timeout), the consumer's off delay, and the 3 min drop grace (4.4).
+- The core adds no stillness timer. The only time values are the sensor's own timeouts (PIR motion timeout, device occupancy timeout), the DLS 2 off delay, and the 3 min drop grace (4.4).
 - No time-of-day edge causes an on, a hold change or a release.
 - A latched sensor holds its room for as long as it reports presence. No DLS rule ends that hold. The fix is on the sensor (Appendix A, Appendix B).
 
 ### 4.3 Startup, restart, power recovery and reconnect (OR7)
 
-Nothing about a lit period is saved. The v3 persisted lit flag is removed. At every start of either consumer:
+Nothing about a lit period is saved. The v3 persisted lit flag is removed. At every start of DLS 2:
 
-1. Read the real light levels from Control4 (DLS 2: the first `SNAP`; DLS 1 feed: the consumer has no lights and starts every room not lit).
+1. Read the real light levels from Control4 (the first `SNAP`).
 2. Read each sensor's current states after it connects.
 3. Per sensor room:
-   - lights on and the sensor reports presence (PIR True or the presence entity True): the lit period continues (`reason` `pir` or `presence`); the v8 reconcile rules (v8 9.3) then apply to each light;
+   - lights on and an up sensor reports presence (PIR True or the presence entity True): the lit period continues (`reason` `pir` or `presence`); the v8 reconcile rules (v8 9.3) then apply to each light;
    - lights on and no presence: the room is not lit; its lights go off by the vacancy transition (v8 9.3 row "differs, sensor room vacant");
    - lights off: the room is not lit, whatever the sensor says. It needs a normal on-edge (4.1).
-4. A sensor not connected at startup is down from the moment of start. Its 3 min grace (4.4) starts at startup and `presence_sensor_down{sensor}` is raised (Neon MAJOR, 8.2).
+4. A sensor not connected at startup is down from the moment of start, and `presence_sensor_down{sensor}` is raised (Neon MAJOR, 8.2). If all of a room's sensors are down, the room's 3 min grace (4.4) starts at startup.
 5. Startup is complete for a room when every declared entity of every one of its sensors has reported a value, or the sensor is down. A PIR-only report counts (Neon MINOR, 8.2). The v8 30 s ceiling stays as the upper bound.
 
-**Late start (power outage, long downtime).** The house comes up in the state that is right for the current time. A missed wake fade is never replayed:
+**Late start (power outage, long downtime) (OR7, OA7).** The house comes up in the state that is right for the current time. A missed fade is never replayed:
 
-- inside today's wake ramp: the ramp joins at the level the clock gives (v8 restart rule);
-- after today's wake time, when no wake session was running before the stop: today's wake does not start;
+- inside the wake window (from `wake - ramp` until the wake would end: its quiet end in a sensor room, `hold_until` in an assumed room): the room comes up at the wake level for that moment (the clock level during the ramp, the wake level after it). No fade is replayed;
 - a wake session that was running before the stop (saved wake state, v8 5 and 8.3) resumes by v8 8.3 (the quiet wait resumes from its saved start). Wake state is schedule state, not a lit flag, so it stays saved;
+- outside the wake window: the normal present-time state;
 - an assumed room inside its hours while effectively Home: on at the current target, no `start_fade` replay.
 
-**Reconnect.** Every connect, reconnect or `on_up` starts a fresh baseline for that sensor. The first value of each entity after the connect is a baseline, whatever order the transport delivers `on_up`, the entity list and the first states. A link-up event is published before any state of that connection on every path (adapter, runtime replay, legacy watcher). This closes the Neon MAJOR where an `on_up` without an entity list compared an initial `True` with the old `False` (8.2).
+**Reconnect.** Every connect, reconnect or `on_up` starts a fresh baseline for that sensor. The first value of each entity after the connect is a baseline, whatever order the transport delivers `on_up`, the entity list and the first states. A link-up event is published before any state of that connection on every path (adapter, runtime replay). This closes the Neon MAJOR where an `on_up` without an entity list compared an initial `True` with the old `False` (8.2).
 
 - If the room is in a lit period and the sensor returns inside the grace, hold and release continue from the new states.
-- If the room is in schedule mode, the return follows 4.4.
+- If the room is in fallback mode, the return follows 4.4.
 
-### 4.4 Dropped sensor (OR8)
+### 4.4 Dropped sensor (OR8, OA2, OA6)
 
-A sensor is **down** when its link is down, when it is missing a declared entity (3.2), or when a declared entity reports unknown (`None`, `missing_state`).
+A sensor is **down** when its link is down, when it is missing a declared entity (3.2), or when a declared entity reports unknown (`None`, `missing_state`) (OA8). `presence_sensor_down{sensor}` is raised at the drop and cleared on return.
+
+A room's sensors are one fused source (OA6). While any of them is up, the room runs on sensor rules with the sensors that are up; a down sensor simply gives no on, no hold and no release. The rules below apply only when **all** of a room's sensors are down. (Every room has one sensor today, so in practice this is "the room's sensor is down".)
 
 | Phase | Rule |
 |-------|------|
-| Grace, first 3 min | The room keeps its present state. A lit room stays lit (`reason` `link_down` or `unknown`). A dark room stays dark: no on from that sensor. Off delays already running continue. `presence_sensor_down{sensor}` is raised at the drop. |
-| After 3 min | The room enters **schedule mode** (`to_schedule` edge). It runs as a room without a sensor: v8 8.2 assumed-room rules with the room's `hours`, effective Home, the `away_lamp` if any, and the assumed-room wake rule (hold to `hold_until`). The change uses the assumed-room transitions of v8 7. |
-| Sensor returns | Straight back to sensor rules (`to_sensor` edge), using the startup rule of 4.3 for that room: lights on and presence, the lit period continues; lights on and no presence, vacancy transition; lights off, wait for an on-edge. The alert clears. |
+| Grace, first 3 min | The room keeps its present state. A lit room stays lit (`reason` `link_down` or `unknown`). A dark room stays dark. Off delays already running continue. |
+| After 3 min, room with `hours` | The room enters **fallback mode** (`to_fallback` edge). It runs as a room without a sensor: v8 8.2 assumed-room rules with the room's `hours`, effective Home, the `away_lamp` if any, and the assumed-room wake rule (hold to `hold_until`). The change uses the assumed-room transitions of v8 7. Today: Living Room (its DLS 1 hours, 3.3) and Upstairs. |
+| After 3 min, room without `hours` | The room enters fallback mode with **nothing automatic**: no on (robot light included), no off, lights left as they are. Lutron dimmers and keypads still work. Today: Laundry (OA2). |
+| Sensor returns | Straight back to sensor rules (`to_sensor` edge), using the startup rule of 4.3 for that room: lights on and presence, the lit period continues; lights on and no presence, vacancy transition; lights off, wait for an on-edge. |
 
-- This replaces, in both consumers, the lit hold on `link_down` / `unknown`, the 180 s degraded step, the 2 h degraded vacancy, the legacy `SRC_UNKNOWN` 180 s hold and `DEGRADED_VACANT_SEC`.
-- A room with more than one sensor enters schedule mode when any of its sensors has been down for 3 min. (No room has two sensors today; see Open for owner.)
+- This replaces the DLS 2 lit hold on `link_down` / `unknown`, the 180 s degraded step and the 2 h degraded vacancy.
 - A vacant room with a down sensor raises only `presence_sensor_down`, not a room-level "sensors unavailable" alert.
 
 ### 4.5 Future work (not built)
@@ -317,23 +351,23 @@ A sensor is **down** when its link is down, when it is missing a declared entity
 |------|--------|
 | ESPHome push of the PIR binary (unthrottled) | about 0.1-0.3 s |
 | core decision, in the callback | ≤ 0.05 s |
-| publish: legacy OCC line (woken on the edge) / DLS 2 brain event | ≤ 0.5 s |
+| publish: DLS 2 brain event | ≤ 0.5 s |
 | EA-1 to Lutron command start | about 0.3-0.5 s |
 | total, PIR rise to light starting to rise | **≤ 2 s** |
 
-Legacy: the Poller evaluates on the ESPHome callback (set `_wake`), not on the next 0.5 s tick. The household `presence_loop` has its own wake (`_presence_wake`) and is not woken by room sensor updates. The living profile `fade_in` (2 s) starts at the command. A Laundry EP1 that is slower than this budget is a sensor fix (Appendix B), not a DLS rule.
+The living profile `fade_in` (2 s) starts at the command. A Laundry EP1 that is slower than this budget is a sensor fix (Appendix B), not a DLS rule.
 
 ## 5. Rooms (OR5, OR14)
 
 The v3 section 5 and its Laundry exception are removed. Every room follows its sensor class. This table only lists what config gives each room; it adds no rule.
 
-| Room | Sensor (class) | On path, day and night | Hold | Schedule while the sensor is down |
-|------|----------------|------------------------|------|-----------------------------------|
-| Living Room | `bar_epp` (xy) | PIR rise | PIR or `occupancy` | `hours` (owner to set) |
+| Room | Sensor (class) | On path, day and night | Hold | Fallback while all sensors are down (4.4) |
+|------|----------------|------------------------|------|-------------------------------------------|
+| Living Room | `bar_epp` (xy) | PIR rise | PIR or `occupancy` | its DLS 1 schedule hours (port task, 3.3) |
 | Upstairs (master bedroom) | `bedroom_epp` (xy), all day and night | PIR rise | PIR or `occupancy` | `sunset-60..22:30`, wake by the assumed rule |
-| Laundry | `laundry_ep1` (nopos) | PIR rise; `mmwave` rise from clear | PIR or `mmwave` | `hours` (owner to set) |
-| future FP300 room | FP300 (nopos) | PIR rise; presence rise | PIR or presence | its `hours` |
-| presence-only room | `nopos-nopir` | presence rise | presence | its `hours` |
+| Laundry | `laundry_ep1` (nopos) | PIR rise; `mmwave` rise from clear | PIR or `mmwave` | none: nothing automatic, keypads still work (OA2) |
+| future FP300 room | FP300 (nopos) | PIR rise; presence rise | PIR or presence | its `hours`, if any |
+| presence-only room | `nopos-nopir` | presence rise | presence | its `hours`, if any |
 
 Every sensor room has an instant on path. The hallway PIR view and the slow EP1 are sensor fixes (Appendix B). Until they are fixed, a hallway pass may light Laundry; that is accepted, not worked around.
 
@@ -347,15 +381,15 @@ Every sensor room has an instant on path. The hallway PIR view and the slow EP1 
 - A still person the sensor stops seeing (presence False, PIR False) is released, then dark after the off delay, until the next PIR rise.
 - A Laundry hallway pass seen by the EP1 PIR lights Laundry for PIR time plus the utility off delay, until the EP1 is fixed.
 - A latched sensor in Upstairs keeps the wake from going quiet, so the wake light stays on until the sensor clears (7.3).
-- A sensor down for more than 3 min puts its room on its schedule, even with a person in the room.
+- When all of a room's sensors are down for more than 3 min, the room runs its fallback schedule, even with a person in it. Laundry has no fallback, so its lights stay as they are until a sensor returns or someone uses a keypad.
 - These costs are closed by sensor fixes, not by DLS (Appendix A, Appendix B).
 
 ### 6.2 Failure modes
 
 | # | Failure | Behaviour | Light outcome | Test |
 |---|---------|-----------|---------------|------|
-| F1 | Sensor down while lit | 3 min grace (`link_down` / `unknown`), then schedule mode | stays on for 3 min, then follows the room's schedule | J10 |
-| F2 | Sensor down while vacant | no on from that sensor; after 3 min, schedule mode | dark for 3 min, then the schedule | J11 |
+| F1 | All sensors down while lit | 3 min grace (`link_down` / `unknown`), then fallback mode | stays on for 3 min, then follows the room's `hours`; with no `hours`, left as it is | J10 |
+| F2 | All sensors down while vacant | no on; after 3 min, fallback mode | dark for 3 min, then the `hours`; with no `hours`, left as it is | J11 |
 | F3 | Reconnect with a latched ghost, PIR False | baseline only, no edge | no on | J9 |
 | F4 | Restart or power recovery | no saved lit flag; real light state and real presence (4.3) | lights on with presence stay on; lights on without presence fade off; dark rooms stay dark | J16 |
 | F5 | Cat PIR, no radar, presence False | ON-1, then release when PIR and presence are False | lit for PIR time + off delay | J7 |
@@ -364,50 +398,38 @@ Every sensor room has an instant on path. The hallway PIR view and the slow EP1 
 | F8 | Person enters an `xy` room with no PIR rise | no on from radar or presence | dark until the first PIR rise; every observed entry had PIR | J3 |
 | F9 | Still person the sensor misses | release when PIR and presence are both False | dark after the off delay until the next PIR rise; tuning (2.5) | J5 |
 | F10 | Robot vacuum | v8 robot rules; robot evidence never feeds the core | as v8 | existing robot tests |
-| F11 | DST change, midnight wrap | no time-of-day rule; consumers use monotonic time for delays | no change | J12 |
+| F11 | DST change, midnight wrap | no time-of-day rule; DLS 2 uses monotonic time for delays | no change | J12 |
 | F12 | Device missing a declared entity | sensor down (3.2), alert once per connect | as F1 / F2 | J11 |
 | F13 | Unknown / None values | sensor down | as F1 / F2 | J10 |
-| F14 | Late start after the wake time | no wake replay (4.3) | room in its present-time state | J16 |
+| F14 | Late start | present-time state; inside the wake window, the wake level for that moment; no fade replay (4.3) | as stated | J16 |
 | F15 | Light offline | unavailable; no commands; no override; back in line when it returns (7.5) | as the room's target once back | J17 |
-| F16 | Open-Meteo unreachable and no room lux | see Open for owner | as decided | J18 |
+| F16 | No room lux and no Open-Meteo data | sun-position curve (7.4) | daylight factor from the sun curve | J18 |
+| F17 | One of two sensors in a room down (future) | room uses the sensors that are up (4.4) | no change | J10 |
 
-## 7. Consumer changes
+## 7. Changes
 
-Both consumers call the one shared core with PIR and presence inputs.
+Only DLS 2 calls the core (OA1).
 
-### 7.1 Legacy dls-presence (feeds DLS 1)
+### 7.1 dls-presence (only what DLS 2 depends on)
 
-Delete:
+DLS 1 and the room-occupancy (OCC) path of dls-presence are out of scope (OA1). This spec sets no requirement on them: not their room rules, rooms.json, alerts, fault clocks, OCC output or parity with DLS 2. The legacy workarounds the audit found there (Appendix C rows 22, 27, 28, 29, 30, 31, 32) do not reach DLS 2 and leave with DLS 1.
 
-- the whole fallback tracker for unclassed rooms: the OR of `esp[].entity` across devices, `sources` eligibility, `STUCK_ON_MIN` / `stuckOnMin`, the stuck trip and its `0 stuck` output, the cross-source untrip (device false, PIR/tracking rise, robot edge), `esp[].track`, and the `SRC_UNKNOWN_SEC` hold;
-- the case-insensitive `Laundry` name bypass;
-- `RoomTracker` night stuck path (`cfg.night`), `tripped_night`, `restore_since`, `RESTORE_HOLD_SEC`, `restoreHoldSec`;
-- the `nightPir` gate (`night_pir`, `night_keys` in `readings`);
-- the night static reset (`request_static_reset`, `_take_static_reset`, `static_pending`, the `_gate_logged` notices);
-- connect-time `numbers` replay and `applyStatic` presses (OR12). The radar keeps its settings across a reboot;
-- `DEGRADED_VACANT_SEC` and the saved `degraded_src`.
+dls-presence stays in scope only for the inputs DLS 2 takes from it. For these it must keep working:
 
-Keep:
-
+- household Home/Away from the phone sources;
 - the `/arrival` endpoint forcing household Home for 15 min (OR9);
-- the robot handling (OCC source `robot` / `dock`).
+- the robot input, if DLS 2 still receives it through dls-presence at port time.
 
-Change:
-
-- rooms.json gains a top-level `sensors` block with the shape of 3.3 (ID, host, `class`, `pir`, `presence`). Rooms list sensor IDs. An entry without `class` is refused (OR6); the example file is migrated with it.
-- `EsphomeWatcher` forwards the declared PIR and presence entities to `presence_core` in its callback. `Poller` publishes OCC from `RoomVerdict` and is woken on every edge.
-- The `src` field is one of `pir`, `presence`, `link_down`, `unknown`, `schedule`, `vacant`, or the robot sources. After a healthy reconnect it follows the fresh verdict at once (no stale `link_down`).
-- Schedule mode: DLS 1 has no schedule fallback for a sensor room. After the 3 min grace legacy publishes `OCC <room> 0 schedule` and DLS 1 runs its normal off handling. See Open for owner.
-- Metrics export the core verdict, not the raw ESPHome `occupancy`, and include the core alerts.
+No DLS 2 rule may depend on any other dls-presence behaviour.
 
 ### 7.2 DLS 2 brain (G6)
 
 - `occupancy.py`:
   - delete the Laundry room-ID exception and every constant frozen for it; delete `_entry_ready`, `night_gate_starts`, `next_deadline` (night gate), `_refresh_static_trust`, `_default_static_deadline`, the stuck timers, `stuck_tripped`, the `uncertain` state and `uncertain_off`, the `evidence` policy, the degraded flag and 2 h timeout, and the `SensorReading.radar_at` / `pir_cleared_at` agreement bookkeeping;
-  - occupancy states become `vacant`, `clearing`, `people`, `robot`, `wake`, plus the room mode `sensor` / `schedule` (4.4). Persisted old `uncertain` records load as `vacant` and the room is judged by 4.3;
-  - `step_sensor_room` maps core edges: `on` → `people` on the same call; `release` → `clearing`; an on-edge during `clearing` → `people` with the gradual return of 4.2; `to_schedule` / `to_sensor` → 4.4.
+  - occupancy states become `vacant`, `clearing`, `people`, `robot`, `wake`, plus the room mode `sensor` / `fallback` (4.4). Persisted old `uncertain` records load as `vacant` and the room is judged by 4.3;
+  - `step_sensor_room` maps core edges: `on` → `people` on the same call; `release` → `clearing`; an on-edge during `clearing` or the grace window → `people` with the gradual return of 4.2; `to_fallback` / `to_sensor` → 4.4.
 - `brain.py`: the startup re-read and reconcile follow 4.3. A vacant re-read never becomes `people` from radar or saved state. The `A on` walk-in (v8 9.4) applies only to a room in a presence lit period.
-- `config.py`: add per-sensor `class`, `pir`, `presence`; require `hours` on every sensor room; reject every key in 3.4 wherever it appears; raise `ConfigError` for a non-mapping `sensors` or `rooms`.
+- `config.py`: add per-sensor `class`, `pir`, `presence`; allow optional `hours` on a sensor room (fallback, 4.4); reject every key in 3.4 wherever it appears; raise `ConfigError` for a non-mapping `sensors` or `rooms`.
 - `dls2rt/adapter.py`: delete `RadarTarget.sample`, `radar.moving`, the motion window, `reset_motion` and the whole-device missing-state gate; forward each declared entity to the core on its own (per-field unknowns); track the link as not-yet-seen / up / down so a sensor that never connects is reported down (4.3); publish a link-up before any state of a connection (4.3). Keep the `ld2450_target` Loki line as tuning evidence only.
 - `dls2rt/runtime.py`: drop `DLS2_TRACK_DISTANCE_M` / `DLS2_TRACK_WINDOW_S` parsing; on replay, a link-up is ordered before every state of that connection.
 - `dls2rt/introspect.py`: log link events and per-entity unknowns to the Loki `sensor` stream.
@@ -417,20 +439,23 @@ Change:
 
 The rewrite changes how a sensor room becomes and stops being occupied. It keeps every v8 lighting rule the owner asked for:
 
-- **Wake with the quiet end (v8 8.3).** The night build dropped the v8 quiet-end rule; the port restores it. In a sensor room with a `wake:` block, the wake ends 15 min after the room goes quiet, then fades out over 5 min. Quiet means sensor occupancy `vacant` (not `people`, `clearing` or `robot`); `uncertain` no longer exists. Upstairs is now a sensor room (OR14), so this rule applies to it. In schedule mode (4.4) the room uses the assumed-room wake rule (hold to `hold_until`). Wake session state stays saved (4.3).
-- **Fades and transitions (v8 7)**, with the change of 4.2 for a return during `clearing`.
+- **Wake with the quiet end (v8 8.3).** The night build dropped the v8 quiet-end rule; the port restores it. In a sensor room with a `wake:` block, the wake ends 15 min after the room goes quiet, then fades out over 5 min. Quiet means sensor occupancy `vacant` (not `people`, `clearing` or `robot`); `uncertain` no longer exists. Upstairs is now a sensor room (OR14), so this rule applies to it. In fallback mode (4.4) the room uses the assumed-room wake rule (hold to `hold_until`). Wake session state stays saved (4.3).
+- **Fades and transitions (v8 7)**, with the change of 4.2: every presence return (during `clearing` or the grace restore) fades over 30 s.
 - **Schedules**: curves, `hours`, `start_fade` / `end_fade`, night glide, `away_lamp`.
 - **Hand overrides (v8 6)**, colour holds and the `hand: level` re-on.
 - **Robot rules (v8 8.5)**, with lux from the room's own sensor (7.4).
 - **Household Away and Home (v8 8.2, 8.5)**, with room occupancy outranking house Away.
-- **Arrival (OR9).** `/arrival` forces household Home for 15 min in DLS 2 as in legacy (not a single pulse). Away debounce does not run during those 15 min. The Away to Home edge after dark gives arrival lighting by v8 8.5.
+- **Arrival (OR9).** `/arrival` forces household Home for 15 min in DLS 2 (not a single pulse). Away debounce does not run during those 15 min. The Away to Home edge after dark gives arrival lighting by v8 8.5.
 
-### 7.4 Lux and daylight (OR13)
+### 7.4 Lux and daylight (OR13, OA5)
 
-- Each room's lux comes from its own sensor: the sensor's single entity in lx. No lux entity is named in config. A sensor with more than one lx entity is a sensor fix, not a config choice.
-- The outdoor daylight fallback is an **Open-Meteo estimate**. The brain fetches `shortwave_radiation`, `direct_radiation`, `diffuse_radiation` and `direct_normal_irradiance` for the house location. Outdoor lux ≈ `shortwave_radiation` (W/m²) × 110. The other three values are logged with it so the estimate can be refined.
-- The estimate is used wherever v8 used the station or the sun model: when the room has no lux (sensor down, startup before enough samples). `factor = clamp((bright - estimate) / (bright - dark), 0, 1)` with `outdoor_estimate.dark` / `bright` set from shadow-mode data.
-- Removed: the `outdoor_lux` station block and the sun-elevation fallback. This must be built before go-live.
+The daylight factor uses the first source in this chain that has data:
+
+1. **Room lux** from the room's own sensor: the sensor's single entity in lx. No lux entity is named in config. A sensor with more than one lx entity is a sensor fix, not a config choice.
+2. **Open-Meteo estimate.** The brain fetches `shortwave_radiation`, `direct_radiation`, `diffuse_radiation` and `direct_normal_irradiance` for the house location. Outdoor lux ≈ `shortwave_radiation` (W/m²) × 110. The other three values are logged with it so the estimate can be refined. `factor = clamp((bright - estimate) / (bright - dark), 0, 1)` with `outdoor_estimate.dark` / `bright` set from shadow-mode data. Used when the room has no lux (sensor down, startup before enough samples).
+3. **Sun-position curve** (v8 4.2 sun model: factor 1.0 below 0 degrees elevation, 0 above 20 degrees). Computed locally, so it is never missing. Used when the Open-Meteo data is missing or older than 6 h (the same cut-off DLS 1 uses for its cloud data). This is a calculation, not a sensor workaround.
+
+- Removed: the `outdoor_lux` station block. Step 2 must be built before go-live; step 3 is the existing v8 sun model, kept as the last step (OA5 supersedes the OR13 wording that it be replaced).
 - The v8 daylight rules otherwise stay (window, hysteresis, own-light table, restart no-decrease warm-up). An own-light table that is needed only because the lux sensor sees the room's lamps is a sensor placement issue (Appendix B).
 
 ### 7.5 Broken and offline lights (OR11)
@@ -473,25 +498,24 @@ Build A goes forward. Its findings that came from spec gaps are settled here. Pu
 | BLOCKER | A sensor with no declared entities (empty role set) makes `verdict()` release a lit room | Spec gap closed: a missing declared entity makes the sensor down (3.2). A down sensor never releases; the room follows 4.4. |
 | MAJOR | `Device.down` starts True, so a sensor that never connects at startup raises no `presence_sensor_down` and reports `unknown` | Spec gap closed: a sensor not connected at startup is down from start; alert raised; grace starts at startup (4.3 step 4). |
 | MAJOR | `on_up()` without `on_entities` compares an initial `True` with the old `False` and turns a vacant room on | Spec gap closed: every connect starts a fresh baseline whatever the event order; link-up is published before any state (4.3). |
-| MINOR | Legacy `degraded_src` stays `link_down` after a healthy reconnect | Moot: no degraded timeout; `src` follows the fresh verdict (7.1). |
-| MINOR | `uses_core()` uses `any()`; shared host overwrites `core_sensors[host]` | Moot: every entry is classed (OR6); one declaration per sensor ID; duplicate hosts refused (3.2). |
+| MINOR | Legacy `degraded_src` stays `link_down` after a healthy reconnect | Out of scope: legacy OCC path (OA1, 7.1). |
+| MINOR | `uses_core()` uses `any()`; shared host overwrites `core_sensors[host]` | Out of scope: legacy OCC path (OA1, 7.1). In DLS 2, one declaration per sensor ID and duplicate hosts are refused (3.2). |
 | MINOR | `reread_sensors` ignores PIR-only reports | Rule 4.3 step 5: any declared entity counts. |
 | MINOR | `load_config_dict()` crashes on list-typed `sensors` / `rooms` | Rule 3.4: config error, not a crash. Coding fix. |
 | MINOR | `BrainLog.sensor()` drops link events and per-entity unknowns | Rule 7.2 (`introspect.py`). Coding fix. |
 
-Review "needs owner" items, now settled: pre-v3 state upgrade (moot: no lit flag, OR7); degraded clock parity (moot: one 3 min grace in both consumers, OR8); re-sent `SET` on a return during `clearing` (no jump, no redundant command, OR10 and 4.2); Laundry opt-out flag (no exception, OR5); legacy alert sensor identifier (sensor ID from the shared `sensors` block, 3.2).
+Review "needs owner" items, now settled: pre-v3 state upgrade (moot: no lit flag, OR7); degraded clock parity (moot: DLS 2 only, one 3 min grace, OR8 and OA1); re-sent `SET` on a return during `clearing` (no jump, no redundant command, OR10 and 4.2); Laundry opt-out flag (no exception, OR5); legacy alert sensor identifier (out of scope, OA1).
 
 ## 9. Judge tests
 
-The judge suite under `tools/dls-brain/tests/judge_night/` is updated to v4 by the judge author after this spec. This table is the target; rows marked v4 are new or changed.
+The judge suite under `tools/dls-brain/tests/judge_night/` is updated to v4.1 by the judge author after this spec. This table is the target; rows marked v4 or v4.1 are new or changed. The legacy-consumer parametrization is dropped (OA1); every test runs against DLS 2 only. Cases that tested only the legacy consumer are withdrawn.
 
 ### 9.0 Rules for every test
 
-- Drive only public inputs: the `presence_core` input API, legacy `EsphomeWatcher` state callbacks with a mock `APIClient`, and DLS 2 `adapter.on_state` / link callbacks.
-- Assert only published outputs: legacy OCC lines on a recording transport via `Poller.tick()`; DLS 2 `OccupancyEvent`s and actuator light commands from the sim.
-- Never read private fields. A hold reason is asserted through the published `src` / `reason`.
-- Clocks are injected. "Within 2 s" means the first OCC=1 / `people` / light command is ≤ event + 2.0 s, and the core edge is ≤ event + 0.5 s.
-- Each test runs against both consumers through one parametrized fixture, except tests marked DLS 2 only.
+- Drive only public inputs: the `presence_core` input API and DLS 2 `adapter.on_state` / link callbacks.
+- Assert only published outputs: DLS 2 `OccupancyEvent`s and actuator light commands from the sim.
+- Never read private fields. A hold reason is asserted through the published `reason`.
+- Clocks are injected. "Within 2 s" means the first `people` / light command is ≤ event + 2.0 s, and the core edge is ≤ event + 0.5 s.
 - Tests are generic per class. No test names a room as an exception.
 
 Replay fixtures: trimmed, secret-free extracts of `greatroom-capture.csv` (12-02 20:14 to 12-04 08:04), PIR and presence entities only, under `tools/dls-brain/tests/judge_night/fixtures/`. Where finer timing matters, use Loki rows.
@@ -503,28 +527,28 @@ Replay fixtures: trimmed, secret-free extracts of `greatroom-capture.csv` (12-02
 | J3 | `radar_static_never_on` | vacant `xy` room at each hour 00:00-23:00: `occupancy`, `static_presence`, `tracking_presence` rise with no PIR; replay 12-02 23:00 → 23:24 (ghost, no PIR); replay of a latched-static night with no PIR | no on at any hour; in the 23:00 replay the first on is the 23:24 PIR rise |
 | J4 | `napper_presence_holds_hours` | 14:00 PIR on; person lies down; `occupancy` True for 3 h, no PIR | occupied the whole 3 h, `reason` `presence` |
 | J5 | `bedroom_replay_follows_sensor` | bedroom replay 12-02 22:38 → 12-03 07:30 and 12-03 22:40 → 12-04 08:04 | occupied while PIR or `occupancy` is True; where both read False the room releases, then turns on at the next PIR rise (expected O1 result) |
-| J6 (v4) | `release_and_gradual_return` | lit room; PIR False, then `occupancy` False; separately a one-sample `occupancy` False with PIR False; a PIR rise during the off delay | release at the instant both are False; off delay runs; the PIR rise returns to `people`; no command to a light at target; a light below target gets one gradual fade, never an instant jump (4.2) |
+| J6 (v4.1) | `release_and_gradual_return` | lit room; PIR False, then `occupancy` False; separately a one-sample `occupancy` False with PIR False; a PIR rise during the off delay; a PIR rise during the vacancy fade and one 100 s after it (grace restore) | release at the instant both are False; off delay runs; each PIR rise returns to `people`; no command to a light at target; a light below target gets one 30 s fade; no 1 s or instant jump on any return (4.2) |
 | J7 | `pir_only_cat_burst` | replay 12-03 23:30 → 12-04 02:10 (PIR at 23:40, 23:43, 01:36, 02:00, 02:01, presence False) | each on ≤ 0.5 s; each releases when PIR falls, then off after the off delay |
 | J8 | `ghost_after_real_period_stays_lit` | bar replay 12-02 23:00 → 12-03 21:45 | dark until the 23:24 PIR rise; then lit while PIR or `occupancy` is True (6.1) |
-| J9 (v4) | `reconnect_latched_ghost_no_on` | vacant; reconnect delivers `occupancy` True, `static_presence` True, PIR False; also `on_up` then `motion` True with no entity list | no on in either order; no `numbers` or Apply press is sent on connect |
-| J10 (v4) | `sensor_down_grace_then_schedule` | lit room; link drops; separately `occupancy` goes unknown; separately the link returns after 2 min and after 10 min | for 3 min occupied (`link_down` / `unknown`); then schedule mode by `hours`; on return the startup rule of 4.3 applies; no 2 h timer exists |
+| J9 (v4.1) | `reconnect_latched_ghost_no_on` | vacant; reconnect delivers `occupancy` True, `static_presence` True, PIR False; also `on_up` then `motion` True with no entity list | no on in either order (the legacy `numbers` / Apply check is withdrawn, OA1) |
+| J10 (v4.1) | `sensor_down_grace_then_fallback` | lit room; link drops; separately `occupancy` goes unknown; separately the link returns after 2 min and after 10 min; a room with `hours` and a room without; a two-sensor room with one sensor down | for 3 min occupied (`link_down` / `unknown`); then fallback: the `hours` schedule, or nothing automatic and lights left as they are when the room has no `hours`; on return the startup rule of 4.3 applies; no 2 h timer exists; the two-sensor room keeps sensor rules on the sensor that is up |
 | J11 (v4) | `down_vacant_and_missing_entity` | link down at night, vacant; an EPP connects without `occupancy`; a `nopos-nopir` sensor connects without `presence`; scrape metrics 100 times | no on; `presence_sensor_down`; missing entity → sensor down with one `presence_capability_missing` per connect; a lit room is never released by it; `tracking_presence` never holds |
 | J12 | `dst_and_midnight` | a lit room across a DST fall-back and 23:59 → 00:00; vacant room with a latched `occupancy` across 06:59 → 07:01 and 22:59 → 23:01 | no edge at any of these times |
 | J13 (v4) | `nopos_generic` | replaces the withdrawn Laundry golden. A `nopos` room: PIR rise with presence False; presence rise from clear with PIR False; both clearing; presence `None` → `True` | on, on, release, no on. Written by the judge author. |
-| J14 (v4) | `removed_and_unclassed_rejected` | a config carrying each key in 3.4, one at a time and at the wrong level; a sensor without `class`; a sensor room without `hours`; `sensors` as a list | the loader fails with an error naming the key or the missing field; no crash |
-| J15 | `dls1_dls2_parity` | the full 12-02 20:14 → 12-04 08:04 replay through both consumers | identical on/release edge sequences per room |
-| J16 (v4) | `startup_reads_real_state` | DLS 2 starts: (a) lights on, `occupancy` True; (b) lights on, presence False; (c) lights off, `occupancy` True; (d) sensor never connects; (e) start at 07:30 after a 06:45 wake with no saved session; (f) start at 06:30 inside the ramp | (a) lit continues; (b) vacancy fade; (c) dark until a PIR rise; (d) down at start, schedule after 3 min; (e) no wake; (f) ramp joins at the clock level |
-| J17 (v4) | `offline_light_back_in_line` | a light reports `-` during an occupied period, then returns at full | no command while unavailable; no override on return; moved to target (DLS 2 only) |
-| J18 (v4) | `open_meteo_daylight` | room lux missing; Open-Meteo `shortwave_radiation` fixture values | factor from the estimate (× 110); no sun-angle or station path exists (DLS 2 only) |
+| J14 (v4.1) | `removed_and_unclassed_rejected` | a config carrying each key in 3.4, one at a time and at the wrong level; a sensor without `class`; `sensors` as a list; a sensor room without `hours` | the loader fails with an error naming the key or the missing field, no crash; the sensor room without `hours` loads (no fallback) |
+| J15 | `dls1_dls2_parity` | withdrawn (OA1: legacy consumer out of scope) | n/a |
+| J16 (v4.1) | `startup_reads_real_state` | DLS 2 starts: (a) lights on, `occupancy` True; (b) lights on, presence False; (c) lights off, `occupancy` True; (d) sensor never connects; (e) start at 06:30 inside the ramp; (f) start at 06:55 after a 06:45 wake, room quiet, no saved session; (g) start at 09:00 | (a) lit continues; (b) vacancy fade; (c) dark until a PIR rise; (d) down at start, fallback after 3 min; (e) the ramp's clock level, no fade replay; (f) the wake level, then the quiet end runs; (g) normal present-time state |
+| J17 (v4) | `offline_light_back_in_line` | a light reports `-` during an occupied period, then returns at full | no command while unavailable; no override on return; moved to target |
+| J18 (v4.1) | `daylight_chain` | room lux present; room lux missing with fresh Open-Meteo values; room lux missing and Open-Meteo missing or older than 6 h | factor from room lux; then from the estimate (× 110); then from the sun-position curve; no station path exists |
 | J19 (v4) | `arrival_forces_home_15m` | `/arrival` while all phones read Away | household Home for 15 min, then the phone state; arrival lighting after dark |
-| J20 (v4) | `wake_quiet_end` | Upstairs wake 06:15-06:45; room vacant at 06:45; second case PIR at 06:50 then vacant at 07:00 | fade-out starts at 07:00 / 07:15 and lasts 5 min (v8 8.3) (DLS 2 only) |
+| J20 (v4) | `wake_quiet_end` | Upstairs wake 06:15-06:45; room vacant at 06:45; second case PIR at 06:50 then vacant at 07:00 | fade-out starts at 07:00 / 07:15 and lasts 5 min (v8 8.3) |
 
 ## 10. Rollout (not part of the implementation task)
 
 - Build the core and the judge tests first.
 - Sensor fixes in Appendix B marked "before go-live" are done by the owner.
 - Wire DLS 2 in shadow mode for at least two nights: log old and new occupancy and each hold reason to Loki; record the Open-Meteo estimate beside room lux to set `outdoor_estimate`.
-- Then wire legacy.
+- Port task: copy the Living Room's DLS 1 schedule hours into house.yaml as its fallback `hours` (3.3).
 - Deploy only through the Portainer stack path, after the owner says go.
 - **Go-live is whole house, go or no-go (OR15).** The v8 room-by-room cutover (v8 13 step 6) is replaced: all rooms move to DLS 2 in one change, after the shadow pass criteria hold for every room. Rollback is also whole house.
 - Upstairs is a sensor room on `bedroom_epp` from go-live (OR14).
@@ -533,22 +557,17 @@ Replay fixtures: trimmed, secret-free extracts of `greatroom-capture.csv` (12-02
 
 ### 11.1 Open for owner
 
-1. **Fallback `hours` for Living Room and Laundry.** Each sensor room needs a schedule for when its sensor is down (4.4). Upstairs uses its v8 hours. What hours for the other two?
-2. **DLS 1 while a sensor is down.** DLS 1 has no schedule for a sensor room. v4 has legacy publish `0 schedule` after the grace, so DLS 1 turns the room off after its off delay. Accept until DLS 2 go-live?
-3. **Grace restore (v8 6).** OR10 covers a return during the off delay. After the off delay, v8 restores a room seen within 120 s of the vacancy fade with a 1 s fade. Keep 1 s, or make it gradual too?
-4. **Return fade length.** v4 uses the 30 s drift fade for a light below target when a person returns during the off delay (4.2). Confirm 30 s.
-5. **Late start after the wake time.** v4 skips today's wake entirely when no wake session was running before the stop (4.3). Confirm, or should the room come up at the wake level until the quiet end / `hold_until`?
-6. **No lux at all.** If the room's own lux and the Open-Meteo estimate are both missing, v4 proposes daylight factor 1.0 (full curve). Confirm.
-7. **Multi-sensor rooms (future).** v4 puts a room on its schedule when any one of its sensors is down for 3 min. Confirm, or only when all are down?
+None.
 
 ### 11.2 Answered
 
+- 2026-12-04 22:33 (OA1-OA8, section 0.3): all seven v4 open items (fallback hours, DLS 1 while a sensor is down, grace restore, return fade length, late start, no lux, multi-sensor rooms) and the four unilateral v4 decisions.
 - 2026-12-04: people enter from anywhere (no entry zones); PIR is required to turn an `xy` room on; no time caps on still people.
 - 2026-12-04: M1 is next to the cat perch beside the bar (treated as cats); M2 is open floor with no seat.
 - 2026-12-04: bedroom far end is the bath and closet doors south of the master (from the builder plan; wall unconfirmed; not used).
 - 2026-12-04 (O1, O2): the sensor's presence output is the authority; ghosts and latches are sensor tuning. No DLS timer or cap.
 - 2026-12-04 (OR1-OR15, section 0): sensor problems are fixed on the sensor; Laundry has no exception; every sensor is classed; startup reads real state; a dropped sensor falls back to the schedule after 3 min; `/arrival` forces Home for 15 min; gradual return during the off delay; no disabled lights; no connect-time radar replay; Open-Meteo daylight; Upstairs on the Bedroom EPP; whole-house go-live.
-- Audit owner questions closed by these rulings: #20 (state upgrade, moot), #34 (no lux entity in config), #42 (unclassed refused, one declaration per sensor), #43 (sensor ID), #47 (forced Home 15 min), #68 (no missed wake replay), #69 (no redundant `SET`), #70 (OR3 list), #71 (Upstairs on the Bedroom EPP; Living Room Lamp back under DLS 2), #74 (OR4), #16-17 and #29-30 (OR8), #21 and #28 (OR5).
+- Audit owner questions closed by these rulings: #20 (state upgrade, moot), #34 (no lux entity in config), #42 and #43 (legacy, out of scope by OA1), #47 (forced Home 15 min), #68 (no missed wake replay), #69 (no redundant `SET`), #70 (OR3 list), #71 (Upstairs on the Bedroom EPP; Living Room Lamp back under DLS 2), #74 (OR4), #16-17 and #29-30 (OR8), #21 and #28 (OR5).
 
 ## Appendix A. Sensor tuning (owner-controlled, not DLS)
 
@@ -587,7 +606,7 @@ Each item is fixed at the source (OR1). DLS adds no rule while an item is open. 
 
 ## Appendix C. Audit rows: surviving workarounds
 
-The DLS 2 workaround audit found 25 rows classed WORKAROUND that survive in the night build. Each is either removed by a v4 rule or moved to a sensor or infrastructure fix.
+The DLS 2 workaround audit found 25 rows classed WORKAROUND that survive in the night build. Each is removed by a v4 rule, moved to a sensor or infrastructure fix, or (v4.1) out of scope because it lives only in the DLS 1 OCC path (OA1).
 
 | Row | Workaround (short) | Disposition |
 |-----|--------------------|-------------|
@@ -605,16 +624,16 @@ The DLS 2 workaround audit found 25 rows classed WORKAROUND that survive in the 
 | 16 | Hold last state on loss; 180 s degraded | Removed: 4.4 (OR8) |
 | 17 | 2 h degraded vacancy | Removed: 4.4 (OR8) |
 | 21 | Laundry room-ID exception in DLS 2 | Removed: 3.2, 5, 7.2 (OR5); sensor fix S1 |
-| 22 | Legacy `stuckOnMin` on unclassed rooms | Removed: 3.2, 7.1 (OR6) |
-| 27 | Legacy cross-source untrip | Removed: 7.1 (OR6) |
-| 28 | Legacy OR of ESP entities for unclassed rooms and Laundry | Removed: 3.2, 7.1 (OR5, OR6); sensor fix S1 |
-| 29 | Legacy `SRC_UNKNOWN` 180 s hold | Removed: 4.4 (OR8) |
-| 30 | Legacy `DEGRADED_VACANT_SEC` lit hold | Removed: 4.4 (OR8) |
-| 31 | Legacy `numbers` replay on connect | Removed: 7.1 (OR12); S7 done |
-| 32 | Legacy `applyStatic` presses on connect | Removed: 7.1 (OR12); S7 done |
+| 22 | Legacy `stuckOnMin` on unclassed rooms | Out of scope: DLS 1 OCC path (OA1, 7.1); never reaches DLS 2; sensor fix S3 |
+| 27 | Legacy cross-source untrip | Out of scope: DLS 1 OCC path (OA1, 7.1); never reaches DLS 2 |
+| 28 | Legacy OR of ESP entities for unclassed rooms and Laundry | Out of scope: DLS 1 OCC path (OA1, 7.1); DLS 2 refuses unclassed sensors (3.2); sensor fix S1 |
+| 29 | Legacy `SRC_UNKNOWN` 180 s hold | Out of scope: DLS 1 OCC path (OA1, 7.1); DLS 2 uses 4.4; sensor fix S5 |
+| 30 | Legacy `DEGRADED_VACANT_SEC` lit hold | Out of scope: DLS 1 OCC path (OA1, 7.1); DLS 2 uses 4.4; sensor fix S5 |
+| 31 | Legacy `numbers` replay on connect | Out of scope: DLS 1 OCC path (OA1, 7.1); not needed (OR12); S7 done |
+| 32 | Legacy `applyStatic` presses on connect | Out of scope: DLS 1 OCC path (OA1, 7.1); not needed (OR12); S7 done |
 | 33 | Robot staleness fallback (180 s, unknown at start) | Sensor fix: S8 (v8 robot rules kept, R11) |
-| 35 | Outdoor station and sun-angle lux fallback | Removed: 7.4 (OR13, Open-Meteo estimate) |
+| 35 | Outdoor station and sun-angle lux fallback | Removed: the station (7.4, OR13), replaced by the Open-Meteo estimate. The sun-position curve stays as the last step of the daylight chain; it is a calculation, not a sensor workaround (OA5) |
 | 36 | Restart warm-up and own-light hold of the daylight factor | Sensor fix: S9 (the warm-up is a v8 lighting rule and stays, 7.4) |
 | 37 | Phone staleness (Life360 45 min, exporter unknown) | Infrastructure fix: S10 |
 
-Summary: 22 rows removed by v4 rules; 3 rows (33, 36, 37) moved to the sensor and infrastructure fix list. Rows 3, 4, 6, 7, 10, 14, 15, 21 and 28 also have a sensor fix so the device behaves well once the DLS workaround is gone.
+Summary: 15 rows removed by v4 rules (3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 21, 35); 7 rows out of scope with the DLS 1 OCC path (22, 27, 28, 29, 30, 31, 32); 3 rows (33, 36, 37) moved to the sensor and infrastructure fix list. Rows 3, 4, 6, 7, 10, 14, 15, 21, 22, 28, 29 and 30 also have a sensor fix so the device behaves well without any workaround.
