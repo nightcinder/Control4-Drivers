@@ -8,3 +8,6 @@ tools/*-bridge/data/
 # local build scratch and Python caches
 dist/
 __pycache__/
+
+# private host names for tools/check_public.py
+tools/private_hosts.txt
