@@ -146,7 +146,6 @@ def test_scenario_december_workday(house_config, tmp_path: Path, december_workda
     )
 
 
-@pytest.mark.xfail(strict=True, reason="v4.2 regression: fallback wake ends one tick after household Away debounce")
 def test_december_wake_fade_starts_on_away_edge(december_workday) -> None:
     wake_cmds = [e for e in december_workday.commands if e.room_id == "upstairs" and e.command.transition == "wake"]
     assert wake_cmds[15].time == datetime(2026, 12, 2, 7, 35, tzinfo=HOME_TZ)
@@ -248,7 +247,6 @@ def test_scenario_night_visit(house_config, tmp_path: Path) -> None:
     ],
     ids=["wake-ramp", "june-hours-ramp", "december-hours-ramp"],
 )
-@pytest.mark.xfail(strict=True, reason="v4.2 regression: an already-lit Upstairs drifts during the sensor drop grace after restart")
 def test_upstairs_restart_holds_until_fallback(house_config, tmp_path, name, restart) -> None:
     scenario = _load_scenario(name)
     start = datetime.fromisoformat(f"{scenario['date']}T{scenario['start']}").replace(tzinfo=HOME_TZ)

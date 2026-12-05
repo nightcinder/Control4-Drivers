@@ -559,14 +559,20 @@ class Brain:
 
         current_levels = self._current_levels()
         self._return_lights(now, commands)
+        fallback_rooms: list[RoomConfig] = []
         for rid in self.sensor_rooms:
-            self._step_sensor_room(self.config.rooms[rid], now, current_levels, commands)
+            self._step_sensor_room(
+                self.config.rooms[rid], now, current_levels, commands, deferred_fallback=fallback_rooms,
+            )
 
         old_eff = self.occupancy.effectively_home()
         home_entered, home_exited, house_events = self.occupancy.update_house_presence(
             now, current_levels, arrival_trigger=arrival_trigger,
         )
         new_eff = self.occupancy.effectively_home()
+        # A room in fallback runs the assumed-room rules, so it sees this tick's Home/Away edge (spec 4.4).
+        for room in fallback_rooms:
+            self._step_fallback_room(room, now, current_levels, commands)
         for aev in house_events:
             room = self.config.rooms[aev.room_id]
             fac, _, _ = self.daylight.factor(room.id, now)
@@ -738,7 +744,10 @@ class Brain:
 
     def _fade_off_unlit(self, room: RoomConfig, now: datetime, commands: list[Command]) -> None:
         """Lights are on but nothing holds the room: the vacancy transition (spec 4.3, 4.4)."""
-        if self.state.rooms[room.id].occupancy in ("vacant", "robot"):
+        rs = self.state.rooms[room.id]
+        if rs.occupancy == "robot" and room.robot is not None and rs.robot_present:
+            return  # the robot is still in the room: its light stays on
+        if rs.occupancy in ("vacant", "robot"):
             self._settle_vacant(room, now, commands, "vacancy")
 
     def _enter_fallback(
@@ -747,7 +756,8 @@ class Brain:
         """All sensors down for 3 min: the room runs as an assumed room with its `hours` (spec 4.4)."""
         rs = self.state.rooms[room.id]
         for oev in self.occupancy.enter_fallback(room, now, current_levels):
-            if oev.new_state == "people":
+            if oev.new_state == "people" and oev.old_state != "people":
+                # A room that was already lit keeps its lights; the assumed-room drift carries on from them.
                 for lt in room.lights:
                     if lt.id in self.state.overrides:
                         continue
@@ -771,6 +781,7 @@ class Brain:
         now: datetime,
         current_levels: dict[int, int],
         commands: list[Command],
+        deferred_fallback: list[RoomConfig] | None = None,
     ) -> None:
         rs = self.state.rooms[room.id]
         if room.id not in self._started_rooms:
@@ -790,7 +801,10 @@ class Brain:
                 self._return_to_sensor(room, now, commands)
             self.occupancy.publish_mode_edge(room.id, rs.occupancy, edge)
         if self.occupancy.room_mode(room) == "fallback":
-            self._step_fallback_room(room, now, current_levels, commands)
+            if deferred_fallback is not None:
+                deferred_fallback.append(room)
+            else:
+                self._step_fallback_room(room, now, current_levels, commands)
         else:
             self._step_sensor_room_edges(room, now, current_levels, commands, batch)
 
@@ -993,6 +1007,11 @@ class Brain:
             if self._emit(commands, lt, tgt.level, "re_on", now):
                 commanded_lights.add(lt.id)
                 self.volatile.pending_re_on.pop(lt.id)
+
+        # Drop grace (spec 4.4): while every sensor of the room is down, the room keeps its present state and
+        # nothing changes a lit room's lights.
+        if self.occupancy.core.room_down_since(room.id) is not None:
+            return
 
         # Steady-state drift / on-from-off / night-glide while occupied
         if rs.occupancy in ("people", "clearing"):

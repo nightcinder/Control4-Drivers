@@ -249,7 +249,6 @@ def test_F12_SOL4a_reconcile_waits_for_sensor_reread_before_vacancy_fade(jcfg, t
 
 
 # ---------------------------------------------------------------- robot / restarts
-@pytest.mark.xfail(strict=True, reason="v4.2 regression: startup sensor reconcile switches off the active robot light")
 def test_F13_OPUS8_SOL9a_restart_does_not_forget_the_robot(jcfg, tmp_path):
     r = rig_at(jcfg, DEC2, "09:55", tmp_path, ambient={"laundry_ep1": 1.0})
     r.robot("10:00", "laundry", True)

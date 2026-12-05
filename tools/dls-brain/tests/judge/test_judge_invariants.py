@@ -82,20 +82,8 @@ def test_S5_two_processes_give_identical_commands(day, tmp_path):
 S6_RESTARTS = 6
 S6_CASES = [
     ("december_workday", 11),
-    pytest.param(
-        "december_workday", 29,
-        marks=pytest.mark.xfail(
-            strict=True,
-            reason="v4.2 regression: startup clears the saved Dinner scene during the off delay",
-        ),
-    ),
-    pytest.param(
-        "december_workday", 56,
-        marks=pytest.mark.xfail(
-            strict=True,
-            reason="v4.2 regression: startup switches off the active robot light before its normal vacancy fade",
-        ),
-    ),
+    ("december_workday", 29),
+    ("december_workday", 56),
     ("december_workday", 13),
     ("june_saturday", 7),
     ("june_saturday", 41),

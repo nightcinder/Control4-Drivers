@@ -335,7 +335,7 @@ class OccupancyManager:
         lights on with presence continue the lit period (no edge); anything else is not lit."""
         edges = self.core.start({room.id: lights_on}, now.timestamp())
         self._collect(edges)
-        self._settle_room(room, now)
+        self._settle_room(room, now, keep_holds=lights_on)
         return edges
 
     def resume_room(self, room: RoomConfig, lights_on: bool, now: datetime) -> list[Edge]:
@@ -345,7 +345,7 @@ class OccupancyManager:
         self._settle_room(room, now)
         return edges
 
-    def _settle_room(self, room: RoomConfig, now: datetime) -> None:
+    def _settle_room(self, room: RoomConfig, now: datetime, keep_holds: bool = False) -> None:
         """Set the saved room state from the core's verdict after a start or a return (no edge, no transition)."""
         rs = self.state.rooms[room.id]
         rs.clearing_delay = None
@@ -357,12 +357,17 @@ class OccupancyManager:
                 rs.since = now
                 rs.last_people_time = now
             self._publish(room.id, now, "people", verdict.reason)
+        elif rs.occupancy == "robot" and room.robot is not None and rs.robot_present:
+            # The robot is still in the room (saved robot state, spec 4.3 OR7): its light stays on.
+            self._publish(room.id, now, "robot", "robot")
         else:
             if rs.occupancy in ("people", "clearing", "robot", "wake"):
                 rs.occupancy = "vacant"
                 rs.since = now
                 rs.walk_in_level = None
-            clear_room_overrides(room, self.state)
+            if not keep_holds:
+                # Scenes and hand holds survive a restart while the room's lights are still lit.
+                clear_room_overrides(room, self.state)
             self._publish(room.id, now, rs.occupancy, "vacant")
 
     def enter_fallback(
