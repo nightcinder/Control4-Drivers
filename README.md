@@ -17,13 +17,13 @@ Versions are the XML `<version>` (what Composer compares), with the Lua `DRIVER_
 | `intellifire` | IntelliFire Fireplace | 215 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
 | `moen-smart-shower` | Moen Smart Shower, standalone (cloud) | 209 | `Moen_Smart_Shower_Standalone_driver_v200.c4z` | Depends on Moen's cloud service |
 | `moenshower` | Moen Smart Shower, web view (local bridge) | 307 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
-| `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 119 | `Yale_AssureLock2.c4z` | |
+| `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 120 | `Yale_AssureLock2.c4z` | |
 | `switchbot-cloud` | SwitchBot Cloud (parent) | 10 (2.1.4) | `switchbot-cloud.c4z` | Token, API, polling, optional child auto-create |
 | `switchbot-curtain` | SwitchBot Curtain (child) | 19 (2.1.4) | `switchbot-curtain.c4z` | One per window |
 | `roborock` | Roborock Vacuum | 23 (0.7.2) | `roborock.c4z` | Uses `tools/roborock-bridge`, untested |
 | `smarthq-bridge` | SmartHQ Hub (parent) | 17 (0.3.8) | `smarthq-bridge.c4z` | Uses `tools/smarthq-bridge`, untested |
 | `smarthq-appliance` | SmartHQ Appliance (child) | 6 (0.3.4) | `smarthq-appliance.c4z` | Oven, fridge, dishwasher and more, untested |
-| `smarthq-hood-light` | SmartHQ Hood Light (child) | 7 (0.3.4) | `smarthq-hood-light.c4z` | Light proxy, untested |
+| `smarthq-hood-light` | SmartHQ Hood Light (child) | 8 (0.3.5) | `smarthq-hood-light.c4z` | Light proxy, untested |
 | `jellyfin` | Media Server Now Playing (Jellyfin and Plex) | 7 (0.3.2) | `jellyfin.c4z` | Untested, Plex backend unverified |
 | `media-remote-bridge-untested` | Media Remote Bridge | 11 (0.4.4) | `MediaRemoteBridge.c4z` | For the phone and watch remote app, untested |
 | `unifi-controller` | UniFi PDU Controls (parent) | 18 (1.0.13) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
@@ -72,6 +72,8 @@ Controls IntelliFire Wi-Fi fireplace modules (IFT-WFM) over the local HTTP/JSON 
 ### Yale Assure Lock 2
 
 Driver for the Yale Assure Lock 2 with the Wi-Fi smart module.
+
+Since version 120 the driver publishes its state as Director variables on its own item, each written only when the value changes: `LockStatus` (locked, unlocked, jammed, unknown), `DoorStatus` (open, closed, disabled, unknown), `BatteryLevel` (percent), `BatteryStatus` (normal, warning, critical), `LastActionDescription` (who or what moved the bolt, from the Yale activity feed, for example "Unlocked by keypad PIN (name)") and `Online` (1 or 0). On each real lock change the driver reads the activity feed once, with up to two retries. Untested on a real Director.
 
 ### SwitchBot Cloud (parent) and SwitchBot Curtain (child)
 

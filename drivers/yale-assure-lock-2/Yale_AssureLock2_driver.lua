@@ -128,7 +128,7 @@
 ================================================================================]]
 
 -- ===================== Constants ============================
-DRIVER_VERSION   = "119"
+DRIVER_VERSION   = "120"
 
 API_BASE         = "https://api-production.august.com"
 
@@ -338,11 +338,75 @@ function Redact(s)
 	return "<" .. tostring(#tostring(s)) .. " chars>"
 end
 
+-- ===================== Director variables (v120) ============================
+--[[
+	DIRECTOR VARIABLES (v120).
+
+	Until v119 the lock's state went to the proxy notifications and a few
+	properties, and the "who/how" of a lock change existed only in LOG() lines
+	(C4:DebugLog, Log Mode default Off) or the on-demand HISTORY list. The lock
+	proxy item keeps its own variables, but readers that poll driver items
+	(c4-bridge -> Loki) never see the proxy item, so no lock event was recorded
+	anywhere. These variables live on this driver's own item. Each one is
+	written only when its value changes, at the point the driver learns it.
+
+	  LockStatus             STRING  locked | unlocked | jammed | unknown
+	  DoorStatus             STRING  open | closed | disabled (no DoorSense) | unknown
+	  BatteryLevel           NUMBER  0-100 (percent)
+	  BatteryStatus          STRING  normal | warning | critical | unknown
+	  LastActionDescription  STRING  newest matching Yale activity, e.g.
+	                                 "Unlocked by keypad PIN (Jane Doe)"
+	  Online                 BOOL    1 = the cloud reaches the lock, 0 = not
+
+	LockStatus holds the last known bolt state through short unreachable spells
+	(see UNREACHABLE IS NOT A LOCK STATE); Online says when the lock is not
+	reachable. Values are never reset on driver init, so a restart does not
+	produce false transitions.
+]]
+YALE_VARS = {
+	{ "LockStatus",            "unknown", "STRING" },
+	{ "DoorStatus",            "unknown", "STRING" },
+	{ "BatteryLevel",          "0",       "NUMBER" },
+	{ "BatteryStatus",         "unknown", "STRING" },
+	{ "LastActionDescription", "",        "STRING" },
+	{ "Online",                "0",       "BOOL" },
+}
+g_varsAdded = false
+g_varValues = {}   -- last value this driver wrote per variable (dedup)
+
+-- Once per driver load. AddVariable on a name that already exists (driver
+-- update, Director restart) fails harmlessly and keeps the stored value.
+function EnsureVariables()
+	if (g_varsAdded) then return end
+	for _, d in ipairs(YALE_VARS) do
+		pcall(function() C4:AddVariable(d[1], d[2], d[3], true, false) end)
+	end
+	g_varsAdded = true
+end
+
+-- Writes the variable only when the value differs from the last write.
+-- Returns true when it wrote.
+function SetVar(sName, value)
+	local v = tostring(value == nil and "" or value)
+	if (g_varValues[sName] == v) then return false end
+	local ok = pcall(function() C4:SetVariable(sName, v) end)
+	if (ok) then g_varValues[sName] = v end
+	return ok
+end
+
+-- Proxy vocabulary -> variable vocabulary ("fault" is a jammed bolt).
+function LockStatusVarValue(s)
+	if (s == "fault") then return "jammed" end
+	if (s == "locked" or s == "unlocked") then return s end
+	return "unknown"
+end
+
 -- ===================== Driver lifecycle ============================
 function OnDriverInit()
 	LoadProperties()
 	C4:UpdateProperty("Driver Version", DRIVER_VERSION)
 	LoadPersisted()
+	EnsureVariables()
 end
 
 function OnDriverLateInit()
@@ -374,6 +438,7 @@ function OnDriverDestroyed()
 	if (g_tokenTimer ~= nil) then pcall(function() g_tokenTimer:Cancel() end); g_tokenTimer = nil end
 	if (g_settleTimer ~= nil) then pcall(function() g_settleTimer:Cancel() end); g_settleTimer = nil end
 	CancelSettleLadder()
+	CancelLastActionRequest()
 end
 
 function LoadProperties()
@@ -402,6 +467,9 @@ function OnPropertyChanged(strProperty)
 		if (HaveToken()) then StartPolling() end
 	elseif (strProperty == "Lock ID") then
 		g_lockStatus = "unknown"
+		SetVar("LockStatus", "unknown")
+		CancelLastActionRequest()
+		g_lastActionMs = 0
 		if (HaveToken() and g_lockId ~= "") then
 			StartPolling()
 			RefreshDetail()
@@ -1064,8 +1132,11 @@ function ApplyStatusJson(t, sDescription, sSource)
 		if (mapped == g_lockStatus) then
 			LOG("Re-asserting lock state to the proxy: " .. tostring(mapped))
 		end
+		local bLockChanged = (mapped ~= g_lockStatus)
 		g_lockStatus = mapped
 		NotifyLockStatus(mapped, sDescription, sSource)
+		SetVar("LockStatus", LockStatusVarValue(mapped))
+		if (bLockChanged) then RequestLastAction(mapped) end
 	end
 
 	if (mapped ~= "transitional") then g_transitionalReads = 0 end
@@ -1086,6 +1157,7 @@ function ApplyStatusJson(t, sDescription, sSource)
 			g_doorState = d
 			NotifyDoorState(d, (not bChanged))
 		end
+		SetVar("DoorStatus", d)
 	end
 	if (bWasReassert) then g_forceReassert = false end
 end
@@ -1104,6 +1176,7 @@ function ApplyBattery(fBattery)
 	if (pct > 100) then pct = 100 end
 	g_batteryPct = pct
 	pcall(function() C4:UpdateProperty("Battery Level", tostring(pct) .. "%") end)
+	SetVar("BatteryLevel", pct)
 
 	local state = "normal"
 	if (pct <= BATTERY_CRITICAL_PCT) then
@@ -1112,6 +1185,7 @@ function ApplyBattery(fBattery)
 		state = "warning"
 	end
 
+	SetVar("BatteryStatus", state)
 	if (state ~= g_batteryState or g_forceReassert) then
 		g_batteryState = state
 		C4:SendToProxy(LOCK_BINDING, "BATTERY_STATUS_CHANGED", { BATTERY_STATUS = state }, "NOTIFY")
@@ -1121,6 +1195,9 @@ end
 
 -- ===================== Proxy notifications ============================
 function NotifyOnline(bOnline)
+	-- Before the early return: after a reload the variable may still hold the
+	-- previous load's value while g_online starts at false.
+	SetVar("Online", bOnline and "1" or "0")
 	if (bOnline == g_online) then return end
 	g_online = bOnline
 	C4:SendToProxy(LOCK_BINDING, "ONLINE_CHANGED", { STATE = tostring(bOnline) }, "NOTIFY")
@@ -1427,6 +1504,127 @@ function SourceForAction(a)
 	if (REMOTE_ACTIONS[a]) then return "remote" end
 	if (a == "auto_lock") then return "auto" end
 	return "lock"
+end
+
+-- ===================== LastActionDescription (v120) ============================
+--[[
+	The status endpoints say WHERE the bolt is, never who or what moved it. That
+	is only in the house activity feed (yalexs/activity.py). So on every real
+	lock-state change (not a re-assert) the driver reads the newest activities
+	once and takes the newest event for this lock whose action produces the new
+	state (an unlock-type action for "unlocked", and so on).
+
+	The cloud may record the activity a moment after the status changes. An
+	event is only accepted if it is newer than the one behind the current
+	description; otherwise the read is retried on LAST_ACTION_RETRY_MS. If none
+	turns up, the variable says the state with "(source unknown)" rather than
+	repeat an older event. A newer lock change cancels an older pending read.
+]]
+LAST_ACTION_FETCH_LIMIT = 10
+LAST_ACTION_RETRY_MS    = { 10000, 30000 }
+
+-- Activity action -> the lock state it leaves behind (proxy vocabulary).
+ACTION_RESULT_STATE = {
+	lock = "locked", auto_lock = "locked", onetouchlock = "locked",
+	manual_lock = "locked", pin_lock = "locked", finger_lock = "locked",
+	remote_lock = "locked", ble_lock = "locked", rf_lock = "locked",
+	rf_secure = "locked", homekey_lock = "locked",
+	unlock = "unlocked", unlatch = "unlocked",
+	manual_unlock = "unlocked", manual_unlatch = "unlocked",
+	pin_unlock = "unlocked", pin_unlatch = "unlocked", finger_unlock = "unlocked",
+	remote_unlock = "unlocked", remote_unlatch = "unlocked",
+	ble_unlock = "unlocked", ble_unlatch = "unlocked",
+	rf_unlock = "unlocked", rf_unlatch = "unlocked",
+	homekey_unlock = "unlocked", homekey_unlatch = "unlocked",
+	jammed = "fault",
+}
+STATE_ONLY_TEXT = { locked = "Locked", unlocked = "Unlocked", fault = "Jammed" }
+
+g_lastActionMs    = 0     -- dateTime (epoch ms) of the event behind LastActionDescription
+g_lastActionGen   = 0
+g_lastActionTimer = nil
+
+function CancelLastActionRequest()
+	g_lastActionGen = g_lastActionGen + 1
+	if (g_lastActionTimer ~= nil) then
+		pcall(function() g_lastActionTimer:Cancel() end)
+		g_lastActionTimer = nil
+	end
+end
+
+-- "Unlocked by keypad PIN (Jane Doe)", or without the name if the event has none.
+function ActivityText(ev, action)
+	local who = ""
+	local cu = ev.callingUser or ev.user
+	if (type(cu) == "table") then
+		who = TrimStr(tostring(cu.FirstName or "") .. " " .. tostring(cu.LastName or ""))
+	end
+	local text = DescribeAction(action)
+	if (who ~= "") then text = text .. " (" .. who .. ")" end
+	return text
+end
+
+-- Newest event for this lock that leaves the lock in sState and is newer
+-- than the event already described. Returns { ms, text } or nil.
+function NewestActivityFor(tJson, sState)
+	local list = tJson
+	if (type(list) == "table" and type(list.events) == "table") then list = list.events end
+	if (type(list) ~= "table") then return nil end
+	local best = nil
+	for _, ev in ipairs(list) do
+		if (type(ev) == "table") then
+			local devId = ev.deviceID or ev.deviceId
+			local action = tostring(ev.action or "")
+			if ((devId == nil or tostring(devId) == g_lockId) and ACTION_RESULT_STATE[action] == sState) then
+				local ms = tonumber(ev.dateTime) or tonumber(ev.timestamp) or 0
+				if (ms > g_lastActionMs and (best == nil or ms > best.ms)) then
+					best = { ms = ms, text = ActivityText(ev, action) }
+				end
+			end
+		end
+	end
+	return best
+end
+
+function RequestLastAction(sState, nAttempt)
+	if (STATE_ONLY_TEXT[sState] == nil) then return end   -- "unknown": nothing happened
+	if (nAttempt == nil) then
+		CancelLastActionRequest()
+		nAttempt = 1
+	end
+	local gen = g_lastActionGen
+	local function fallback(sWhy)
+		LOG("LastActionDescription: " .. sWhy .. " - state only")
+		SetVar("LastActionDescription", STATE_ONLY_TEXT[sState] .. " (source unknown)")
+	end
+	if (g_houseId == "" or not HaveToken()) then
+		fallback("House ID unknown or not signed in")
+		return
+	end
+	local path = "/houses/" .. g_houseId .. "/activities?limit=" .. tostring(LAST_ACTION_FETCH_LIMIT)
+	ApiRequest("GET", path, nil, function(bOk, code, headers, tJson, raw, sErr)
+		if (gen ~= g_lastActionGen) then return end   -- a newer lock change took over
+		local best = nil
+		if (bOk) then best = NewestActivityFor(tJson, sState) end
+		if (best ~= nil) then
+			g_lastActionMs = best.ms
+			LOG("LastActionDescription -> " .. best.text)
+			SetVar("LastActionDescription", best.text)
+			return
+		end
+		local delay = LAST_ACTION_RETRY_MS[nAttempt]
+		if (delay == nil) then
+			fallback("no matching activity after " .. tostring(nAttempt) .. " read(s)")
+			return
+		end
+		local ok, t = pcall(function()
+			return C4:SetTimer(delay, function(timer, skips)
+				g_lastActionTimer = nil
+				if (gen == g_lastActionGen) then RequestLastAction(sState, nAttempt + 1) end
+			end, false)
+		end)
+		if (ok and t ~= nil) then g_lastActionTimer = t else fallback("retry timer failed") end
+	end, { acceptVersion = ACTIVITY_VERSION })
 end
 
 -- ===================== Users / PIN codes ============================
