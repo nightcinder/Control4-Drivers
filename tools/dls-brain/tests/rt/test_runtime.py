@@ -185,6 +185,11 @@ def test_real_shadow_brain_drains_would_commands_without_sending(tmp_path):
     config = tmp_path / "shadow.yaml"
     config.write_text(HOUSE.read_text().replace("shadow: false", "shadow: true"))
 
+    class MiddayClock(Clock):
+        @staticmethod
+        def now():
+            return datetime(2026, 12, 2, 17, tzinfo=UTC)
+
     async def run():
         logged = asyncio.Event()
         brains = []
@@ -202,7 +207,7 @@ def test_real_shadow_brain_drains_would_commands_without_sending(tmp_path):
 
         sink = Sink()
         runtime = Runtime(config, tmp_path / "state.json", sinks=sink, brain_factory=brain_factory,
-                          link_factory=Link)
+                          link_factory=Link, clock=MiddayClock())
         task = asyncio.create_task(runtime.run())
         try:
             await asyncio.sleep(0)

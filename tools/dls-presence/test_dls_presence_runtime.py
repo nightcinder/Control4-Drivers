@@ -78,7 +78,10 @@ class RuntimeCases(unittest.TestCase):
         sensors.assert_not_called()
         household.assert_not_called()
         self.assertIsNone(dp._dls2)
-        self.assertIn("requires shadow: true", output.call_args.args[0])
+        self.assertIn(
+            "live mode (`shadow: false`) needs `DLS2_SHADOW_ONLY=0`; set it, or set `shadow: true`",
+            output.call_args.args[0],
+        )
 
     def test_runtime_startup_failure_reports_type_and_stops_partial_runtime(self):
         for stage in ("import", "from_env", "prepare", "start_thread"):

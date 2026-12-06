@@ -121,7 +121,7 @@ def test_confirm_retry_and_not_responding_and_off_retry(house_config) -> None:
     # At +11 s (second miss), mark not_responding and alert
     cmds_r2 = [c for c in b.step(t0 + timedelta(seconds=11)) if c.light_id == 568]
     assert 568 in b.volatile.not_responding
-    assert any("568" in a for a in b.sender.alerts)
+    assert "Laundry not responding" in b.sender.alerts
     assert cmds_r2 == []
 
     # Test off-command 5-minute retry on not_responding light

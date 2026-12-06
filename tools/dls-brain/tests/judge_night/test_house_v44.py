@@ -176,8 +176,8 @@ def test_j40_names_in_light_alerts(rig_factory, caplog, fault, text):
         rig.binary(H.SENSOR, H.PIR, True)
         rig.binary(H.SENSOR, H.PRESENCE, True)
         rig.advance(1)
-        sent = rig.commands(delivered=True)
-        assert sent and sent[0].light_id == H.LIGHT
+        sent = rig.actuator.ignored
+        assert sent and sent[0].kind == "SET" and sent[0].light_id == H.LIGHT
         if fault == "refused":
             rig.inject(api.AckEvent(sent[0].seq, False, "LIGHT"))
         else:

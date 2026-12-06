@@ -783,7 +783,7 @@ def test_j16_start_outside_wake_window(rig_factory):
 
 def test_j17_offline_light_back_in_line(rig_factory):
     doc = H.house(lifx=True)
-    doc["rooms"][ROOM]["lights"] = [LIGHT, LIGHT + 1]
+    doc["rooms"][ROOM]["lights"].append(H.light(LIGHT + 1, "Side Light"))
     doc["profiles"]["judge"].update(
         interp="step", curve=[["00:00", 40], ["14:01", LEVEL], ["20:00", 40]],
     )

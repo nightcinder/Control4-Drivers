@@ -41,6 +41,7 @@ def test_j32_wake_occupied_only_clears_bedtime_off_hold(rig_factory):
     rig.inject(SceneEvent("Upstairs", "Off"))
     rig.at(H.clock(6, 14, 59), step=60)
     assert rig.level() == 0 and not wake_commands(rig)
+    rig.at(H.clock(6, 15))
     rig.at(H.clock(6, 45), step=5)
     commands = wake_commands(rig)
     assert [cmd.value for cmd in commands] == list(range(1, 16)), "occupied sleeper did not get the wake ramp"
@@ -60,18 +61,21 @@ def test_j32_wake_occupied_only_vacancy(rig_factory):
 @pytest.mark.parametrize("returns", [False, True], ids=["stays-vacant", "pir-return"])
 def test_j32_wake_occupied_only_release_and_return(rig_factory, returns):
     rig = sleeper(rig_factory)
-    rig.at(H.clock(6, 30), step=5)
+    rig.at(H.clock(6, 29, 55), step=5)
     at_release = rig.level()
     assert at_release == pytest.approx(8, abs=1), "the wake never reached the sleeper's clock level"
-    release = rig.t
-    rig.binary(BED_SENSOR, H.PRESENCE, False)
-    rig.advance(3)
+    release = H.clock(6, 30).timestamp()
+    # Queue the reading before the 06:30 tick so it is processed with the scheduled wake step.
+    rig.adapter.on_state(rig.host(BED_SENSOR), H.PRESENCE, False, None)
+    rig.at(release)
+    rig.advance(5)
     fade = rig.commands(release, delivered=True)
     assert fade and 0 < fade[0].value < at_release and fade[0].time.timestamp() <= release + 1
     if returns:
-        rig.at(H.clock(6, 33), step=5)
-        t = rig.t
-        rig.binary(BED_SENSOR, H.PIR, True)
+        rig.at(H.clock(6, 32, 55), step=5)
+        t = H.clock(6, 33).timestamp()
+        rig.adapter.on_state(rig.host(BED_SENSOR), H.PIR, True, None)
+        rig.at(t)
         rig.advance(1)
         returned = rig.commands(t, delivered=True)
         assert [(c.value, c.fade_ms) for c in returned] == [(9, 30_000)]
@@ -100,12 +104,19 @@ def test_j32_wake_occupied_only_walk_in_after_ramp(rig_factory):
 
 
 def test_j32_wake_occupied_only_never_lowers_a_lit_room(rig_factory):
-    rig = sleeper(rig_factory, level=10, curve=10, start=H.clock(6, 14, 55))
+    rig = rig_factory("dls2", H.clock(6), document=bedroom(curve=10))
+    rig.at(H.clock(6, 14))
+    rig.binary(BED_SENSOR, H.PIR, True)
+    rig.binary(BED_SENSOR, H.PRESENCE, True)
+    rig.at(H.clock(6, 15), step=5)
+    assert rig.level() == 10
+    assert not wake_commands(rig)
     rig.at(H.clock(6, 34, 59), step=5)
     assert rig.level() == 10
-    assert all(c.value >= 10 for c in rig.commands(delivered=True))
     rig.at(H.clock(6, 45), step=1)
     assert rig.level() == 15, "the ramp did not take over after passing the current level"
+    assert all(c.value >= 10 for c in rig.commands(delivered=True))
+    assert [cmd.value for cmd in wake_commands(rig)] == list(range(11, 16))
 
 
 def test_j32_wake_occupied_only_holds_then_drifts_to_curve(rig_factory):
@@ -114,9 +125,9 @@ def test_j32_wake_occupied_only_holds_then_drifts_to_curve(rig_factory):
     rig = sleeper(rig_factory, start=H.clock(6, 14, 55), document=doc)
     rig.at(H.clock(7, 44, 59), step=5)
     assert rig.level() == 15, "wake target did not hold until 07:45"
-    end = H.clock(7, 45).timestamp()
-    rig.advance(2)
-    after = rig.commands(end, delivered=True)
+    end = H.clock(7, 45)
+    rig.at(end)
+    after = rig.commands(end.timestamp(), delivered=True)
     assert after and after[0].transition == "drift" and 15 < after[0].value < 25
     rig.at(H.clock(7, 50), step=5)
     assert rig.level() == 25

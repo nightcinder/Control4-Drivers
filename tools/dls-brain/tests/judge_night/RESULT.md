@@ -15,6 +15,22 @@ Tests written by Sol (judge6); counts verified by the main run on `f207417` (cod
 
 Run c4sim with `TZ=EST5EDT` (Windows) or `TZ=America/New_York` (Linux) for the DLS 1 golden dates: `python tools/c4sim/run.py test switchbot_actuator_real_sequence`, `... test actuator_curtain_protocol`, `... test dls_vacation`, `... test all`.
 
+### Round 5 test fixes on the v4.4 build
+
+- The actuator protocol test reads `DRIVER_VERSION` from the Lua source for AUTH, Loki and the version property checks.
+- J17 gives both lights names. J40 checks the SET received by the fake actuator before it drops delivery to the light.
+- J32 aligns the wake and drift ticks and queues release and PIR return before their scheduled ticks. The 10% case starts dark and reaches 10% from the curve before the ramp sends steps 11 through 15.
+- The legacy retry test checks the Laundry name. The shadow drain test uses local noon, outside assumed-room hours. The presence test checks the full 7.9 refusal message.
+
+| Suite | Final count |
+|---|---:|
+| Night judge | 348 passed |
+| c4sim with `TZ=EST5EDT` | 72 passed (42 light protocol, 13 curtain protocol, 9 real SwitchBot sequence, 3 actuator R4, 5 vacation) |
+| Changed legacy brain tests | 2 passed |
+| Presence | 27 passed, plus 6 subtests |
+
+All requested tests passed. An additional full legacy brain run was stopped after the two requested cases passed in isolation.
+
 # v4.3 night judge result (history)
 
 ## Round-4 curtain amendment
