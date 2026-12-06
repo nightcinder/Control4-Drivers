@@ -535,6 +535,62 @@ def test_j41_healthy_peer_releases_room_after_incomplete_reconnect(rig_factory):
     assert rig.level() == 0
 
 
+def test_j41_two_incomplete_sensors_grace_starts_at_last_ceiling(target, rig_factory):
+    first, second = H.SENSOR, "second_epp"
+    doc = H.house(hours="18:00..23:00", sensors={first: H.sensor(first), second: H.sensor(second)})
+    rig = rig_factory(
+        target, H.clock(14), document=doc,
+        states={first: PRESENT, second: PRESENT}, levels={H.LIGHT: H.LEVEL},
+    )
+    assert rig.people()
+    rig.advance(5)
+    rig.down(first)
+    rig.down(second)
+    rig.advance(5)
+
+    # Connect in reverse dict order: second connects first, first connects 10 s later.
+    first_connected_sensor_t = rig.t
+    rig.connect(second, {H.PIR: False})
+    rig.advance(10)
+    second_connected_sensor_t = rig.t
+    rig.connect(first, {H.PIR: False})
+
+    earlier_ceiling = first_connected_sensor_t + 30
+    later_ceiling = second_connected_sensor_t + 30
+
+    # Cross both 30 s ready ceilings inside a single tick().
+    rig.at(second_connected_sensor_t + 35, step=35)
+    assert {
+        f"presence_sensor_down{{sensor={first}}}",
+        f"presence_sensor_down{{sensor={second}}}",
+    } <= rig.alerts()
+
+    # Spec 4.4: the 3 min grace applies only once ALL of the room's sensors are down (at later_ceiling).
+    rig.at(earlier_ceiling + 180)
+    fallback_edges = [e.t for e in rig.edges() if e.kind == "to_fallback"]
+    assert fallback_edges == [], (
+        f"entered fallback at {fallback_edges} before grace from last sensor ceiling "
+        f"{later_ceiling} expired at {later_ceiling + 180} (earlier ceiling was {earlier_ceiling})"
+    )
+    assert rig.people()
+    if isinstance(rig, H.CoreRig):
+        assert rig.mode() == "sensor"
+    if isinstance(rig, H.Dls2Rig):
+        assert rig.level() == H.LEVEL
+
+    rig.at(later_ceiling + 179)
+    assert rig.people()
+    assert not [e for e in rig.edges() if e.kind == "to_fallback"]
+
+    rig.advance(1)
+    assert [e.t for e in rig.edges() if e.kind == "to_fallback"] == [later_ceiling + 180]
+    if isinstance(rig, H.CoreRig):
+        assert rig.mode() == "fallback"
+    if isinstance(rig, H.Dls2Rig):
+        rig.advance(61)
+        assert rig.level() == 0
+
+
 def test_j42_save_on_change_survives_crash(rig_factory):
     doc = H.house(lifx=True)
     doc["profiles"]["judge"].update(off_delay="20m", off_delay_held="60m")
