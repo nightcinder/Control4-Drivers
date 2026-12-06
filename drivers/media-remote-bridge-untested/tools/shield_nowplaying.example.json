@@ -1,5 +1,5 @@
 {
-  "adb": "C:\\Users\\Nick\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe",
+  "adb": "C:\\Users\\<user>\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe",
   "bridge_base_url": "http://CONTROLLER_IP:8765",
   "token_env": "MEDIA_BRIDGE_TOKEN",
   "token_file": "",
