@@ -17,11 +17,12 @@ from dls import vacation
 def hours_end(
     room: RoomConfig, day, config: HouseConfig, state: PersistedState | None, now: datetime,
 ) -> datetime:
-    """The end of the room's `hours` window on `day`, shifted by the Vacation Pattern offset of `now` (spec 7.8)."""
+    """The end of the room's `hours` window on `day`, shifted by the Vacation Pattern offset of the off time's own
+    day (spec 7.8, OR26): a fade that runs past midnight keeps the offset of the day it started on."""
     assert room.hours is not None
     end = resolve_time_expr(room.hours[1], day, config.wake_workday, config.wake_weekend, location=config.location)
     enabled = state is not None and state.house.vacation_pattern
-    return vacation.shift_off(end, vacation.offset_minutes(now, config, enabled), config)
+    return vacation.shift_off(end, vacation.offset_minutes(end, config, enabled), config)
 
 
 def in_night_glide_window(

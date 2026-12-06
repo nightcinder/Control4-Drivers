@@ -36,7 +36,6 @@ def away_lamp_active(
         return False
     loc = config.location
     local_now = now.astimezone(loc.tz) if now.tzinfo else now.replace(tzinfo=loc.tz)
-    offset = vacation.offset_minutes(now, config, vacation_pattern)
     start_expr = room.hours[0] if room.hours is not None else AWAY_LAMP_DEFAULT_START
     args = (config.wake_workday, config.wake_weekend)
     for day in (local_now.date(), local_now.date() - timedelta(days=1)):
@@ -44,7 +43,8 @@ def away_lamp_active(
         end = resolve_time_expr(room.away_lamp.until, day, *args, location=loc)
         if end <= start:
             end = resolve_time_expr(room.away_lamp.until, day + timedelta(days=1), *args, location=loc)
-        end = vacation.shift_off(end, offset, config)
+        # The offset belongs to the off time's day (OR26), not to the day of `now`.
+        end = vacation.shift_off(end, vacation.offset_minutes(end, config, vacation_pattern), config)
         if start <= local_now < end:
             return True
     return False

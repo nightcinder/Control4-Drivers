@@ -464,7 +464,14 @@ class Sender:
         if transition == "hours_end":
             return rs.occupancy == "vacant"
         if transition == "wake" and self.config.rooms[light.room_id].source == "sensor":
-            return rs.occupancy == "vacant"
+            # OR21: a wake step that turns a light on applies only while the sleeper is
+            # present; it is never repeated in a vacant room. The early-end fade to 0
+            # still applies while the room is people or clearing.
+            if pending.target > 0:
+                return rs.occupancy == "people"
+            if rs.occupancy == "vacant":
+                return True
+            return rs.wake_early_end_start is not None and rs.occupancy in ("people", "clearing")
         if pending.target == 0:
             return rs.occupancy == "vacant"
         if transition == "home_away_edge" and rs.occupancy == "vacant":

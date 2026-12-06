@@ -520,6 +520,9 @@ class Brain:
                     scene_commands.clear()
                 self.volatile.automation_enabled = ev.enabled
             elif isinstance(ev, LinkDownEvent):
+                # Vacation Pattern belongs to one actuator session (spec 7.8): the next session's `V` line sets it
+                # again, and a session with none leaves it Off.
+                self.state.house.vacation_pattern = False
                 self._automation_off()
                 self.curtains.link_down(now)
                 self.volatile.latest_commands.clear()
@@ -1274,6 +1277,15 @@ class Brain:
             if returned or now >= fade_start + WAKE_FADE:
                 rs.wake_early_end_start = None
                 rs.wake_early_end_level = None
+                if not returned:
+                    # The fade is over (e.g. it ran out while the brain was down): its present-time position is 0
+                    # (spec 4.3, 7.3), and the session it ended is not claimed again.
+                    self._wake_check_rooms.discard(room.id)
+                    self._wake_people.discard(room.id)
+                    for lt in room.lights:
+                        if lt.id not in self.state.overrides and self.sender.current_known_level(lt.id) > 0:
+                            self._emit(commands, lt, 0, "wake", now, explicit_fade_ms=1000)
+                    return
             else:
                 self._send_wake_early_end(room, now, commands)
                 return
@@ -1429,16 +1441,22 @@ class Brain:
                     self._send_light_fade(lt, now, "hours_end", ov.end_time, end, commands)
 
             window = end_fade_window(room, now, self.config, self.state)
+            away_lamp_on = away_lamp_active(room, now, self.config, eff_home, self.state.house.vacation_pattern)
+            away_lamp_id = room.away_lamp.light_id if room.away_lamp is not None else None
             if window is not None:
+                # While Away the active away lamp is not part of the room's end fade: it follows `until` (7.8).
                 for lt in room.lights:
+                    if away_lamp_on and lt.id == away_lamp_id:
+                        continue
                     self.volatile.unadopted_lights.discard(lt.id)
-                self._send_room_fade(room, now, "hours_end", *window, commands)
-                return
+                    if lt.id not in self.state.overrides:
+                        self._send_light_fade(lt, now, "hours_end", *window, commands)
+                if not away_lamp_on:
+                    return
             for lt in room.lights:
-                active_away_lamp = (
-                    room.away_lamp is not None and room.away_lamp.light_id == lt.id
-                    and away_lamp_active(room, now, self.config, eff_home, self.state.house.vacation_pattern)
-                )
+                if window is not None and lt.id != away_lamp_id:
+                    continue
+                active_away_lamp = away_lamp_on and away_lamp_id == lt.id
                 if edge == "away_edge" or (not eff_home and room.away_lamp is not None and room.away_lamp.light_id == lt.id):
                     level = min(room.away_lamp.level, lt.max_level, profile.max_level) if active_away_lamp else 0
                     self._emit(

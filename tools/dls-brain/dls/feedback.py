@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 
 from dls.config import HouseConfig, LightConfig, RoomConfig
 from dls.curve import resolve_time_expr
+from dls.model import away_lamp_active
 from dls.override import clear_room_overrides, end_fade_window, is_in_hours, record_override, snapshot_valid
 from dls.state import (
     ColourHold,
@@ -398,6 +399,13 @@ def reconcile_light(
                 return False
             if room.source == "sensor" and (config.shadow or volatile.automation_enabled):
                 return True
+            if (
+                level > 0 and room.away_lamp is not None and room.away_lamp.light_id == lid
+                and away_lamp_active(room, now, config, effectively_home, state.house.vacation_pattern)
+            ):
+                # First start while Away with the away lamp already on: it is the brain's own lamp, so it keeps
+                # its `until` (spec 7.8).
+                return False
         if level > 0:
             volatile.unadopted_lights.add(lid)
         return False

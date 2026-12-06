@@ -15,7 +15,9 @@ Rules:
   are all down keeps its present state for GRACE_S (reason `link_down` / `unknown`), then enters fallback mode
   (`to_fallback`). When a sensor returns and is ready (every declared entity has reported a known value on the new
   connection) the room goes back to sensor rules (`to_sensor`). A declared entity that has not reported
-  READY_CEILING_S after the link-up keeps the sensor down (alerted) and the room in fallback (spec 4.4 v4.4).
+  READY_CEILING_S after the link-up makes the sensor down from that moment (OR8, spec 4.4): it gives no hold, its
+  room's grace starts then (fallback after it), a healthy peer can release the room, and a room in fallback stays
+  there until the sensor is ready.
 - The only timer is that drop grace. `tick()` never emits an on.
 """
 
@@ -86,6 +88,7 @@ class _Sensor:
         self.missing: set[str] = set()
         self.values: dict[str, object] = {}
         self.up_at: float | None = None  # when this connection came up
+        self.stale = False  # READY_CEILING_S passed on this connection with a declared entity still unseen
         self.reset()
 
     def roles(self) -> list[str]:
@@ -101,6 +104,11 @@ class _Sensor:
 
     def reset(self) -> None:
         self.values = {role: UNSEEN for role in self.roles()}
+        self.stale = False
+
+    @property
+    def unseen(self) -> bool:
+        return any(v is UNSEEN for v in self.values.values())
 
     def role_of(self, entity: str) -> str | None:
         for role in self.roles():
@@ -114,7 +122,7 @@ class _Sensor:
 
     @property
     def down(self) -> bool:
-        return self.link != "up" or bool(self.missing) or self.unknown
+        return self.link != "up" or bool(self.missing) or self.unknown or (self.stale and self.unseen)
 
     @property
     def ready(self) -> bool:
@@ -203,6 +211,24 @@ class PresenceCore:
                 changed = True
         if changed:
             self._refresh_down_since(at)
+
+    def _expire_not_ready(self, t: float) -> list[Edge]:
+        """A connected sensor whose declared entity has not reported READY_CEILING_S after the link-up is down from
+        that moment (OR8, spec 4.4): the room's grace counts from then, and a lit room the sensor alone was holding
+        (as `unknown`) is released by its up peers."""
+        edges: list[Edge] = []
+        for sid, st in self._sensors.items():
+            if st.stale or not st.not_ready_since(t):
+                continue
+            assert st.up_at is not None
+            at = st.up_at + READY_CEILING_S
+            st.stale = True
+            self._refresh_down_since(at)
+            for rid in self._sensor_rooms[sid]:
+                room = self._rooms[rid]
+                if room.mode == "sensor" and room.started:
+                    edges.extend(self._maybe_release(room, t))
+        return edges
 
     def start(self, rooms_lit: dict[str, bool], t: float) -> list[Edge]:
         """Start-up from real state (spec 4.3, OR7). `rooms_lit` maps a room to "some light is on".
@@ -319,6 +345,7 @@ class PresenceCore:
         edges: list[Edge] = []
         self._now = t
         self._expire_unseen(t)
+        edges.extend(self._expire_not_ready(t))
         if not grace:
             return edges
         for room in self._rooms.values():
