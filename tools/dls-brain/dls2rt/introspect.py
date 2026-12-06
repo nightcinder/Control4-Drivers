@@ -99,6 +99,8 @@ class BrainLog:
             ))
         for writer in writers:
             fields = dict(light=self._name(writer.light_id), level=writer.level, src=writer.src)
+            if writer.level_change is not None:
+                fields["from"], fields["to"] = writer.level_change
             if writer.would is not None:
                 fields["would"] = writer.would
             self.emit("writer", writer.time, logfmt(**fields))

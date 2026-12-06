@@ -201,6 +201,7 @@ class WriterEntry:
     level: int | None
     src: str
     would: int | None = None
+    level_change: tuple[int, int] | None = None
 
 
 def _state_error_reason(exc: Exception) -> str:
@@ -412,7 +413,18 @@ class Brain:
             src = "unknown"
         if self.config.shadow and last is not None and level is not None and level != last.target:
             would = last.target
-        self.writer_log.append(WriterEntry(now, lid, report.level, src, would))
+        level_change = None
+        if (
+            src == "unknown"
+            and not level_ours
+            and previous is not None
+            and report.reported_at >= previous.reported_at
+            and previous_level is not None
+            and level is not None
+            and level != previous_level
+        ):
+            level_change = (previous_level, level)
+        self.writer_log.append(WriterEntry(now, lid, report.level, src, would, level_change))
         if level is None or (previous is not None and report.reported_at < previous.reported_at):
             return
         if src != "unknown":
