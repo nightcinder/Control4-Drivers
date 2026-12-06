@@ -71,9 +71,9 @@ rooms:
     source: sensor
     sensors: [bedroom_epp]
     hours: "sunset-60..22:30"          # fallback schedule while the sensor is down
-    # OR29: lux from the Bedroom EPP. Starting values (the Living Room's), tuned from shadow data; the own_light
-    # table is measured at night before go-live (spec 3.3, 10.2).
-    daylight: { dark: 2, bright: 12, own_light: [[0,0],[25,1.7],[50,5.1],[100,13.3]] }
+    # OR29: lux from the Bedroom EPP. dark/bright start at the Living Room values, tuned from shadow data.
+    # own_light: Ceiling Lights measured on the Bedroom EPP 2026-12-02 22:45 (raw lux minus the 1.9 lx baseline).
+    daylight: { dark: 2, bright: 12, own_light: [[0,0],[25,3.2],[50,12.6],[75,24.8],[100,31.3]] }
     lights: [{ id: 337, name: Ceiling Lights, max: 30 }]
     wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45" }
     end_fade_raise: stay
