@@ -248,9 +248,6 @@ class ActuatorMonitor:
         self._automation = None
         self._commands_refused = False
         self._automation_event(automation == "A on")
-        # Vacation Pattern (spec 7.8): passed on when the actuator sends a `V` line; with none the brain keeps it Off.
-        if self._vacation is not None:
-            self.on_event(VacationPatternEvent(self._vacation))
         self.state = "watching"
         for line in early:
             self._dispatch(line)
@@ -327,6 +324,13 @@ class ActuatorMonitor:
             if self.state == "up":
                 self.on_event(AutomationEvent(enabled))
 
+    def _vacation_event(self):
+        # Vacation Pattern (spec 7.7, 7.8) belongs to one actuator session, like Automation and the curtain switch:
+        # the brain hears it only once the session is up, so LinkDownEvent (sent only for a session that came up)
+        # always ends a state the brain was given. With no `V` line the brain keeps it Off.
+        if self._vacation is not None:
+            self.on_event(VacationPatternEvent(self._vacation))
+
     def _start_snap(self, *, reconcile):
         self._snapshot = (reconcile, {}, {})
         now = asyncio.get_running_loop().time()
@@ -372,6 +376,7 @@ class ActuatorMonitor:
                 self._ready_since = asyncio.get_running_loop().time()
                 self._outage_timer.cancel()
                 self._set_alert(UNREACHABLE, False)
+                self._vacation_event()
                 self._automation_event(self._automation, explicit=True)
                 self._curtain_switch_event()
             self.on_event(SnapEvent(list(reports.values()), reconcile))
@@ -389,7 +394,8 @@ class ActuatorMonitor:
             number, event = None, None
         if isinstance(event, VacationPatternEvent):
             self._vacation = event.enabled
-            self.on_event(event)
+            if self.state == "up":
+                self._vacation_event()
             return
         if isinstance(event, CurtainAutomationEvent):
             self._curtain_switch = event.enabled
