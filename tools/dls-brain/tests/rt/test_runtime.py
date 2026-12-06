@@ -1,5 +1,6 @@
 import asyncio
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import threading
 import time
@@ -8,11 +9,178 @@ from unittest.mock import Mock
 
 import pytest
 
-from dls.brain import AutomationEvent, Brain, PhoneEvent, SceneEvent, SensorEvent, SensorLinkEvent
+from dls.brain import (
+    AutomationEvent, Brain, LightReportEvent, PhoneEvent, SceneEvent, SensorEvent, SensorLinkEvent, SnapEvent,
+)
+from dls.state import LastColourCommand, LastLevelCommand, LightReport
+from dls2rt.introspect import BrainLog
 from dls2rt.runtime import Clock, Runtime, ShadowRequiredError
 from dls2rt.shadowlog import MemorySink
 
 HOUSE = Path(__file__).resolve().parents[2] / "config" / "house.yaml"
+
+# Writer log lines (spec 9.5): an unknown writer that moved a light's level carries from=<old> to=<new>.
+# 331 is the Lutron "TV Lights"; 478 is the LIFX "Lounge Lamp". Levels 37 -> 82 are asymmetric on purpose.
+WRITER_LIGHTS = {False: (331, 'light="TV Lights"'), True: (478, 'light="Lounge Lamp"')}
+WRITER_T0 = datetime(2026, 1, 1, 18, tzinfo=UTC)
+
+
+class WriterRig:
+    """A real Brain behind a real BrainLog; `feed` returns the writer lines that step produced."""
+
+    def __init__(self, house_config, is_lifx, *, shadow=False):
+        self.config = replace(house_config, shadow=shadow)
+        self.brain = Brain(self.config)
+        self.rows = []
+        self.log = BrainLog(self.config, lambda stream, at, line: self.rows.append((stream, at, line)))
+        self.is_lifx = is_lifx
+        self.light, self.name = WRITER_LIGHTS[is_lifx]
+
+    def report(self, level, at, *, kelvin=None, level_now=None):
+        """A light report. LIFX reports carry a target; `level_now` is a ramping level that differs from it."""
+        if self.is_lifx:
+            return LightReport(self.light, level if level_now is None else level_now, level, kelvin, None, True, at)
+        return LightReport(self.light, level, None, None, None, False, at)
+
+    def feed(self, at, event):
+        self.rows.clear()
+        self.brain.step(at, [event])
+        self.log.step(self.brain, at, sampled=False)
+        return [(row_at, line) for stream, row_at, line in self.rows if stream == "writer"]
+
+    def baseline(self, level):
+        """First snapshot: the light is known at `level`."""
+        self.brain.step(WRITER_T0, [AutomationEvent(True)])
+        return self.feed(WRITER_T0, SnapEvent([self.report(level, WRITER_T0)], reconcile=True))
+
+    def expected(self, level, src, change=None):
+        line = f"{self.name} level={level} src={src}"
+        return line + (f" from={change[0]} to={change[1]}" if change else "")
+
+
+@pytest.mark.parametrize("is_lifx", [False, True], ids=["lutron", "lifx"])
+def test_writer_log_unknown_level_change_carries_from_and_to(house_config, is_lifx):
+    rig = WriterRig(house_config, is_lifx)
+    rig.baseline(37)
+    at = WRITER_T0 + timedelta(seconds=1)
+    lines = rig.feed(at, LightReportEvent(rig.report(82, at)))
+    assert lines == [(at, rig.expected(82, "unknown", (37, 82)))]
+
+
+def test_writer_log_unknown_from_and_to_use_the_reported_target_not_the_ramping_level(house_config):
+    rig = WriterRig(house_config, True)
+    rig.baseline(37)
+    at = WRITER_T0 + timedelta(seconds=1)
+    lines = rig.feed(at, LightReportEvent(rig.report(82, at, level_now=60)))
+    assert lines == [(at, rig.expected(60, "unknown", (37, 82)))]
+
+
+@pytest.mark.parametrize("is_lifx", [False, True], ids=["lutron", "lifx"])
+def test_writer_log_unknown_from_is_the_previous_report_and_follows_each_change(house_config, is_lifx):
+    rig = WriterRig(house_config, is_lifx)
+    rig.baseline(37)
+    first_at = WRITER_T0 + timedelta(seconds=1)
+    second_at = WRITER_T0 + timedelta(seconds=2)
+    assert rig.feed(first_at, LightReportEvent(rig.report(82, first_at)))[0][1].endswith("from=37 to=82")
+    lines = rig.feed(second_at, LightReportEvent(rig.report(12, second_at)))
+    assert lines == [(second_at, rig.expected(12, "unknown", (82, 12)))]
+
+
+@pytest.mark.parametrize("is_lifx", [False, True], ids=["lutron", "lifx"])
+def test_writer_log_unknown_change_in_a_periodic_snapshot_carries_from_and_to(house_config, is_lifx):
+    rig = WriterRig(house_config, is_lifx)
+    rig.baseline(37)
+    at = WRITER_T0 + timedelta(seconds=60)
+    lines = rig.feed(at, SnapEvent([rig.report(82, at)], reconcile=False))
+    assert lines == [(at, rig.expected(82, "unknown", (37, 82)))]
+
+
+@pytest.mark.parametrize("is_lifx", [False, True], ids=["lutron", "lifx"])
+def test_writer_log_unknown_repeat_of_the_same_level_has_no_from_and_to(house_config, is_lifx):
+    rig = WriterRig(house_config, is_lifx)
+    rig.baseline(37)
+    at = WRITER_T0 + timedelta(seconds=1)
+    lines = rig.feed(at, LightReportEvent(rig.report(37, at)))
+    assert lines == [(at, rig.expected(37, "unknown"))]
+
+
+@pytest.mark.parametrize("is_lifx", [False, True], ids=["lutron", "lifx"])
+def test_writer_log_unknown_stale_report_has_no_from_and_to(house_config, is_lifx):
+    # A report older than the one on file is not a transition (the brain ignores it too).
+    rig = WriterRig(house_config, is_lifx)
+    rig.baseline(37)
+    at = WRITER_T0 + timedelta(seconds=5)
+    rig.feed(at, LightReportEvent(rig.report(82, at)))
+    stale_at = WRITER_T0 + timedelta(seconds=2)
+    lines = rig.feed(at + timedelta(seconds=1), LightReportEvent(rig.report(12, stale_at)))
+    assert lines == [(at + timedelta(seconds=1), rig.expected(12, "unknown"))]
+
+
+@pytest.mark.parametrize("is_lifx", [False, True], ids=["lutron", "lifx"])
+def test_writer_log_first_observation_has_no_from_and_to(house_config, is_lifx):
+    # No previous report on file, so there is no known old level: the line stays as it was (no from/to).
+    rig = WriterRig(house_config, is_lifx)
+    rig.brain.step(WRITER_T0, [AutomationEvent(True)])
+    lines = rig.feed(WRITER_T0, SnapEvent([rig.report(82, WRITER_T0)], reconcile=True))
+    assert lines == [(WRITER_T0, rig.expected(82, "unknown"))]
+
+
+@pytest.mark.parametrize("is_lifx", [False, True], ids=["lutron", "lifx"])
+def test_writer_log_first_live_report_before_the_snapshot_has_no_from_and_to(house_config, is_lifx):
+    rig = WriterRig(house_config, is_lifx)
+    lines = rig.feed(WRITER_T0, LightReportEvent(rig.report(82, WRITER_T0)))
+    assert lines == [(WRITER_T0, rig.expected(82, "unknown"))]
+
+
+@pytest.mark.parametrize("is_lifx", [False, True], ids=["lutron", "lifx"])
+def test_writer_log_unknown_after_an_offline_report_has_no_from_and_to(house_config, is_lifx):
+    # The previous report had no level (light offline), so the old level is unknown.
+    rig = WriterRig(house_config, is_lifx)
+    rig.baseline(37)
+    offline_at = WRITER_T0 + timedelta(seconds=1)
+    offline = replace(rig.report(0, offline_at), level=None, target=None)
+    rig.feed(offline_at, LightReportEvent(offline))
+    at = WRITER_T0 + timedelta(seconds=2)
+    lines = rig.feed(at, LightReportEvent(rig.report(82, at)))
+    assert lines == [(at, rig.expected(82, "unknown"))]
+
+
+@pytest.mark.parametrize("source", ["dls", "scene", "shadow"])
+@pytest.mark.parametrize("is_lifx", [False, True], ids=["lutron", "lifx"])
+def test_writer_log_explained_level_change_has_no_from_and_to(house_config, source, is_lifx):
+    # DLS wrote it (or a scene did, or shadow mode assumes DLS did): the src is not unknown, so no from/to.
+    rig = WriterRig(house_config, is_lifx, shadow=source == "shadow")
+    rig.baseline(37)
+    at = WRITER_T0 + timedelta(seconds=1)
+    if source == "dls":
+        rig.brain.state.last_level_cmds[rig.light] = LastLevelCommand(37, 82, WRITER_T0, at, "drift")
+    if source == "scene":
+        rig.brain.volatile.scene_windows[rig.config.lights_by_id[rig.light].room_id] = ("test", WRITER_T0)
+    lines = rig.feed(at, LightReportEvent(rig.report(82, at)))
+    assert lines == [(at, rig.expected(82, "dls" if source == "shadow" else source))]
+
+
+def test_writer_log_colour_only_change_has_no_from_and_to(house_config):
+    # LIFX level unchanged, colour moved off our last colour command: still src=unknown (as today), no from/to.
+    rig = WriterRig(house_config, True)
+    rig.baseline(37)
+    at = WRITER_T0 + timedelta(seconds=1)
+    rig.brain.state.last_level_cmds[rig.light] = LastLevelCommand(37, 37, WRITER_T0, WRITER_T0, "drift")
+    rig.brain.state.last_colour_cmds[rig.light] = LastColourCommand(3000, WRITER_T0)
+    lines = rig.feed(at, LightReportEvent(rig.report(37, at, kelvin=2500)))
+    assert lines == [(at, rig.expected(37, "unknown"))]
+
+
+def test_writer_log_colour_mismatch_on_our_level_change_has_no_from_and_to(house_config):
+    # The level moved, but to the level DLS commanded; only the colour is not ours. The level change is ours,
+    # so the audit stays out of it (from/to marks level changes nobody explains).
+    rig = WriterRig(house_config, True)
+    rig.baseline(37)
+    at = WRITER_T0 + timedelta(seconds=1)
+    rig.brain.state.last_level_cmds[rig.light] = LastLevelCommand(37, 82, WRITER_T0, at, "drift")
+    rig.brain.state.last_colour_cmds[rig.light] = LastColourCommand(3000, WRITER_T0)
+    lines = rig.feed(at, LightReportEvent(rig.report(82, at, kelvin=2500)))
+    assert lines == [(at, rig.expected(82, "unknown"))]
 
 
 class Link:
