@@ -217,9 +217,9 @@ class PresenceCore:
         that moment (OR8, spec 4.4): the room's grace counts from then, and a lit room the sensor alone was holding
         (as `unknown`) is released by its up peers."""
         edges: list[Edge] = []
-        for sid, st in self._sensors.items():
-            if st.stale or not st.not_ready_since(t):
-                continue
+        # In ceiling order: the room's grace starts at its last sensor's ceiling whatever the dict order (spec 4.4).
+        due = [(sid, st) for sid, st in self._sensors.items() if not st.stale and st.not_ready_since(t)]
+        for sid, st in sorted(due, key=lambda item: item[1].up_at):
             assert st.up_at is not None
             at = st.up_at + READY_CEILING_S
             st.stale = True
