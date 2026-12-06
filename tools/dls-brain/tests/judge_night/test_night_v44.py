@@ -7,6 +7,8 @@ import pytest
 import yaml
 
 from dls.brain import PhoneEvent, SceneEvent
+from dls.sender import Sender
+from dls.state import PersistedState, RoomPersistedState, VolatileState
 import judge_night_harness as H
 
 
@@ -15,8 +17,8 @@ BED_SENSOR = "bedroom_epp"
 PRESENT = {H.PIR: False, H.PRESENCE: True}
 
 
-def bedroom(*, curve=0):
-    doc = H.house(room=BEDROOM, sensors={BED_SENSOR: H.sensor(BED_SENSOR)}, wake=True, lifx=True)
+def bedroom(*, curve=0, lifx=True):
+    doc = H.house(room=BEDROOM, sensors={BED_SENSOR: H.sensor(BED_SENSOR)}, wake=True, lifx=lifx)
     doc["home_if_occupied"] = []
     doc["profiles"]["judge"].update(curve=[["00:00", curve], ["12:00", curve]], off_delay="20m")
     doc["scenes"] = {"Upstairs": {"rooms": [BEDROOM], "Off": {H.LIGHT: 0}}}
@@ -55,6 +57,107 @@ def test_j32_wake_occupied_only_vacancy(rig_factory):
     rig = rig_factory("dls2", H.clock(6), document=bedroom())
     rig.at(H.clock(8), step=15)
     assert not rig.commands(delivered=True), "a vacant sensor room got a wake command"
+    assert rig.level() == 0
+
+
+def assert_wake_step_retried(rig, scheduled, target, fault, caplog):
+    if fault == "busy":
+        rig.actuator.busy_next(H.LIGHT)
+        missed = rig.actuator.refused
+    else:
+        rig.actuator.ignore_commands(H.LIGHT, "SET")
+        missed = rig.actuator.ignored
+
+    rig.at(scheduled, step=1)
+    assert [(c.kind, c.transition, c.value) for c in missed] == [("SET", "wake", target)]
+    if fault == "busy":
+        assert missed[0].result == "BUSY"
+    rig.advance(1)
+    alerts_after_ack = rig.alerts()
+    rig.advance(3)
+    if fault == "unconfirmed":
+        assert not wake_commands(rig, scheduled.timestamp()), "retried before the 5 s confirm timeout"
+    rig.advance(2)
+    accepted = wake_commands(rig, scheduled.timestamp())
+    retry = scheduled + timedelta(seconds=1 if fault == "busy" else 5)
+    assert [(c.value, c.submitted) for c in accepted] == [(target, retry)], "the wake step was not retried"
+    assert accepted[0].seq != missed[0].seq
+    assert not any("refused" in line.lower() for line in (*alerts_after_ack, *rig.alerts(), caplog.text))
+
+
+@pytest.mark.parametrize("fault", ["busy", "unconfirmed"])
+def test_j32_occupied_wake_step_retries(rig_factory, fault, caplog):
+    rig = sleeper(rig_factory, document=bedroom(lifx=False))
+    first_step = H.clock(6, 16)
+    rig.at(first_step - timedelta(seconds=1), step=5)
+    assert rig.people(BEDROOM)
+    assert_wake_step_retried(rig, first_step, 1, fault, caplog)
+    rig.at(H.clock(6, 17))
+    assert rig.level() == 1
+
+
+def test_j32_unconfirmed_wake_step_does_not_retry_after_vacancy(rig_factory):
+    doc = bedroom(lifx=False)
+    doc["profiles"]["judge"].update(off_delay="1s", off_delay_night="1s")
+    rig = sleeper(rig_factory, document=doc)
+    first_step = H.clock(6, 16)
+    rig.at(first_step - timedelta(seconds=1), step=5)
+    rig.actuator.ignore_commands(H.LIGHT, "SET")
+    rig.at(first_step)
+    assert rig.people(BEDROOM)
+    assert [(c.transition, c.value) for c in rig.actuator.ignored] == [("wake", 1)]
+
+    rig.advance(1)
+    rig.binary(BED_SENSOR, H.PRESENCE, False)
+    rig.advance(1)
+    assert any(e.room_id == BEDROOM and e.state == "vacant" and e.time == rig.now
+               for e in rig.brain.occupancy_events)
+    assert rig.level() == 0
+    rig.at(first_step + timedelta(seconds=70), step=1)
+    assert not [c for c in rig.commands(first_step.timestamp() + 1) if c.value > 0], (
+        "a pending wake step was retried after the room became vacant"
+    )
+    assert rig.level() == 0
+
+
+def test_j32_sender_does_not_retry_pending_wake_in_a_vacant_room():
+    config = H.load_fixture(bedroom(lifx=False))
+    sent = H.clock(6, 16)
+    room = RoomPersistedState(occupancy="people", since=sent)
+    sender = Sender(config, PersistedState(rooms={BEDROOM: room}), VolatileState(automation_enabled=True))
+    commands = sender.send_level(config.lights_by_id[H.LIGHT], 1, "wake", sent)
+    assert [(c.kind, c.value) for c in commands] == [("SET", 1)]
+
+    # The device is still dark and has sent no confirmation. Change occupancy without
+    # replacing the pending SET with a new vacancy command before the retry check.
+    room.occupancy = "vacant"
+    room.since = sent + timedelta(seconds=2)
+    assert not sender.process_confirm_timeouts(sent + timedelta(seconds=4))
+    assert not sender.process_confirm_timeouts(sent + timedelta(seconds=5)), (
+        "a wake SET to 1% would turn on the light in the vacant room"
+    )
+
+
+@pytest.mark.parametrize("occupancy", ["people", "clearing"])
+@pytest.mark.parametrize("fault", ["busy", "unconfirmed"])
+def test_j32_early_end_zero_retries(rig_factory, occupancy, fault, caplog):
+    rig = sleeper(rig_factory)
+    away = occupancy == "people"
+    release = H.clock(6, 30)
+    if away:
+        rig.at(release - timedelta(minutes=5), step=5)
+        rig.inject(PhoneEvent("phone", False))
+    rig.at(release - timedelta(seconds=5), step=5)
+    if not away:
+        rig.adapter.on_state(rig.host(BED_SENSOR), H.PRESENCE, False, None)
+    rig.at(release)
+    final_step = release + timedelta(minutes=4)
+    rig.at(final_step - timedelta(seconds=5), step=5)
+    assert rig.level() > 0
+    assert [e.state for e in rig.brain.occupancy_events if e.room_id == BEDROOM][-1] == occupancy
+
+    assert_wake_step_retried(rig, final_step, 0, fault, caplog)
+    rig.at(release + timedelta(minutes=5))
     assert rig.level() == 0
 
 
@@ -147,20 +250,58 @@ def test_j32_wake_occupied_only_restart_uses_live_presence(rig_factory, occupied
 
 
 def test_j32_wake_occupied_only_away_ends_session(rig_factory):
-    rig = sleeper(rig_factory)
+    rig = rig_factory("dls2", H.clock(6), document=bedroom_daylight_house())
+    rig.lux(0, BED_SENSOR)
+    rig.at(H.clock(6, 10), step=5)
+    rig.binary(BED_SENSOR, H.PIR, True)
+    rig.binary(BED_SENSOR, H.PRESENCE, True)
+    rig.binary(BED_SENSOR, H.PIR, False)
     rig.at(H.clock(6, 15), step=5)
+    assert rig.level() == 10
+    rig.at(H.clock(6, 35), step=5)
     rig.inject(PhoneEvent("phone", False))
-    rig.at(H.clock(6, 19, 59), step=5)
+    rig.at(H.clock(6, 39, 59), step=5)
     before = rig.level()
-    assert before > 0
-    rig.at(H.clock(6, 20, 1), step=1)
-    fade = rig.commands(H.clock(6, 20).timestamp(), delivered=True)
+    assert before > 10, "the wake ramp must be above the shipped curve before Away"
+    ended = H.clock(6, 40)
+    rig.at(ended + timedelta(seconds=1), step=1)
+    fade = wake_commands(rig, ended.timestamp())
     assert fade and fade[0].value < before
-    rig.at(H.clock(6, 25, 1), step=5)
-    assert rig.level() == 0
+    rig.at(H.clock(6, 45), step=1)
+    assert rig.level() == 0 and wake_commands(rig, ended.timestamp())[-1].value == 0
+    rig.at(H.clock(6, 57), step=5)
+    assert rig.people(BEDROOM)
+    assert not rig.brain.occupancy.effectively_home()
+    assert rig.level() == 10, "presence must restore the shipped curve while Away"
+    assert not wake_commands(rig, H.clock(6, 45).timestamp())
     rig.inject(PhoneEvent("phone", True))
-    rig.at(H.clock(6, 45), step=15)
-    assert rig.level() == 0, "returning Home replayed the ended wake session"
+    rig.at(H.clock(7, 2), step=5)
+    assert rig.level() == 10, "returning Home replayed the ended wake session"
+    assert not wake_commands(rig, H.clock(6, 57).timestamp())
+
+
+def test_j32_restart_after_saved_early_end_has_expired(rig_factory):
+    rig = rig_factory("dls2", H.clock(6), document=bedroom(), states={BED_SENSOR: PRESENT}, persist=True)
+    release = H.clock(6, 30)
+    rig.at(release - timedelta(seconds=5), step=5)
+    rig.adapter.on_state(rig.host(BED_SENSOR), H.PRESENCE, False, None)
+    rig.at(release + timedelta(minutes=1), step=5)
+    saved_room = json.loads(rig.state_path.read_text(encoding="utf-8"))["rooms"][BEDROOM]
+    assert saved_room["occupancy"] == "clearing"
+    assert datetime.fromisoformat(saved_room["wake_early_end_start"]) == release
+    assert rig.level() > 0
+
+    boot = H.clock(6, 36)
+    rig.restart(levels={H.LIGHT: round(rig.level())}, states={BED_SENSOR: H.CLEAR}, at=boot, save=False)
+    rig.advance(2)
+    sent = rig.commands(boot.timestamp(), delivered=True)
+    assert sent and sent[0].submitted == boot and sent[0].value == 0, "expired fade did not switch off at boot"
+    assert rig.level() == 0
+    # Occupancy-only reports do not open a new lit period on this sensor class.
+    rig.binary(BED_SENSOR, H.PRESENCE, True)
+    rig.at(H.clock(6, 45), step=5)
+    assert not any(c.value > 0 for c in rig.commands(boot.timestamp()))
+    assert not rig.people(BEDROOM) and rig.level() == 0
 
 
 def test_j32_wake_occupied_only_fallback_keeps_assumed_wake(rig_factory):
@@ -261,6 +402,54 @@ def test_j41_fallback_return_when_ready(rig_factory, missing):
         assert [e.t for e in rig.edges() if e.t >= connected and e.kind == "to_sensor"] == [complete]
         assert [(c.transition, c.value) for c in rig.commands(complete, delivered=True)] == [("vacancy", 0)]
         assert rig.level() == 0
+
+
+@pytest.mark.parametrize("hours", ["18:00..23:00", None], ids=["hours", "no-hours"])
+def test_j41_incomplete_reconnect_starts_a_new_grace(rig_factory, hours):
+    rig = rig_factory("dls2", H.clock(14), document=H.house(hours=hours),
+                      states={H.SENSOR: PRESENT}, levels={H.LIGHT: H.LEVEL})
+    assert rig.people() and rig.level() == H.LEVEL
+    rig.advance(5)
+    rig.down(H.SENSOR)
+    rig.advance(10)
+    connected = rig.t
+    rig.connect(H.SENSOR, {H.PIR: False})  # Inventory declares both entities; occupancy never reports.
+    down = connected + 30
+    alert = f"presence_sensor_down{{sensor={H.SENSOR}}}"
+    rig.at(down - 1)
+    assert alert not in rig.alerts()
+    rig.at(down)
+    assert alert in rig.alerts()
+    rig.at(down + 179)
+    assert rig.people() and rig.level() == H.LEVEL
+    assert not [e for e in rig.edges() if e.kind == "to_fallback"]
+    rig.advance(1)
+    assert [e.t for e in rig.edges() if e.kind == "to_fallback"] == [down + 180]
+    rig.advance(61)
+    assert rig.level() == (0 if hours else H.LEVEL)
+    if hours is None:
+        assert not rig.commands(connected, delivered=True)
+
+
+def test_j41_healthy_peer_releases_room_after_incomplete_reconnect(rig_factory):
+    peer = "second_epp"
+    doc = H.house(hours="18:00..23:00", sensors={H.SENSOR: H.sensor(), peer: H.sensor(peer)})
+    rig = rig_factory("dls2", H.clock(14), document=doc, states={H.SENSOR: PRESENT, peer: PRESENT},
+                      levels={H.LIGHT: H.LEVEL})
+    rig.advance(5)
+    rig.down(H.SENSOR)
+    rig.advance(10)
+    rig.connect(H.SENSOR, {H.PIR: False})
+    rig.advance(30)
+    assert f"presence_sensor_down{{sensor={H.SENSOR}}}" in rig.alerts()
+    assert rig.people() and rig.level() == H.LEVEL
+    release = rig.t + 1
+    rig.at(release)
+    rig.binary(peer, H.PRESENCE, False)
+    assert [e.t for e in rig.edges() if e.kind == "release"] == [release]
+    rig.advance(250, step=5)
+    assert not [e for e in rig.edges() if e.kind == "to_fallback"]
+    assert rig.level() == 0
 
 
 def test_j42_save_on_change_survives_crash(rig_factory):

@@ -1,5 +1,26 @@
 # Night judge result (v4.4)
 
+## Round 6 (v4.4, spec 2b83b79)
+
+The night judge passed all 348 cases before these edits. With the round-6 tests it has **349 passed, 16 failed, 0 errors, 0 skipped**. The 16 failures came from the assertions below.
+
+| Finding | Red cases | Observed behavior |
+|---|---:|---|
+| Major 1, J32 occupied wake | 2 | The initial 1% SET received BUSY or went unconfirmed. Neither got a retry. |
+| Major 1, J32 vacant wake | 1 | A pending 1% SET retried at 5 s after occupancy changed to vacant. The full room replay passes because its vacancy command replaces the pending SET. The sender case scripts vacancy with that SET still pending. |
+| Major 1, J32 early-end fade | 4 | The 0% step received BUSY or went unconfirmed in both `people` and `clearing`. None got a retry. |
+| Major 2, J41 incomplete sensor reconnect | 3 | The sensor alert appeared at 30 s. Neither one-sensor room entered fallback at the end of the 3 min grace. The two-sensor room kept holding after the healthy peer cleared. |
+| Major 3, J37 Vacation end fade | 1 | The lamp stayed at 18% after midnight on the +9 min to +0 min date pair. Its fade was due to finish at 00:09. |
+| Major 4, J37 overnight away lamp | 1 | The room's end fade sent 29% at 23:30. The away lamp was due to hold 30% until 00:30. |
+| Minor 1, J32 expired saved fade | 1 | Restart left the last physical level at 6%, then sent a drift to 3%. The test requires 0% at boot and checks that an occupancy-only report cannot start a new wake. |
+| Minor 2, J37 reconnect without `V` | 1 | The lamp stayed at 30% after the unshifted off time on a new session that omitted `V`. |
+| Minor 3, J37 cold Away start | 1 | The first snapshot, taken after Away debounce, read the lamp at 30%. It stayed there past `until`. |
+| J39 Upstairs calibration | 1 | Shipped Upstairs `daylight.own_light` still has the Living Room table. The measured table is required by spec 3.3. |
+
+All 348 pre-existing night cases still pass. The old J37 fixture let the 4 s room fade satisfy the away-lamp assertion because `hours` end and `until` shared the same time. J37 now separates those times and uses the shipped 30 min end fade. The old J39 equality assertion accepted the Upstairs copy of the Living Room calibration. The general config checks still pass, and the measured table has its own red case. The strengthened J25 glare hold, J32 presence during Away with the shipped bedroom curve, J36 required exception, and J39 live `SET` and `CUR` cases pass.
+
+Full c4sim under `TZ=EST5EDT` passed **507 tests**, including the `DRIVER_VERSION` comparison with `driver.xml`. Presence passed **27 tests and 6 subtests**. The focused legacy brain suite passed **94 tests** across the runtime, transition, wake, fault and R4 cases. The public scan found zero issues.
+
 ## Round 5 (v4.4, spec f207417)
 
 Tests written by Sol (judge6); counts verified by the main run on `f207417` (code still v4.3, b2c4d6e) on 2026-12-05 16:16-16:36.

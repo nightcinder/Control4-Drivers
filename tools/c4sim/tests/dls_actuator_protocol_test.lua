@@ -5,8 +5,17 @@ local driver = "drivers/dls-actuator/driver.lua"
 local source = assert(io.open(driver, "r"))
 local driverVersion = assert(source:read("*a"):match('local DRIVER_VERSION = "([^"]+)"'))
 source:close()
+local xml = assert(io.open("drivers/dls-actuator/driver.xml", "r"))
+local driverXml = xml:read("*a")
+xml:close()
 local fixtureToken = "fixture-token"
 local auth = "AUTH " .. fixtureToken .. " 1\n"
+
+t.test("DRIVER_VERSION matches the Driver Version default in driver.xml", function()
+  local property = driverXml:match("<name>Driver Version</name>(.-)</property>")
+  t.ok(property, "driver.xml is missing the Driver Version property")
+  t.eq(driverVersion, property:match("<default>%s*(.-)%s*</default>"))
+end)
 
 -- Model proxies that refuse subscriptions to unsupported optional variables.
 local register = C4.RegisterVariableListener

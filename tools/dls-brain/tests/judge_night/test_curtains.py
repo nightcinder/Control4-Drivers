@@ -255,15 +255,17 @@ def test_j25_curtain_hand_hold_slow_close():
 @pytest.mark.parametrize("seconds,held", [(239, False), (241, True)])
 def test_j25_curtain_hand_hold_guard_after_receipt(seconds, held):
     rig = CurtainRig(_config(_house()))
-    at = H.clock(6)
-    assert rig.boot(at, _report(100), _weather(at, 100), send=False) == [CLOSE]
+    at = H.clock(15, 20)
+    assert rig.boot(at, _report(0), _weather(at, 100), send=False) == [OPEN]
     receipt = at + timedelta(seconds=25)
-    assert rig.send(receipt) == [CLOSE]
-    rig.tick(receipt, _report(0))  # The real driver publishes CLOSE's target at once.
-    assert rig.tick(receipt + timedelta(seconds=seconds), _report(100)) == []
+    assert rig.send(receipt) == [OPEN]
+    rig.tick(receipt, _report(100))  # The real driver publishes the target at once.
+    assert rig.tick(receipt + timedelta(seconds=seconds), _report(0)) == []
     moves = [row for row in rig.curtain_logs() if row.get("event") == "hand_move"]
     assert bool(moves) is held, f"incorrect hold classification {seconds} s after the receipt"
-    assert rig.tick(H.clock(8)) == [OPEN]  # Any hold ends at this boundary.
+    glare = H.clock(15, 30)
+    assert rig.tick(glare, _weather(glare, 800)) == ([] if held else [GLARE])
+    assert rig.tick(H.clock(17, 30)) == [CLOSE]  # Any hold ends at this boundary.
 
 
 def test_j25_curtain_hand_hold_report_equals_current_target():

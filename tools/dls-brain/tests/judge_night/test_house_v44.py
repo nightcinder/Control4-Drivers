@@ -52,10 +52,9 @@ def test_j36_whole_house_switch_needs_explicit_live_environment(tmp_path, monkey
     script = RuntimeScript(tmp_path, monkeypatch)
     monkeypatch.delenv("DLS2_SHADOW_ONLY")
     script.runtime.request_stop()
-    try:
-        asyncio.run(script.runtime.run())
-    except rt.ShadowRequiredError as exc:
-        assert LIVE_GUARD in str(exc)
+    with pytest.raises(rt.ShadowRequiredError) as exc:
+        asyncio.run(asyncio.wait_for(script.runtime.run(), 3))
+    assert LIVE_GUARD in str(exc.value)
     assert script.runtime.config is None
     alerts = script.runtime.alerts | {
         row["line"] for row in script.sink.records if row["labels"]["stream"] == "alert"
@@ -113,10 +112,15 @@ def test_j39_shipped_house_yaml_runs_one_live_step(tmp_path, monkeypatch):
             assert not script.runtime.alerts, script.runtime.alerts
             assert {480, 478, 476} <= peer.watched_lights, "live runtime did not watch the committed room's lights"
             assert peer.watched_curtains == {493, 499}
+            assert any(line.startswith("SET ") and line.split()[2] in {"480", "478", "476"}
+                       and int(line.split()[3]) > 0 for line in peer.lines), peer.lines
+            assert {tuple(line.split()[2:]) for line in peer.lines if line.startswith("CUR ")} == {
+                ("493", "CLOSE"), ("499", "CLOSE"),
+            }, peer.lines
 
     cfg = load_config(SHIPPED)
     assert not cfg.shadow and not cfg.alerts and not cfg.room_errors
-    asyncio.run(scenario())
+    asyncio.run(asyncio.wait_for(scenario(), 15))
 
 
 def yaml_keys(value):
@@ -145,12 +149,18 @@ def test_j39_shipped_house_yaml_contains_go_live_values():
     assert "outdoor_estimate" not in raw
     assert all(sensor["host"].startswith("<") and sensor["host"].endswith(">") for sensor in raw["sensors"].values())
     assert raw["profiles"]["bedroom"].get("daylight") is True
-    assert raw["rooms"]["upstairs"]["daylight"] == raw["rooms"]["living_room"]["daylight"]
     curtain_schedule = {"open_at": "sunrise+5", "close_at": "sunset+10", "glare_threshold": 0.35, "glare_position": 25}
     assert raw["curtains"] == {
         "Den West": {"id": 493, "facing_deg": 90, **curtain_schedule},
         "Lounge": {"id": 499, "facing_deg": 270, **curtain_schedule},
     }
+
+
+def test_j39_shipped_upstairs_own_light_is_the_measured_table():
+    raw = yaml.safe_load(SHIPPED.read_text(encoding="utf-8"))
+    upstairs = raw["rooms"]["upstairs"]["daylight"]["own_light"]
+    assert upstairs == [[0, 0], [25, 3.2], [50, 12.6], [75, 24.8], [100, 31.3]]
+    assert upstairs != raw["rooms"]["living_room"]["daylight"]["own_light"]
 
 
 def _named_messages(messages, subject, lid):
@@ -244,11 +254,12 @@ def at_day(day, hour, minute=0, second=0):
     return H.local_dt(day.year, day.month, day.day, hour, minute, second)
 
 
-def vacation_house(*, hours="16:00..22:30", jitter=None):
+def vacation_house(*, until="22:30", jitter=None):
     doc = H.house()
+    doc["profiles"]["judge"]["end_fade"] = "30m"
     doc["rooms"] = {"downstairs_lamps": assumed([H.light(AWAY_LAMP, "Living Room Lamp"),
-                                                 H.light(OTHER_LAMP, "Side Lamp")], hours)}
-    doc["rooms"]["downstairs_lamps"]["away_lamp"] = {"light": AWAY_LAMP, "level": 30, "until": "22:30"}
+                                                 H.light(OTHER_LAMP, "Side Lamp")], "16:00..23:30")}
+    doc["rooms"]["downstairs_lamps"]["away_lamp"] = {"light": AWAY_LAMP, "level": 30, "until": until}
     if jitter is not None:
         doc["vacation_jitter"] = jitter
     try:
@@ -289,7 +300,98 @@ def test_j37_away_lamp_follows_vacation_golden(tmp_path, monkeypatch, day, offse
             assert peer.levels[AWAY_LAMP] == peer.levels.get(OTHER_LAMP, 0) == 0
             assert (before_start, at_start) == (0, 30), "the away lamp start did not follow hours"
 
-    asyncio.run(scenario())
+    asyncio.run(asyncio.wait_for(scenario(), 15))
+
+
+def test_j37_vacation_end_fade_keeps_yesterdays_offset_across_midnight(rig_factory):
+    # DLS 1 hash offsets for these dates are +9 min and +0 min, respectively.
+    day = date(2027, 2, 15)
+    midnight = at_day(day + timedelta(days=1), 0)
+    doc = H.house(sensors={}, lifx=True)
+    doc["profiles"]["judge"]["end_fade"] = "30m"
+    doc["rooms"] = {H.ROOM: assumed([H.light()], "sunset-60..23:30")}
+    rig = rig_factory("dls2", at_day(day, 23), document=doc)
+    rig.inject(api.VacationPatternEvent(True))
+    start = at_day(day, 23, 39)
+    end = midnight + timedelta(minutes=9)
+    rig.at(start - timedelta(seconds=1), step=5)
+    assert rig.level() == H.LEVEL
+    assert not [c for c in rig.commands(delivered=True) if c.transition == "hours_end"]
+    rig.at(midnight, step=5)
+    at_midnight = rig.level()
+    assert 0 < at_midnight < H.LEVEL
+    rig.at(end - timedelta(seconds=5), step=5)
+    assert rig.level() < at_midnight, "the previous day's fade stalled at midnight"
+    rig.at(end, step=1)
+    assert rig.level() == 0, "the 30 min fade did not end at 00:09"
+    after_midnight = rig.commands(midnight.timestamp(), delivered=True)
+    assert after_midnight and all(c.transition == "hours_end" for c in after_midnight)
+    final = after_midnight[-1]
+    assert final.value == 0 and final.submitted + timedelta(milliseconds=final.fade_ms) == end
+
+
+def test_j37_away_lamp_until_after_hours_end(tmp_path, monkeypatch):
+    async def scenario():
+        day = date(2026, 12, 11)
+        until = at_day(day + timedelta(days=1), 0, 30)
+        script = RuntimeScript(tmp_path, monkeypatch, config=vacation_house(until="00:30"),
+                               at=at_day(day, 15), home=False)
+        peer = script.peer(vacation="off")
+        async with script.run():
+            await script.until(api.SnapEvent)
+            await advance_wire(script, peer, at_day(day, 23, 29, 59))
+            assert peer.levels.get(AWAY_LAMP) == 30
+            wire_start = len(peer.lines)
+            for when in (at_day(day, 23, 30), at_day(day, 23, 45), until - timedelta(minutes=30),
+                         until - timedelta(seconds=1)):
+                await advance_wire(script, peer, when)
+                assert peer.levels[AWAY_LAMP] == 30, f"room end fade dimmed the active away lamp at {when}"
+                assert peer.levels.get(OTHER_LAMP, 0) == 0
+            assert not [line for line in peer.lines[wire_start:] if line.startswith("SET ")], peer.lines
+            await advance_wire(script, peer, until)
+            assert peer.levels[AWAY_LAMP] == 0, "the overnight away lamp stayed on past until"
+
+    asyncio.run(asyncio.wait_for(scenario(), 15))
+
+
+def test_j37_reconnect_without_v_resets_vacation_to_off(tmp_path, monkeypatch):
+    async def scenario():
+        day = date(2026, 12, 11)  # DLS 1 offsets this off time by 15 min.
+        script = RuntimeScript(tmp_path, monkeypatch, config=vacation_house(), at=at_day(day, 15), home=False)
+        first = script.peer(vacation="on")
+        async with script.run():
+            await script.until(api.SnapEvent)
+            await advance_wire(script, first, at_day(day, 22, 31))
+            assert first.levels.get(AWAY_LAMP) == 30, "V on must keep the lamp on past the usual off time"
+            legacy = script.peer(switch=None, levels=first.levels)
+            first.close()
+            await script.until(api.LinkDownEvent)
+            await script.until(api.SnapEvent, matching=lambda event: event.reconcile)
+            await script.fence(legacy)
+            assert legacy.levels[AWAY_LAMP] == 0, "the old session's V on survived a reconnect with no V line"
+
+    asyncio.run(asyncio.wait_for(scenario(), 15))
+
+
+def test_j37_first_start_away_adopts_its_already_lit_lamp(tmp_path, monkeypatch):
+    async def scenario():
+        day = date(2026, 12, 11)
+        script = RuntimeScript(tmp_path, monkeypatch, config=vacation_house(), at=at_day(day, 18), home=False)
+        async with script.run():
+            # Give the Away debounce time to expire before the first physical snapshot.
+            await script.until(api.PhoneEvent)
+            script.now += timedelta(minutes=5)
+            script.runtime.submit(api.SceneEvent("Judge", "before_snapshot"))
+            brain, _ = await script.until(api.SceneEvent)
+            assert not brain.occupancy.effectively_home()
+            peer = script.peer(vacation="off", levels={AWAY_LAMP: 30})
+            await script.until(api.SnapEvent)
+            await advance_wire(script, peer, at_day(day, 22, 29, 59))
+            assert peer.levels[AWAY_LAMP] == 30 and peer.levels.get(OTHER_LAMP, 0) == 0
+            await advance_wire(script, peer, at_day(day, 22, 30))
+            assert peer.levels[AWAY_LAMP] == 0, "the already-lit away lamp missed its scheduled off time"
+
+    asyncio.run(asyncio.wait_for(scenario(), 15))
 
 
 @pytest.mark.parametrize("vacation,jitter", [(None, None), ("on", "0m")], ids=["missing-V", "zero-jitter"])
