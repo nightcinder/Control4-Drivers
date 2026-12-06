@@ -1454,22 +1454,23 @@ class Brain:
 
             window = end_fade_window(room, now, self.config, self.state)
             away_lamp_on = away_lamp_active(room, now, self.config, eff_home, self.state.house.vacation_pattern)
-            away_lamp_id = room.away_lamp.light_id if room.away_lamp is not None else None
+            # While Away the away lamp is never part of the room's end fade: it holds `level` until `until`, then
+            # goes off with the 60 s home_away_edge, also when `until` falls inside the end fade (7.8).
+            away_lamp_id = room.away_lamp.light_id if room.away_lamp is not None and not eff_home else None
             if window is not None:
-                # While Away the active away lamp is not part of the room's end fade: it follows `until` (7.8).
                 for lt in room.lights:
-                    if away_lamp_on and lt.id == away_lamp_id:
+                    if lt.id == away_lamp_id:
                         continue
                     self.volatile.unadopted_lights.discard(lt.id)
                     if lt.id not in self.state.overrides:
                         self._send_light_fade(lt, now, "hours_end", *window, commands)
-                if not away_lamp_on:
+                if away_lamp_id is None:
                     return
             for lt in room.lights:
                 if window is not None and lt.id != away_lamp_id:
                     continue
                 active_away_lamp = away_lamp_on and away_lamp_id == lt.id
-                if edge == "away_edge" or (not eff_home and room.away_lamp is not None and room.away_lamp.light_id == lt.id):
+                if edge == "away_edge" or lt.id == away_lamp_id:
                     level = min(room.away_lamp.level, lt.max_level, profile.max_level) if active_away_lamp else 0
                     self._emit(
                         commands, lt, level, "home_away_edge", now,

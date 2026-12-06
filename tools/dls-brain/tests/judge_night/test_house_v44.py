@@ -354,6 +354,46 @@ def test_j37_away_lamp_until_after_hours_end(tmp_path, monkeypatch):
     asyncio.run(asyncio.wait_for(scenario(), 15))
 
 
+def test_j37_away_lamp_until_inside_end_fade(rig_factory):
+    # Spec 7.8: away_lamp is active until `until`, and Spec 7 Transitions: away_lamp off is Home / Away edge (60 s).
+    day = date(2026, 12, 11)
+    doc = H.house(sensors={})
+    doc["profiles"]["judge"]["end_fade"] = "30m"
+    doc["rooms"] = {
+        "downstairs_lamps": assumed(
+            [H.light(AWAY_LAMP, "Living Room Lamp"), H.light(OTHER_LAMP, "Side Lamp")],
+            "16:00..22:00",
+        ),
+    }
+    doc["rooms"]["downstairs_lamps"]["away_lamp"] = {"light": AWAY_LAMP, "level": 30, "until": "22:15"}
+    rig = rig_factory("dls2", at_day(day, 15), document=doc, home=False)
+
+    hours_end = at_day(day, 22, 0)
+    until = at_day(day, 22, 15)
+
+    rig.at(hours_end - timedelta(seconds=1), step=60)
+    assert rig.level(AWAY_LAMP) == 30 and rig.level(OTHER_LAMP) == 0
+
+    rig.at(until - timedelta(seconds=1), step=30)
+    assert rig.level(AWAY_LAMP) == 30, "room end fade dimmed the active away lamp before until"
+    assert rig.level(OTHER_LAMP) == 0
+    assert not rig.commands(hours_end.timestamp(), lid=AWAY_LAMP, delivered=True)
+
+    rig.at(until, step=1)
+    at_until = rig.commands(until.timestamp(), lid=AWAY_LAMP, delivered=True)
+    assert [(c.value, c.fade_ms, c.submitted) for c in at_until] == [(0, 60_000, until)], (
+        f"away_lamp did not turn off with a 60 s home_away_edge fade at until: {at_until}"
+    )
+
+    rig.at(until + timedelta(seconds=60), step=5)
+    assert rig.level(AWAY_LAMP) == 0, "away_lamp was not off 60 s after until"
+    assert rig.level(OTHER_LAMP) == 0
+
+    rig.at(hours_end + timedelta(minutes=30), step=60)
+    assert rig.level(AWAY_LAMP) == 0 and rig.level(OTHER_LAMP) == 0
+    assert len(rig.commands(until.timestamp(), lid=AWAY_LAMP, delivered=True)) == 1
+
+
 def test_j37_reconnect_without_v_resets_vacation_to_off(tmp_path, monkeypatch):
     async def scenario():
         day = date(2026, 12, 11)  # DLS 1 offsets this off time by 15 min.
