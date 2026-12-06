@@ -13,7 +13,7 @@ from dls.config import ConfigError, load_config, load_config_dict
 from dls2rt.introspect import BrainLog
 from dls2rt import runtime as rt
 import judge_night_harness as H
-from test_curtain_link import RuntimeScript
+from test_curtain_link import RuntimeScript, ScriptedActuator
 from test_curtains import CURTAIN, CURTAIN_ID, _config, _house
 
 
@@ -254,7 +254,7 @@ def at_day(day, hour, minute=0, second=0):
     return H.local_dt(day.year, day.month, day.day, hour, minute, second)
 
 
-def vacation_house(*, until="22:30", jitter=None):
+def vacation_house(*, until="22:30", jitter=None, curtains=False):
     doc = H.house()
     doc["profiles"]["judge"]["end_fade"] = "30m"
     doc["rooms"] = {"downstairs_lamps": assumed([H.light(AWAY_LAMP, "Living Room Lamp"),
@@ -262,6 +262,8 @@ def vacation_house(*, until="22:30", jitter=None):
     doc["rooms"]["downstairs_lamps"]["away_lamp"] = {"light": AWAY_LAMP, "level": 30, "until": until}
     if jitter is not None:
         doc["vacation_jitter"] = jitter
+    if curtains:
+        doc["curtains"] = _house()["curtains"]
     try:
         return H.load_fixture(doc)
     except ConfigError as exc:
@@ -409,6 +411,38 @@ def test_j37_reconnect_without_v_resets_vacation_to_off(tmp_path, monkeypatch):
             await script.until(api.SnapEvent, matching=lambda event: event.reconcile)
             await script.fence(legacy)
             assert legacy.levels[AWAY_LAMP] == 0, "the old session's V on survived a reconnect with no V line"
+
+    asyncio.run(asyncio.wait_for(scenario(), 15))
+
+
+def test_j37_pre_ready_drop_with_v_resets_vacation_to_off(tmp_path, monkeypatch):
+    class DroppingPeer(ScriptedActuator):
+        def write(self, data):
+            for line in data.decode("ascii").splitlines():
+                if line.partition(" ")[0] == "WATCH":
+                    self.lines.append(line)
+                    self.close()
+                    return
+                super().write((line + "\n").encode("ascii"))
+
+    async def scenario():
+        day = date(2026, 12, 11)  # DLS 1 offsets this off time by 15 min.
+        script = RuntimeScript(tmp_path, monkeypatch, config=vacation_house(curtains=True),
+                               at=at_day(day, 15), home=False)
+        first = DroppingPeer("on", script.numbers, vacation="on")
+        script.peers.put_nowait(first)
+        second = script.peer(switch="on", vacation=None)
+        async with script.run():
+            await script.until(api.SnapEvent, matching=lambda event: event.reconcile)
+            assert first.closed and any(line.startswith("WATCH ") for line in first.lines)
+            assert "SNAP" not in first.lines
+            await advance_wire(script, second, at_day(day, 18))
+            assert second.levels.get(AWAY_LAMP) == 30, "away lamp did not turn on while Away"
+            await advance_wire(script, second, at_day(day, 22, 31))
+            assert second.levels.get(AWAY_LAMP) == 0, (
+                f"expected away lamp 0 (vacation Off) at 22:31 after pre-ready drop, "
+                f"got {second.levels.get(AWAY_LAMP)}"
+            )
 
     asyncio.run(asyncio.wait_for(scenario(), 15))
 
