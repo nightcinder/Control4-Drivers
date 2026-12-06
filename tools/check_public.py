@@ -31,7 +31,11 @@ WINDOWS_HOME = re.compile(
     r"\b[A-Za-z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)([A-Za-z0-9_][A-Za-z0-9._-]*)",
     re.IGNORECASE,
 )
-UNIX_HOME = re.compile(r"(?<![A-Za-z0-9_.)}~-])/(?:home|Users)/([A-Za-z0-9_][A-Za-z0-9._-]*)")
+# /home matches under any parent (/var/home, /export/home, ~/home). Only /Users is anchored, so that a
+# longer path such as ./Users/x or ${X}/Users/x is not mistaken for a macOS home.
+UNIX_HOME = re.compile(
+    r"(?:/home|(?<![A-Za-z0-9_.)}~-])/Users)/([A-Za-z0-9_][A-Za-z0-9._-]*)"
+)
 ROOT_HOME = re.compile(r"(?<![A-Za-z0-9_.)}~-])/root(?:/[A-Za-z0-9._-]+|(?![A-Za-z0-9_.-]))")
 ALLOWED_USERS = {"user", "users", "example", "runner", "public"}
 # Agent instruction files must not name private infrastructure hosts.

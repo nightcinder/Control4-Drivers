@@ -88,6 +88,23 @@ class PublicDataTests(unittest.TestCase):
         self.assertIn("personal home path", kinds("/home/" + "alice/config.json"))
         self.assertIn("personal Windows home path", kinds(r"C:\Users" + r"\Alice\file.txt"))
 
+    def test_home_under_a_parent_path_fails(self):
+        # /home stays unanchored: a personal home below another directory is still a leak.
+        cases = (
+            "/var/" + "home/alice/x",
+            "/export/" + "home/bob",
+            "/mnt/data/" + "home/alice",
+            "~/" + "home/alice",
+        )
+        for sample in cases:
+            with self.subTest(sample=sample):
+                self.assertEqual(kinds(sample), ["personal home path"])
+
+    def test_home_under_a_parent_path_placeholders_pass(self):
+        self.assertEqual(kinds("/var/home/user/x"), [])
+        self.assertEqual(kinds("/export/home/$USER"), [])
+        self.assertEqual(kinds("/mnt/data/home/runner/work"), [])
+
     def test_forward_slash_windows_home_fails(self):
         self.assertEqual(
             kinds("C:/Users" + "/Alice/file.txt"),
