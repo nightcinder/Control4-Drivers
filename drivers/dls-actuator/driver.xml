@@ -1,12 +1,12 @@
 <devicedata>
-  <version>6</version>
+  <version>7</version>
   <manufacturer>Custom</manufacturer>
   <name>DLS Actuator</name>
   <description>DLS Actuator version 0.4.1</description>
   <model>DLS Actuator</model>
   <creator>Custom</creator>
   <created>12/02/2026 12:00 PM</created>
-  <modified>12/05/2026 02:33 PM</modified>
+  <modified>12/05/2026 09:04 PM</modified>
   <control>lua_gen</control>
   <controlmethod>other</controlmethod>
   <driver>DriverWorks</driver>
