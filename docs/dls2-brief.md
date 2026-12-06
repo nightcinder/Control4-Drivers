@@ -1191,7 +1191,9 @@ alert only when it lands in a `vacant` sensor room or while the house is Away;
 elsewhere it is an ordinary hand and is only logged.
 
 (v7) The decision core writes these lines to `writer_log` (time, light id,
-level, `src`, and for a difference the would-be level); the runtime ships them
+level, `src`, optional `from=`/`to=` reported-target levels on a non-stale
+`src=unknown` level change that is not ours, and for a difference the
+would-be level); the runtime ships them
 to Loki. **In shadow mode** (13, step 5) DLS is the writer of every light, so:
 
 - every report outside a scene window is `src=dls`, never `src=unknown`, and
