@@ -1,5 +1,13 @@
 # Night judge result (v4.4)
 
+## Round 6b (v4.4, build 5d47638)
+
+The night judge passed all 365 existing cases. The three new J32 cases fail on the expected behavior checks. `tools/check_public.py` found zero issues.
+
+- Path A. At 06:36, the boot `SET 0` went unconfirmed. No retry or not-responding alert followed. The simulated dimmer was at 4% when the room became vacant.
+- Path B. Both attempts at the 06:34 `SET 0` went unconfirmed. No retry reached the dimmer after 06:35. The dimmer was at 1% when the room became vacant.
+- Mid-fade. The 06:32 positive `SET` returned `ERR BUSY` while clearing. No retry followed, and the brain raised `TV Lights refused LIGHT`.
+
 ## Round 6 (v4.4, spec 2b83b79)
 
 The night judge passed all 348 cases before these edits. With the round-6 tests it has **349 passed, 16 failed, 0 errors, 0 skipped**. The 16 failures came from the assertions below.

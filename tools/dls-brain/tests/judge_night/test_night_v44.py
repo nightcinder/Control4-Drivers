@@ -304,6 +304,89 @@ def test_j32_restart_after_saved_early_end_has_expired(rig_factory):
     assert not rig.people(BEDROOM) and rig.level() == 0
 
 
+def start_clearing_wake_fade(rig):
+    rig.at(H.clock(6, 29, 55), step=5)
+    assert rig.people(BEDROOM) and rig.level() > 0
+    rig.adapter.on_state(rig.host(BED_SENSOR), H.PRESENCE, False, None)
+    rig.at(H.clock(6, 30))
+    assert any(e.room_id == BEDROOM and e.state == "clearing" and e.time == rig.now
+               for e in rig.brain.occupancy_events)
+
+
+def test_j32_expired_early_end_retries_unconfirmed_boot_off(rig_factory):
+    rig = rig_factory("dls2", H.clock(6), document=bedroom(), states={BED_SENSOR: PRESENT}, persist=True)
+    start_clearing_wake_fade(rig)
+    rig.at(H.clock(6, 32), step=5)
+    saved_room = json.loads(rig.state_path.read_text(encoding="utf-8"))["rooms"][BEDROOM]
+    assert saved_room["occupancy"] == "clearing"
+    assert datetime.fromisoformat(saved_room["wake_early_end_start"]) == H.clock(6, 30)
+    level_at_shutdown = round(rig.level())
+    assert level_at_shutdown > 0
+
+    boot = H.clock(6, 36)
+    rig.actuator.ignore_commands(H.LIGHT, "SET")
+    rig.restart(levels={H.LIGHT: level_at_shutdown}, states={BED_SENSOR: H.CLEAR}, at=boot, save=False)
+    assert [(c.submitted, c.transition, c.value) for c in rig.actuator.ignored] == [(boot, "wake", 0)]
+    assert rig.level() == level_at_shutdown
+
+    rig.at(H.clock(6, 50), step=1)
+    assert any(e.room_id == BEDROOM and e.state == "vacant" and e.time == rig.now
+               for e in rig.brain.occupancy_events)
+    retries = [c for c in wake_commands(rig, boot.timestamp()) if c.value == 0 and c.submitted > boot]
+    alerted = f"{H.LIGHT_NAME} not responding" in rig.alerts()
+    assert retries or alerted, f"boot SET 0 was neither retried nor alerted; vacant light = {rig.level()}%"
+    assert rig.level() == 0, "the bedroom was still lit when clearing ended after restart"
+
+
+def test_j32_early_end_off_retries_continue_after_fade(rig_factory):
+    rig = sleeper(rig_factory)
+    start_clearing_wake_fade(rig)
+    final_step = H.clock(6, 34)
+    rig.at(final_step - timedelta(seconds=1), step=5)
+    assert rig.level() > 0
+    rig.actuator.ignore_commands(H.LIGHT, "SET", count=2)
+    rig.at(final_step + timedelta(seconds=15), step=1)
+    missed = rig.actuator.ignored
+    assert [(c.transition, c.value) for c in missed] == [("wake", 0), ("wake", 0)]
+    assert missed[0].submitted == final_step < missed[1].submitted
+
+    fade_end = H.clock(6, 35)
+    rig.at(fade_end, step=1)
+    assert rig.level() > 0, "the scripted losses should leave the dimmer lit at the fade deadline"
+    rig.at(H.clock(6, 50), step=1)
+    assert any(e.room_id == BEDROOM and e.state == "vacant" and e.time == rig.now
+               for e in rig.brain.occupancy_events)
+    retries = [
+        c for c in wake_commands(rig, fade_end.timestamp()) if c.value == 0 and c.submitted > fade_end
+    ]
+    assert retries, f"SET 0 retries stopped at the fade deadline; vacant light = {rig.level()}%"
+    assert rig.level() == 0, "the bedroom was still lit when clearing ended after the fade"
+
+
+def test_j32_early_end_positive_step_retries_busy_in_clearing(rig_factory, caplog):
+    rig = sleeper(rig_factory)
+    start_clearing_wake_fade(rig)
+    step_at = H.clock(6, 32)
+    rig.at(step_at - timedelta(seconds=1), step=5)
+    rig.actuator.busy_next(H.LIGHT)
+    rig.at(step_at)
+    missed, = rig.actuator.refused
+    assert (missed.submitted, missed.kind, missed.transition, missed.result) == (step_at, "SET", "wake", "BUSY")
+    assert 0 < missed.value < rig.level()
+
+    rig.advance(1)
+    alerts = rig.alerts()
+    rig.advance(4)
+    retries = [
+        c for c in wake_commands(rig, step_at.timestamp()) if c.value == missed.value and c.seq != missed.seq
+    ]
+    diagnostics = alerts | rig.alerts() | set(caplog.text.splitlines())
+    refused = sorted(line for line in diagnostics if "refused" in line.lower())
+    assert retries and not refused, f"BUSY wake step retries: {len(retries)}, refusal diagnostics: {refused}"
+    rig.at(H.clock(6, 32, 59), step=1)
+    assert rig.level() == pytest.approx(missed.value, abs=0.1)
+
+
 def test_j32_wake_occupied_only_fallback_keeps_assumed_wake(rig_factory):
     doc = bedroom()
     doc["rooms"][BEDROOM]["hours"] = "18:00..23:00"
