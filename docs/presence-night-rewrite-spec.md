@@ -300,7 +300,7 @@ rooms:
     source: sensor            # was assumed in v8 (OR14)
     sensors: [bedroom_epp]
     hours: "sunset-60..22:30" # the v8 assumed hours, now the fallback schedule
-    daylight: { dark: 2, bright: 12, own_light: [...] }   # OR29: lux from bedroom_epp; starting values, tuned in shadow
+    daylight: { dark: 2, bright: 12, own_light: [[0,0],[25,3.2],[50,12.6],[75,24.8],[100,31.3]] }   # OR29: lux from bedroom_epp; own_light measured 2026-12-02
     lights: [{ id: 337, name: Ceiling Lights, max: 30 }]
     wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45" }   # occupied only (OR21)
   laundry:
@@ -319,7 +319,7 @@ curtains:
 - **Lights are `{ id, name }` (v4.4, 7.10).** `name` is the light's Control4 name and is required; a bare number or a light without `name` is refused with an error naming the room. `max` and `min_on` stay optional. No `enabled: false` for broken lights (7.5). Scenes keep light ids (they are wire values).
 - **No `owner` key (OR25).** A room with `owner` is refused (3.4); the whole house is live or shadow by one switch (7.9).
 - Curtain `id` is the Control4 proxy id (wire only, 7.7); the key is the curtain's Control4 name.
-- **Upstairs daylight (OR29).** The `bedroom` profile has `daylight: true`. The `upstairs` `daylight` block starts at the Living Room values (`dark: 2`, `bright: 12`; both rooms use EPP lux, which reads low until the EPP gain fix) and is tuned from shadow data. Its `own_light` table (lux the Ceiling Lights add at 25/50/100 %) is measured at night before go-live (10.2) and shipped as the Living Room table until then; this is a starting value, not a workaround.
+- **Upstairs daylight (OR29).** The `bedroom` profile has `daylight: true`. The `upstairs` `daylight` block starts at the Living Room values (`dark: 2`, `bright: 12`; both rooms use EPP lux, which reads low until the EPP gain fix) and is tuned from shadow data. Its `own_light` table is the 2026-12-02 22:45 measurement of the Ceiling Lights on the Bedroom EPP (raw lux minus the 1.9 lx baseline: 25 % 3.2, 50 % 12.6, 75 % 24.8, 100 % 31.3).
 - The core has no tunable values. Off delays stay in DLS 2 (profile `off_delay` / `off_delay_night` / `off_delay_held`).
 
 ### 3.4 Removed keys and mechanisms
@@ -929,7 +929,7 @@ Port tasks:
 2. Sensor gates done: S4, S6 (Bedroom EPP sleeper tuning, OR20), S11. The new presence instance listens on its own port, not the legacy default.
 3. The shipped house.yaml as above; J39 passes on it.
 4. Actuator with variable 1004, `V` and `C` lines installed on the controller before the brain that expects them (J30, J38 pass). After `AUTH`: `A`, `C`, `V` lines; `CWATCH 493,499` answered `OK` with one `CL` per curtain, each a level 0-100.
-5. Curtain end check (read only, before Curtain Automation On): with each curtain closed and then opened by hand, variable 1004 reads exactly 0 and exactly 100 (Lounge: both motors). If not, it is a SwitchBot calibration fix (S12) before go-live; a hand-closed curtain that cannot read exactly 0 or 100 is a calibration fault (OR28). Also measure the Upstairs `own_light` table (Ceiling Lights at 25/50/100 % at night, Bedroom EPP lux) and put it in house.yaml (OR29).
+5. Curtain end check (read only, before Curtain Automation On): with each curtain closed and then opened by hand, variable 1004 reads exactly 0 and exactly 100 (Lounge: both motors). If not, it is a SwitchBot calibration fix (S12) before go-live; a hand-closed curtain that cannot read exactly 0 or 100 is a calibration fault (OR28).
 6. DLS 2 stack environment: `DLS2_SHADOW_ONLY=0`. The old state file from any earlier build is moved away, so DLS 2 starts with no state file.
 7. In one change: DLS 1 Enabled Off and DLS 1 Curtain Automation Off; keypad 329 events 201-204 call only the actuator's `ApplyScene` (the DLS call removed, v8 13 step 6.4); `/arrival` points at the DLS 2 instance; the legacy presence instance stopped (10.1 item 4); actuator Automation On, then Curtain Automation On.
 8. Watch for 10 minutes: Loki writer log with no `src=unknown` line nobody caused; one `CUR` per curtain on its next target change, with its `CL` lines.
