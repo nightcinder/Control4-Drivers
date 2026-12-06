@@ -7,7 +7,7 @@ import logging
 
 from dls.brain import (
     AckEvent, AutomationEvent, CurtainAutomationEvent, CurtainRefusedEvent, CurtainReportEvent, CurtainSentEvent,
-    LightReportEvent, LinkDownEvent, RangeEvent, SceneEvent, SnapEvent,
+    LightReportEvent, LinkDownEvent, RangeEvent, SceneEvent, SnapEvent, VacationPatternEvent,
 )
 from dls.state import LightReport
 
@@ -18,9 +18,9 @@ AUTH_REFUSED = "actuator refused AUTH"
 WATCH_REFUSED = "actuator refused WATCH"
 SHADOW_COMMAND = "DLS2 shadow blocked an actuator command"
 CURTAIN_KINDS = ("OPEN", "CLOSE", "SET_POSITION")
+# Logged once per session, never alerted (OR23). The curtain names are appended.
 CURTAIN_UNWIRED = "DLS2 curtain commands not sent this session: the actuator has no curtain support (no C line)"
 CURTAIN_WATCH_REFUSED = "DLS2 curtain commands not sent this session: the actuator refused CWATCH"
-CURTAIN_NO_ID = "DLS2 curtain command not sent: the curtain has no Control4 id in house.yaml"
 UNSTABLE_LEVELS = "DLS2 actuator levels did not stabilize after reboot"
 
 
@@ -66,6 +66,8 @@ def parse_line(line, received_at):
             return None, AutomationEvent(value == "on")
         case ["C", "on" | "off" as value]:
             return None, CurtainAutomationEvent(value == "on")
+        case ["V", "on" | "off" as value]:
+            return None, VacationPatternEvent(value == "on")
         case ["OK", seq]:
             return None, AckEvent(int(seq), True)
         case ["ERR", seq, reason]:
@@ -88,6 +90,7 @@ class ActuatorMonitor:
         # Curtains (spec 7.7): Control4 id -> curtain name. Empty: the session never probes for the C line.
         self.curtain_ids = {int(cid): str(name) for cid, name in (curtain_ids or {}).items()}
         self._curtain_switch = None  # this session's `C` value; None: the actuator sent no C line (unwired)
+        self._vacation = None  # this session's `V` value (Vacation Pattern, spec 7.8); None: no V line (Off)
         self._curtains_wired = False
         self._curtain_seqs = set()
         self.log, self.trace, self.now = LOG.info if log is None else log, trace, now
@@ -223,6 +226,7 @@ class ActuatorMonitor:
             self._curtain_switch = None
             self._curtains_wired = False
             self._curtain_seqs = set()
+            self._vacation = None
             early = []
             if self.curtain_ids:
                 # A curtain-capable actuator sends `C <on|off>` right after `A` (spec 7.7). The PONG marks the end
@@ -231,6 +235,8 @@ class ActuatorMonitor:
                 while not (answer := await self._read()).startswith("PONG "):
                     if answer in ("C on", "C off"):
                         self._curtain_switch = answer == "C on"
+                    elif answer in ("V on", "V off"):
+                        self._vacation = answer == "V on"
                     else:
                         early.append(answer)
         if boot != self._boot:
@@ -242,6 +248,9 @@ class ActuatorMonitor:
         self._automation = None
         self._commands_refused = False
         self._automation_event(automation == "A on")
+        # Vacation Pattern (spec 7.8): passed on when the actuator sends a `V` line; with none the brain keeps it Off.
+        if self._vacation is not None:
+            self.on_event(VacationPatternEvent(self._vacation))
         self.state = "watching"
         for line in early:
             self._dispatch(line)
@@ -272,15 +281,16 @@ class ActuatorMonitor:
             await asyncio.gather(reader, timer, return_exceptions=True)
 
     async def _watch_curtains(self):
+        names = ", ".join(sorted(self.curtain_ids.values()))
         if self._curtain_switch is None:
-            self.log(CURTAIN_UNWIRED)
+            self.log(f"{CURTAIN_UNWIRED}: {names}")
             return
         self._write("CWATCH " + ",".join(str(cid) for cid in sorted(self.curtain_ids)))
         async with asyncio.timeout(self.timings.auth_timeout_s):
             while (answer := await self._read()) not in ("OK", "ERR"):
                 self._dispatch(answer)
         if answer == "ERR":
-            self.log(CURTAIN_WATCH_REFUSED)
+            self.log(f"{CURTAIN_WATCH_REFUSED}: {names}")
             return
         self._curtains_wired = True
 
@@ -377,6 +387,10 @@ class ActuatorMonitor:
             number, event = parse_line(line, self.now())
         except ValueError:
             number, event = None, None
+        if isinstance(event, VacationPatternEvent):
+            self._vacation = event.enabled
+            self.on_event(event)
+            return
         if isinstance(event, CurtainAutomationEvent):
             self._curtain_switch = event.enabled
             if self.state == "up" and self.curtain_ids:
@@ -475,11 +489,8 @@ class ActuatorLink(ActuatorMonitor):
                 # Spec 7.7: `CUR <seq> <id> OPEN|CLOSE|<level>`. Unwired (no C line, or CWATCH refused): nothing goes
                 # out (logged once per session), no receipt follows and the command expires in the module.
                 cid = self._curtain_names.get(command.curtain)
-                if not self._curtains_wired:
-                    continue
-                if cid is None:
-                    self.log(CURTAIN_NO_ID)
-                    continue
+                if not self._curtains_wired or cid is None:
+                    continue  # the module logs a curtain with no Control4 id once (spec 7.6)
                 arg = command.kind if command.kind in ("OPEN", "CLOSE") else f"{int(command.value):d}"
                 self._curtain_seqs.add(command.seq)
                 self._write(f"CUR {command.seq:d} {cid:d} {arg}")

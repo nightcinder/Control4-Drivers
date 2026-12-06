@@ -258,6 +258,9 @@ class HousePersistedState:
     presence_latch_at: datetime | None = None
     phone_came_home_while_latched: bool = False
     forced_home_until: datetime | None = None  # /arrival forces household Home until then (OR9)
+    # The actuator's Vacation Pattern switch (spec 7.8). Not saved: the actuator reports it in a `V` line after every
+    # AUTH, and an actuator that sends none leaves it Off.
+    vacation_pattern: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {

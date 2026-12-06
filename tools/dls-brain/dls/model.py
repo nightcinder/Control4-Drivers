@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-import hashlib
 
 from dls.config import HouseConfig, LightConfig, ProfileConfig, RoomConfig
 from dls.curve import (
@@ -12,6 +11,9 @@ from dls.curve import (
     resolve_time_expr,
     round_half_up,
 )
+from dls import vacation
+
+AWAY_LAMP_DEFAULT_START = "sunset-30"  # DLS 1's default on time for a room without its own (spec 7.8)
 
 
 @dataclass(frozen=True)
@@ -20,33 +22,32 @@ class DesiredTarget:
     cct: int | None = None
 
 
-def away_lamp_shift_minutes(room_id: str, d_iso: str) -> int:
-    """Repeatable daily shift in [-15, +15] minutes (spec 8.2)."""
-    digest = hashlib.sha256(f"{d_iso}:{room_id}".encode("utf-8")).digest()
-    val = int.from_bytes(digest[:2], "big") % 31
-    return val - 15
-
-
 def away_lamp_active(
     room: RoomConfig,
     now: datetime,
     config: HouseConfig,
     effectively_home: bool,
+    vacation_pattern: bool = False,
 ) -> bool:
-    """True when away_lamp applies for this room at now (spec 8.2)."""
+    """True while the room's away lamp is on (spec 7.8, DLS 1 port): the house is not effectively Home, from the
+    room's `hours` start (`sunset-30` without hours) until `until`. Only the off time takes the Vacation Pattern
+    offset. A window whose off time is earlier than its start runs across midnight."""
     if effectively_home or room.away_lamp is None:
         return False
     loc = config.location
     local_now = now.astimezone(loc.tz) if now.tzinfo else now.replace(tzinfo=loc.tz)
-    d = local_now.date()
-    shift = timedelta(minutes=away_lamp_shift_minutes(room.id, d.isoformat()))
-    start = resolve_time_expr(
-        "sunset", d, config.wake_workday, config.wake_weekend, location=loc
-    ) + shift
-    end = resolve_time_expr(
-        room.away_lamp.until, d, config.wake_workday, config.wake_weekend, location=loc
-    ) + shift
-    return start <= local_now < end
+    offset = vacation.offset_minutes(now, config, vacation_pattern)
+    start_expr = room.hours[0] if room.hours is not None else AWAY_LAMP_DEFAULT_START
+    args = (config.wake_workday, config.wake_weekend)
+    for day in (local_now.date(), local_now.date() - timedelta(days=1)):
+        start = resolve_time_expr(start_expr, day, *args, location=loc)
+        end = resolve_time_expr(room.away_lamp.until, day, *args, location=loc)
+        if end <= start:
+            end = resolve_time_expr(room.away_lamp.until, day + timedelta(days=1), *args, location=loc)
+        end = vacation.shift_off(end, offset, config)
+        if start <= local_now < end:
+            return True
+    return False
 
 
 def wake_desired_level(
@@ -119,6 +120,7 @@ def desired(
     robot_dark_latch: bool = False,
     wake_start: datetime | None = None,
     effectively_home: bool = True,
+    vacation_pattern: bool = False,
 ) -> DesiredTarget:
     """Compute deterministic desired(light, now) target (spec section 4)."""
     room = config.rooms[light.room_id]
@@ -132,7 +134,7 @@ def desired(
         if (
             room.away_lamp is not None
             and room.away_lamp.light_id == light.id
-            and away_lamp_active(room, now, config, effectively_home)
+            and away_lamp_active(room, now, config, effectively_home, vacation_pattern)
         ):
             lvl = min(room.away_lamp.level, light.max_level, profile.max_level)
             return DesiredTarget(level=lvl, cct=cct)

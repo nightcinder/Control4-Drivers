@@ -79,7 +79,7 @@ def handle_scene_event(
 
     for rid in scene.rooms:
         room = config.rooms.get(rid)
-        if room is None or not room.enabled or not (config.shadow or room.owner == "brain"):
+        if room is None or not room.enabled:
             continue
         volatile.scene_windows[rid] = (scene_name, now)
         for lt in room.lights:
@@ -93,7 +93,7 @@ def handle_scene_event(
         if lt is None:
             continue
         room = config.rooms.get(lt.room_id)
-        if room is None or not room.enabled or not (config.shadow or room.owner == "brain") or lt.room_id not in scene.rooms:
+        if room is None or not room.enabled or lt.room_id not in scene.rooms:
             continue
         record_override(lt, lvl, "scene", now, config, state)
         cmds.append((lid, lvl))
@@ -113,7 +113,7 @@ def close_expired_scene_windows(
         if (now - started).total_seconds() >= SCENE_WINDOW_SEC:
             expired.append(rid)
             room = config.rooms.get(rid)
-            if room is None or not room.enabled or not (config.shadow or room.owner == "brain"):
+            if room is None or not room.enabled:
                 continue
             for lt in room.lights:
                 existing = state.overrides.get(lt.id)
@@ -284,7 +284,7 @@ def apply_hand_change(
         return
 
     if room.source == "assumed" and not reconciled:
-        window = end_fade_window(room, now, config)
+        window = end_fade_window(room, now, config, state)
         held_raise = old_override is not None and old_override.kind in ("end_fade_raise", "end_fade_off")
         if held_raise or window is not None:
             if level == 0:
@@ -326,7 +326,7 @@ def apply_hand_change(
     kind = "hand"
     if rs.occupancy == "wake":
         kind = "wake_hand"
-    elif room.source == "assumed" and not is_in_hours(room, now, config):
+    elif room.source == "assumed" and not is_in_hours(room, now, config, state):
         was_off = last is None or last.target == 0
         if previous_level is not None:
             was_off = previous_level == 0
@@ -388,7 +388,7 @@ def reconcile_light(
                 return False
             if (
                 rs.occupancy != "vacant"
-                or (room.source == "assumed" and effectively_home and is_in_hours(room, now, config))
+                or (room.source == "assumed" and effectively_home and is_in_hours(room, now, config, state))
             ):
                 # A first snapshot describes the physical level, even while a lamp is fading.
                 held_level = report.level if report.level is not None else level

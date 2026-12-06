@@ -11,6 +11,17 @@ from dls.state import (
     PersistedState,
     VacancySnapshot,
 )
+from dls import vacation
+
+
+def hours_end(
+    room: RoomConfig, day, config: HouseConfig, state: PersistedState | None, now: datetime,
+) -> datetime:
+    """The end of the room's `hours` window on `day`, shifted by the Vacation Pattern offset of `now` (spec 7.8)."""
+    assert room.hours is not None
+    end = resolve_time_expr(room.hours[1], day, config.wake_workday, config.wake_weekend, location=config.location)
+    enabled = state is not None and state.house.vacation_pattern
+    return vacation.shift_off(end, vacation.offset_minutes(now, config, enabled), config)
 
 
 def in_night_glide_window(
@@ -140,8 +151,8 @@ def effective_off_delay(
     return profile.off_delay
 
 
-def is_in_hours(room: RoomConfig, now: datetime, config: HouseConfig) -> bool:
-    """Check whether local time now is inside an assumed room's hours."""
+def is_in_hours(room: RoomConfig, now: datetime, config: HouseConfig, state: PersistedState | None = None) -> bool:
+    """Check whether local time now is inside an assumed room's hours (end shifted by the Vacation Pattern)."""
     if room.hours is None:
         return False
     loc = config.location
@@ -150,9 +161,7 @@ def is_in_hours(room: RoomConfig, now: datetime, config: HouseConfig) -> bool:
     start_dt = resolve_time_expr(
         room.hours[0], d, config.wake_workday, config.wake_weekend, location=loc
     )
-    end_dt = resolve_time_expr(
-        room.hours[1], d, config.wake_workday, config.wake_weekend, location=loc
-    )
+    end_dt = hours_end(room, d, config, state, now)
     if end_dt <= start_dt:
         # Handle overnight hours if configured
         return local_now >= start_dt or local_now < end_dt
@@ -160,16 +169,14 @@ def is_in_hours(room: RoomConfig, now: datetime, config: HouseConfig) -> bool:
 
 
 def end_fade_window(
-    room: RoomConfig, now: datetime, config: HouseConfig,
+    room: RoomConfig, now: datetime, config: HouseConfig, state: PersistedState | None = None,
 ) -> tuple[datetime, datetime] | None:
     if room.hours is None:
         return None
     duration = config.profiles[room.profile].end_fade
     local = now.astimezone(config.location.tz)
     for day in (local.date(), local.date() - timedelta(days=1)):
-        start = resolve_time_expr(
-            room.hours[1], day, config.wake_workday, config.wake_weekend, location=config.location,
-        )
+        start = hours_end(room, day, config, state, now)
         if start <= local < start + duration:
             return start, start + duration
     return None
@@ -210,15 +217,9 @@ def expire_assumed_overrides(
         return []
     profile = config.profiles[room.profile]
     local_now = now.astimezone(config.location.tz)
-    end = resolve_time_expr(
-        room.hours[1], local_now.date(), config.wake_workday, config.wake_weekend,
-        location=config.location,
-    ) if room.hours is not None else None
+    end = hours_end(room, local_now.date(), config, state, now) if room.hours is not None else None
     if end is not None and local_now < end:
-        end = resolve_time_expr(
-            room.hours[1], local_now.date() - timedelta(days=1),
-            config.wake_workday, config.wake_weekend, location=config.location,
-        )
+        end = hours_end(room, local_now.date() - timedelta(days=1), config, state, now)
     cleared: list[int] = []
     for lt in room.lights:
         ov = state.overrides.get(lt.id)

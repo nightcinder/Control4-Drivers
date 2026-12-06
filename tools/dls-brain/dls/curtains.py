@@ -1,21 +1,23 @@
-"""Curtain module (docs/presence-night-rewrite-spec.md v4.3, sections 7.6 and 7.7, OR17, OR19).
+"""Curtain module (docs/presence-night-rewrite-spec.md v4.4, sections 7.6 and 7.7, OR17, OR19, OR22, OR23, OR28).
 
 Pure: no wall-clock calls, no I/O. The brain feeds it reported levels, send receipts, refusals and the Open-Meteo
 sample, and asks for the commands due at `now`. A curtain's openness (0 closed .. 100 open) is sent as the Control4
 level, 1:1.
 
 Target, worked out on every step:
-0. after a process start, until the first Open-Meteo reading: no target, nothing is sent (6 h at most);
 1. a hand hold is active: no target, nothing is sent;
 2. before `open_at` or from `close_at`: closed (0), and the glare state clears;
 3. glare tripped: `glare_position`;
 4. otherwise open (100).
 
 Glare is `cos(sun azimuth - facing) * cos(sun elevation) * DNI / 1000` with the sun at least 3 degrees up and in
-front of the window. It trips at the threshold and releases under 0.8 x the threshold.
+front of the window. It trips at the threshold and releases under 0.8 x the threshold. With no usable Open-Meteo
+reading (none yet, or the newest older than 6 h) the open and close times still run; only the glare state is frozen
+as it is (OR22).
 
-A hand move is an exact 0 or 100 report that differs from the current target, outside the 60 s guard window after
-a send receipt. Every other report is feedback.
+A hand move is an exact 0 or 100 report that differs from the current target and from the previous report, outside
+the 240 s guard window after a send receipt (the SwitchBot driver's follow-up chase). Every other report is
+feedback; `-` (unknown) resets the previous report. The module raises no alert; it only logs (OR23).
 
 One command per curtain may be pending (queued, no receipt yet). It is recorded as sent at its receipt, expires
 after 2 min, and is cleared by a refusal, a link drop, Automation off or Curtain Automation off.
@@ -34,13 +36,15 @@ from dls.config import CurtainConfig, HouseConfig
 from dls.curve import resolve_time_expr
 from dls.state import CurtainPersistedState, PersistedState
 
-GUARD_WINDOW = timedelta(seconds=60)  # after a send receipt an endpoint report may be the old position (OR19)
+# After a send receipt the SwitchBot driver publishes the target at once, then chases the real position for up to
+# about 190 s (0.8 + 6 + 30 x (4 + r) s). Reports in this window are feedback (spec 7.6 v4.4, W6).
+GUARD_WINDOW = timedelta(seconds=240)
 PENDING_EXPIRY = timedelta(minutes=2)  # a command with no send receipt by then is dropped and decided again
 HAND_LEVELS = (0, 100)  # the owner moves a curtain by hand only to fully closed or fully open (OR19 item 5)
 MIN_SUN_ELEVATION = 3.0
 RELEASE_RATIO = 0.8
-WEATHER_MAX_AGE = timedelta(hours=6)
-CLEAR_SKY_DNI = 1000.0  # DNI taken when the Open-Meteo data is older than 6 h
+WEATHER_MAX_AGE = timedelta(hours=6)  # an older reading counts as no reading (OR22)
+NO_ID = "not wired: no Control4 id in house.yaml"
 
 
 @dataclass(frozen=True)
@@ -125,7 +129,8 @@ class _Pending:
 
 @dataclass
 class _Volatile:
-    reported: int | None = None  # last valid reported level; None until the first report after the start
+    reported: int | None = None  # previous valid reported level; None at the start and after a `-` report
+    baseline: bool = False  # the first valid report after the start is the baseline, never a hand move
     pending: _Pending | None = None  # the one queued command waiting for its send receipt
     receipt_at: datetime | None = None  # the last send receipt (start of the guard window)
     status: CurtainStatus = field(default_factory=CurtainStatus)
@@ -149,7 +154,7 @@ class CurtainModule:
             name: _Volatile(receipt_at=state.curtains[name].last_sent_time) for name in self.curtains
         }
         self._weather: tuple[datetime, float] | None = None
-        self._started_at: datetime | None = None  # this module's first step (the process start, spec 7.6)
+        self._unwired_logged: set[str] = set()
         self.log: list[tuple[datetime, dict]] = []  # drained by the diagnostic log (Loki `curtain` stream)
         self.dirty = False  # a saved fact changed (a send, a hold start or end): the brain saves at once
 
@@ -232,8 +237,9 @@ class CurtainModule:
         if vol is None or st is None:
             return
         if level is None:
-            # `-`: the proxy has no level. The next report is a new baseline.
+            # `-` (the proxy's -1, unknown): never a hand move; the previous report is reset (spec 7.6).
             vol.reported = vol.status.level = None
+            self._record(now, name, event="report", level="-")
             return
         checked = valid_level(level)
         if checked is None:
@@ -241,13 +247,17 @@ class CurtainModule:
             return
         previous, vol.reported = vol.reported, checked
         vol.status.level = checked
-        if previous is None or checked == previous:
-            return
+        first, vol.baseline = not vol.baseline, True
         target = vol.status.target
+        if target is not None and checked != target:
+            # Logged, never alerted (OR23): the curtain is not at the level DLS wants.
+            self._record(now, name, event="report", level=checked, target=target)
+        if first or checked == previous:
+            return  # the start-up baseline, or a repeat: feedback
         if checked not in HAND_LEVELS or target is None or checked == target:
             return  # feedback: an interior level, the target itself, or no target yet
         if vol.receipt_at is not None and now - vol.receipt_at <= GUARD_WINDOW:
-            return  # feedback: the old position echoed before the curtain starts to travel
+            return  # feedback: the driver's target echo and follow-up chase after a send
         if vol.pending is not None:
             return  # feedback: a command is on its way and its receipt is still due
         if self.shadow:
@@ -292,13 +302,10 @@ class CurtainModule:
         return float(sun_azimuth(observer, now)), float(sun_elevation(observer, now))
 
     def dni(self, now: datetime) -> float | None:
-        """The DNI in use, or None while waiting for the first reading after a process start (M1). Data older than
-        6 h is clear sky. With no reading 6 h after the start, the start counts as the age of the data."""
-        if self._weather is None:
-            started = self._started_at if self._started_at is not None else now
-            return CLEAR_SKY_DNI if now - started >= WEATHER_MAX_AGE else None
-        if now - self._weather[0] > WEATHER_MAX_AGE:
-            return CLEAR_SKY_DNI
+        """The DNI of the usable reading, or None when there is none: no reading yet, or the newest is older than
+        6 h (OR22). Without one only glare waits; the open and close times still run."""
+        if self._weather is None or now - self._weather[0] > WEATHER_MAX_AGE:
+            return None
         return self._weather[1]
 
     @staticmethod
@@ -319,8 +326,6 @@ class CurtainModule:
         switch or Curtain Automation is Off. In shadow nothing is returned and the would-be command is logged."""
         if not self.curtains:
             return []
-        if self._started_at is None:
-            self._started_at = now
         gate_open = gate_open and (self.shadow or self.linked)
         commands: list[CurtainCommand] = []
         azimuth, elevation = self.sun_position(now)
@@ -338,22 +343,20 @@ class CurtainModule:
                 st.last_sent = st.last_sent_time = None
                 self.dirty = True
             status = vol.status
-            if dni is None:
-                changed = status.reason != "weather_wait"
-                status.target, status.reason, status.hold_end, status.dni = None, "weather_wait", st.hold_end, None
-                status.sun_azimuth, status.sun_elevation, status.glare_index = azimuth, elevation, 0.0
-                if changed:
-                    self._record(now, name, event="target", target=None, reason="weather_wait")
-                continue
             opens, closes = self.bounds(cfg, self._local(now).date())
-            index = self.glare_index(cfg, azimuth, elevation, dni)
+            index = self.glare_index(cfg, azimuth, elevation, dni) if dni is not None else 0.0
             night = now < opens or now >= closes
+            glare_before = st.glare
             if night:
                 st.glare = False
+            elif dni is None:
+                pass  # no usable reading: the glare state is frozen as it is (OR22, W5)
             elif st.glare:
                 st.glare = index >= RELEASE_RATIO * cfg.glare_threshold
             else:
                 st.glare = index >= cfg.glare_threshold
+            if st.glare != glare_before:
+                self.dirty = True  # the glare state is saved when it changes (spec 7.6 restart)
             if night:
                 target, reason = 0, "night"
             elif st.glare:
@@ -367,9 +370,15 @@ class CurtainModule:
             status.sun_azimuth, status.sun_elevation = azimuth, elevation
             if changed:
                 self._record(now, name, event="target", target=target, reason="hand_hold" if held else reason,
-                             computed=reason, glare_index=round(index, 3), dni=round(dni, 1))
+                             computed=reason, glare_index=round(index, 3),
+                             dni=None if dni is None else round(dni, 1), glare_frozen=int(dni is None and not night))
+            if cfg.id is None and name not in self._unwired_logged:
+                self._unwired_logged.add(name)
+                self._record(now, name, event="unwired", reason=NO_ID)  # logged once, not alerted (OR23)
             if held or not gate_open or target == st.last_sent:
                 continue
+            if cfg.id is None and not self.shadow:
+                continue  # not wired: nothing can reach this curtain
             if self.shadow:
                 self._record(now, name, event="command", would=1, kind=command_kind(target), value=target,
                              reason=reason)

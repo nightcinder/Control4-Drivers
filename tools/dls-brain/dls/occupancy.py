@@ -386,6 +386,21 @@ class OccupancyManager:
             clear_room_overrides(room, self.state)
             self._publish(room.id, now, rs.occupancy, "vacant")
 
+    def wake_claim(self, room: RoomConfig, now: datetime) -> bool:
+        """A wake session opens with the sleeper seen (spec 7.3, OR21): the room becomes `people` with no on-edge
+        and no light command of its own (the wake sends the light). Returns whether the room is `people`."""
+        rs = self.state.rooms[room.id]
+        if room.id not in self.core_room_ids or not self.core.wake_claim(room.id, now.timestamp()):
+            return rs.occupancy == "people"
+        if rs.occupancy != "people":
+            rs.occupancy = "people"
+            rs.since = now
+            rs.last_people_time = now
+            rs.clearing_delay = None
+            rs.arrival_end_time = None
+            self._publish(room.id, now, "people", self.core.verdict(room.id).reason)
+        return True
+
     def enter_fallback(
         self, room: RoomConfig, now: datetime, current_levels: dict[int, int],
     ) -> list[OccupancyTransition]:
@@ -402,7 +417,7 @@ class OccupancyManager:
             rs.robot_gone_time = None
             return []
         eff_home = self.effectively_home()
-        in_hrs = is_in_hours(room, now, self.config)
+        in_hrs = is_in_hours(room, now, self.config, self.state)
         wake_active, _, _ = self.wake_window(room, now)
         old = rs.occupancy
         if in_hrs and eff_home:
@@ -529,7 +544,7 @@ class OccupancyManager:
         """Evaluate assumed room occupancy (hours, wake, effectively Home)."""
         rs = self.state.rooms[room.id]
         eff_home = self.effectively_home()
-        in_hrs = is_in_hours(room, now, self.config)
+        in_hrs = is_in_hours(room, now, self.config, self.state)
         wake_active, wake_start, _ = self.wake_window(room, now)
         old_occ = rs.occupancy
         events: list[OccupancyTransition] = []

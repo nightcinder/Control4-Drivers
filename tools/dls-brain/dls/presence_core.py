@@ -13,7 +13,9 @@ Rules:
 - A sensor is down when its link is down (or never came up), when a declared entity is missing from its device, or
   when a declared entity reads unknown. A down sensor gives no on, no hold and no release. A room whose sensors
   are all down keeps its present state for GRACE_S (reason `link_down` / `unknown`), then enters fallback mode
-  (`to_fallback`). When a sensor returns the room goes straight back to sensor rules (`to_sensor`).
+  (`to_fallback`). When a sensor returns and is ready (every declared entity has reported a known value on the new
+  connection) the room goes back to sensor rules (`to_sensor`). A declared entity that has not reported
+  READY_CEILING_S after the link-up keeps the sensor down (alerted) and the room in fallback (spec 4.4 v4.4).
 - The only timer is that drop grace. `tick()` never emits an on.
 """
 
@@ -25,6 +27,7 @@ from typing import Callable
 SENSOR_CLASSES = ("xy", "nopos", "nopos-nopir")
 GRACE_S = 180.0
 STARTUP_CEILING_S = 30.0  # a sensor not connected by then is down (v8 start-up wait)
+READY_CEILING_S = 30.0  # a connected sensor whose declared entity has not reported by then is still down (4.4)
 
 
 class _Unseen:
@@ -82,6 +85,7 @@ class _Sensor:
         self.link = "unseen"
         self.missing: set[str] = set()
         self.values: dict[str, object] = {}
+        self.up_at: float | None = None  # when this connection came up
         self.reset()
 
     def roles(self) -> list[str]:
@@ -111,6 +115,18 @@ class _Sensor:
     @property
     def down(self) -> bool:
         return self.link != "up" or bool(self.missing) or self.unknown
+
+    @property
+    def ready(self) -> bool:
+        """Up, and every declared entity has reported a known value on this connection."""
+        return not self.down and not any(v is UNSEEN for v in self.values.values())
+
+    def not_ready_since(self, t: float) -> bool:
+        """Connected, but a declared entity has not reported READY_CEILING_S after the link-up."""
+        return (
+            self.link in ("up", "connecting") and self.up_at is not None and t - self.up_at >= READY_CEILING_S
+            and any(v is UNSEEN for v in self.values.values())
+        )
 
     def can_turn_on(self, role: str) -> bool:
         # PIR rises always; a presence rise only for classes with a presence on path (never `xy`).
@@ -153,6 +169,7 @@ class PresenceCore:
         self._began = False
         self._began_at: float | None = None
         self._capability: set[str] = set()
+        self._now: float | None = None
 
     # ------------------------------------------------------------------ inputs
     def begin(self, t: float) -> None:
@@ -208,6 +225,16 @@ class PresenceCore:
         room = self._rooms.get(room_id)
         return self._resume(room, lights_on, t) if room is not None else []
 
+    def wake_claim(self, room_id: str, t: float) -> bool:
+        """A wake session opens (spec 7.3, OR20, OR21): a started room in sensor mode whose up sensors report presence
+        now is occupied, so its lit period starts without an edge. Returns whether the room is now lit."""
+        room = self._rooms.get(room_id)
+        if room is None or not room.started or room.mode != "sensor":
+            return False
+        if not room.lit and self._present(room) is not None:
+            room.lit = True
+        return room.lit
+
     def on_binary(self, sensor: str, entity: str, value: bool | None, t: float) -> list[Edge]:
         edges: list[Edge] = []
         st = self._sensors.get(sensor)
@@ -216,6 +243,7 @@ class PresenceCore:
             return edges
         if st.link == "down" or st.link == "unseen" or st.missing:
             return edges
+        self._now = t
         if st.link == "connecting":
             st.link = "up"  # a state before the inventory: the connect is usable
         value = None if value is None else bool(value)
@@ -245,7 +273,11 @@ class PresenceCore:
         if st is None:
             return edges
         cap = f"presence_capability_missing{{sensor={sensor}}}"
+        self._now = t
+        if up and (entities is None or st.link != "connecting"):
+            st.up_at = t
         if not up:
+            st.up_at = None
             st.link = "down"
             st.missing = set()
             st.reset()
@@ -285,6 +317,7 @@ class PresenceCore:
         """Expire the start-up ceiling, then advance the drop grace (`grace=False` skips it, so the caller can
         start rooms before a grace that ran out during a long gap between steps). Never emits an on."""
         edges: list[Edge] = []
+        self._now = t
         self._expire_unseen(t)
         if not grace:
             return edges
@@ -357,6 +390,8 @@ class PresenceCore:
     def _alert_down(self, st: _Sensor) -> bool:
         # A sensor not connected by the start-up ceiling is down for the room logic, but it is reported from boot
         # (the runtime holds the alert back during its own start-up grace).
+        if self._now is not None and st.not_ready_since(self._now):
+            return True  # a declared entity never reported on this connection: still down (spec 4.4)
         return st.down and (st.link != "unseen" or self._began)
 
     def _up_sensors(self, room: _Room) -> list[_Sensor]:
@@ -418,8 +453,9 @@ class PresenceCore:
         return []
 
     def _maybe_return(self, room: _Room, t: float) -> list[Edge]:
-        """In fallback mode: any sensor of the room back up returns it to sensor rules."""
-        if room.mode == "fallback" and self._up_sensors(room):
+        """In fallback mode: a sensor of the room back up and ready returns it to sensor rules (spec 4.4, Fable
+        MINOR 1). Until then no value of the new connection counts and the room stays in fallback."""
+        if room.mode == "fallback" and any(st.ready for st in self._up_sensors(room)):
             room.mode = "sensor"
             room.lit = False
             room.down_since = None

@@ -32,7 +32,7 @@ from dls.feedback import (
     reported_target,
     within_periodic_fade,
 )
-from dls.model import away_lamp_active, desired, desired_cct, wake_desired_level
+from dls.model import away_lamp_active, desired, desired_cct
 from dls.occupancy import OccupancyEvent, OccupancyManager, OccupancyTransition
 from dls.override import clear_room_overrides, end_fade_window, night_glide_target, snapshot_valid
 from dls.sender import (
@@ -54,9 +54,7 @@ from dls.state import (
 
 LOGGER = logging.getLogger(__name__)
 SAVE_INTERVAL = timedelta(minutes=1)
-WAKE_QUIET = timedelta(minutes=15)
-WAKE_FADE = timedelta(minutes=5)
-WAKE_LATE_START = timedelta(hours=1)
+WAKE_FADE = timedelta(minutes=5)  # the wake early-end fade (spec 7.3)
 RADIATION_TO_LUX = 110.0  # outdoor lux per W/m2 of shortwave radiation (spec 7.4)
 
 
@@ -148,6 +146,13 @@ class AutomationEvent:
 
 
 @dataclass(frozen=True)
+class VacationPatternEvent:
+    """The actuator's Vacation Pattern switch (`V <on|off>`, spec 7.7, 7.8). Absent: Off."""
+
+    enabled: bool
+
+
+@dataclass(frozen=True)
 class LinkDownEvent:
     pass
 
@@ -178,6 +183,7 @@ BrainEvent = Union[
     LightReportEvent,
     SceneEvent,
     AutomationEvent,
+    VacationPatternEvent,
     LinkDownEvent,
     AckEvent,
     SnapEvent,
@@ -237,7 +243,7 @@ class Brain:
         else:
             self.state = PersistedState()
 
-        owned_rooms = {rid for rid, room in config.rooms.items() if room.enabled and (config.shadow or room.owner == "brain")}
+        owned_rooms = {rid for rid, room in config.rooms.items() if room.enabled}  # one whole-house switch (7.9)
         owned_lights = set(config.watched_light_ids)
         self.watched_lights = owned_lights
         self._watched_ids = tuple(sorted(owned_lights))
@@ -258,6 +264,10 @@ class Brain:
         self._started_at: datetime | None = restarted_at
         self._started_rooms: set[str] = set()
         self._unlit_at_start: set[str] = set()
+        # Sensor-room wake (spec 7.3, OR21): rooms the wake drove while `people` this session, and rooms that just
+        # started (or returned from fallback) whose live presence is checked once against an open session.
+        self._wake_people: set[str] = set()
+        self._wake_check_rooms: set[str] = set()
         self.sensor_rooms = tuple(rid for rid, room in config.rooms.items() if rid in owned_rooms and room.source == "sensor")
         self.assumed_rooms = tuple(rid for rid, room in config.rooms.items() if rid in owned_rooms and room.source == "assumed")
         self.daylight_rooms = tuple(
@@ -303,6 +313,18 @@ class Brain:
         self.sender = Sender(config, self.state, self.volatile)
         self._last_saved_snapshot: dict | None = None
         self._last_save_check: datetime | None = None
+        self._last_save_marks: tuple | None = None
+
+    def _save_marks(self) -> tuple:
+        """What forces an immediate save (spec 4.3 v4.4): each room's occupancy, its start and fallback mode, and
+        every hold. A change of any of them is written at once, not at the next once-a-minute save."""
+        rooms = tuple(
+            (rid, rs.occupancy, rs.since, rs.clearing_delay, rs.fallback_since, rs.wake_session_day,
+             rs.wake_ended_day, rs.wake_early_end_start)
+            for rid, rs in sorted(self.state.rooms.items())
+        )
+        holds = tuple(sorted((lid, ov.kind, ov.set_time, ov.level) for lid, ov in self.state.overrides.items()))
+        return rooms, holds
 
     def _next_curtain_seq(self) -> int:
         self.volatile.cmd_seq += 1
@@ -342,11 +364,12 @@ class Brain:
     def alerts(self) -> list[str]:
         alerts = [alert for alert in (self._state_read_alert, self._state_write_alert) if alert is not None]
         alerts.extend(sorted(self.occupancy.alerts))
+        alerts.extend(self.sender.alerts)  # "<light name> not responding" / "refused" (spec 7.10)
         away = not self.occupancy.effectively_home()
         for lid in sorted(self._unknown_writes):
             room = self.config.rooms[self.config.lights_by_id[lid].room_id]
             if away or (room.source == "sensor" and self.state.rooms[room.id].occupancy == "vacant"):
-                alerts.append(f"Light {lid} unknown writer")
+                alerts.append(f"{self.config.light_name(lid)} unknown writer")
         return alerts
 
     @property
@@ -534,6 +557,8 @@ class Brain:
             elif isinstance(ev, OutdoorEstimateEvent):
                 self.daylight.update_estimate(ev.measured_at, ev.shortwave_radiation * RADIATION_TO_LUX)
                 self.curtains.update_weather(ev.measured_at, ev.direct_normal_irradiance)
+            elif isinstance(ev, VacationPatternEvent):
+                self.state.house.vacation_pattern = bool(ev.enabled)
             elif isinstance(ev, CurtainAutomationEvent):
                 self.curtains.set_switch(ev.enabled, now)
             elif isinstance(ev, CurtainReportEvent):
@@ -567,7 +592,18 @@ class Brain:
                     self.volatile.kelvin_ranges[ev.light_id] = (ev.min_k, ev.max_k)
             elif isinstance(ev, LightReportEvent):
                 self._log_writer(ev.report, now)
-                handle_light_report(ev.report, now, self.config, self.state, self.volatile)
+                if (not self._has_snapshot or self._reconcile_next_snapshot) and (
+                    ev.report.light_id not in self.state.last_level_cmds
+                ):
+                    # WATCH feedback before the reconcile SNAP, for a light with no saved command, is not a hand:
+                    # the SNAP that follows carries its level and the reconcile decides on it (spec 4.3).
+                    previous = self.volatile.latest_reports.get(ev.report.light_id)
+                    if ev.report.light_id in self.watched_lights and (
+                        previous is None or ev.report.reported_at >= previous.reported_at
+                    ):
+                        self.volatile.latest_reports[ev.report.light_id] = ev.report
+                else:
+                    handle_light_report(ev.report, now, self.config, self.state, self.volatile)
             elif isinstance(ev, SceneEvent):
                 levels = handle_scene_event(
                     ev.room_key, ev.scene_name, now, self.config, self.state, self.volatile,
@@ -660,9 +696,11 @@ class Brain:
         commands.extend(self.sender.process_confirm_timeouts(now))
 
         curtain_commands = self.curtains.step(now, gate_open=self._curtain_gate())
+        marks = self._save_marks()
+        changed, self._last_save_marks = marks != self._last_save_marks, marks
         if self.state_path is not None and (
             self._last_save_check is None or now - self._last_save_check >= SAVE_INTERVAL
-            or self.curtains.dirty
+            or self.curtains.dirty or changed
         ):
             self.save()
             self._last_save_check = now
@@ -740,6 +778,7 @@ class Brain:
                 continue
             room = self.config.rooms[rid]
             self._started_rooms.add(rid)
+            self._wake_check_rooms.add(rid)
             self.state.rooms[rid].fallback_since = None  # a room starts in sensor mode; the core re-enters fallback
             lights_on = any(levels.get(lt.id, 0) > 0 for lt in room.lights)
             self.occupancy.start_room(room, lights_on, now, self._saved_clearing.get(rid))
@@ -771,6 +810,7 @@ class Brain:
                 light, now, self.config, rs.occupancy, daylight_factor=fac, is_light_on=level > 0,
                 walk_in_level=rs.walk_in_level, robot_dark_latch=rs.robot_dark_latch,
                 effectively_home=self.occupancy.effectively_home(), wake_start=wake_start,
+                vacation_pattern=self.state.house.vacation_pattern,
             )
             if tgt.level != level:
                 self._emit(
@@ -782,25 +822,13 @@ class Brain:
         return any(self.sender.current_known_level(lt.id) > 0 for lt in room.lights)
 
     def _settle_vacant(self, room: RoomConfig, now: datetime, commands: list[Command], trans: str) -> set[int]:
-        """The vacancy transition: lights fade off, or settle at the wake level while a wake session is open."""
-        profile = self.config.profiles[room.profile]
+        """The vacancy transition: lights fade off. No wake light is ever kept in a vacant room (OR21)."""
         commanded: set[int] = set()
-        session = self._sensor_wake_session(
-            room, now, self._local_now(now), self.occupancy.effectively_home(),
-        )
         for lt in room.lights:
             self.volatile.unadopted_lights.discard(lt.id)
             self.volatile.startup_off_lights.discard(lt.id)
             curr = self.sender.current_known_level(lt.id)
-            if session is not None:
-                # Wake session open: vacancy settles at the wake level, not off.
-                tgt = min(
-                    wake_desired_level(room, now, session[0], self.config),
-                    lt.max_level, profile.max_level,
-                )
-                if curr > tgt and self._emit(commands, lt, tgt, trans, now):
-                    commanded.add(lt.id)
-            elif curr > 0:
+            if curr > 0:
                 if self._emit(commands, lt, 0, trans, now):
                     commanded.add(lt.id)
         return commanded
@@ -842,6 +870,7 @@ class Brain:
         """A sensor is back: straight to sensor rules by the start-up rule of 4.3."""
         self.state.rooms[room.id].fallback_since = None
         self.occupancy.resume_room(room, self._lights_on(room), now)
+        self._wake_check_rooms.add(room.id)
         self._fade_off_unlit(room, now, commands)
 
     def _step_sensor_room(
@@ -944,8 +973,25 @@ class Brain:
             ):
                 occ_events.append(OccupancyTransition(room.id, "vacant", "people", "automation_on"))
 
+        wake_session = (
+            self._wake_session(room, now, self.occupancy.effectively_home())
+            if self.occupancy.room_mode(room) == "sensor" else None
+        )
         for oev in occ_events:
-            if oev.new_state == "people" and oev.old_state in ("vacant", "robot"):
+            if oev.new_state == "people" and wake_session is not None and oev.old_state in ("vacant", "robot", "clearing"):
+                # A walk-in or return inside an open wake session (spec 7.3, W2): the lights go to the wake level for
+                # this moment by one 30 s fade, with no replay of missed steps; the ramp then goes on on the clock.
+                rs.snapshot = None
+                for lt in room.lights:
+                    if lt.id in self.state.overrides:
+                        continue
+                    tgt_lvl = self._wake_moment_level(room, lt, now, wake_session)
+                    present = expected_level_at(lt.id, now, self.state, self.volatile, shadow=self.config.shadow)
+                    if tgt_lvl - present >= 1 and self._emit(
+                        commands, lt, tgt_lvl, "return", now, ignore_dead_band=True,
+                    ):
+                        commanded_lights.add(lt.id)
+            elif oev.new_state == "people" and oev.old_state in ("vacant", "robot"):
                 # Check grace restore first (spec 6)
                 if oev.old_state == "vacant" and snapshot_valid(rs.snapshot, now):
                     snap = rs.snapshot
@@ -1095,7 +1141,15 @@ class Brain:
         if self.occupancy.core.room_down_since(room.id) is not None:
             return
 
-        # Steady-state drift / on-from-off / night-glide while occupied
+        # Steady-state drift / on-from-off / night-glide while occupied. During the off delay (`clearing`) nothing
+        # rises: no on-from-off and no upward drift; downward drift and the night glide still run (OR24, spec 4.2).
+        clearing = rs.occupancy == "clearing"
+        # While the wake drives an occupied room it takes over from the curve: no curve drift or on-from-off (7.3).
+        # A release mid-session hands the light to the early-end fade later in this step, not to curve drift.
+        wake_driving = (
+            (wake_session is not None and (rs.occupancy == "people" or room.id in self._wake_people))
+            or rs.wake_early_end_start is not None
+        )
         if rs.occupancy in ("people", "clearing"):
             any_zero = any(
                 self.sender.current_known_level(lt.id) == 0
@@ -1126,6 +1180,10 @@ class Brain:
                     continue
 
                 curr = self.sender.current_known_level(lt.id)
+                if wake_driving:
+                    if (kelvin := self._desired_colour(lt, now)) is not None and curr > 0:
+                        commands.extend(self.sender.send_colour_drift(lt, kelvin, now))
+                    continue
                 tgt = desired(
                     lt,
                     now,
@@ -1144,7 +1202,7 @@ class Brain:
                         or on_from_off_ready
                     )
                     if (
-                        tgt.level > 0 and allow_on
+                        tgt.level > 0 and allow_on and not clearing
                         and lt.id not in self.volatile.pending_re_on
                         and lt.id not in self.volatile.startup_off_lights
                     ):
@@ -1165,94 +1223,137 @@ class Brain:
                     )
                     if abs(tgt.level - curr) >= 1 and (
                         last_dt is None or (now - last_dt) >= DRIFT_INTERVAL
-                    ) and (not warming_up or tgt.level > curr):
+                    ) and (not warming_up or tgt.level > curr) and not (clearing and tgt.level > curr):
                         step_lvl = next_drift_level(curr, tgt.level)
                         if step_lvl != curr:
                             self._emit(commands, lt, step_lvl, "drift", now)
                     if (kelvin := self._desired_colour(lt, now)) is not None:
                         commands.extend(self.sender.send_colour_drift(lt, kelvin, now))
 
-    def _sensor_wake_session(
-        self, room: RoomConfig, now: datetime, local_now: datetime, eff_home: bool,
-    ) -> tuple[datetime, datetime] | None:
-        """(ramp start, wake time) while a sensor-room wake session is open (spec 8.3 v8)."""
+    def _wake_session(
+        self, room: RoomConfig, now: datetime, eff_home: bool,
+    ) -> tuple[datetime, datetime, datetime] | None:
+        """(ramp start, wake time, hold_until) while a sensor-room wake session is open (spec 7.3, OR21): a listed
+        day, effectively Home, from the ramp start to `hold_until`, and not ended today. No side effects."""
         if room.wake is None or room.source != "sensor" or not eff_home:
             return None
-        _, start, _ = self.occupancy.wake_window(room, now)
-        if start is None:
+        _, start, hold = self.occupancy.wake_window(room, now)
+        if start is None or hold is None or not start <= now < hold:
             return None
-        rs = self.state.rooms[room.id]
-        today = local_now.date().isoformat()
-        wake_dt = start + room.wake.ramp
-        if rs.wake_ended_day == today or now < start:
+        if self.state.rooms[room.id].wake_ended_day == self._local_now(now).date().isoformat():
             return None
-        if rs.wake_session_day != today:
-            if now >= wake_dt + WAKE_LATE_START:
-                return None
-            rs.wake_session_day = today
-        return start, wake_dt
+        return start, start + room.wake.ramp, hold
+
+    def _wake_moment_level(
+        self, room: RoomConfig, light: LightConfig, now: datetime, session: tuple[datetime, datetime, datetime],
+    ) -> int:
+        """The wake level for this moment: the clock level during the ramp, the wake level after it (spec 4.3)."""
+        assert room.wake is not None
+        profile = self.config.profiles[room.profile]
+        level = min(room.wake.level, light.max_level, profile.max_level)
+        elapsed = now - session[0]
+        if elapsed >= room.wake.ramp or room.wake.ramp <= timedelta(0):
+            return level
+        return round_half_up(level * (elapsed / room.wake.ramp))
 
     def _step_sensor_wake(
         self, room: RoomConfig, now: datetime, local_now: datetime,
         commands: list[Command], eff_home: bool,
     ) -> None:
+        """Wake in an occupied room only (spec 7.3, OR21). The ramp runs while the room is `people`; a release
+        during the session ends the wake light with the 5 min early-end fade; a vacant room gets nothing."""
         assert room.wake is not None
         rs = self.state.rooms[room.id]
         today = local_now.date().isoformat()
-        vacant = rs.occupancy == "vacant"
+        rs.wake_quiet_since = None  # the v8 quiet end is removed (v4.4)
+        people = rs.occupancy == "people"
 
         if rs.wake_early_end_start is not None:
             fade_start = rs.wake_early_end_start
-            if not vacant or now >= fade_start + WAKE_FADE:
+            returned = people and self._wake_session(room, now, eff_home) is not None
+            if returned or now >= fade_start + WAKE_FADE:
                 rs.wake_early_end_start = None
                 rs.wake_early_end_level = None
             else:
-                self._send_room_fade(room, now, "wake", fade_start, fade_start + WAKE_FADE, commands)
-            return
-
-        session = self._sensor_wake_session(room, now, local_now, eff_home)
-        if session is None:
-            rs.wake_quiet_since = None
-            if not eff_home and rs.wake_session_day == today and rs.wake_ended_day != today:
-                # Away ends the session (spec 8.3): early-end fade if the room is quiet and lit.
-                self._end_sensor_wake(room, now, now, today, commands)
-            return
-
-        start, wake_dt = session
-        if now >= wake_dt and vacant:
-            if rs.wake_quiet_since is None:
-                rs.wake_quiet_since = max(wake_dt, rs.since) if rs.since is not None else wake_dt
-            expiry = rs.wake_quiet_since + WAKE_QUIET
-            if now >= expiry:
-                clear_room_overrides(room, self.state)
-                self._end_sensor_wake(room, now, expiry, today, commands)
+                self._send_wake_early_end(room, now, commands)
                 return
-        else:
-            rs.wake_quiet_since = None
 
-        if vacant:
-            for lt in room.lights:
-                if lt.id in self.state.overrides:
-                    continue
-                step = self.sender.wake_target(lt, now, start, room.wake.ramp, room.wake.level)
-                if step is not None:
-                    level, ms = step
-                    self._emit(commands, lt, level, "wake", now, explicit_fade_ms=ms)
-
-    def _end_sensor_wake(
-        self, room: RoomConfig, now: datetime, fade_start: datetime, today: str,
-        commands: list[Command],
-    ) -> None:
-        rs = self.state.rooms[room.id]
-        rs.wake_ended_day = today
-        rs.wake_quiet_since = None
-        if rs.occupancy != "vacant":
+        session = self._wake_session(room, now, eff_home)
+        if session is None:
+            if rs.wake_session_day == today and rs.wake_ended_day != today:
+                # Away (after its debounce) ends the session with the early-end fade if the wake light is on. At
+                # `hold_until` the curve takes over by drift, with no fade-out.
+                rs.wake_ended_day = today
+                if not eff_home and room.id in self._wake_people:
+                    self._start_wake_early_end(room, now, commands)
+            self._wake_people.discard(room.id)
             return
-        curr = max((self.sender.current_known_level(lt.id) for lt in room.lights), default=0)
+
+        claim = room.id in self._wake_check_rooms
+        self._wake_check_rooms.discard(room.id)
+        if rs.wake_session_day != today:
+            # The ramp start: a hand-off hold (light switched off at bedtime) is cleared so the ramp can run. A hold
+            # above 0 is kept (W1). The sleeper seen now makes the room occupied (OR20).
+            rs.wake_session_day = today
+            for lt in room.lights:
+                ov = self.state.overrides.get(lt.id)
+                if ov is not None and (ov.is_off or ov.level <= 0):
+                    del self.state.overrides[lt.id]
+            claim = True
+        if claim and not people:
+            people = self.occupancy.wake_claim(room, now)
+
+        if not people:
+            if room.id in self._wake_people:
+                # Released mid-session (W3): the wake light is not held through the off delay.
+                self._wake_people.discard(room.id)
+                self._start_wake_early_end(room, now, commands)
+            return
+
+        self._wake_people.add(room.id)
+        start = session[0]
+        for lt in room.lights:
+            if lt.id in self.state.overrides:
+                continue
+            step = self.sender.wake_target(lt, now, start, room.wake.ramp, room.wake.level)
+            if step is not None:
+                level, ms = step
+                self._emit(commands, lt, level, "wake", now, explicit_fade_ms=ms)
+
+    def _start_wake_early_end(self, room: RoomConfig, now: datetime, commands: list[Command]) -> None:
+        """The 5 min stepped early-end fade from the current level to 0 (spec 7.3)."""
+        rs = self.state.rooms[room.id]
+        curr = max(
+            (self.sender.current_known_level(lt.id) for lt in room.lights if lt.id not in self.state.overrides),
+            default=0,
+        )
         if curr > 0:
-            rs.wake_early_end_start = fade_start
+            rs.wake_early_end_start = now
             rs.wake_early_end_level = curr
-            self._send_room_fade(room, now, "wake", fade_start, fade_start + WAKE_FADE, commands)
+            self._send_wake_early_end(room, now, commands)
+
+    def _send_wake_early_end(self, room: RoomConfig, now: datetime, commands: list[Command]) -> None:
+        """The 5 min early-end fade from the level at the fade start down to 0, the first step at the release edge.
+        Below 5 points it is one-point steps; step k is sent as its slot opens and ends on its mark, at most 60 s.
+        A light already at or under a step is not raised."""
+        rs = self.state.rooms[room.id]
+        start, top = rs.wake_early_end_start, rs.wake_early_end_level
+        if start is None or not top:
+            return
+        if top >= 5:
+            # Five one-minute steps, the first at the release edge: the v8 stepped fade.
+            self._send_room_fade(room, now, "wake", start, start + WAKE_FADE, commands)
+            return
+        # Under 5 points the v8 fade would wait past the release for its first step; one-point steps start at once.
+        interval = WAKE_FADE / top
+        k = min(top, int((now - start) // interval) + 1)
+        target = top - k
+        mark = start + interval * k
+        fade_ms = round_half_up(max(1.0, min(60.0, (mark - now).total_seconds())) * 1000)
+        for lt in room.lights:
+            if lt.id in self.state.overrides or self.sender.current_known_level(lt.id) <= target:
+                continue
+            self._emit(commands, lt, target, "wake", now, explicit_fade_ms=fade_ms)
 
     def _step_assumed_room(
         self,
@@ -1327,7 +1428,7 @@ class Brain:
                 if now < end:
                     self._send_light_fade(lt, now, "hours_end", ov.end_time, end, commands)
 
-            window = end_fade_window(room, now, self.config)
+            window = end_fade_window(room, now, self.config, self.state)
             if window is not None:
                 for lt in room.lights:
                     self.volatile.unadopted_lights.discard(lt.id)
@@ -1336,7 +1437,7 @@ class Brain:
             for lt in room.lights:
                 active_away_lamp = (
                     room.away_lamp is not None and room.away_lamp.light_id == lt.id
-                    and away_lamp_active(room, now, self.config, eff_home)
+                    and away_lamp_active(room, now, self.config, eff_home, self.state.house.vacation_pattern)
                 )
                 if edge == "away_edge" or (not eff_home and room.away_lamp is not None and room.away_lamp.light_id == lt.id):
                     level = min(room.away_lamp.level, lt.max_level, profile.max_level) if active_away_lamp else 0

@@ -29,6 +29,7 @@ STEP_FAILURE_PREFIX = "DLS2 step failed: "
 # A sensor that has not connected yet is down from the start of the brain (spec 4.3). It is not reported outward
 # for this long, so a restart does not send a down and a back message for every healthy sensor.
 STARTUP_SENSOR_GRACE_S = 30.0
+LIVE_GUARD_MESSAGE = "live mode (`shadow: false`) needs `DLS2_SHADOW_ONLY=0`; set it, or set `shadow: true`"
 REMOVED_ENV = ("DLS2_TRACK_DISTANCE_M", "DLS2_TRACK_WINDOW_S", "UNKNOWN_DEGRADED_SEC", "DEGRADED_VACANT_AFTER")
 
 
@@ -69,6 +70,7 @@ class Runtime:
         self._prepared = False
         self._feedback_lines = 0
         self._shadow_state = None
+        self._guard_refused = False
 
     @classmethod
     def from_env(cls, notify):
@@ -88,6 +90,8 @@ class Runtime:
 
     def prepare(self):
         """Resolve shared devices before the ESPHome client starts its threads."""
+        if self._guard_refused:
+            raise ShadowRequiredError(LIVE_GUARD_MESSAGE)  # refused every time, never started (spec 7.9)
         if self._prepared:
             return
         try:
@@ -96,8 +100,19 @@ class Runtime:
             self._prepared = True
             self.set_alert(f"DLS2 config could not load ({type(exc).__name__})", True)
             return
-        if os.environ.get("DLS2_SHADOW_ONLY", "1") != "0" and not config.shadow:
-            raise ShadowRequiredError("DLS2 shadow-only startup requires shadow: true")
+        if not config.shadow and os.environ.get("DLS2_SHADOW_ONLY") != "0":
+            # One whole-house switch (spec 7.9): live needs `shadow: false` and `DLS2_SHADOW_ONLY=0` together.
+            self._prepared = self._guard_refused = True
+            LOG.error(LIVE_GUARD_MESSAGE)
+            now = self.clock.now()
+            self._emit("runtime", now, LIVE_GUARD_MESSAGE)
+            with self._lock:
+                self._source_alerts.add(LIVE_GUARD_MESSAGE)
+                self.alerts = self.alerts | {LIVE_GUARD_MESSAGE}
+            self._emit("alert", now, logfmt(alert=LIVE_GUARD_MESSAGE, state="on"))
+            if self.mail:
+                self.mail.change(LIVE_GUARD_MESSAGE, True)
+            raise ShadowRequiredError(LIVE_GUARD_MESSAGE)
         self.config = config
         self._prepared = True
         for alert in self.config.alerts:

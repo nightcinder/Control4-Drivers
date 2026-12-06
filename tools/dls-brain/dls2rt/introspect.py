@@ -23,6 +23,10 @@ class BrainLog:
         self.pir_at = {}
         self.minute = None
 
+    def _name(self, light_id):
+        """Logs name a light by its Control4 name; the id stays on the wire (spec 7.10)."""
+        return self.config.light_name(light_id)
+
     def sensor(self, event, at):
         if isinstance(event, OutdoorEstimateEvent):
             self.emit("daylight", at, logfmt(
@@ -88,12 +92,13 @@ class BrainLog:
             rid = self.lights[command.light_id].room_id
             report = brain.volatile.latest_reports.get(command.light_id)
             self.emit("would", command.time, logfmt(
-                light=command.light_id, kind=command.kind, value=command.value, fade_ms=command.fade_ms,
+                # A would-be wire command: it keeps the wire id beside the light's name (spec 7.10).
+                light=command.light_id, name=self._name(command.light_id), kind=command.kind, value=command.value, fade_ms=command.fade_ms,
                 p=int(command.priority), transition=command.transition, room=rid,
                 occupancy=brain.state.rooms[rid].occupancy, actual=report.level if report else None,
             ))
         for writer in writers:
-            fields = dict(light=writer.light_id, level=writer.level, src=writer.src)
+            fields = dict(light=self._name(writer.light_id), level=writer.level, src=writer.src)
             if writer.would is not None:
                 fields["would"] = writer.would
             self.emit("writer", writer.time, logfmt(**fields))

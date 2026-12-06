@@ -2,7 +2,7 @@
   <version>6</version>
   <manufacturer>Custom</manufacturer>
   <name>DLS Actuator</name>
-  <description>DLS Actuator version 0.4.0</description>
+  <description>DLS Actuator version 0.4.1</description>
   <model>DLS Actuator</model>
   <creator>Custom</creator>
   <created>12/02/2026 12:00 PM</created>
@@ -15,12 +15,12 @@
   <capabilities />
   <config>
     <script file="driver.lua" />
-    <documentation>ApplyScene sends the scene to the connected brain even when Automation is Off. ROOM and SCENE must each be a single token without whitespace or control characters. Invalid values set Last Error to "ApplyScene: invalid room or scene". When no brain is connected, the scene is dropped and Last Error shows "ApplyScene: no brain connected". Curtain Automation (default Off) is a second switch for curtain commands from the brain: while Automation or Curtain Automation is Off, every curtain command is refused and nothing is sent to the curtain.</documentation>
+    <documentation>ApplyScene sends the scene to the connected brain even when Automation is Off. ROOM and SCENE must each be a single token without whitespace or control characters. Invalid values set Last Error to "ApplyScene: invalid room or scene". When no brain is connected, the scene is dropped and Last Error shows "ApplyScene: no brain connected". Curtain Automation (default Off) is a second switch for curtain commands from the brain: while Automation or Curtain Automation is Off, every curtain command is refused and nothing is sent to the curtain. Vacation Pattern (default Off) is reported to the brain, which then shifts each scheduled off time by a per-day amount; it gates nothing on the actuator.</documentation>
     <properties>
       <property>
         <name>Driver Version</name>
         <type>STRING</type>
-        <default>0.4.0</default>
+        <default>0.4.1</default>
         <readonly>true</readonly>
       </property>
       <property>
@@ -51,6 +51,12 @@
       </property>
       <property>
         <name>Curtain Automation</name>
+        <type>LIST</type>
+        <default>Off</default>
+        <items><item>Off</item><item>On</item></items>
+      </property>
+      <property>
+        <name>Vacation Pattern</name>
         <type>LIST</type>
         <default>Off</default>
         <items><item>Off</item><item>On</item></items>
@@ -97,6 +103,14 @@
       <command>
         <name>Curtain Automation Off</name>
         <description>Turn curtain automation off for NAME</description>
+      </command>
+      <command>
+        <name>Vacation Pattern On</name>
+        <description>Turn the vacation pattern on for NAME</description>
+      </command>
+      <command>
+        <name>Vacation Pattern Off</name>
+        <description>Turn the vacation pattern off for NAME</description>
       </command>
     </commands>
   </config>

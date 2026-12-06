@@ -1,14 +1,15 @@
--- DLS Actuator. Version: 0.4.0
-local DRIVER_VERSION = "0.4.0"
+-- DLS Actuator. Version: 0.4.1
+local DRIVER_VERSION = "0.4.1"
 local BOOT_ID = os.time()
 local MAX_LINE, MAX_PENDING, MAX_INTEGER = 200, 4, 9007199254740991
 local AUTH_TIMEOUT, BRAIN_TIMEOUT, SERVER_RETRY = 5000, 30000, 30000
 local LEVEL, TARGET, KELVIN, RAMP_LEFT, KELVIN_RANGE = 1001, 1110, 1202, 1121, 1300
 local OPTIONAL_FEEDBACK = { TARGET, KELVIN, RAMP_LEFT, KELVIN_RANGE }
 local MIN_K, MAX_K = 1667, 25000
--- Spec 7.7: the curtain proxy's reported level. Port task: confirm the installed variable with both curtains open
--- and closed (c4sim uses 1001).
-local CURTAIN_LEVEL = 1001
+-- Spec 7.7 (v4.4): the blind proxy's Level variable (0-100, 100 = fully open). 1001 is the Fully Closed yes/no flag
+-- and is never watched. The proxy's "unknown" level is -1 (LEVEL_UNKNOWN), sent as "-".
+local CURTAIN_LEVEL = 1004
+local CURTAIN_LEVEL_UNKNOWN = -1
 
 local clients, brain, serverPort, serverTarget = {}, nil, nil, nil
 local watched, watchOrder, registered = {}, {}, {}
@@ -18,6 +19,7 @@ local heartbeatTimer, logTimer, serverRetryTimer
 local eventNumber = 0
 local automation = "off"
 local curtainAutomation = "off"
+local vacationPattern = "off"
 local addedVariables, running = {}, false
 local lastError, recentErrors = "", {}
 local logEntries, logPost, logSecond, logSequence = {}, nil, nil, 0
@@ -313,7 +315,7 @@ end
 local function curtainLevel(raw)
   -- Spec 7.7: passed on as reported (the brain range-checks it); "-" when the proxy has no number.
   local n = tonumber(raw)
-  if not n or n ~= n or n == math.huge or n == -math.huge then return "-" end
+  if not n or n ~= n or n == math.huge or n == -math.huge or n == CURTAIN_LEVEL_UNKNOWN then return "-" end
   local whole = math.floor(n)
   return string.format("%.0f", n - whole >= 0.5 and whole + 1 or whole)
 end
@@ -632,7 +634,7 @@ local function processLine(handle, line)
     brain = handle
     status()
     sendWire(handle, "OK " .. DRIVER_VERSION .. " " .. unsignedText(BOOT_ID) .. "\nA " .. automation
-      .. "\nC " .. curtainAutomation .. "\n")
+      .. "\nC " .. curtainAutomation .. "\nV " .. vacationPattern .. "\n")
     return
   end
 
@@ -747,6 +749,17 @@ local function updateCurtainAutomation()
   end
 end
 
+local function updateVacationPattern()
+  -- Spec 7.8: the switch gates nothing here; the brain shifts its off times while it is On.
+  local value = Properties["Vacation Pattern"]
+  if value ~= "On" and value ~= "Off" then return end
+  value = value:lower()
+  if value ~= vacationPattern then
+    vacationPattern = value
+    if brain then reply(brain, "V " .. value) end
+  end
+end
+
 local function updateLogURL()
   local url = logURL()
   if configuredLogURL == url then return end
@@ -780,6 +793,7 @@ function OnDriverLateInit()
     configuredToken = Properties["Brain Token"]
     updateAutomation()
     updateCurtainAutomation()
+    updateVacationPattern()
     status()
     updateLogURL()
   end)
@@ -821,6 +835,8 @@ function OnPropertyChanged(name)
       updateAutomation()
     elseif name == "Curtain Automation" then
       updateCurtainAutomation()
+    elseif name == "Vacation Pattern" then
+      updateVacationPattern()
     elseif name == "Remote Log URL" then
       updateLogURL()
     end
@@ -875,6 +891,11 @@ function ExecuteCommand(command, params)
       local value = command == "Curtain Automation On" and "On" or "Off"
       local ok, result = property("Curtain Automation", value)
       if ok and result ~= false then updateCurtainAutomation() else recordError("Curtain Automation update failed") end
+    elseif command == "Vacation Pattern On" or command == "Vacation Pattern Off" then
+      -- Spec 7.7, 7.8: like the switches above, from Composer programming and Navigator.
+      local value = command == "Vacation Pattern On" and "On" or "Off"
+      local ok, result = property("Vacation Pattern", value)
+      if ok and result ~= false then updateVacationPattern() else recordError("Vacation Pattern update failed") end
     elseif command == "ApplyScene" then
       if not brain then return recordError("ApplyScene: no brain connected") end
       params = params or {}

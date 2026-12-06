@@ -1,4 +1,9 @@
+# The go-live file (spec 10.2). One whole-house switch (spec 7.9): `shadow: false` here together with
+# DLS2_SHADOW_ONLY=0 in the stack environment. Without that variable the runtime refuses to start. The shadow-week
+# deployment differs only in `shadow: true`. There is no per-room owner.
 shadow: false
+# Vacation Pattern jitter (spec 7.8): the On/Off switch is the actuator's "Vacation Pattern" property (live: Off).
+vacation_jitter: 15m
 wake: { workday: "06:45", weekend: "08:00" }
 home_if_occupied: [living_room]
 # Open-Meteo daylight estimate (spec 7.4): outdoor lux = shortwave radiation (W/m2) x 110. Thresholds are set
@@ -25,6 +30,7 @@ profiles:
     curve: [["00:00", 20], ["06:30", 80], ["21:00", 20]]
   bedroom:
     hand: full
+    daylight: true          # OR29: the room lux (Bedroom EPP) sets the level under the curve (spec 7.4)
     start_fade: 10m
     end_fade: 5m
     curve: [["sunset-60", 40], ["21:00", 25], ["22:30", 10]]
@@ -40,9 +46,9 @@ rooms:
     profile: living
     source: sensor
     sensors: [bar_epp]
-    # hours: "<DLS 1 hours>"   # fallback schedule while the sensor is down: copied at port time (spec 3.3)
+    hours: "sunset-60..23:30"          # fallback while the Bar EPP is down; from DLS 1 (spec 10.2, W9)
     daylight: { dark: 2, bright: 12, own_light: [[0,0],[25,1.7],[50,5.1],[100,13.3]] }
-    lights: [331, 333, 335]
+    lights: [{ id: 331, name: TV Lights }, { id: 333, name: Fireplace Lights }, { id: 335, name: Dining Lights }]
     arrival: true
     dls_key: LivingRoom
   laundry:
@@ -50,14 +56,14 @@ rooms:
     source: sensor
     sensors: [laundry_ep1]
     robot: { name: Laundry, dark: 18, level: 35 }
-    lights: [568]
+    lights: [{ id: 568, name: Laundry }]
     dls_key: Laundry
   downstairs_lamps:
     profile: lamps
     source: assumed
     hours: "sunset-60..23:30"
-    lights: [480, 478, 476]
-    away_lamp: { light: 478, level: 30, until: "22:30" }
+    lights: [{ id: 480, name: Living Room Lamp }, { id: 478, name: Lounge Lamp }, { id: 476, name: Den Lamp }]
+    away_lamp: { light: 480, level: 30, until: "22:30" }   # Living Room Lamp, the DLS 1 live value (spec 7.8)
     end_fade_raise: 1h
     dls_key: Downstairs
   upstairs:
@@ -65,7 +71,10 @@ rooms:
     source: sensor
     sensors: [bedroom_epp]
     hours: "sunset-60..22:30"          # fallback schedule while the sensor is down
-    lights: [{ id: 337, max: 30 }]
+    # OR29: lux from the Bedroom EPP. Starting values (the Living Room's), tuned from shadow data; the own_light
+    # table is measured at night before go-live (spec 3.3, 10.2).
+    daylight: { dark: 2, bright: 12, own_light: [[0,0],[25,1.7],[50,5.1],[100,13.3]] }
+    lights: [{ id: 337, name: Ceiling Lights, max: 30 }]
     wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45" }
     end_fade_raise: stay
     dls_key: Upstairs
@@ -73,7 +82,7 @@ rooms:
     profile: lamps
     source: assumed
     hours: "sunset-60..22:30"
-    lights: [{ id: 482, max: 40 }]
+    lights: [{ id: 482, name: Table Lamp, max: 40 }]
     end_fade_raise: stay
     dls_key: Guest Bedroom
 
@@ -83,7 +92,7 @@ scenes:
     Max:     { 480: 100, 478: 100, 476: 100 }
     Evening: { 480: 50, 478: 50, 476: 50 }
     Dinner:  { 480: 50, 478: 75, 476: 50 }
-    "Off":   { 480: 0, 476: 0 }          # 478 is left as it is, as today (ignore_room_off)
+    "Off":   { 480: 0, 476: 0 }          # the Lounge Lamp is left as it is, as today (ignore_room_off)
 
 # Presence night-path rewrite v4.2 (docs/presence-night-rewrite-spec.md): every sensor declares its class.
 # xy = only a PIR rise turns the room on; nopos = a PIR rise or a presence rise; PIR or the presence entity holds
@@ -94,10 +103,9 @@ sensors:
   laundry_ep1: { host: <laundry_ep1_ip>, class: nopos, pir: pir, presence: mmwave }
 
 # Curtains (spec 7.6, OR17, OR19): keyed by the curtain's Control4 name. Openness is sent as the Control4 level, 1:1
-# (no open_level / closed_level). PLACEHOLDERS: the port task copies facing_deg, open_at, close_at, glare_threshold
-# and glare_position from the live DLS 1 Rooms JSON. Times are HH:MM or sunrise/sunset +- minutes. Curtain
-# Automation is a separate switch and stays Off until go-live. `id` is the curtain's Control4 device id, used only
-# on the actuator wire (spec 7.7, CWATCH / CUR / CL); a curtain without one is not wired. Port task: add both ids.
+# (no open_level / closed_level). Values are the live DLS 1 ones read 2026-12-05 (spec 10.2). Times are HH:MM or
+# sunrise/sunset +- minutes. Curtain Automation is a separate switch and stays Off until go-live. `id` is the
+# curtain's Control4 proxy id, used only on the actuator wire (spec 7.7, CWATCH / CUR / CL).
 curtains:
-  Den West: { facing_deg: 270, open_at: "sunrise+15", close_at: "sunset+30", glare_threshold: 0.35, glare_position: 25 }
-  Lounge:   { facing_deg: 270, open_at: "sunrise+15", close_at: "sunset+30", glare_threshold: 0.35, glare_position: 25 }
+  Den West: { id: 493, facing_deg: 90, open_at: "sunrise+5", close_at: "sunset+10", glare_threshold: 0.35, glare_position: 25 }
+  Lounge:   { id: 499, facing_deg: 270, open_at: "sunrise+5", close_at: "sunset+10", glare_threshold: 0.35, glare_position: 25 }

@@ -45,6 +45,7 @@ _TOP_KEYS = {
     "sensors",
     "outdoor_estimate",
     "curtains",
+    "vacation_jitter",
 }
 
 _PROFILE_KEYS = {
@@ -79,11 +80,10 @@ _ROOM_KEYS = {
     "away_lamp",
     "wake",
     "enabled",
-    "owner",
     "end_fade_raise",
 }
 
-_LIGHT_KEYS = {"id", "max", "min_on"}
+_LIGHT_KEYS = {"id", "name", "max", "min_on"}
 _DAYLIGHT_KEYS = {"dark", "bright", "own_light"}
 _ROBOT_KEYS = {"name", "dark", "level", "own_light"}
 _AWAY_LAMP_KEYS = {"light", "level", "until"}
@@ -119,6 +119,12 @@ _OUTDOOR_ESTIMATE_KEYS = {"dark", "bright"}
 _REMOVED_CURTAIN = {"open_level", "closed_level"}
 _CURTAIN_KEYS = {"id", "facing_deg", "open_at", "close_at", "glare_threshold", "glare_position"}
 CURTAIN_DEFAULTS = {"open_at": "sunrise+15", "close_at": "sunset+30", "glare_threshold": 0.35, "glare_position": 25}
+# v4.4 (OR25): the per-room `owner` is removed. A config that carries it anywhere is refused as a whole.
+REMOVED_OWNER_MESSAGE = (
+    "`owner` was removed (v4.4, OR25): go-live is whole house; "
+    "set `shadow: false` and `DLS2_SHADOW_ONLY=0` instead"
+)
+DEFAULT_VACATION_JITTER = timedelta(minutes=15)
 
 
 class ConfigError(ValueError):
@@ -139,6 +145,31 @@ def _reject_removed(obj: Any, removed: set[str], label: str) -> None:
             raise RemovedKeyError(
                 f"{label}: key '{key}'{detail} was removed by the presence night-path rewrite (v4.2); delete it"
             )
+
+
+def _reject_owner(obj: Any, label: str) -> None:
+    """Refuse `owner` wherever it appears (spec 3.4, OR25). The error names where it was found."""
+    if isinstance(obj, dict):
+        if "owner" in obj:
+            raise RemovedKeyError(f"{label}: {REMOVED_OWNER_MESSAGE}")
+        for key, child in obj.items():
+            _reject_owner(child, f"{label} {key}" if label != "root" else str(key))
+    elif isinstance(obj, list):
+        for child in obj:
+            _reject_owner(child, label)
+
+
+def _owner_scan(data: dict[str, Any]) -> None:
+    if "owner" in data:
+        raise RemovedKeyError(f"root: {REMOVED_OWNER_MESSAGE}")
+    for section, label in (("rooms", "room"), ("sensors", "sensor"), ("profiles", "profile"), ("curtains", "curtain")):
+        block = data.get(section)
+        if isinstance(block, dict):
+            for name, child in block.items():
+                _reject_owner(child, f"{label} {name}")
+    for key, child in data.items():
+        if key not in ("rooms", "sensors", "profiles", "curtains"):
+            _reject_owner(child, str(key))
 
 
 def parse_duration(raw: Any) -> timedelta:
@@ -190,6 +221,7 @@ class ProfileConfig:
 class LightConfig:
     id: int
     room_id: str
+    name: str = ""  # the light's Control4 name: alerts, logs and comments use it; the id is wire only (7.10)
     max_level: int = 100
     min_on: int = 1
     cct_range: tuple[int, int] | None = None
@@ -240,7 +272,6 @@ class RoomConfig:
     away_lamp: AwayLampConfig | None = None
     wake: WakeRoomConfig | None = None
     enabled: bool = True
-    owner: str = "dls"
     end_fade_raise: timedelta | None = timedelta(hours=1)
 
 
@@ -299,6 +330,14 @@ class HouseConfig:
     shadow: bool = False
     outdoor_estimate: OutdoorEstimateConfig | None = None
     curtains: dict[str, CurtainConfig] = field(default_factory=dict)
+    vacation_jitter: timedelta = DEFAULT_VACATION_JITTER
+
+    def light_name(self, light_id: int) -> str:
+        """The Control4 name of a light for alerts and logs (spec 7.10)."""
+        light = self.lights_by_id.get(light_id)
+        if light is not None and light.name:
+            return light.name
+        return "an unnamed light"
 
     @property
     def lights_by_id(self) -> dict[int, LightConfig]:
@@ -317,7 +356,7 @@ class HouseConfig:
     def watched_light_ids(self) -> list[int]:
         ids: list[int] = []
         for room in self.rooms.values():
-            if not room.enabled or (not self.shadow and room.owner != "brain"):
+            if not room.enabled:
                 continue
             for lt in room.lights:
                 ids.append(lt.id)
@@ -486,10 +525,6 @@ def _parse_room(
     if source not in ("sensor", "assumed"):
         raise ConfigError(f"Room {room_id}: invalid source {source!r}")
 
-    owner = raw.get("owner", "dls")
-    if owner not in ("brain", "dls"):
-        raise ConfigError(f"Room {room_id}: invalid owner {owner!r}")
-
     raw_sensors = raw.get("sensors", [])
     if not isinstance(raw_sensors, list):
         raise ConfigError(f"Room {room_id}: sensors must be a list")
@@ -504,30 +539,36 @@ def _parse_room(
         raise ConfigError(f"Room {room_id}: lights must be a non-empty list")
     lights: list[LightConfig] = []
     room_light_ids: set[int] = set()
+    light_names: dict[int, str] = {}
     for item in raw_lights:
-        if isinstance(item, int) and not isinstance(item, bool):
-            lid = item
-            max_lvl = 100
-            min_on = profile.min_on
-        elif isinstance(item, dict):
-            _reject_removed(item, _REMOVED_LIGHT, f"room {room_id} light")
-            _check_keys(item, _LIGHT_KEYS, f"room {room_id} light")
-            if "id" not in item or isinstance(item["id"], bool) or not isinstance(item["id"], int):
-                raise ConfigError(f"Room {room_id}: invalid light entry {item!r}")
-            lid = item["id"]
+        # v4.4 (7.10): a light is `{ id, name }`; `name` is its Control4 name. A bare number is refused.
+        if not isinstance(item, dict):
+            raise ConfigError(f"Room {room_id}: every light must be {{ id, name }} with its Control4 name")
+        _reject_removed(item, _REMOVED_LIGHT, f"room {room_id} light")
+        _check_keys(item, _LIGHT_KEYS, f"room {room_id} light")
+        if "id" not in item or isinstance(item["id"], bool) or not isinstance(item["id"], int):
+            raise ConfigError(f"Room {room_id}: a light entry has no valid id")
+        lid = item["id"]
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError(f"Room {room_id}: a light has no name (every light needs its Control4 name)")
+        name = name.strip()
+        try:
             max_lvl = int(item.get("max", 100))
             min_on = int(item.get("min_on", profile.min_on))
-        else:
-            raise ConfigError(f"Room {room_id}: invalid light entry {item!r}")
+        except (TypeError, ValueError):
+            raise ConfigError(f"Room {room_id}: light {name} max or min_on is not a number") from None
         if lid in room_light_ids:
-            raise ConfigError(f"Room {room_id}: duplicate light {lid}")
+            raise ConfigError(f"Room {room_id}: light {name} is listed twice")
         if not (0 <= max_lvl <= 100) or not (1 <= min_on <= 100):
-            raise ConfigError(f"Room {room_id}: light {lid} level bounds invalid")
+            raise ConfigError(f"Room {room_id}: light {name} level bounds invalid (max 0..100, min_on 1..100)")
         room_light_ids.add(lid)
+        light_names[lid] = name
         lights.append(
             LightConfig(
                 id=lid,
                 room_id=room_id,
+                name=name,
                 max_level=max_lvl,
                 min_on=min_on,
                 cct_range=(2500, 9000) if profile.cct is not None else None,
@@ -593,7 +634,7 @@ def _parse_room(
         _check_keys(al, _AWAY_LAMP_KEYS, f"room {room_id}.away_lamp")
         al_lid = int(al["light"])
         if al_lid not in room_light_ids:
-            raise ConfigError(f"Room {room_id}.away_lamp: unknown light {al_lid}")
+            raise ConfigError(f"Room {room_id}.away_lamp: the light is not one of this room's lights")
         al_lvl = int(al["level"])
         if not (0 <= al_lvl <= 100):
             raise ConfigError(f"Room {room_id}.away_lamp: invalid level {al_lvl}")
@@ -641,7 +682,6 @@ def _parse_room(
         away_lamp=away_cfg,
         wake=wake_cfg,
         enabled=bool(raw.get("enabled", True)),
-        owner=owner,
         end_fade_raise=None if end_fade_raise == "stay" else parse_duration(end_fade_raise),
     )
 
@@ -690,6 +730,7 @@ def load_config_dict(
     """Validate and load configuration from a parsed YAML dictionary."""
     if not isinstance(data, dict):
         raise ConfigError("Config root must be a mapping")
+    _owner_scan(data)
     _reject_removed(data, _REMOVED_BLOCKS, "root")
     for section in ("sensors", "rooms", "profiles", "scenes"):
         if data.get(section) is not None and not isinstance(data[section], dict):
@@ -709,6 +750,9 @@ def load_config_dict(
     shadow = data.get("shadow", False)
     if not isinstance(shadow, bool):
         raise ConfigError("shadow must be a boolean")
+    vacation_jitter = DEFAULT_VACATION_JITTER
+    if data.get("vacation_jitter") is not None:
+        vacation_jitter = parse_duration(data["vacation_jitter"])
 
     outdoor_estimate = None
     estimate_raw = data.get("outdoor_estimate")
@@ -766,6 +810,7 @@ def load_config_dict(
     rooms: dict[str, RoomConfig] = {}
     room_errors: dict[str, str] = {}
     seen_lights: dict[int, str] = {}
+    seen_names: dict[int, str] = {}
     refused_lights: set[int] = set()
 
     for rid, rraw in (data.get("rooms") or {}).items():
@@ -778,10 +823,11 @@ def load_config_dict(
             for lt in room.lights:
                 if lt.id in seen_lights:
                     raise ConfigError(
-                        f"Room {rid_str}: light {lt.id} already owned by {seen_lights[lt.id]}"
+                        f"Room {rid_str}: light {lt.name} is already in room {seen_lights[lt.id]}"
                     )
             for lt in room.lights:
                 seen_lights[lt.id] = rid_str
+                seen_names[lt.id] = lt.name
             rooms[rid_str] = room
         except ConfigError as exc:
             if isinstance(rraw, dict) and isinstance(rraw.get("lights"), list):
@@ -826,9 +872,10 @@ def load_config_dict(
                 if lid in refused_lights and lid not in all_light_ids:
                     continue
                 if lid not in all_light_ids:
-                    raise ConfigError(f"Scene {room_key}.{sname}: unknown light {lid}")
+                    # Scenes carry wire ids; an id no room lists has no name to give.
+                    raise ConfigError(f"Scene {room_key}.{sname}: light id {lid} is in no room")
                 if not (0 <= lvl <= 100):
-                    raise ConfigError(f"Scene {room_key}.{sname}: level {lvl} out of range")
+                    raise ConfigError(f"Scene {room_key}.{sname}: level for {seen_names[lid]} out of range")
                 levels[lid] = lvl
             scenes[str(room_key)][str(sname)] = SceneConfig(
                 room_key=str(room_key),
@@ -851,6 +898,7 @@ def load_config_dict(
         shadow=shadow,
         outdoor_estimate=outdoor_estimate,
         curtains=curtains,
+        vacation_jitter=vacation_jitter,
     )
 
 

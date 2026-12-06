@@ -147,8 +147,8 @@ class Sender:
     @property
     def alerts(self) -> list[str]:
         return [
-            *(f"Light {lid} not responding" for lid in sorted(self.volatile.not_responding)),
-            *(f"Light {lid} refused {reason}" for lid, reason in sorted(self.volatile.refused_lights.items())),
+            *(f"{self.config.light_name(lid)} not responding" for lid in sorted(self.volatile.not_responding)),
+            *(f"{self.config.light_name(lid)} refused {reason}" for lid, reason in sorted(self.volatile.refused_lights.items())),
         ]
 
     def stop(self) -> None:
@@ -215,7 +215,7 @@ class Sender:
         lid = light.id
         room = self.config.rooms[light.room_id]
         if not room.enabled or (
-            not self.config.shadow and (not self.volatile.automation_enabled or room.owner != "brain")
+            not self.config.shadow and not self.volatile.automation_enabled
         ):
             return False
         if (
@@ -358,7 +358,8 @@ class Sender:
             light.id, now, self.state, self.volatile, shadow=self.config.shadow,
         ):
             return []
-        if target == 0 and transition not in ("scene", "re_on") and room_state.occupancy in ("people", "clearing"):
+        # The wake early-end fade ends at 0 in a released (`clearing`) room or one Away ended (spec 7.3 v4.4).
+        if target == 0 and transition not in ("scene", "re_on", "wake") and room_state.occupancy in ("people", "clearing"):
             return []
         if not ignore_dead_band and abs(target - curr) < 1:
             return []

@@ -21,8 +21,8 @@ What it does:
   python3 dls_presence.py --esp-check               # connect to every DLS2_SENSOR_HOSTS device, print its binary_sensors
   python3 dls_presence.py --notify-test             # send a test alert through NOTIFY_SMTP/NOTIFY_TO
   python3 dls_presence.py                           # run forever
-Env:  PROM_URL (default http://localhost:9090)  PHONE_NAME (default Pixel-11-Pro)  POLL_SEC (default 30)
-      PEOPLE       optional JSON list, e.g. [{"name":"Nick","unifi":"Pixel-11-Pro","life360":"Nick"}]
+Env:  PROM_URL (default http://localhost:9090)  PHONE_NAME (default <phone_name>, a placeholder)  POLL_SEC (default 30)
+      PEOPLE       optional JSON list, e.g. [{"name":"person1","unifi":"<phone_name>","life360":"<member>"}]
                    default: one person built from PHONE_NAME (+ LIFE360_MEMBER if set)
       LIFE360_TOKEN   the LIFE360_AUTH_TOKEN cookie value (Bearer)
       LIFE360_MEMBER  member first name (or id) for the default person
@@ -31,8 +31,8 @@ Env:  PROM_URL (default http://localhost:9090)  PHONE_NAME (default Pixel-11-Pro
       LIFE360_POLL_SEC (default 120)  LIFE360_STALE_MIN (default 45: older fixes are ignored)
       NOTIFY_TO (e.g. idrac@mailrise.xyz; empty = no alerts)  NOTIFY_SMTP (default localhost:8025)  NOTIFY_FROM
       LIFE360_ALERT_AFTER_MIN (default 30: alert once Life360 has failed this long; repeats every 6 h, plus a recovery notice)
-      FRESH_PORT (default 8731, 0 = off)  FRESH_BIND (default 127.0.0.1)  ARRIVAL_TOKEN (required for /arrival and /state)
-      ESPHOME_PORT (6053)  ROBOT_URL (roborock-bridge, e.g. http://liesa:8788 or .../state; empty = no robot input)
+      FRESH_PORT (default 8733, 0 = off; the legacy instance keeps 8731)  FRESH_BIND (default 127.0.0.1)  ARRIVAL_TOKEN (required for /arrival and /state)
+      ESPHOME_PORT (6053)  ROBOT_URL (roborock-bridge, e.g. http://<host>:8788 or .../state; empty = no robot input)
       ROBOT_POLL_SEC (15)
       DLS2_* (config, state file, sensor hosts, actuator link, Loki): see dls2rt/runtime.py
   GET /health  -> JSON per source: seconds since last successful poll, poll interval, stale flag.
@@ -48,7 +48,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 VERSION = "3.0.0"
 _dls2 = None
 PROM = os.environ.get("PROM_URL", "http://localhost:9090").rstrip("/")
-PHONE = os.environ.get("PHONE_NAME", "Pixel-11-Pro")
+# Committed defaults are placeholders (spec 7.1, Fable MINOR 7): real values come from the environment.
+PHONE = os.environ.get("PHONE_NAME", "<phone_name>")
 POLL = float(os.environ.get("POLL_SEC", "30"))
 LABELS = ("name", "hostname")
 
@@ -63,7 +64,7 @@ HOME_RADIUS = float(os.environ.get("HOME_RADIUS_M", "150"))
 
 NOTIFY_TO = os.environ.get("NOTIFY_TO", "").strip()
 NOTIFY_SMTP = os.environ.get("NOTIFY_SMTP", "localhost:8025").strip()
-NOTIFY_FROM = os.environ.get("NOTIFY_FROM", "dls-presence@liesa").strip()
+NOTIFY_FROM = os.environ.get("NOTIFY_FROM", "dls-presence@localhost").strip()
 L360_ALERT_AFTER = float(os.environ.get("LIFE360_ALERT_AFTER_MIN", "30")) * 60
 
 ESPHOME_PORT = int(os.environ.get("ESPHOME_PORT", "6053"))
@@ -75,7 +76,7 @@ _warned = set()
 
 EVENT_LOG = os.environ.get("EVENT_LOG", "")  # optional CSV timeline: source transitions, state changes, arrival triggers
 _fresh_lock = threading.Lock()
-FRESH_PORT = int(os.environ.get("FRESH_PORT", "8731"))
+FRESH_PORT = int(os.environ.get("FRESH_PORT", "8733"))  # its own port, not the legacy 8731 (spec 7.1)
 FRESH_BIND = os.environ.get("FRESH_BIND", "127.0.0.1")
 # Arrival endpoint: an external trigger (Tailwind garage door close, phone shortcut) tells DLS 2 to force household
 # Home for 15 min (OR9). The hold covers the phone's slow Wi-Fi association after Android Auto.
