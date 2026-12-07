@@ -46,6 +46,8 @@ Read it: `headers` lists the response header names (`set-cookie[2]` = a table of
 
 On HTTP 401 or 403 the driver logs in once and retries the request.
 
+Each login owns a 20 s watchdog. Since parent 1.0.17 the watchdog is cancelled when the login finishes, and a new login cancels the one before it. Before 1.0.17 a successful login left its timer armed, so a later re-login could be failed a few seconds in with a false `Login timed out: no response from ...` even though the console had answered earlier. A login that really gets no response still fails after 20 s.
+
 ## Password field is not masked
 
 The controller driver's Password property is a plain STRING. Composer in this environment crashes on `<type>PASSWORD</type>` (the Moen drivers carry the same finding), so the value shows in clear text in Composer. Use a dedicated local UniFi admin account with a password used nowhere else.
