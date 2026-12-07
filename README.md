@@ -10,7 +10,7 @@ Versions are the XML `<version>` (what Composer compares), with the Lua `DRIVER_
 
 | Folder | Driver | Version | Package (`c4z/`) | Notes |
 |---|---|---|---|---|
-| `daylight-lighting-scheduler` | Daylight Lighting Scheduler | 87 (1.17.14) | `daylight_lighting_scheduler.c4z` | Sun-based light and curtain scheduling |
+| `daylight-lighting-scheduler` | Daylight Lighting Scheduler | 88 (1.17.15) | `daylight_lighting_scheduler.c4z` | Sun-based light and curtain scheduling |
 | `lifx-lan` | LIFX LAN Light | 13 (1.1.2) | `lifx_lan.c4z` | Local UDP, no cloud |
 | `haiku-senseme-fan` | Haiku Fan (parent) | 405 | `Haiku_SenseME_Fan.c4z` | Fan only |
 | `haiku-senseme-light` | Haiku Fan Light (child) | 406 (405) | `Haiku_SenseME_Light.c4z` | Optional, one per fan with a light kit |
@@ -19,7 +19,7 @@ Versions are the XML `<version>` (what Composer compares), with the Lua `DRIVER_
 | `moenshower` | Moen Smart Shower, web view (local bridge) | 307 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
 | `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 120 | `Yale_AssureLock2.c4z` | |
 | `switchbot-cloud` | SwitchBot Cloud (parent) | 10 (2.1.4) | `switchbot-cloud.c4z` | Token, API, polling, optional child auto-create |
-| `switchbot-curtain` | SwitchBot Curtain (child) | 19 (2.1.4) | `switchbot-curtain.c4z` | One per window |
+| `switchbot-curtain` | SwitchBot Curtain (child) | 21 (2.1.6) | `switchbot-curtain.c4z` | One per window |
 | `roborock` | Roborock Vacuum | 23 (0.7.2) | `roborock.c4z` | Uses `tools/roborock-bridge`, untested |
 | `smarthq-bridge` | SmartHQ Hub (parent) | 17 (0.3.8) | `smarthq-bridge.c4z` | Uses `tools/smarthq-bridge`, untested |
 | `smarthq-appliance` | SmartHQ Appliance (child) | 6 (0.3.4) | `smarthq-appliance.c4z` | Oven, fridge, dishwasher and more, untested |
