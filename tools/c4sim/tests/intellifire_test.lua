@@ -39,7 +39,7 @@ end
 
 t.test("intellifire: poll state, FireEventByID transitions, and page hello", function()
   load_if()
-  t.eq(sim._store["Driver Version"], "217", "version bumped to 217")
+  t.eq(sim._store["Driver Version"], "218", "version bumped to 218")
 
   -- Pump initial poll queued during OnDriverLateInit.
   sim.advance(0)
@@ -120,47 +120,75 @@ t.test("intellifire: identical polls write UI_STATE once; a changed poll writes 
   t.ok(string.find(changed, '"power":1', 1, true) ~= nil, "new content published: " .. changed)
 end)
 
-t.test("intellifire: one missed poll does not flip online; five consecutive do", function()
+t.test("intellifire: 8 misses at 10 s spacing stay online; 200 s without success goes offline", function()
   load_if()
   sim.advance(0)                      -- first successful poll sets online true
   local first = sim.dvars["UI_STATE"] or ""
   t.ok(string.find(first, '"online":true', 1, true) ~= nil, "online true after first poll: " .. first)
   clear()
 
-  -- One dropped answer (empty reply, the shape curl 52 sees from this module) must not publish.
-  sim.queue_http("/poll", nil, 0, nil, "empty reply", 52)
-  sim.advance(20000)
-  t.eq(sets("UI_STATE"), 0, "one missed poll writes no UI_STATE")
-  t.ok(string.find(sim.dvars["UI_STATE"] or "", '"online":true', 1, true) ~= nil,
-       "online stays true after one miss")
-
-  -- Four more misses: offline is published on the fifth consecutive failure, once.
-  for i = 2, 5 do
-    sim.queue_http("/poll", nil, 0, nil, "empty reply", 52)
-    sim.advance(20000)
+  -- Supply plenty of dropped answers (empty reply, the shape curl 52 sees from this module)
+  -- and drive a poll-timer tick every 10 s - twice the real 20 s cadence. The rule is elapsed
+  -- time, so the faster spacing must not shorten the window.
+  for i = 1, 80 do sim.queue_http("/poll", nil, 0, nil, "empty reply", 52) end
+  for i = 1, 8 do
+    sim.env.OnPollTimer(nil)
+    sim.advance(10000)
   end
-  t.eq(sets("UI_STATE"), 1, "fifth consecutive miss writes UI_STATE once")
-  local off = sim.dvars["UI_STATE"] or ""
-  t.ok(string.find(off, '"online":false', 1, true) ~= nil, "online false on fifth miss: " .. off)
+  t.eq(sets("UI_STATE"), 0, "8 misses over 80 s write no UI_STATE")
+  t.ok(string.find(sim.dvars["UI_STATE"] or "", '"online":true', 1, true) ~= nil,
+       "online stays true after 8 misses at 10 s spacing")
 
-  -- The first successful poll after the run publishes online true again, once.
+  -- Keep failing until 200 s have passed since the last success: offline at the 180 s mark, once.
+  for i = 1, 12 do
+    sim.env.OnPollTimer(nil)
+    sim.advance(10000)
+  end
+  t.eq(sets("UI_STATE"), 1, "200 s without success writes UI_STATE once")
+  local off = sim.dvars["UI_STATE"] or ""
+  t.ok(string.find(off, '"online":false', 1, true) ~= nil, "online false after 200 s: " .. off)
+
+  -- The first successful poll after the run publishes online true again, once. Drop any
+  -- failures still queued: each queued reply is keyed only by URL, so a leftover failure
+  -- would answer the recovery poll.
   clear()
+  sim._http_queue = {}
   sim.queue_http("/poll", '{"power":0,"pilot":1,"height":2}', 200)
   sim.advance(20000)
-  t.eq(sets("UI_STATE"), 1, "success after misses writes UI_STATE once")
+  t.eq(sets("UI_STATE"), 1, "success after offline writes UI_STATE once")
   local back = sim.dvars["UI_STATE"] or ""
   t.ok(string.find(back, '"online":true', 1, true) ~= nil, "online true after recovery: " .. back)
+end)
+
+t.test("intellifire: misses count does not decide online; elapsed time does", function()
+  load_if()
+  sim.advance(0)                      -- first poll succeeds, online true
+  clear()
+  -- More than the old five-miss count arrives by 160 s at the real 20 s cadence, but the
+  -- 180 s window has not run out yet: online must still be true (217 went offline at 100 s).
+  for i = 1, 80 do sim.queue_http("/poll", nil, 0, nil, "empty reply", 52) end
+  sim.advance(60000)                  -- t=60
+  sim.advance(60000)                  -- t=120
+  sim.advance(40000)                  -- t=160
+  t.eq(sets("UI_STATE"), 0, "160 s of misses write no UI_STATE")
+  t.ok(string.find(sim.dvars["UI_STATE"] or "", '"online":true', 1, true) ~= nil,
+       "online true at 160 s despite more than five misses")
+
+  sim.advance(40000)                  -- t=200, past the 180 s window
+  t.eq(sets("UI_STATE"), 1, "offline written once past the window")
+  t.ok(string.find(sim.dvars["UI_STATE"] or "", '"online":false', 1, true) ~= nil,
+       "online false past the window")
 end)
 
 t.test("intellifire: a poller that produces no results still reports offline", function()
   load_if()
   sim.advance(0)                      -- first poll succeeds, online true
   clear()
-  -- Call the tick handler with no advance in between: the first tick consumes the result
-  -- from the initial poll, the next five intervals produce no /poll result at all and must
-  -- count as misses, so a stuck poller still reports offline.
-  for i = 1, 6 do sim.env.OnPollTimer(nil) end
-  t.eq(sets("UI_STATE"), 1, "stuck poller writes UI_STATE once after 5 result-less ticks")
+  -- A poll request that never answers: no success and no failure result. The timer tick must
+  -- still compare the clock, so the tile goes offline on elapsed time alone.
+  sim.queue_http("/poll", nil, 0, nil, "__HANG__")
+  sim.advance(200000)
+  t.eq(sets("UI_STATE"), 1, "stuck poller writes UI_STATE once")
   t.ok(string.find(sim.dvars["UI_STATE"] or "", '"online":false', 1, true) ~= nil,
        "online false when the poller is stuck")
 end)

@@ -242,7 +242,7 @@ clears g_pendingReq and requeues the interrupted request when this happens.
 
 -- ===================== Version ============================
 -- Keep in sync with <version> in driver.xml; shown in the read-only "Driver Version" property
-DRIVER_VERSION = "217"
+DRIVER_VERSION = "218"
 PAGE_FILE  = 'fireplace3.html'   -- renamed every page release (Navigator caches controller:// pages)
 PAGE_BUILD = '3'                 -- must match the page's PAGE_BUILD and web_view_url in driver.xml
 
@@ -287,16 +287,16 @@ RECONCILE_RETRY_MS      = 10000
 -- v204: poll spacing and request timeout guards.
 POLL_MIN_INTERVAL_MS    = 10000  -- minimum gap between the start of two /poll requests
 REQUEST_TIMEOUT_MS      = 20000  -- v207: module takes ~5 s to answer a /poll (measured); abandon after 20 s
--- v217: how many consecutive failed /poll results before `online` goes false.
--- Measured live 2026-12-07 (read-only GET /poll from liesa, one request every 30 s
--- and 4 s): this module intermittently returns an empty reply after ~10 s, or takes
--- 10.4 s to answer with a valid body, and the next or next-but-one poll succeeds.
--- A single miss is the module's normal behaviour, not an outage. The old code called
--- NotifyOnline(false) in every failure branch, so one miss flipped the UI offline
--- and the next success flipped it back - the ~30 s online flap seen in the logs.
--- 5 consecutive misses at the 30 s poll interval = ~2.5 min before a real outage is
--- reported; the longest miss run observed in the 3 h log window was 4 polls.
-POLL_FAILS_BEFORE_OFFLINE = 5
+-- v218: `online` goes false only when no successful /poll has arrived for this many
+-- seconds, measured with the controller clock, never by counting misses. v217 counted
+-- 5 consecutive failed polls; that made the threshold depend on poll spacing (5 misses
+-- = 50 s if polls go out every 10 s, 100 s at the 20 s default), so the tile still
+-- flapped whenever the module failed in a short run. Measured live 2026-12-07: this
+-- module intermittently returns an empty reply (curl code 52) and recovers on its own,
+-- with runs of 4+ failed polls. 180 s leaves room for the longest observed run at the
+-- slowest plausible spacing, matches the old comment's ~2.5 min intent, and is far
+-- shorter than a real outage (fireplace unplugged stays offline).
+OFFLINE_AFTER_SECS = 180
 g_pollCooling      = false  -- true for POLL_MIN_INTERVAL_MS after a /poll request is sent
 g_pollCoolTimerId  = nil
 g_reqSeq           = 0      -- increments on every request sent; lets stale timers be ignored
@@ -308,8 +308,7 @@ g_rxBuffer     = ""
 g_pendingReq   = nil     -- { kind = "poll"|"challenge"|"post", callback = fn }
 g_reqQueue     = {}
 g_pollTimerId  = nil
-g_missedPolls   = 0      -- v205/v217: consecutive failed /poll results (not timer ticks) since the last success
-g_pollResultSinceTick = false  -- v217: a /poll result (success or failure) arrived since the last poll-timer tick
+g_lastPollOkAt = 0       -- v218: os.time() of the last successful /poll (the only input to `online`)
 g_netBound     = false
 g_netOnline    = false
 g_boundIP      = nil
@@ -373,6 +372,7 @@ function OnDriverLateInit()
 	C4:UpdateProperty("Driver Version", DRIVER_VERSION)
 	BindTo(g_ip)
 	StartPolling()
+	g_lastPollOkAt = os.time()
 	NotifyOnline(false)
 	-- REAL BUG FOUND LIVE (2026-08-16, ninth session): this used to call
 	-- NotifyRelayState(false) right here, announcing g_state's hardcoded
@@ -686,9 +686,9 @@ function OnRequestTimeout(idTimer)
 	if (g_pendingReq == nil) then return end
 	LOG("Request timed out after " .. tostring(REQUEST_TIMEOUT_MS) .. "ms: " ..
 		tostring(g_pendingReq.method) .. " " .. tostring(g_pendingReq.path))
-	-- v217: no NotifyOnline(false) here. FinishPendingRequest calls OnPollResponse(nil, nil),
-	-- which counts this as one failed poll through NotePollFailure(). A command timeout is
-	-- not a device-offline event; only repeated failed polls are.
+	-- v217/v218: no NotifyOnline(false) here. FinishPendingRequest calls OnPollResponse(nil, nil),
+	-- which runs the same clock-based offline check a failed poll does. A command timeout is
+	-- not a device-offline event; only elapsed time without a successful poll is.
 	FinishPendingRequest(nil, nil)
 end
 
@@ -785,25 +785,23 @@ function StopPolling()
 end
 
 function OnPollTimer(idTimer)
-	-- v217: the miss counter is driven by actual /poll results (NotePollFailure), so a
-	-- timer tick is never counted as a miss while a request is legitimately skipped or in
-	-- flight. The one case a tick still has to catch is a poller that has stopped producing
-	-- results at all (no success, no failure): if nothing arrived since the previous tick,
-	-- treat the interval as a miss so a stuck poller still reports offline.
-	if (not g_pollResultSinceTick) then
-		NotePollFailure()
-	end
-	g_pollResultSinceTick = false
+	-- v218: the timer tick is this driver's heartbeat. It checks elapsed time even if no
+	-- /poll result arrived at all, so a poller that has stopped producing results (stuck
+	-- request, dead module) still reports offline. It never counts the tick as a result.
+	CheckPollTimeout()
 	QueuePoll()
 end
 
--- v217: one failed /poll result. Online goes false only after
--- POLL_FAILS_BEFORE_OFFLINE consecutive misses; the first success resets the count and
--- brings it back. This is the one place a poll failure may change `online`.
-function NotePollFailure()
-	g_missedPolls = g_missedPolls + 1
-	if (g_missedPolls >= POLL_FAILS_BEFORE_OFFLINE and g_uiOnline) then
-		LOG("No successful poll for " .. tostring(g_missedPolls) .. " attempts - OFFLINE")
+-- v218: `online` goes false only after OFFLINE_AFTER_SECS without a successful /poll,
+-- measured on the controller clock. Spacing, retries and timer ticks do not enter this
+-- rule: only the timestamp of the last success does. This is the one place a poll
+-- failure may change `online`; the first success brings it back immediately.
+function CheckPollTimeout()
+	if (not g_uiOnline) then return end
+	local elapsed = os.time() - g_lastPollOkAt
+	if (elapsed < 0) then elapsed = 0 end -- clock stepped backwards; never trust a negative gap
+	if (elapsed >= OFFLINE_AFTER_SECS) then
+		LOG("No successful poll for " .. tostring(elapsed) .. " s - OFFLINE")
 		NotifyOnline(false)
 	end
 end
@@ -906,15 +904,14 @@ function JsonNumberField(sBody, sKey)
 end
 
 function OnPollResponse(statusCode, body)
-	g_pollResultSinceTick = true
 	if (statusCode == nil or body == nil) then
 		LOG("Poll failed (no response)")
-		NotePollFailure()
+		CheckPollTimeout()
 		return
 	end
 	if (statusCode ~= "200") then
 		LOG("Poll failed: status " .. tostring(statusCode))
-		NotePollFailure()
+		CheckPollTimeout()
 		return
 	end
 
@@ -926,10 +923,10 @@ function OnPollResponse(statusCode, body)
 	-- v205: a body without a parsed power field is a failed poll.
 	if (power == nil) then
 		LOG("Poll failed: empty or unparsable body (" .. tostring(#body) .. " bytes)")
-		NotePollFailure()
+		CheckPollTimeout()
 		return
 	end
-	g_missedPolls = 0
+	g_lastPollOkAt = os.time()
 	LOG("Poll OK: power=" .. tostring(power) .. " pilot=" .. tostring(pilot) .. " height=" .. tostring(height))
 	NotifyOnline(true)
 

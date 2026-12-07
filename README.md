@@ -14,7 +14,7 @@ Versions are the XML `<version>` (what Composer compares), with the Lua `DRIVER_
 | `lifx-lan` | LIFX LAN Light | 14 (1.1.3) | `lifx_lan.c4z` | Local UDP, no cloud |
 | `haiku-senseme-fan` | Haiku Fan (parent) | 406 | `Haiku_SenseME_Fan.c4z` | Fan only |
 | `haiku-senseme-light` | Haiku Fan Light (child) | 407 (406) | `Haiku_SenseME_Light.c4z` | Optional, one per fan with a light kit |
-| `intellifire` | IntelliFire Fireplace | 217 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
+| `intellifire` | IntelliFire Fireplace | 218 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
 | `moen-smart-shower` | Moen Smart Shower, standalone (cloud) | 209 | `Moen_Smart_Shower_Standalone_driver_v200.c4z` | Depends on Moen's cloud service |
 | `moenshower` | Moen Smart Shower, web view (local bridge) | 308 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
 | `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 120 | `Yale_AssureLock2.c4z` | |
