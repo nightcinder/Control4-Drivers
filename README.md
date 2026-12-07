@@ -67,7 +67,7 @@ Controls IntelliFire Wi-Fi fireplace modules (IFT-WFM) over the local HTTP/JSON 
 ### Moen Smart Shower (two drivers)
 
 - **Standalone** (`moen-smart-shower`) talks to Moen's cloud service directly and needs no bridge. It can stop working when Moen's service limits are exceeded. **Needs Control4's `drivers-common-public` library at build time** (see below)
-- **Web view** (`moenshower`) shows a Navigator tile with a web view page and talks to the shower locally through `tools/moen-bridge`, a small Python service that pairs with the shower over HomeKit (aiohomekit) and serves a TCP JSON-lines protocol (default port 8791). Presets are Hot and Comfortable. Back up the bridge's HomeKit pairing file and never commit it
+- **Web view** (`moenshower`) shows a Navigator tile with a web view page and talks to the shower locally through `tools/moen-bridge`, a small Python service that pairs with the shower over HomeKit (aiohomekit) and serves a TCP JSON-lines protocol (default port 8765). Presets are Hot and Comfortable. Back up the bridge's HomeKit pairing file and never commit it
 
 ### Yale Assure Lock 2
 
