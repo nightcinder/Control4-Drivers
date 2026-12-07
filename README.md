@@ -19,7 +19,7 @@ Versions are the XML `<version>` (what Composer compares), with the Lua `DRIVER_
 | `moenshower` | Moen Smart Shower, web view (local bridge) | 307 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
 | `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 120 | `Yale_AssureLock2.c4z` | |
 | `switchbot-cloud` | SwitchBot Cloud (parent) | 10 (2.1.4) | `switchbot-cloud.c4z` | Token, API, polling, optional child auto-create |
-| `switchbot-curtain` | SwitchBot Curtain (child) | 21 (2.1.6) | `switchbot-curtain.c4z` | One per window |
+| `switchbot-curtain` | SwitchBot Curtain (child) | 22 (2.1.7) | `switchbot-curtain.c4z` | One per window |
 | `roborock` | Roborock Vacuum | 23 (0.7.2) | `roborock.c4z` | Uses `tools/roborock-bridge`, untested |
 | `smarthq-bridge` | SmartHQ Hub (parent) | 17 (0.3.8) | `smarthq-bridge.c4z` | Uses `tools/smarthq-bridge`, untested |
 | `smarthq-appliance` | SmartHQ Appliance (child) | 6 (0.3.4) | `smarthq-appliance.c4z` | Oven, fridge, dishwasher and more, untested |
@@ -85,7 +85,7 @@ Setup:
 - Add a **SwitchBot Curtain** per window and bind its **SwitchBot Cloud** connection to the parent in Connections (a one-time manual step). **Device** is then a drop-down of the discovered curtains by name. For curtains paired in the SwitchBot app, pick the master alone. Or set **Auto Create Children** to On / run **Create Missing Children** on the parent to auto-create and bind any missing curtains (`C4:AddDevice` + `C4:Bind` + `SB_CONFIGURE`, skipping paired followers and already-registered children; untested in Composer)
 - **Second Device** is only for two unpaired motors on one window: every command goes to both, status is combined (moving if either moves, position averaged, lowest battery)
 - **Invert Level** (per child) defaults to off (SwitchBot position 100 = open). Set True if a curtain reports 0 = open. It depends on how each motor was calibrated in the SwitchBot app
-- The parent polls every 300 s by default. After a command the child shows the expected level at once, sends only the last of rapid presses (0.8 s debounce), and asks the parent for status every few seconds until the curtain stops, ignoring SwitchBot's stale just-after-command status. The account limit is 10,000 API calls per day
+- The parent polls every 300 s by default. After a command the child shows the expected level at once, sends only the last of rapid presses (0.8 s debounce), and asks the parent for status every few seconds until the curtain stops, ignoring SwitchBot's stale just-after-command status. A poll updates the blind proxy (and logs the `STOPPED` line) only when the level differs from the last one sent; the first status after load or re-register is always sent (2.1.7). The account limit is 10,000 API calls per day
 - Parent and child talk with `C4:SendToDevice` (`SB_REGISTER`, `SB_COMMAND`, `SB_POLL` to the parent; `SB_STATUS`, `SB_PARENT_STATUS`, `SB_HELLO`, `SB_DEVICES`, `SB_CONFIGURE` back), with the connection class `SWITCHBOT_CLOUD` linking them
 - Navigator icons are original generic curtain artwork drawn by `tools/switchbot-curtain/make_icons.py` into `www/icons/`. The `controller://driver/switchbot-curtain/...` path assumes the package is named `switchbot-curtain.c4z`
 - Offline signing test: `lua5.1 tools/switchbot-curtain/test_signing.lua drivers/switchbot-cloud/SwitchBot_Cloud_driver.lua` (SHA-256, HMAC-SHA256, Base64 and signature checks, no network)
