@@ -1,6 +1,6 @@
 # Media Remote Bridge
 
-Control4 driver skeleton (v0.4.1). It exposes a small HTTP/JSON API on the controller that sends room-level media commands to the Upstairs or Downstairs room, and accepts now-playing reports pushed by a Shield poller (`tools/shield_nowplaying.py`).
+Control4 driver (v0.4.4). It exposes a small HTTP/JSON API on the controller that sends room-level media commands to the Upstairs or Downstairs room, and accepts now-playing reports pushed by a Shield poller (`tools/shield_nowplaying.py`).
 
 ## Files
 
@@ -14,7 +14,7 @@ File names stay the same across versions. Bump `VERSION` in `driver.lua` instead
 
     ./build.sh
 
-Build result for 0.2.0: `MediaRemoteBridge.c4z` built (driver.xml, driver.lua). `driver.xml` parses as well-formed XML. `driver.lua` passes `luac5.1 -p`.
+The build makes `MediaRemoteBridge.c4z` from `driver.xml` and `driver.lua`. `driver.xml` parses as well-formed XML. `driver.lua` passes `luac5.1 -p`.
 
 ## Setup (Composer)
 
