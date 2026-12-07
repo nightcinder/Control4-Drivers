@@ -1,6 +1,7 @@
 --[[
   Roborock Vacuum via LAN HTTP bridge (Control4 DriverWorks, OS 3.4.x)
-  Version: 0.7.2  (logic tested in c4sim; the 0.7.0 features are UNTESTED on the vacuum; see docs/roborock.md)
+  Version: 0.7.3  (logic tested in c4sim; the 0.7.0 features are UNTESTED on the vacuum; see docs/roborock.md)
+  v0.7.3 UI_STATE is written only when its content changes; seq no longer makes every poll a new event
   v0.7.1 command descriptions show device name and parameter values in Composer programming
   v0.7.0 per-run cleaning mode (Vacuum Only / Vacuum and Mop / Mop Only; needs bridge 0.2.3), Run Progress
   (the vacuum's own percent, or an estimate from cleaned area against the last same job), state names from
@@ -32,7 +33,7 @@
   The state fields are read with simple key patterns (the bridge sends flat scalar fields).
 ]]
 
-local DRIVER_VERSION = "0.7.2"
+local DRIVER_VERSION = "0.7.3"
 local PROXY_BINDING = 5001          -- uibutton proxy (tile, icon and web view)
 local UI_BUILD = "4"                -- must match PAGE_BUILD in www/vacuum2.html
 local DEFAULT_HOST = ""
@@ -464,21 +465,32 @@ end
 -- Web view (v0.2.0): UI_STATE snapshot and tile icon
 local UI_COMMAND_ACTIONS = { UI_START = "start", UI_STOP = "stop", UI_PAUSE = "pause", UI_DOCK = "dock" }
 
-local function publishUi()
-  state.uiSeq = state.uiSeq + 1
+local uiSig = nil   -- UI_STATE content without seq, as last written
+
+-- Snapshot text for a given seq. Publish compares uiJson(0) with uiSig so a poll that
+-- changes nothing writes no variable (v0.7.3, same fix as unifi-controller 1.0.14).
+local function uiJson(seq)
   local batt = "null"
   if state.battery then batt = tostring(state.battery) end
   local progress = "null"
   if state.roomProgress then progress = string.format("%.0f", state.roomProgress) end
   local runProgress = "null"
   if state.runPct then runProgress = string.format("%.0f", state.runPct) end
-  local json = string.format(
+  return string.format(
     '{"t":"rbrock","seq":%d,"build":"%s","version":"%s","online":%s,"state":"%s","battery":%s,"error":"%s","lastError":"%s","activeRoom":"%s","roomProgress":%s,"runProgress":%s,"progressSource":"%s","mode":"%s","modeLabel":"%s","modeOk":%s,"rooms":%s}',
-    state.uiSeq, UI_BUILD, DRIVER_VERSION, state.online and "true" or "false",
+    seq, UI_BUILD, DRIVER_VERSION, state.online and "true" or "false",
     jsonEscape(state.st or ""), batt, jsonEscape(state.err or "none"), jsonEscape(state.lastErr or ""),
     jsonEscape(displayRoom(state.st or "")), progress, runProgress, state.runPctSource or "",
     jsonEscape(state.mode or ""), jsonEscape(MODE_LABELS[state.mode] or state.mode or ""),
     state.bridgeVersion ~= "" and "true" or "false", state.roomsJson)
+end
+
+local function publishUi(force)
+  local content = uiJson(0)
+  if not force and content == uiSig then return end
+  uiSig = content
+  state.uiSeq = state.uiSeq + 1
+  local json = uiJson(state.uiSeq)
   setVar(VAR_UI, json)
   pcall(C4.SendDataToUI, C4, json)
 end
@@ -963,7 +975,7 @@ local function handleUi(cmd)
       sendCommand("clean_rooms", rooms, mode)
     end
   elseif cmd == "UI_REFRESH" then
-    publishUi()
+    publishUi(true)
     schedule(1)
   elseif cmd:sub(1, 9) == "UI_HELLO_" then
     local b = cmd:sub(10)
@@ -972,7 +984,7 @@ local function handleUi(cmd)
     else
       setProp("Web Page Status", "PAGE IS STALE: page " .. b .. ", driver expects " .. UI_BUILD)
     end
-    publishUi()
+    publishUi(true)
   end
 end
 

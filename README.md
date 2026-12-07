@@ -14,13 +14,13 @@ Versions are the XML `<version>` (what Composer compares), with the Lua `DRIVER_
 | `lifx-lan` | LIFX LAN Light | 14 (1.1.3) | `lifx_lan.c4z` | Local UDP, no cloud |
 | `haiku-senseme-fan` | Haiku Fan (parent) | 406 | `Haiku_SenseME_Fan.c4z` | Fan only |
 | `haiku-senseme-light` | Haiku Fan Light (child) | 407 (406) | `Haiku_SenseME_Light.c4z` | Optional, one per fan with a light kit |
-| `intellifire` | IntelliFire Fireplace | 215 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
+| `intellifire` | IntelliFire Fireplace | 216 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
 | `moen-smart-shower` | Moen Smart Shower, standalone (cloud) | 209 | `Moen_Smart_Shower_Standalone_driver_v200.c4z` | Depends on Moen's cloud service |
-| `moenshower` | Moen Smart Shower, web view (local bridge) | 307 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
+| `moenshower` | Moen Smart Shower, web view (local bridge) | 308 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
 | `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 120 | `Yale_AssureLock2.c4z` | |
 | `switchbot-cloud` | SwitchBot Cloud (parent) | 10 (2.1.4) | `switchbot-cloud.c4z` | Token, API, polling, optional child auto-create |
 | `switchbot-curtain` | SwitchBot Curtain (child) | 22 (2.1.7) | `switchbot-curtain.c4z` | One per window |
-| `roborock` | Roborock Vacuum | 23 (0.7.2) | `roborock.c4z` | Uses `tools/roborock-bridge`, untested |
+| `roborock` | Roborock Vacuum | 24 (0.7.3) | `roborock.c4z` | Uses `tools/roborock-bridge`, untested |
 | `smarthq-bridge` | SmartHQ Hub (parent) | 17 (0.3.8) | `smarthq-bridge.c4z` | Uses `tools/smarthq-bridge`, untested |
 | `smarthq-appliance` | SmartHQ Appliance (child) | 6 (0.3.4) | `smarthq-appliance.c4z` | Oven, fridge, dishwasher and more, untested |
 | `smarthq-hood-light` | SmartHQ Hood Light (child) | 8 (0.3.5) | `smarthq-hood-light.c4z` | Light proxy, untested |

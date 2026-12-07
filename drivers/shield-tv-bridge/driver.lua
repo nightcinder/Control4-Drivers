@@ -1,12 +1,13 @@
 -- Shield TV Bridge - Control4 DriverWorks driver (Lua 5.1)
--- Version 1.5.6
+-- Version 1.5.7
 -- Controls an NVIDIA Shield TV through an HTTP/JSON bridge on a Linux host.
 -- Presents one media_service primary proxy (5001: keys, power, HDMI output, Navigator
 -- Now Playing), an avswitch proxy (5002) with 25 mini app slots (3051-3075), and a uibutton
 -- proxy (5003, "Shield Remote") that opens the phone remote web page www/remote5.html.
 -- The App N Package properties are fallbacks, used only when no mini app is bound to the slot.
+-- v1.5.7: Play State / Media Type / Service are written only when their value changes.
 
-local DRIVER_VERSION = "1.5.6"
+local DRIVER_VERSION = "1.5.7"
 
 local PROXY_NOWPLAYING = 5001   -- media_service (primary): remote keys, power, AV output, Navigator Now Playing
 local PROXY_SWITCH = 5002       -- avswitch: app slots
@@ -517,16 +518,25 @@ local function npSendDashboard()
     or "SkipRev Rew Play Ff SkipFwd") .. "</Items>")
 end
 
+-- v1.5.7: these three were rewritten on every 10 s republish even when unchanged, which is one
+-- variable event per value per republish. Write only when the value changes (same fix as
+-- UI_STATE in 1.5.0 / unifi-controller 1.0.14).
+local npVarCache = {}
+
+local function npSetVar(name, value)
+  if npVarCache[name] == value then return end
+  local ok = pcall(function() C4:SetVariable(name, value) end)
+  if ok then npVarCache[name] = value end
+end
+
 local function npSetVars()
   local state = "Not Playing"
   if npCurrent then
     state = (npCurrent.state == "playing") and "Playing" or "Paused"
   end
-  pcall(function()
-    C4:SetVariable("Play State", state)
-    C4:SetVariable("Media Type", "")
-    C4:SetVariable("Service", "")
-  end)
+  npSetVar("Play State", state)
+  npSetVar("Media Type", "")
+  npSetVar("Service", "")
 end
 
 local function npPublishAll()

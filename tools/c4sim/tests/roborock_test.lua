@@ -4,6 +4,16 @@ local sim = require("c4sim")
 local t = require("t")
 local C4 = sim.C4
 
+-- Permanent spy: counts every C4:SetVariable call per name; cleared per test.
+local spy = { sets = {} }
+local origSet = C4.SetVariable
+C4.SetVariable = function(self, n, v)
+  spy.sets[n] = (spy.sets[n] or 0) + 1
+  return origSet(self, n, v)
+end
+local function clear() spy.sets = {} end
+local function sets(n) return spy.sets[n] or 0 end
+
 -- The driver uses the DriverWorks form with a flag before the callback:
 --   C4:urlGet(url, headers, false, callback) and C4:urlPost(url, body, headers, false, callback).
 -- The simulator's stubs take the callback right after the headers, so these wrappers move it.
@@ -827,6 +837,23 @@ t.test("variables are created with C4:AddVariable and properties are never writt
     t.ok(sim.dvars[name] ~= nil, name .. " has a value")
   end
   t.eq(next(sim.props_direct), nil, "no Properties[x] = v writes")
+end)
+
+t.test("roborock UI_STATE: identical polls write nothing; a changed state writes once", function()
+  start()
+  step({ state = "charging" })
+  local first = V("UI_STATE")
+  t.ok(string.find(first or "", '"seq":', 1, true) ~= nil, "baseline snapshot has seq: " .. tostring(first))
+
+  clear()
+  step({ state = "charging" })
+  t.eq(sets("UI_STATE"), 0, "identical poll writes no UI_STATE")
+  t.eq(V("UI_STATE"), first, "UI_STATE text unchanged")
+
+  step({ state = "segment_cleaning" })
+  t.eq(sets("UI_STATE"), 1, "changed poll writes UI_STATE once")
+  t.ok(string.find(V("UI_STATE") or "", '"state":"segment_cleaning"', 1, true) ~= nil,
+       "new content published")
 end)
 
 t.finish("roborock")
