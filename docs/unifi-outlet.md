@@ -30,6 +30,10 @@ Turning an outlet OFF from the web page asks for confirmation. Opening, refreshi
 - TLS: the UniFi console uses a self-signed certificate that Control4 cannot verify against a CA. Certificate verification is therefore turned off for the controller's calls (login, poll, outlet PUT) by passing `TLS_OPTIONS = { ssl_verifypeer = 0, ssl_verifyhost = 0 }` as the 6th argument. Only this controller's HTTPS calls use it. The key names are curl-style and unverified on OS 3.4. If calls still fail with a certificate error, check those key names first.
 - Relay proxy: CLOSE = ON, OPEN = OFF, notifications CLOSED = ON and OPENED = OFF.
 
+## Login failures (parent 1.0.15)
+
+A failed login sets Connection Status to `Login failed: <attempt> HTTP <code>; ... (check host, admin account, Controller Type)`. Read the code: 401 = wrong user or password (or an account that needs MFA); 403 = blocked or locked out; 429 = too many login attempts; 404 = wrong endpoint for that Controller Type; 0 with a text = no connection or a TLS error; `HTTP 200 but no session cookie` = the console answered but sent no TOKEN or unifises cookie.
+
 ## Re-login
 
 On HTTP 401 or 403 the driver logs in once and retries the request.

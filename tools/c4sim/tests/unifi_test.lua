@@ -78,6 +78,31 @@ t.test("unifi controller: login, discovery, client names, child sync, full-array
   t.ok(string.find(put.body or "", '"relay_state":true', 1, true) ~= nil, "PUT flips target outlet on")
 end)
 
+t.test("unifi controller: failed login names the HTTP code per attempt, never the password", function()
+  local ok = sim.load_driver(CTRL_LUA, {
+    xml = CTRL_XML,
+    deviceId = 100,
+    properties = {
+      Host = "198.51.100.10",
+      Port = "443",
+      ["Controller Type"] = "Auto",
+      Username = "admin",
+      Password = "s3cretpw",
+      Site = "default",
+      ["Poll Interval Seconds"] = "30",
+    },
+  })
+  t.ok(ok, "controller loaded: " .. tostring(sim.errors[1]))
+  sim.queue_http("/api/auth/login", '{"code":"AUTHENTICATION_FAILED_INVALID_CREDENTIALS"}', 401)
+  sim.queue_http("/api/login", "", 404)
+  sim.advance(5000)
+  local st = sim._store["Connection Status"] or ""
+  t.ok(string.find(st, "Login failed", 1, true) ~= nil, "status still says Login failed: " .. st)
+  t.ok(string.find(st, "UniFi OS HTTP 401", 1, true) ~= nil, "status names the UniFi OS attempt and HTTP 401: " .. st)
+  t.ok(string.find(st, "Legacy HTTP 404", 1, true) ~= nil, "status names the legacy attempt and HTTP 404: " .. st)
+  t.ok(string.find(st, "s3cretpw", 1, true) == nil, "status never holds the password")
+end)
+
 t.test("unifi outlet child: status, proxy commands, and LUA_ACTION UO_REFRESH", function()
   local ok = sim.load_driver(OUTLET_LUA, {
     xml = OUTLET_XML,

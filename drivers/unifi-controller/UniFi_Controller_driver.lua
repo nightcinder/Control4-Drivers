@@ -1,4 +1,4 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.14 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.15 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
@@ -15,8 +15,11 @@
 --   UI_STATE                 STRING the web page snapshot (since 1.0.14 rewritten only when its content
 --                                  changes, not on every poll; the page still gets every poll by SendDataToUI)
 -- Power draw is not published: it changes on every poll. UniFi Poller already records it.
+--
+-- 1.0.15: a failed login now says why in Connection Status, one entry per attempt (HTTP code, transport
+-- error, or HTTP 200 without a session cookie), instead of only the generic "check host, admin account" text.
 
-local DRIVER_VERSION = "1.0.14"
+local DRIVER_VERSION = "1.0.15"
 -- The UniFi console uses a self-signed certificate that Control4 cannot verify, so certificate checks are
 -- turned off for this controller only. Passed as the 6th argument (options) of C4:urlGet / urlPost / urlPut
 -- (signature confirmed from the Snap One drivers-common-public url.lua). The key names are curl-style and
@@ -287,8 +290,16 @@ local function login(cb)
   }
   if choice == "UniFi OS" then candidates = { candidates[1] } elseif choice == "Legacy" then candidates = { candidates[2] } end
 
+  -- One short reason per attempt, shown in Connection Status so a failed login says why (HTTP code,
+  -- transport error, or a 200 without a session cookie) instead of only "check host, admin account...".
+  local reasons = {}
+  local function label(c) return c.mode == "unifi_os" and "UniFi OS" or "Legacy" end
+  local function failMsg()
+    return "Login failed: " .. table.concat(reasons, "; ") .. " (check host, admin account, Controller Type)"
+  end
+
   local function try(i)
-    if i > #candidates then finishLogin(false, "Login failed (check host, admin account, Controller Type)"); return end
+    if i > #candidates then finishLogin(false, failMsg()); return end
     local c = candidates[i]
     g_cookies, g_csrf = {}, nil
     local body = jsonEncode({ username = prop("Username"), password = prop("Password"), remember = false })
@@ -305,11 +316,21 @@ local function login(cb)
             finishLogin(true)
             return
           end
+          reasons[#reasons + 1] = label(c) .. " HTTP 200 but no session cookie"
+        else
+          local why = label(c) .. " HTTP " .. tostring(code)
+          local detail = string.sub(mask(e or ""), 1, 60)
+          if detail ~= "" then why = why .. " " .. detail end
+          reasons[#reasons + 1] = why
         end
         try(i + 1)
       end, TLS_OPTIONS)
     end)
-    if not ok then logv("login call error: " .. mask(err), false); try(i + 1) end
+    if not ok then
+      logv("login call error: " .. mask(err), false)
+      reasons[#reasons + 1] = label(c) .. " request error " .. string.sub(mask(err), 1, 60)
+      try(i + 1)
+    end
   end
   try(1)
 end
