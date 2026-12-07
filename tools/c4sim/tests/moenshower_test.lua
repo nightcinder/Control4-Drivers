@@ -1,5 +1,16 @@
 local sim = require("c4sim")
 local t   = require("t")
+local C4  = sim.C4
+
+-- Permanent spy: counts every C4:SetVariable call per name; cleared per test.
+local spy = { sets = {} }
+local origSet = C4.SetVariable
+C4.SetVariable = function(self, n, v)
+  spy.sets[n] = (spy.sets[n] or 0) + 1
+  return origSet(self, n, v)
+end
+local function clear() spy.sets = {} end
+local function sets(n) return spy.sets[n] or 0 end
 
 local MS_LUA = "drivers/moenshower/Moen_Smart_Shower_Standalone_driver.lua"
 local MS_XML = "drivers/moenshower/driver.xml"
@@ -176,6 +187,37 @@ t.test("moenshower: web view gating, UI commands, keypad tap/hold/ignore-other-p
   sim.advance(1000)
   sim.call("ReceivedFromProxy", 902, "DO_RELEASE", {})
   t.ok(string.find(client.writes[#client.writes].data, '"off"', 1, true) ~= nil, "key hold stops shower")
+end)
+
+t.test("moenshower: identical state polls write UI_STATE once; a changed state writes again", function()
+  local ok = sim.load_driver(MS_LUA, {
+    xml = MS_XML,
+    deviceId = 100,
+    properties = {
+      Transport = "Local Bridge",
+      ["Bridge Host"] = "192.0.2.71",
+      ["Bridge Port"] = "8765",
+      ["Key Hold Time (ms)"] = "1000",
+      ["If Another Preset Is Running"] = "Ignore the key",
+    },
+    before = install_common_shims,
+  })
+  t.ok(ok, "moenshower loaded: " .. tostring(sim.errors[1]))
+  local client = sim.tcp_clients[#sim.tcp_clients]
+  client:sim_connect()
+  client:sim_read(STATE_OFF)
+  local first = sim.dvars["UI_STATE"] or ""
+  t.ok(string.find(first, '"seq":', 1, true) ~= nil, "baseline snapshot has seq: " .. first)
+
+  clear()
+  client:sim_read(STATE_OFF)
+  t.eq(sets("UI_STATE"), 0, "identical state writes no UI_STATE")
+  t.eq(sim.dvars["UI_STATE"], first, "UI_STATE text unchanged")
+
+  client:sim_read(STATE_RUNNING_P1)
+  t.eq(sets("UI_STATE"), 1, "changed state writes UI_STATE once")
+  local changed = sim.dvars["UI_STATE"] or ""
+  t.ok(string.find(changed, '"running":true', 1, true) ~= nil, "new content published: " .. changed)
 end)
 
 t.finish("moenshower")

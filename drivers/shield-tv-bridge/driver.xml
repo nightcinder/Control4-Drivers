@@ -6,9 +6,9 @@
   <control>lua_gen</control>
   <controlmethod>ip</controlmethod>
   <driver>DriverWorks</driver>
-  <version>34</version>
+  <version>35</version>
   <created>11/13/2026 08:00 PM</created>
-  <modified>11/26/2026 03:32 PM</modified>
+  <modified>12/07/2026 03:05 AM</modified>
   <proxies qty="3">
     <proxy proxybindingid="5001" name="SHIELD TV" primary="True" large_image="icons/device_lg.png" small_image="icons/device_sm.png">media_service</proxy>
     <proxy proxybindingid="5002" name="SHIELD App Switcher">avswitch</proxy>
@@ -775,7 +775,7 @@
       <property>
         <name>Driver Version</name>
         <type>STRING</type>
-        <default>1.5.6</default>
+        <default>1.5.7</default>
         <readonly>true</readonly>
       </property>
       <property>

@@ -242,7 +242,7 @@ clears g_pendingReq and requeues the interrupted request when this happens.
 
 -- ===================== Version ============================
 -- Keep in sync with <version> in driver.xml; shown in the read-only "Driver Version" property
-DRIVER_VERSION = "215"
+DRIVER_VERSION = "216"
 PAGE_FILE  = 'fireplace3.html'   -- renamed every page release (Navigator caches controller:// pages)
 PAGE_BUILD = '3'                 -- must match the page's PAGE_BUILD and web_view_url in driver.xml
 
@@ -1202,6 +1202,7 @@ EC = {}
 EVT_FIRE_ON  = 1
 EVT_FIRE_OFF = 2
 g_uiSeq     = 0
+g_uiSig     = nil       -- UI_STATE content without seq, as last written
 g_uiOnline  = false
 g_lastIcon  = nil
 g_prevPower = nil
@@ -1236,29 +1237,35 @@ function UpdateTileIcon(bForce)
 	end
 end
 
+-- Snapshot content without seq. UI_STATE is written only when this changes (v216,
+-- same fix as unifi-controller 1.0.14): seq alone made every poll a new event.
 function BuildUIState()
-	g_uiSeq = g_uiSeq + 1
 	local bOn = (g_state.power == 1)
 	return string.format(
-		'{"t":"ifire","seq":%d,"build":"%s","version":"%s","online":%s,"power":%d,"pilot":%d,"level":%d}',
-		g_uiSeq, PAGE_BUILD, DRIVER_VERSION, g_uiOnline and "true" or "false",
+		'"build":"%s","version":"%s","online":%s,"power":%d,"pilot":%d,"level":%d}',
+		PAGE_BUILD, DRIVER_VERSION, g_uiOnline and "true" or "false",
 		bOn and 1 or 0, (g_state.pilot == 1) and 1 or 0, FlameLevel())
 end
 
-function PublishUI(bForceIcon)
-	local ok, json = pcall(BuildUIState)
+function PublishUI(bForceIcon, bForceWrite)
+	local ok, content = pcall(BuildUIState)
 	if (not ok) then
-		LOG("PublishUI failed: " .. tostring(json))
+		LOG("PublishUI failed: " .. tostring(content))
 		return
 	end
-	C4:SetVariable("UI_STATE", json)
-	pcall(C4.SendDataToUI, C4, json)
+	if (bForceWrite or content ~= g_uiSig) then
+		g_uiSig = content
+		g_uiSeq = g_uiSeq + 1
+		local json = '{"t":"ifire","seq":' .. g_uiSeq .. ',' .. content
+		C4:SetVariable("UI_STATE", json)
+		pcall(C4.SendDataToUI, C4, json)
+	end
 	UpdateTileIcon(bForceIcon == true)
 end
 
 -- Page commands (ExecuteCommand -> EC). Parameter-free by design.
 EC["UI_REFRESH"] = function ()
-	PublishUI(true)
+	PublishUI(true, true)
 	QueuePoll()
 end
 EC["UI_POWER_ON"]  = function () FireplaceProxyCommand("SET_MODE_HVAC", { MODE = "Heat" }) end
@@ -1337,7 +1344,7 @@ for b = 1, 99 do
 			C4:UpdateProperty("Web Page Status", "PAGE IS STALE: page " .. b .. ", driver expects " .. PAGE_BUILD)
 			print("[IntelliFire] PAGE IS STALE: page build " .. b .. ", driver expects " .. PAGE_BUILD)
 		end
-		PublishUI(true)
+		PublishUI(true, true)
 	end
 end
 
