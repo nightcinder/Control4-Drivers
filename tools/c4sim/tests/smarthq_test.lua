@@ -185,4 +185,153 @@ t.test("smarthq hood light: proxy level mapping and status sync", function()
   t.eq(sim.last_sent("SH_HOOD_CMD").params.LEVEL, "off", "OFF sends off")
 end)
 
+-- ===== Hood light Director variables (contract tests) =====
+local function hoodSpy()
+  local s = { counts = {}, adds = {}, origSet = C4.SetVariable, origAdd = C4.AddVariable }
+  C4.SetVariable = function(self, n, v)
+    s.counts[n] = (s.counts[n] or 0) + 1
+    return s.origSet(self, n, v)
+  end
+  C4.AddVariable = function(self, n, v, ty, ro, hid)
+    s.adds[n] = s.adds[n] or {}
+    table.insert(s.adds[n], { v, ty })
+    return s.origAdd(self, n, v, ty, ro, hid)
+  end
+  function s.restore() C4.SetVariable = s.origSet; C4.AddVariable = s.origAdd end
+  function s.reset() s.counts = {} end
+  function s.total() local n = 0; for _, c in pairs(s.counts) do n = n + c end; return n end
+  return s
+end
+
+local function loadHood()
+  return sim.load_driver(HOOD_LUA, {
+    xml = HOOD_XML, deviceId = 202,
+    properties = { ["Appliance ID"] = "app-hood" },
+    before = function(s) s.bind(202, 1, 100) end,
+  })
+end
+
+t.test("hood vars: AddVariable once per name with right type and default", function()
+  local sp = hoodSpy()
+  local ok = loadHood()
+  sp.restore()
+  t.ok(ok, "loaded: " .. tostring(sim.errors[1]))
+  t.eq(sim._store["Driver Version"], "0.3.5", "hood version 0.3.5")
+  local want = { LightState = { "unknown", "STRING" }, LightLevel = { "0", "NUMBER" }, FanSpeed = { "unknown", "STRING" },
+                 Online = { "0", "BOOL" }, BridgeReachable = { "0", "BOOL" } }
+  for n, w in pairs(want) do
+    t.eq(sp.adds[n] and #sp.adds[n], 1, n .. " added once")
+    t.eq(sp.adds[n] and sp.adds[n][1][1], w[1], n .. " default")
+    t.eq(sp.adds[n] and sp.adds[n][1][2], w[2], n .. " type")
+    t.eq(sim.dvars[n], w[1], n .. " holds default after load")
+  end
+end)
+
+t.test("hood vars: realistic status sets each variable once, repeat writes nothing", function()
+  loadHood()
+  local sp = hoodSpy()
+  -- Real bridge payload today: light OFF, fan OFF, online.
+  sim.exec("SH_STATUS", { STATE = "OFF", FAN = "OFF", ONLINE = "true" })
+  local first = { state = sim.dvars.LightState, level = sim.dvars.LightLevel, fan = sim.dvars.FanSpeed, online = sim.dvars.Online,
+                  counts = { LightState = sp.counts.LightState, LightLevel = sp.counts.LightLevel,
+                             FanSpeed = sp.counts.FanSpeed, Online = sp.counts.Online }, total = sp.total() }
+  sp.reset()
+  sim.exec("SH_STATUS", { STATE = "OFF", FAN = "OFF", ONLINE = "true" })
+  local repeated = sp.total()
+  sp.reset()
+  sim.exec("SH_STATUS", { STATE = "DIM", FAN = "OFF", ONLINE = "true" })
+  local dim = { state = sim.dvars.LightState, level = sim.dvars.LightLevel, total = sp.total(),
+                s = sp.counts.LightState, l = sp.counts.LightLevel }
+  sp.reset()
+  sim.exec("SH_STATUS", { STATE = "DIM", FAN = "LOW", ONLINE = "true" })
+  local fan = { v = sim.dvars.FanSpeed, total = sp.total(), n = sp.counts.FanSpeed }
+  sp.reset()
+  sim.exec("SH_STATUS", { STATE = "HIGH", FAN = "LOW", ONLINE = "true" })
+  local high = { state = sim.dvars.LightState, level = sim.dvars.LightLevel, total = sp.total() }
+  sp.reset()
+  sim.exec("SH_STATUS", { STATE = "ON", FAN = "LOW", ONLINE = "true" })
+  local on = sp.total()
+  sp.reset()
+  sim.exec("SH_STATUS", { STATE = "HIGH", FAN = "LOW", ONLINE = "false" })
+  local off = { v = sim.dvars.Online, total = sp.total() }
+  sp.restore()
+
+  t.eq(first.state, "off", "OFF -> LightState off")
+  t.eq(first.level, "0", "OFF -> LightLevel 0")
+  t.eq(first.fan, "off", "FAN OFF -> FanSpeed off")
+  t.eq(first.online, "1", "ONLINE true -> Online 1")
+  t.eq(first.counts.LightState, 1, "LightState written once")
+  t.eq(first.counts.LightLevel, 1, "LightLevel written once")
+  t.eq(first.counts.FanSpeed, 1, "FanSpeed written once")
+  t.eq(first.counts.Online, 1, "Online written once")
+  t.eq(repeated, 0, "identical repeat: zero SetVariable")
+  t.eq(dim.state, "dim", "DIM -> dim")
+  t.eq(dim.level, "33", "DIM -> 33")
+  t.eq(dim.total, 2, "light change writes only LightState and LightLevel")
+  t.eq(fan.v, "low", "LOW -> low")
+  t.eq(fan.total, 1, "fan change writes only FanSpeed")
+  t.eq(fan.n, 1, "FanSpeed written once")
+  t.eq(high.state, "high", "HIGH -> high")
+  t.eq(high.level, "100", "HIGH -> 100")
+  t.eq(high.total, 2, "HIGH writes two variables")
+  t.eq(on, 0, "ON after HIGH is the same state: zero writes")
+  t.eq(off.v, "0", "ONLINE false -> Online 0")
+  t.eq(off.total, 1, "online change writes only Online")
+end)
+
+t.test("hood vars: empty or unknown fields leave variables untouched; MED/BOOST lower-cased", function()
+  loadHood()
+  sim.exec("SH_STATUS", { STATE = "HIGH", FAN = "MED", ONLINE = "true" })
+  local sp = hoodSpy()
+  sim.exec("SH_STATUS", { STATE = "", FAN = "", ONLINE = "" })
+  sim.exec("SH_STATUS", { STATE = "WEIRD" })
+  sim.exec("SH_STATUS", {})
+  local total = sp.total()
+  sp.restore()
+  t.eq(total, 0, "empty/unknown fields write nothing")
+  t.eq(sim.dvars.LightState, "high", "LightState kept")
+  t.eq(sim.dvars.LightLevel, "100", "LightLevel kept")
+  t.eq(sim.dvars.FanSpeed, "med", "FanSpeed kept (med)")
+  t.eq(sim.dvars.Online, "1", "Online kept")
+  sim.exec("SH_STATUS", { STATE = "HIGH", FAN = "BOOST" })
+  t.eq(sim.dvars.FanSpeed, "boost", "BOOST -> boost")
+end)
+
+t.test("hood vars: SH_PARENT sets BridgeReachable once per change", function()
+  loadHood()
+  local sp = hoodSpy()
+  sim.exec("SH_PARENT", { REACHABLE = "true" })
+  local a = { v = sim.dvars.BridgeReachable, n = sp.counts.BridgeReachable }
+  sim.exec("SH_PARENT", { REACHABLE = "true" })
+  local rep = sp.counts.BridgeReachable
+  sim.exec("SH_PARENT", {})
+  local absent = sp.counts.BridgeReachable
+  sim.exec("SH_PARENT", { REACHABLE = "false" })
+  local b = { v = sim.dvars.BridgeReachable, n = sp.counts.BridgeReachable }
+  sp.restore()
+  t.eq(a.v, "1", "REACHABLE true -> 1")
+  t.eq(a.n, 1, "one write")
+  t.eq(rep, 1, "repeat writes nothing")
+  t.eq(absent, 1, "absent REACHABLE leaves it")
+  t.eq(b.v, "0", "REACHABLE false -> 0")
+  t.eq(b.n, 2, "false writes once more")
+end)
+
+t.test("hood vars: Appliance ID change sets LightState and FanSpeed unknown", function()
+  loadHood()
+  sim.exec("SH_STATUS", { STATE = "HIGH", FAN = "LOW", ONLINE = "true" })
+  local sp = hoodSpy()
+  sim.Properties["Appliance ID"] = "app-hood-2"
+  sim.call("OnPropertyChanged", "Appliance ID")
+  local total = sp.total()
+  sp.restore()
+  t.eq(sim.dvars.LightState, "unknown", "LightState unknown")
+  t.eq(sim.dvars.FanSpeed, "unknown", "FanSpeed unknown")
+  t.eq(total, 2, "only those two written")
+  -- Same state arriving again is written again, since the variable changed in between.
+  sim.exec("SH_STATUS", { STATE = "HIGH", FAN = "LOW" })
+  t.eq(sim.dvars.LightState, "high", "LightState restored from next status")
+  t.eq(sim.dvars.FanSpeed, "low", "FanSpeed restored from next status")
+end)
+
 t.finish("smarthq")

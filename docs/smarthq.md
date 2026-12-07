@@ -116,3 +116,16 @@ Door Left Open fires once per opening after Door Open Alert Minutes (default 2, 
 - Nothing is deleted. If a child is removed in Composer, its registration is forgotten, and with Auto Create On the next poll creates a new one. Set Auto Create Children to Off to stop that.
 - Open questions: `C4:RoomGetId()` is used for the room (copied from the sample, which calls it from an action). If it returns no room from a timer, creation is skipped and logged. `C4:UpdateProperty` on a LIST property (Appliance Type) from a child is not confirmed.
 
+## Hood light 0.3.5: Director variables (UNTESTED in Composer)
+
+The hood light child publishes its state as Director variables on its own item. The light proxy item already has `LIGHT_STATE`, but readers that poll driver items (the c4-bridge event feed) do not read proxy items. Each variable is written only when its value changes, when `SH_STATUS` or `SH_PARENT` arrives from the parent. Values are not reset on driver init.
+
+| Variable | Type | Values |
+|---|---|---|
+| `LightState` | STRING | off, dim, high, unknown |
+| `LightLevel` | NUMBER | 0, 33, 100 (same as the proxy feedback) |
+| `FanSpeed` | STRING | the hood fan ERD in lower case: off, low, med, high, boost, unknown |
+| `Online` | BOOL | 1 when SmartHQ reports the hood online, 0 when offline |
+| `BridgeReachable` | BOOL | 1 when the SmartHQ Hub parent reaches the bridge, 0 when not |
+
+Changing the Appliance ID sets `LightState` and `FanSpeed` to unknown. The parent and the SmartHQ Appliance child are unchanged.
