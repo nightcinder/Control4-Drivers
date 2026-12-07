@@ -26,7 +26,7 @@ Versions are the XML `<version>` (what Composer compares), with the Lua `DRIVER_
 | `smarthq-hood-light` | SmartHQ Hood Light (child) | 8 (0.3.5) | `smarthq-hood-light.c4z` | Light proxy, untested |
 | `jellyfin` | Media Server Now Playing (Jellyfin and Plex) | 7 (0.3.2) | `jellyfin.c4z` | Untested, Plex backend unverified |
 | `media-remote-bridge-untested` | Media Remote Bridge | 11 (0.4.4) | `MediaRemoteBridge.c4z` | For the phone and watch remote app, untested |
-| `unifi-controller` | UniFi PDU Controls (parent) | 20 (1.0.15) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
+| `unifi-controller` | UniFi PDU Controls (parent) | 21 (1.0.16) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
 | `unifi-outlet` | UniFi Outlet (child relay) | 8 (1.0.5) | `UniFi_Outlet.c4z` | One per outlet, untested |
 
 ### Daylight Lighting Scheduler
@@ -123,7 +123,7 @@ Exposes UniFi power outlets (USP PDU Pro, USP Plug) to Control4 as on/off relays
 
 Setup: on the UniFi console, create a local admin account for Control4 (a Viewer role cannot switch outlets). Add a **UniFi PDU Controls** driver, set Host, Username and Password (leave Controller Type on Auto). Add one **UniFi Outlet** per outlet, bind its **UniFi Controller** connection to the parent, then enter the Device ID and Outlet Index copied from the parent's Discovered Outlets property. The web view page needs a Director reboot after a page-address change. Proxy changes need delete and re-add. The API paths and outlet fields are unverified; see `docs/unifi-outlet.md`.
 
-Since 1.0.14 the parent publishes `Online` and one `Outlet_<mac>_<index>` variable per outlet (relay 1 or 0), and the child (1.0.5) publishes `OutletState` (on, off, unknown). Each is written only when the value changes. See `docs/unifi-outlet.md`. Since 1.0.15 a failed login names the HTTP code of each attempt in Connection Status (see `docs/unifi-outlet.md`).
+Since 1.0.14 the parent publishes `Online` and one `Outlet_<mac>_<index>` variable per outlet (relay 1 or 0), and the child (1.0.5) publishes `OutletState` (on, off, unknown). Each is written only when the value changes. See `docs/unifi-outlet.md`. Since 1.0.15 a failed login names the HTTP code of each attempt in Connection Status (see `docs/unifi-outlet.md`). Since 1.0.16 login keeps every cookie the console sets (not only TOKEN / unifises), retries once through Control4's cookie jar, and logs the header, cookie and body-key names of a 200 that yields no session (UniFi OS 6.1.7 case; cause not yet proven).
 
 ### LIFX Bulb, earlier driver
 
