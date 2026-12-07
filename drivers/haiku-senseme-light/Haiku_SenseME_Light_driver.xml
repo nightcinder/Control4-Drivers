@@ -5,8 +5,8 @@
 	<name>Haiku SenseME Light</name>
 	<model>Haiku / i6 light kit (child)</model>
 	<created>11/11/2026 04:00 PM</created>
-	<modified>11/18/2026 12:03 AM</modified>
-	<version>406</version>
+	<modified>12/06/2026 09:24 PM</modified>
+	<version>407</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
 	<control>lua_gen</control>
@@ -97,7 +97,7 @@
 				<name>Driver Version</name>
 				<type>STRING</type>
 				<readonly>true</readonly>
-				<default>405</default>
+				<default>406</default>
 			</property>
 			<property>
 				<name>Fan</name>

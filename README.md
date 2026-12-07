@@ -11,9 +11,9 @@ Versions are the XML `<version>` (what Composer compares), with the Lua `DRIVER_
 | Folder | Driver | Version | Package (`c4z/`) | Notes |
 |---|---|---|---|---|
 | `daylight-lighting-scheduler` | Daylight Lighting Scheduler | 88 (1.17.15) | `daylight_lighting_scheduler.c4z` | Sun-based light and curtain scheduling |
-| `lifx-lan` | LIFX LAN Light | 13 (1.1.2) | `lifx_lan.c4z` | Local UDP, no cloud |
-| `haiku-senseme-fan` | Haiku Fan (parent) | 405 | `Haiku_SenseME_Fan.c4z` | Fan only |
-| `haiku-senseme-light` | Haiku Fan Light (child) | 406 (405) | `Haiku_SenseME_Light.c4z` | Optional, one per fan with a light kit |
+| `lifx-lan` | LIFX LAN Light | 14 (1.1.3) | `lifx_lan.c4z` | Local UDP, no cloud |
+| `haiku-senseme-fan` | Haiku Fan (parent) | 406 | `Haiku_SenseME_Fan.c4z` | Fan only |
+| `haiku-senseme-light` | Haiku Fan Light (child) | 407 (406) | `Haiku_SenseME_Light.c4z` | Optional, one per fan with a light kit |
 | `intellifire` | IntelliFire Fireplace | 215 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
 | `moen-smart-shower` | Moen Smart Shower, standalone (cloud) | 209 | `Moen_Smart_Shower_Standalone_driver_v200.c4z` | Depends on Moen's cloud service |
 | `moenshower` | Moen Smart Shower, web view (local bridge) | 307 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
@@ -26,8 +26,8 @@ Versions are the XML `<version>` (what Composer compares), with the Lua `DRIVER_
 | `smarthq-hood-light` | SmartHQ Hood Light (child) | 8 (0.3.5) | `smarthq-hood-light.c4z` | Light proxy, untested |
 | `jellyfin` | Media Server Now Playing (Jellyfin and Plex) | 7 (0.3.2) | `jellyfin.c4z` | Untested, Plex backend unverified |
 | `media-remote-bridge-untested` | Media Remote Bridge | 11 (0.4.4) | `MediaRemoteBridge.c4z` | For the phone and watch remote app, untested |
-| `unifi-controller` | UniFi PDU Controls (parent) | 18 (1.0.13) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
-| `unifi-outlet` | UniFi Outlet (child relay) | 7 (1.0.4) | `UniFi_Outlet.c4z` | One per outlet, untested |
+| `unifi-controller` | UniFi PDU Controls (parent) | 19 (1.0.14) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
+| `unifi-outlet` | UniFi Outlet (child relay) | 8 (1.0.5) | `UniFi_Outlet.c4z` | One per outlet, untested |
 
 ### Daylight Lighting Scheduler
 
@@ -46,6 +46,8 @@ Drives Lutron (brightness only) and LIFX (brightness and color temperature) ligh
 
 Local LIFX control over the LAN protocol (UDP 56700), with no cloud login. Discovery, on/off, brightness, HSV color and Kelvin color temperature through the Light V2 proxy. Detects each bulb's model from LIFX's product registry, so white-only bulbs (Mini Day & Dusk) hide the color tab and get the right temperature range. Near-white color targets are treated as color temperature, which stops bulbs turning pink when a scheduler sends white.
 
+Since 1.1.3 the driver publishes the bulb's state as Director variables on its own item, each written only when the value changes and only from the bulb's own replies (never from a command): `Power` (1 or 0), `Level` (0-100, 0 when off), `ColorTemp` (Kelvin), `ColorMode` (white or color) and `Online` (1, or 0 after 3 unanswered polls). Untested on a real Director.
+
 ### Haiku Fan and Haiku Fan Light
 
 Controls Big Ass Fans Haiku fans (firmware 3.0 and later, and i6-series fans) over the local "i6" protocol: plain TCP to port 31415, Protocol Buffers wrapped in SLIP framing. This replaced the old plaintext UDP SenseME protocol, which new firmware no longer speaks.
@@ -53,6 +55,8 @@ Controls Big Ass Fans Haiku fans (firmware 3.0 and later, and i6-series fans) ov
 - **Haiku Fan** (parent) exposes a `FAN` proxy and syncs changes made in the Big Ass Fans app
 - **Haiku Fan Light** (child) is optional, one per fan with a light kit, and exposes a `LIGHT_V2` proxy. A driver cannot add or remove proxies at runtime, so the light is a separate driver instead of a toggle
 - The old combined and no-light packages are retired
+
+Since 406 both publish their state as Director variables on their own items, each written only when the value changes. Fan: `Power` (1 or 0), `FanMode` (off, on, auto), `FanSpeed` (running step 0-7, 0 when off), `Direction` (forward, reverse), `Whoosh` (1 or 0) and `Online` (TCP link to the fan, 1 or 0). Light: `LightState` (on, off), `LightLevel` (0-100, 0 when off) and `Online`. Untested on a real Director.
 
 ### IntelliFire Wi-Fi Fireplace
 
@@ -118,6 +122,8 @@ Exposes a small HTTP/JSON API on the controller that sends room-level media comm
 Exposes UniFi power outlets (USP PDU Pro, USP Plug) to Control4 as on/off relays. Untested on hardware.
 
 Setup: on the UniFi console, create a local admin account for Control4 (a Viewer role cannot switch outlets). Add a **UniFi PDU Controls** driver, set Host, Username and Password (leave Controller Type on Auto). Add one **UniFi Outlet** per outlet, bind its **UniFi Controller** connection to the parent, then enter the Device ID and Outlet Index copied from the parent's Discovered Outlets property. The web view page needs a Director reboot after a page-address change. Proxy changes need delete and re-add. The API paths and outlet fields are unverified; see `docs/unifi-outlet.md`.
+
+Since 1.0.14 the parent publishes `Online` and one `Outlet_<mac>_<index>` variable per outlet (relay 1 or 0), and the child (1.0.5) publishes `OutletState` (on, off, unknown). Each is written only when the value changes. See `docs/unifi-outlet.md`.
 
 ### LIFX Bulb, earlier driver
 

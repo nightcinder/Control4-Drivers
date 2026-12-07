@@ -1,10 +1,22 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.12 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.14 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
 -- handling (TLS_OPTIONS key names). Raw responses are logged at Debug level (secrets masked).
+--
+-- Director variables (1.0.14) on this driver's own item, so readers that poll driver items
+-- (c4-bridge -> Loki) see outlet changes. Each is written only when its value changes, after a
+-- successful device read (or a failed one, for Online). Never reset on init.
+--   Online                   BOOL  1 = last login and device read succeeded, 0 = they failed
+--   Outlet_<mac>_<index>     BOOL  1 = relay on, 0 = off. <mac> is the PDU or plug MAC in lower-case hex
+--                                  without colons (the device id when the controller sends no MAC),
+--                                  <index> the outlet index, so the name stays the same when outlets are
+--                                  renamed, reordered or added. Created when the outlet is first read.
+--   UI_STATE                 STRING the web page snapshot (since 1.0.14 rewritten only when its content
+--                                  changes, not on every poll; the page still gets every poll by SendDataToUI)
+-- Power draw is not published: it changes on every poll. UniFi Poller already records it.
 
-local DRIVER_VERSION = "1.0.13"
+local DRIVER_VERSION = "1.0.14"
 -- The UniFi console uses a self-signed certificate that Control4 cannot verify, so certificate checks are
 -- turned off for this controller only. Passed as the 6th argument (options) of C4:urlGet / urlPost / urlPut
 -- (signature confirmed from the Snap One drivers-common-public url.lua). The key names are curl-style and
@@ -36,6 +48,9 @@ local g_uiSeq = 0
 local g_status = "Not configured"
 local g_clientNames = {}    -- lowercase MAC -> alias or hostname, from rest/user
 local g_clientsAt = nil     -- os.time() of the last client fetch (throttle: 10 minutes)
+local g_varsAdded = {}      -- variable name -> true once AddVariable ran in this load
+local g_varValues = {}      -- variable name -> last value written (dedup)
+local g_uiSig = nil         -- UI_STATE content without seq, as last written
 
 local function prop(name) return (Properties and Properties[name]) or "" end
 
@@ -71,6 +86,23 @@ end
 local function setStatus(text)
   g_status = text
   pcall(function() C4:UpdateProperty("Connection Status", text) end)
+end
+
+-- Once per name per driver load. AddVariable on an existing name (driver update) fails harmlessly
+-- and keeps the stored value.
+local function ensureVar(name, default, vtype)
+  if g_varsAdded[name] then return end
+  pcall(function() C4:AddVariable(name, default, vtype, true, false) end)
+  g_varsAdded[name] = true
+end
+
+-- Writes only when the value differs from the last write. Returns true when it wrote.
+local function setVar(name, value)
+  local v = tostring(value == nil and "" or value)
+  if g_varValues[name] == v then return false end
+  local ok = pcall(function() C4:SetVariable(name, v) end)
+  if ok then g_varValues[name] = v end
+  return ok
 end
 
 -- ============================================================================
@@ -343,6 +375,8 @@ local function buildFromDevices(devices)
   for _, d in ipairs(devices) do
     if isPowerDevice(d) then
       local devId = tostring(d._id or d.mac or d.name or "unknown")
+      -- Stable part of the outlet variable names: the hardware MAC, else the device id.
+      local varId = string.lower(string.gsub(tostring(d.mac or devId), "[^%w]", ""))
       local devName = tostring(d.name or d.model or devId); if d.outlet_ac_power_consumption ~= nil then g_devWatts[devId] = tonumber(d.outlet_ac_power_consumption) end
       local tbl = type(d.outlet_table) == "table" and d.outlet_table or {}
       local ovr = type(d.outlet_overrides) == "table" and d.outlet_overrides or nil
@@ -367,7 +401,8 @@ local function buildFromDevices(devices)
           local name = (o and o.name) or (t and t.name) or ("Outlet " .. idx)
           if nOutlets == 1 then name = devName end
           local watts = nil; if t and t.outlet_power ~= nil then watts = tonumber(t.outlet_power) end; local rec = { key = devId .. ":" .. idx, devId = devId, devName = devName, index = idx,
-                        name = tostring(name), on = state == true, watts = watts }
+                        name = tostring(name), on = state == true, watts = watts,
+                        varName = "Outlet_" .. varId .. "_" .. idx }
           -- Keep the controller's MAC name so the display name can be resolved from client names later.
           if isMacName(rec.name) then rec.mac = rec.name end
           table.insert(g_outlets, rec)
@@ -481,10 +516,26 @@ local function publishUi()
       list[#list + 1] = { n = i, key = o.key, device = o.devName, name = o.name, on = o.on, watts = o.watts, total_watts = g_devWatts[o.devId] }
     end
   end
-  local json = jsonEncode({ t = "unifi", seq = g_uiSeq, build = PAGE_BUILD, version = DRIVER_VERSION,
-                            online = g_loggedIn, status = g_status, outlets = list })
-  pcall(function() C4:SetVariable("UI_STATE", json) end)
+  local snap = { t = "unifi", build = PAGE_BUILD, version = DRIVER_VERSION,
+                 online = g_loggedIn, status = g_status, outlets = list }
+  local sig = jsonEncode(snap)
+  snap.seq = g_uiSeq
+  local json = jsonEncode(snap)
+  -- The variable changes only with its content; seq alone changing on every poll made it a new
+  -- event every 30 s for variable readers. The page gets every snapshot through SendDataToUI.
+  if sig ~= g_uiSig then
+    local ok = pcall(function() C4:SetVariable("UI_STATE", json) end)
+    if ok then g_uiSig = sig end
+  end
   pcall(function() C4:SendDataToUI(json) end)
+end
+
+-- Outlet relay state as Director variables, after a successful device read.
+local function publishOutletVars()
+  for _, o in ipairs(g_outlets) do
+    ensureVar(o.varName, "0", "BOOL")
+    setVar(o.varName, o.on and "1" or "0")
+  end
 end
 
 local function notifyChildren()
@@ -554,14 +605,17 @@ end
 
 local function pollOnce()
   login(function(ok)
-    if not ok then publishUi(); return end
+    if not ok then setVar("Online", "0"); publishUi(); return end
     refreshDevices(function(success, msg)
       if success then
         setStatus("Connected: " .. #g_outlets .. " outlet(s)")
         pcall(function() C4:UpdateProperty("Discovered Outlets", discoveredText()) end)
         notifyChildren()
+        setVar("Online", "1")
+        publishOutletVars()
       else
         setStatus(msg)
+        setVar("Online", "0")
       end
       publishUi()
     end)
@@ -624,7 +678,8 @@ end
 
 function OnDriverInit()
   pcall(function() C4:UpdateProperty("Driver Version", DRIVER_VERSION) end)
-  pcall(function() C4:AddVariable("UI_STATE", "", "STRING", true, false) end)
+  ensureVar("UI_STATE", "", "STRING")
+  ensureVar("Online", "0", "BOOL")
 end
 
 function OnDriverLateInit()

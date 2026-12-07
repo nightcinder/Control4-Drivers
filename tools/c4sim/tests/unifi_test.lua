@@ -89,7 +89,7 @@ t.test("unifi outlet child: status, proxy commands, and LUA_ACTION UO_REFRESH", 
     before = function(s) s.bind(501, 1, 100) end,
   })
   t.ok(ok, "outlet loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "1.0.4", "outlet version 1.0.4")
+  t.eq(sim._store["Driver Version"], "1.0.5", "outlet version 1.0.5")
 
   sim.advance(3000)
   local reg = sim.last_sent("UO_REGISTER")

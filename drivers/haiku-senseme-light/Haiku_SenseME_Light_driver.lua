@@ -1,6 +1,7 @@
 --[[
   Haiku SenseME Light (child) driver for Control4 (OS 3.4.x)
-  Version: 405
+  Version: 406
+  406: publishes the light state as Director variables on this driver's own item (below).
   404: command descriptions show device name and parameter values in Composer programming.
   One instance = the light kit of one Big Ass Fans Haiku / i6 fan. It has no network settings: bind its
   "Haiku Fan" connection to the "Light Kit Link" connection of that fan's "Haiku SenseME Fan" driver.
@@ -8,14 +9,29 @@
   Messages (C4:SendToDevice, arrive in ExecuteCommand):
     to fan:   HK_REGISTER {CHILD_ID}, HK_LIGHT_CMD {CMD=ON|OFF|TOGGLE|SET_LEVEL, LEVEL}, HK_POLL {CHILD_ID}
     from fan: HK_LIGHT {POWER, LEVEL, HASLIGHT, ONLINE, FANNAME}, HK_HELLO
+
+  Director variables (406) on this driver's own item, so readers that poll driver items
+  (c4-bridge -> Loki) see light changes; the light proxy item is not polled. Each is written
+  only when its value changes, when HK_LIGHT arrives from the fan. Never reset on init.
+    LightState  STRING  on | off | unknown
+    LightLevel  NUMBER  0-100 brightness percent as the fan reports it; 0 when off
+    Online      BOOL    1 = the fan driver reports its TCP link to the fan up, 0 = down
 ]]
 
-local DRIVER_VERSION = "405"
+local DRIVER_VERSION = "406"
 local PROXY_BINDING = 5001
 local FAN_LINK = 1
 
 local state = { power = "OFF", level = 0, online = false, hasLight = nil }
 local startTimer = nil
+
+local LIGHT_VARS = {
+  { "LightState", "unknown", "STRING" },
+  { "LightLevel", "0",       "NUMBER" },
+  { "Online",     "0",       "BOOL" },
+}
+local varsAdded = false
+local varValues = {}    -- last value written per variable (dedup)
 
 local function prop(name)
   local ok, v = pcall(function() return Properties[name] end)
@@ -54,6 +70,25 @@ local function register()
   if sendToFan("HK_REGISTER", { CHILD_ID = myId() }) then setProp("Status", "Waiting for fan") end
 end
 
+-- Once per driver load. AddVariable on an existing name (driver update) fails harmlessly
+-- and keeps the stored value.
+local function ensureVariables()
+  if varsAdded then return end
+  for _, d in ipairs(LIGHT_VARS) do
+    pcall(function() C4:AddVariable(d[1], d[2], d[3], true, false) end)
+  end
+  varsAdded = true
+end
+
+-- Writes only when the value differs from the last write. Returns true when it wrote.
+local function setVar(name, value)
+  local v = tostring(value == nil and "" or value)
+  if varValues[name] == v then return false end
+  local ok = pcall(function() C4:SetVariable(name, v) end)
+  if ok then varValues[name] = v end
+  return ok
+end
+
 local function notifyProxy()
   local lvl = state.level
   if state.power ~= "ON" then lvl = 0 end
@@ -63,6 +98,7 @@ end
 
 function OnDriverInit()
   setProp("Driver Version", DRIVER_VERSION)
+  ensureVariables()
 end
 
 function OnDriverLateInit()
@@ -102,6 +138,9 @@ function ExecuteCommand(strCommand, tParams)
     setProp("Light Kit Detected", state.hasLight and "Yes" or "No")
     setProp("Status", state.online and (state.hasLight and "Online" or "Online, fan reports no light kit") or "Fan offline")
     notifyProxy()
+    setVar("LightState", state.power == "ON" and "on" or "off")
+    setVar("LightLevel", state.power == "ON" and math.floor(state.level) or 0)
+    setVar("Online", state.online and "1" or "0")
   elseif strCommand == "ACTION_REFRESH" or strCommand == "Refresh Status" then
     sendToFan("HK_POLL", { CHILD_ID = myId() })
   end
