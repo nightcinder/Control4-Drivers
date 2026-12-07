@@ -1,21 +1,30 @@
-# Media Server Now Playing (Jellyfin / Plex) 0.2.0
+# Media Server Now Playing (Jellyfin / Plex) 0.3.2
 
 **UNTESTED.** Not yet run on a real Composer or Director. The Plex backend is entirely unverified against a real Plex server.
 
-One driver (`drivers/jellyfin`, package `c4z/jellyfin.c4z`) for Jellyfin or Plex. It polls the server for the active playback session, publishes the now-playing data as driver variables, and sends transport commands to that session.
+One driver (`drivers/jellyfin`, package `c4z/jellyfin.c4z`) for Jellyfin and Plex, or both at once. Each enabled backend is polled on its own timer. The driver publishes the active playback session as driver variables and events, and sends transport commands to that session.
 
 ## Setup
 
-1. Add the driver in Composer and set **Server Type** to `Jellyfin` or `Plex`.
-2. **Server URL**
-   - Jellyfin default: `https://jellyfin.onyxlens.com` (server "Shalai").
-   - Plex: enter the server address, for example `http://<plex>:32400`. The default URL is Jellyfin's, so change it when Server Type is Plex.
-3. **API Key / Plex Token**
-   - Jellyfin: an API key from the Jellyfin dashboard.
-   - Plex: your X-Plex-Token.
-   - This is a plain text property. Composer cannot mask it.
-4. Optional: **Target User Or Device Filter** (matches user, device or client name), **Poll Interval Seconds** (2 to 60, default 4), **Allow Self-Signed TLS**, **Debug Log**.
-5. Run **Test Connection**. **Status** shows the result.
+Each backend has its own enable flag, URL and key, and either or both can be on. At minimum one backend must be set to `On` with a URL and a key, or the driver does nothing.
+
+1. Add the driver in Composer.
+2. **Jellyfin**
+   - **Jellyfin Enabled**: `Off` (default) or `On`.
+   - **Jellyfin URL**: base URL of the Jellyfin server, for example `https://jellyfin.example.com`. The property has a default URL; replace it unless that is your server.
+   - **Jellyfin API Key**: an API key from the Jellyfin dashboard.
+3. **Plex**
+   - **Plex Enabled**: `Off` (default) or `On`.
+   - **Plex URL**: the server address, for example `http://plex.example.com:32400`. Empty by default.
+   - **Plex Token**: your X-Plex-Token.
+   - The two backends are independent. Leaving Plex `Off` means the Plex URL and token are ignored.
+4. Optional: **Target User Or Device Filter** (matches user, device or client name; applies to both backends), **Poll Interval Seconds** (2 to 60, default 4), **Allow Self-Signed TLS**, **Debug Log**.
+5. Run **Test Connection**. **Status** shows a line per enabled backend, for example `Jellyfin: OK | Plex: HTTP 401`, or `Not configured` when no backend is enabled.
+   - **Server Name** is filled in by a successful Jellyfin test.
+   - **Active Source** shows `Jellyfin`, `Plex` or `None`, and follows the session that drives the now-playing variables.
+6. **Driver Version** is read-only and shows `0.3.2`.
+
+The API key and Plex token are plain text properties. Composer cannot mask them. They are never written to the log.
 
 ## How each backend works
 
@@ -26,11 +35,13 @@ One driver (`drivers/jellyfin`, package `c4z/jellyfin.c4z`) for Jellyfin or Plex
 | Transport | `POST /Sessions/{id}/Playing/{Cmd}` | `GET /player/playback/{cmd}` with `X-Plex-Target-Client-Identifier` (the player's machineIdentifier) and a `commandID` counter |
 | Test | `GET /System/Info` | `GET /identity` |
 
-Plex artwork is `{Server URL}{thumb}?X-Plex-Token=...`. That URL contains the token, and it is visible in the Artwork URL variable.
+When both backends have a session, a playing session wins over a paused one, and the backend already on view stays on view on a tie.
+
+Plex artwork is `{Plex URL}{thumb}?X-Plex-Token=...`. That URL contains the token, and it is visible in the Artwork URL variable.
 
 ## Variables
 
-Play State, Session Id, Now Playing Title, Now Playing Subtitle, Now Playing Summary, Artist, Year, Media Type, Position, Position Seconds, Runtime, Runtime Seconds, Client, Device, User, Artwork URL, Item Id.
+Play State, Session Id, ACTIVE_SOURCE, Now Playing Title, Now Playing Subtitle, Now Playing Summary, Artist, Year, Media Type, Position, Position Seconds, Runtime, Runtime Seconds, Client, Device, User, Artwork URL, Item Id.
 
 ## Commands
 
@@ -48,9 +59,11 @@ Play/Pause, Play, Pause, Stop, Next, Previous, Seek To Percent (0 to 100). Actio
 
 Everything below needs a check on real hardware before the driver is relied on:
 
-- Installing the c4z in Composer and Director (OS 3.x), and the Server Type list and defaults.
-- Jellyfin: reaching `https://jellyfin.onyxlens.com`, auth form, session polling, transport, seek, artwork.
+- Installing the c4z in Composer and Director (OS 3.x), and the property list, types and defaults (Jellyfin Enabled, Jellyfin URL, Jellyfin API Key, Plex Enabled, Plex URL, Plex Token, Poll Interval Seconds, Target User Or Device Filter, Allow Self-Signed TLS, Debug Log).
+- Jellyfin: reaching the configured Jellyfin URL, both auth forms and the 401/403 retry, session polling, transport, seek, artwork, and Server Name from Test Connection.
 - Plex: the entire backend. Session parsing for movies, episodes and tracks, playback commands (playPause, play, pause, stop, skipNext, skipPrevious, seekTo), and the target-client header. Check against a real Plex server and a real player.
-- Switching Server Type on a live driver clears stale variables and re-polls.
+- Both backends enabled at once: per-backend Status lines, playing-beats-paused selection, the sticky Active Source, and switching the active view when one backend stops.
+- Changing Jellyfin Enabled / Jellyfin URL / Jellyfin API Key restarts only the Jellyfin backend, and the same for Plex. Changing Allow Self-Signed TLS restarts both. A changed Poll Interval Seconds applies on the next schedule.
+- Target User Or Device Filter matching a user, device or client name.
 - Icons displayed in Composer.
-- Behavior on a long outage, a stuck request (watchdog), and a self-signed TLS certificate.
+- Behavior on a long outage, a stuck request (20 s watchdog), and a self-signed TLS certificate.
