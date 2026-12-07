@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Whisker Litter-Robot 4 LAN bridge.
+
+Polls one Litter-Robot 4 through pylitterbot (about every 30 s), counts cat
+visits, and serves a small HTTP JSON API on the LAN.
+
+  python app.py serve   HTTP API + poller (default)
+
+Credentials come from LITTERROBOT_EMAIL / LITTERROBOT_PASSWORD (env file).
+Visit counter state lives in STATE_FILE (default /data/litter-state.json).
+"""
+import asyncio
+import json
+import logging
+import os
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from pylitterbot import Account, LitterRobot4
+from pylitterbot.enums import LitterBoxStatus
+from pylitterbot.exceptions import LitterRobotLoginException
+
+STATE_FILE = os.environ.get("LITTER_STATE", "/data/litter-state.json")
+PORT = int(os.environ.get("PORT", "8793"))
+POLL_SECONDS = max(15, int(os.environ.get("POLL_SECONDS", "30")))
+def _load_env_file(path="/run/litter-bridge.env"):
+    try:
+        with open(path) as fh:
+            for line in fh:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+    except OSError:
+        pass
+
+
+_load_env_file()
+EMAIL = os.environ.get("LITTERROBOT_EMAIL", "").strip()
+PASSWORD = os.environ.get("LITTERROBOT_PASSWORD", "")
+MAX_AGE = 180        # seconds without a successful poll before /health fails
+LOGIN_RETRY = 300    # seconds to wait after a rejected login before trying again
+VISIT_GAP = 600      # visit events within this window without an intervening clean cycle are one visit
+MAX_BODY = 1024
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("litter-bridge")
+
+lock = threading.Lock()
+# Persisted across restarts.
+STATE = {"visits_since_reset": 0, "last_visit_ts": None,
+         "last_cycle_end_ts": None, "activity_hw": None,
+         "visit_open": False}
+# Live readings, rebuilt every poll.
+LIVE = {"ok": False, "robot_name": None, "status": None, "cat_in_box": False,
+        "waste_drawer_pct": None, "drawer_full": False, "cycle_count": None,
+        "pet_weight": None, "last_success": None, "error": None}
+RUNTIME = {"account": None}
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
+        log.warning("state file unreadable (%s); starting fresh", type(exc).__name__)
+        return
+    with lock:
+        for key in STATE:
+            if key in data:
+                STATE[key] = data[key]
+
+
+def save_state():
+    """Write STATE atomically. Call with `lock` held."""
+    os.makedirs(os.path.dirname(STATE_FILE) or ".", exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(STATE, f)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, STATE_FILE)
+
+
+def to_epoch(value):
+    """Epoch seconds for an activity timestamp, or None for date-only values."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.timestamp()
+    return None
+
+
+def is_status(action, status):
+    return action == status or getattr(action, "value", None) == status.value
+
+
+def is_visit_event(action):
+    if is_status(action, LitterBoxStatus.CAT_DETECTED):
+        return True
+    if isinstance(action, str) and action.startswith("Pet Weight Recorded:"):
+        return True
+    return False
+
+
+def set_error(message):
+    with lock:
+        LIVE["ok"] = False
+        LIVE["error"] = message
+
+
+async def connect_robot():
+    if not EMAIL or not PASSWORD:
+        raise RuntimeError("credentials not set in litter-bridge.env")
+    account = Account()
+    try:
+        await account.connect(username=EMAIL, password=PASSWORD, load_robots=True,
+                              robot_types=(LitterRobot4,))
+    except Exception:
+        try:
+            await account.disconnect()
+        except Exception:
+            pass
+        raise
+    robots = account.get_robots(LitterRobot4)
+    if not robots:
+        await account.disconnect()
+        raise RuntimeError("no Litter-Robot 4 found on this account")
+    RUNTIME["account"] = account  # keep the session alive
+    return robots[0]
+
+
+async def scan_activity(robot):
+    """Count new cat visits from activity history after the high-water mark."""
+    with lock:
+        hw = STATE["activity_hw"]
+    fetch_started = time.time()
+    start = datetime.fromtimestamp(hw, tz=timezone.utc) if hw is not None else None
+    activities = await robot.get_activity_history(limit=100, start=start)
+
+    events = []
+    for act in activities:
+        ts = to_epoch(act.timestamp)
+        if ts is None or (hw is not None and ts <= hw):
+            continue
+        events.append((ts, act.action))
+    events.sort(key=lambda e: e[0])
+
+    with lock:
+        if hw is None:
+            # First run: start the baseline now and count nothing from older history.
+            STATE["activity_hw"] = fetch_started
+            save_state()
+            return
+        if not events:
+            return
+        for ts, action in events:
+            if is_visit_event(action):
+                last = STATE["last_visit_ts"]
+                if not STATE["visit_open"] or last is None or ts - last > VISIT_GAP:
+                    STATE["visits_since_reset"] += 1
+                    STATE["visit_open"] = True
+                    log.info("cat visit counted (%s)", action)
+                STATE["last_visit_ts"] = ts
+            elif is_status(action, LitterBoxStatus.CLEAN_CYCLE):
+                STATE["visit_open"] = False
+            elif is_status(action, LitterBoxStatus.CLEAN_CYCLE_COMPLETE):
+                STATE["visit_open"] = False
+                STATE["last_cycle_end_ts"] = ts
+        STATE["activity_hw"] = max(hw, events[-1][0])
+        save_state()
+
+
+async def refresh_once(robot):
+    await robot.refresh()
+    await scan_activity(robot)
+    status = robot.status
+    with lock:
+        LIVE.update(
+            ok=True,
+            robot_name=robot.name or None,
+            status=status.name.lower(),
+            cat_in_box=is_status(status, LitterBoxStatus.CAT_DETECTED),
+            waste_drawer_pct=round(float(robot.waste_drawer_level), 1),
+            drawer_full=bool(robot.is_drawer_full_indicator_triggered)
+            or is_status(status, LitterBoxStatus.DRAWER_FULL),
+            cycle_count=int(robot.cycle_count),
+            pet_weight=round(float(robot.pet_weight), 2),
+            last_success=time.time(),
+            error=None,
+        )
+
+
+async def poller():
+    robot = None
+    while True:
+        wait = POLL_SECONDS
+        try:
+            if robot is None:
+                robot = await connect_robot()
+            await refresh_once(robot)
+        except LitterRobotLoginException:
+            robot = None
+            set_error("login failed: check LITTERROBOT_EMAIL / LITTERROBOT_PASSWORD")
+            log.warning("login rejected; retrying in %d s", LOGIN_RETRY)
+            wait = LOGIN_RETRY
+        except RuntimeError as exc:  # our own messages only, no secrets
+            robot = None
+            set_error(str(exc))
+            log.warning("setup failed: %s", exc)
+            wait = LOGIN_RETRY
+        except Exception as exc:  # keep polling; never log secrets
+            log.warning("poll failed: %s", type(exc).__name__)
+            set_error(type(exc).__name__)
+        await asyncio.sleep(wait)
+
+
+def status_payload():
+    with lock:
+        live = dict(LIVE)
+        body = {
+            "ok": live["ok"],
+            "robot_name": live["robot_name"],
+            "status": live["status"],
+            "cat_in_box": live["cat_in_box"],
+            "visits_since_reset": STATE["visits_since_reset"],
+            "last_visit_ts": STATE["last_visit_ts"],
+            "last_cycle_end_ts": STATE["last_cycle_end_ts"],
+            "waste_drawer_pct": live["waste_drawer_pct"],
+            "drawer_full": live["drawer_full"],
+            "cycle_count": live["cycle_count"],
+            "pet_weight": live["pet_weight"],
+            "error": live["error"],
+        }
+    return 200, body
+
+
+def health_payload():
+    with lock:
+        last = LIVE["last_success"]
+    ok = last is not None and time.time() - last < MAX_AGE
+    body = {"status": "ok" if ok else "unhealthy",
+            "last_success_age_s": None if last is None else round(time.time() - last, 1)}
+    if not ok:
+        body["reason"] = "no successful poll in the last 180 s"
+    return (200 if ok else 503), body
+
+
+def reset_visits():
+    with lock:
+        STATE["visits_since_reset"] = 0
+        STATE["visit_open"] = False
+        save_state()
+    return 200, {"ok": True, "visits_since_reset": 0}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "litter-bridge/0.1.2"
+
+    def log_message(self, fmt, *args):  # no per-request logs
+        return
+
+    def _send(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/health":
+            self._send(*health_payload())
+        elif self.path == "/status":
+            self._send(*status_payload())
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if self.path != "/reset-visits":
+            self._send(404, {"error": "not found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            self._send(400, {"error": "bad Content-Length"})
+            return
+        if length > MAX_BODY:
+            self._send(413, {"error": "body too large"})
+            return
+        if length:
+            self.rfile.read(length)
+        self._send(*reset_visits())
+
+
+def serve():
+    load_state()
+    threading.Thread(target=lambda: asyncio.run(poller()), daemon=True).start()
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1] if len(sys.argv) > 1 else "serve"
+    if mode == "serve":
+        serve()
+    else:
+        print("usage: python app.py [serve]", file=sys.stderr)
+        sys.exit(2)

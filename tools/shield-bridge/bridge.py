@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from aiohttp import web
 
-VERSION = "0.4.8"
+VERSION = "0.4.9"
 CLIENT_NAME = "shield-bridge"
 HEALTH_INTERVAL = 2.0
 BACKOFF_MIN = 1.0
@@ -449,6 +449,7 @@ class Shield:
         self._warned_plex_players: set[str] = set()
         self._art_key: tuple[Any, ...] | None = None
         self._art_task: asyncio.Task[None] | None = None
+        self._last_logged_state: dict[str, Any] | None = None
         self.art = self._make_art(bridge)
         self._tasks: list[asyncio.Task[None]] = []
 
@@ -755,12 +756,70 @@ class Shield:
                 log.debug("%s poll: %s", self.cfg.name, exc)
             await asyncio.sleep(self._bridge.poll_seconds)
 
+    def _state_fields(self) -> dict[str, Any] | None:
+        if self.awake is None and not self.app and not self.now_playing:
+            return None
+        np = self.now_playing or {}
+        title = np.get("title")
+        if isinstance(title, str) and len(title) > 80:
+            title = title[:77] + "..."
+        return {
+            "awake": self.awake,
+            "app": self.app or None,
+            "playback": np.get("state") or "none",
+            "media_app": np.get("app") or None,
+            "title": title or None,
+        }
+
+    @staticmethod
+    def _state_context(state: dict[str, Any], exclude: set[str] | frozenset[str] = frozenset()) -> str:
+        parts = []
+        for k in ("awake", "app", "playback", "title"):
+            if k in exclude:
+                continue
+            v = state.get(k)
+            if v is not None or k in ("awake", "playback"):
+                parts.append(f"{k}={v}")
+        media_app = state.get("media_app")
+        if "media_app" not in exclude and media_app and media_app != state.get("app"):
+            parts.append(f"media_app={media_app}")
+        return " ".join(parts)
+
+    def _log_state_transition(self) -> None:
+        cur = self._state_fields()
+        prev = self._last_logged_state
+        if cur == prev:
+            return
+        self._last_logged_state = cur
+        if cur is None:
+            log.info(
+                "state %s state: active -> offline (prev_awake=%s prev_app=%s)",
+                self.cfg.name,
+                prev.get("awake") if prev else None,
+                prev.get("app") if prev else None,
+            )
+            return
+        if prev is None:
+            lead = next((k for k in ("awake", "app", "playback") if cur.get(k) is not None), "playback")
+            ctx = self._state_context(cur, exclude={lead})
+            log.info("state %s %s: None -> %s%s", self.cfg.name, lead, cur[lead], f" ({ctx})" if ctx else "")
+            return
+        changes = [(k, prev[k], cur[k]) for k in ("awake", "app", "playback", "title") if prev[k] != cur[k]]
+        if not changes and prev.get("media_app") != cur.get("media_app"):
+            changes = [("media_app", prev.get("media_app"), cur.get("media_app"))]
+        if not changes:
+            return
+        diff = ", ".join(f"{k}: {old} -> {new}" for k, old, new in changes)
+        ctx = self._state_context(cur, exclude={k for k, _, _ in changes})
+        log.info("state %s %s%s", self.cfg.name, diff, f" ({ctx})" if ctx else "")
+
     def _clear_state(self) -> None:
         self.awake = None
         self.app = ""
         self.now_playing = {}
         self._plex_thumb = ""
         self._update_art()
+        self._log_state_transition()
 
     async def poll_once(self) -> None:
         if not self.adb.up:
@@ -793,6 +852,7 @@ class Shield:
         self.now_playing = np
         self._plex_thumb = plex_thumb
         self._update_art()
+        self._log_state_transition()
 
 
 # ---------------------------------------------------------------- HTTP
@@ -986,10 +1046,19 @@ def selftest() -> int:
     return 1 if failed else 0
 
 
+def configure_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        stream=sys.stdout,
+    )
+    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+
+
 def main(argv: list[str]) -> int:
     if "--selftest" in argv:
         return selftest()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    configure_logging()
     bridge = load_config(Path(argv[1] if len(argv) > 1 else "config.json"))
     if not bridge.token:
         log.warning("token is empty: every request will be refused")

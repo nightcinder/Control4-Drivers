@@ -237,7 +237,8 @@ class ModeFlowTests(unittest.TestCase):
                   patch.object(app.asyncio, "sleep", AsyncMock()),
                   patch.dict(app.RESTORE, {"pending": None}),
                   patch.dict(app.RUNTIME, {"props": None, "wake": None}),
-                  patch.dict(app.STATE, {"state": "charging"})):
+                  patch.dict(app.STATE, {"state": "charging"}),
+                  patch.dict(app.LAST_LOGGED, {"poll": None, "room": None})):
             p.start()
             self.addCleanup(p.stop)
 
@@ -357,6 +358,112 @@ class ModeFlowTests(unittest.TestCase):
         for action, cmd in (("stop", "app_stop"), ("pause", "app_pause"), ("dock", "app_charge")):
             run(app.run_command(action, []))
             self.assertEqual(props.sent[-1], (cmd, None))
+
+
+class StateTransitionLoggingTests(unittest.TestCase):
+    def setUp(self):
+        p = patch.dict(app.LAST_LOGGED, {"poll": None, "room": None})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _snap(self, **overrides):
+        base = {
+            "state": "charging",
+            "battery": 100,
+            "error": "none",
+            "error_code": 0,
+            "cleaning_mode": "vac_and_mop",
+            "clean_percent": None,
+            "clean_area_m2": None,
+            "clean_time_s": None,
+        }
+        base.update(overrides)
+        return base
+
+    def test_poll_transition_logs_once_and_repeat_logs_nothing(self):
+        with self.assertLogs(app.log, level="INFO") as cm:
+            app.log_poll_transition(self._snap(), device="Roborock")
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("state Roborock state: None -> charging", cm.output[0])
+
+        # Identical repeat, plus noisy fields (time/area/1% trickle) must not log.
+        with self.assertNoLogs(app.log, level="INFO"):
+            app.log_poll_transition(self._snap(), device="Roborock")
+            app.log_poll_transition(self._snap(battery=99), device="Roborock")
+
+        with self.assertLogs(app.log, level="INFO") as cm:
+            app.log_poll_transition(
+                self._snap(state="segment_cleaning", cleaning_mode="vacuum", clean_percent=0,
+                           clean_area_m2=0.5, clean_time_s=5),
+                device="Roborock",
+                room="Kitchen",
+            )
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("state: charging -> segment_cleaning", cm.output[0])
+        self.assertIn("mode: vac_and_mop -> vacuum", cm.output[0])
+
+        with self.assertNoLogs(app.log, level="INFO"):
+            app.log_poll_transition(
+                self._snap(state="segment_cleaning", cleaning_mode="vacuum", clean_percent=12,
+                           clean_area_m2=3.4, clean_time_s=45),
+                device="Roborock",
+                room="Kitchen",
+            )
+
+        with self.assertLogs(app.log, level="INFO") as cm:
+            app.log_poll_transition(
+                self._snap(state="segment_cleaning", cleaning_mode="vacuum", clean_percent=25,
+                           clean_area_m2=8.0, clean_time_s=120),
+                device="Roborock",
+                room="Kitchen",
+            )
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("progress: 0 -> 25", cm.output[0])
+
+        with self.assertLogs(app.log, level="INFO") as cm:
+            app.log_poll_transition(
+                self._snap(state="segment_cleaning", cleaning_mode="vacuum", clean_percent=30,
+                           battery=75),
+                device="Roborock",
+            )
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("battery: 76-100% -> 51-75%", cm.output[0])
+
+        with self.assertLogs(app.log, level="INFO") as cm:
+            app.log_poll_transition(
+                self._snap(state="error", error="bin_full", error_code=10, cleaning_mode="vacuum", battery=75),
+                device="Roborock",
+            )
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("error: None -> bin_full", cm.output[0])
+
+    def test_room_transition_logs_once_and_ignores_transient_none(self):
+        rooms = [{"id": 16, "name": "Kitchen"}, {"id": 17, "name": "Living Room"}]
+        with self.assertLogs(app.log, level="INFO") as cm:
+            app.log_room_transition(16, rooms, "segment_cleaning", device="Roborock")
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("state Roborock room: None -> Kitchen", cm.output[0])
+
+        with self.assertNoLogs(app.log, level="INFO"):
+            app.log_room_transition(16, rooms, "segment_cleaning", device="Roborock")
+            app.log_room_transition(None, rooms, "segment_cleaning", device="Roborock")
+            app.log_room_transition(16, rooms, "segment_cleaning", device="Roborock")
+
+        with self.assertLogs(app.log, level="INFO") as cm:
+            app.log_room_transition(17, rooms, "segment_cleaning", device="Roborock")
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("state Roborock room: Kitchen -> Living Room", cm.output[0])
+
+    def test_http_access_log_suppressed_without_hiding_errors(self):
+        handler = app.Handler.__new__(app.Handler)
+        handler.address_string = lambda: "127.0.0.1"
+        handler.requestline = "GET /state HTTP/1.1"
+        with self.assertNoLogs(app.log, level="INFO"):
+            handler.log_request(200, 123)
+        with self.assertLogs(app.log, level="WARNING") as cm:
+            handler.log_error("code %d, message %s", 400, "Bad request")
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("400", cm.output[0])
 
 
 if __name__ == "__main__":
