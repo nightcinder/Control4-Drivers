@@ -1,6 +1,11 @@
 --[[
   SwitchBot Curtain (child) driver for Control4 (OS 3.4.x)
-  Version: 2.1.6
+  Version: 2.1.7
+  Changelog 2.1.7: a poll sends STOPPED (and logs it) only when the level differs from the last one sent.
+    Audit 2026-12-06: 502 of 521 remote log lines a day were STOPPED re-sending the same LEVEL on every
+    status poll (twice per poll for a motor pair). The first status after load, a re-register (parent
+    restart or rebind, device change) or an Invert Level change is always sent; a command still sends its
+    target level at once, as before.
   Changelog 2.1.6: open and close go through setPosition (the SwitchBot command the Control4 blind proxy itself
     uses), not turnOn/turnOff. Evidence 2026-12-01 22:44: a single UP to the Lounge proxy sent setPosition
     0,ff,0 and the curtain moved 90 -> 0, and DOWN sent setPosition and moved it back, while the DLS OPEN at
@@ -23,7 +28,7 @@
                  SB_DEVICES {LIST}, SB_CONFIGURE {DEVICE, LIST}
 ]]
 
-local DRIVER_VERSION = "2.1.6"
+local DRIVER_VERSION = "2.1.7"
 local PROXY_BINDING = 5001
 local CLOUD_BINDING = 1
 local COMMAND_DEBOUNCE_MS = 800   -- rapid button presses collapse into the last one
@@ -41,6 +46,7 @@ local state = {
   followCount = 0,
   targetLevel = nil,   -- level the last command is heading to
   proxySetup = false,  -- SET_CAN_STOP / SET_HAS_LEVEL sent to the proxy
+  sentLevel = nil,     -- LEVEL of the last STOPPED sent to the proxy; nil = send the next one (2.1.7)
   holdUntil = 0,       -- os.time() until which a non-matching idle status is treated as stale
   remoteTimer = nil,   -- self-rearming flush of the remote log (2.1.5)
   dev = {},            -- latest status per device ID
@@ -241,6 +247,8 @@ local function register()
   local ids = deviceIds()
   local cid = 0
   pcall(function() cid = C4:GetDeviceID() end)
+  -- 2.1.7: a (re)register starts a new status stream, so its first status is sent to the proxy.
+  state.sentLevel = nil
   if sendToParent("SB_REGISTER", { CHILD_ID = tostring(cid), IDS = table.concat(ids, ",") }) then
     setStatus(#ids == 0 and "Choose a Device" or "Waiting for SwitchBot Cloud")
   end
@@ -274,11 +282,15 @@ local function sendProxySetup()
   })
 end
 
-local function sendLevelToProxy(level)
+-- 2.1.7: a status poll calls this with force = nil and is dropped when the level equals the last one sent,
+-- since the proxy already shows it. A command passes force = true so its target always reaches the proxy.
+local function sendLevelToProxy(level, force)
   if not state.proxySetup then
     state.proxySetup = true
     sendProxySetup()
   end
+  if not force and state.sentLevel == level then return end
+  state.sentLevel = level
   sendNotify("STOPPED", { LEVEL = level })
 end
 
@@ -393,7 +405,7 @@ local function queueCommand(command, parameter, targetLevel)
     state.holdUntil = os.time() + HOLD_SECONDS
     state.lastLevel = targetLevel
     -- Shows the expected level in Navigator at once (stand-in until the moving notifications are known).
-    sendLevelToProxy(targetLevel)
+    sendLevelToProxy(targetLevel, true)
   else
     state.targetLevel = nil
   end
@@ -463,6 +475,7 @@ end
 
 function OnDriverLateInit()
   state.proxySetup = false
+  state.sentLevel = nil
   sendProxySetup()
   startTimer(5000, function() sendProxySetup() end)
   -- Give the parent a moment to start, then tell it which devices to poll.
@@ -491,6 +504,7 @@ function OnPropertyChanged(strProperty)
     -- Re-read the status so Navigator shows the level under the new mapping at once.
     state.targetLevel = nil
     state.followCount = 0
+    state.sentLevel = nil
     requestPoll()
   end
 end
