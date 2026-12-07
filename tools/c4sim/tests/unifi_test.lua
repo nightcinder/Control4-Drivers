@@ -103,6 +103,122 @@ t.test("unifi controller: failed login names the HTTP code per attempt, never th
   t.ok(string.find(st, "s3cretpw", 1, true) == nil, "status never holds the password")
 end)
 
+-- Login response shapes. None of these is a capture from a real console: the failing UniFi OS 6.1.7 reply
+-- has not been seen yet (see the driver's 1.0.16 log line). They cover the ways a 200 can carry a session
+-- that the old three-name whitelist missed.
+local function loadForLogin()
+  local ok = sim.load_driver(CTRL_LUA, {
+    xml = CTRL_XML,
+    deviceId = 100,
+    properties = {
+      Host = "unifi.example.test",
+      Port = "443",
+      ["Controller Type"] = "Auto",
+      Username = "admin",
+      Password = "s3cretpw",
+      Site = "default",
+      ["Log Mode"] = "On",
+      ["Poll Interval Seconds"] = "30",
+    },
+  })
+  t.ok(ok, "controller loaded: " .. tostring(sim.errors[1]))
+end
+
+local function pollAfterLogin()
+  sim.queue_http("/stat/device", DEVICES_JSON, 200)
+  sim.queue_http("/rest/user", USERS_JSON, 200)
+  sim.advance(5000)
+end
+
+local function lastRequest(pattern)
+  for i = #sim.http, 1, -1 do
+    if string.find(sim.http[i].url, pattern, 1, true) then return sim.http[i] end
+  end
+end
+
+t.test("unifi login: renamed session cookie in a Set-Cookie table is captured and sent back", function()
+  loadForLogin()
+  sim.queue_http("/api/auth/login", '{"unique_id":"u1"}', 200, {
+    ["set-cookie"] = {
+      "UOS_SESSION=sess-abc.def_1; Path=/; Secure; HttpOnly; SameSite=None",
+      "csrf_marker=zz9; Path=/; Max-Age=3600",
+    },
+  })
+  pollAfterLogin()
+  t.eq(sim._store["Connection Status"], "Connected: 2 outlet(s)", "logged in with a renamed cookie")
+  local dev = lastRequest("/stat/device")
+  t.ok(dev ~= nil, "device request sent")
+  local c = dev and dev.headers and dev.headers.Cookie or ""
+  t.ok(string.find(c, "UOS_SESSION=sess-abc.def_1", 1, true) ~= nil, "session cookie sent back: " .. c)
+  t.ok(string.find(c, "csrf_marker=zz9", 1, true) ~= nil, "second cookie sent back: " .. c)
+  t.ok(string.find(c, "Path", 1, true) == nil and string.find(c, "Secure", 1, true) == nil,
+       "cookie attributes are not sent as cookies: " .. c)
+end)
+
+t.test("unifi login: several cookies folded into one Set-Cookie string, Expires date kept out", function()
+  loadForLogin()
+  sim.queue_http("/api/auth/login", "{}", 200, {
+    ["Set-Cookie"] = "TOKEN=jwt.part.sig; path=/; expires=Mon, 07 Dec 2026 10:00:00 GMT; secure, " ..
+                     "other_cookie=v2; path=/; httponly",
+  })
+  pollAfterLogin()
+  t.eq(sim._store["Connection Status"], "Connected: 2 outlet(s)", "logged in")
+  local c = lastRequest("/stat/device").headers.Cookie or ""
+  t.ok(string.find(c, "TOKEN=jwt.part.sig", 1, true) ~= nil, "TOKEN kept: " .. c)
+  t.ok(string.find(c, "other_cookie=v2", 1, true) ~= nil, "folded second cookie kept: " .. c)
+  t.ok(string.find(c, "expires", 1, true) == nil and string.find(c, "GMT", 1, true) == nil,
+       "expires attribute not treated as a cookie: " .. c)
+end)
+
+t.test("unifi login: 200 without Set-Cookie in the headers falls back to the cookie jar", function()
+  loadForLogin()
+  sim.cookie_jar = { ["https://unifi.example.test"] = { TOKEN = { value = "jar-token-1" } } }
+  sim.queue_http("/api/auth/login", "{}", 200, { ["Content-Type"] = "application/json" })  -- no cookie, plain try
+  sim.queue_http("/api/auth/login", "{}", 200, { ["Content-Type"] = "application/json" })  -- cookie jar try
+  pollAfterLogin()
+  t.eq(sim._store["Connection Status"], "Connected: 2 outlet(s)", "logged in from the jar")
+  local logins = {}
+  for _, r in ipairs(sim.http) do
+    if string.find(r.url, "/api/auth/login", 1, true) then logins[#logins + 1] = r end
+  end
+  t.eq(#logins, 2, "second login try made")
+  t.ok(not (logins[1].options and logins[1].options.cookies_enable), "first try does not use the jar")
+  t.ok(logins[2].options and logins[2].options.cookies_enable == true, "second try turns the jar on")
+  t.eq(lastRequest("/stat/device").headers.Cookie, "TOKEN=jar-token-1", "jar cookie sent on later requests")
+end)
+
+t.test("unifi login: 200 with no session logs header, cookie and body key names, never values", function()
+  loadForLogin()
+  sim.queue_http("/api/auth/login", '{"unique_id":"u-secret-1","token":"body-tok-9"}', 200, {
+    ["Content-Type"] = "application/json",
+    ["X-Something"] = "hdr-value-77",
+    ["Set-Cookie"] = "Path=/; Secure",
+  })
+  sim.queue_http("/api/auth/login", "{}", 200, { ["Content-Type"] = "application/json" })
+  sim.queue_http("/api/login", "", 401)
+  sim.advance(5000)
+  local st = sim._store["Connection Status"] or ""
+  t.ok(string.find(st, "UniFi OS HTTP 200 but no session cookie", 1, true) ~= nil, "status: " .. st)
+  t.ok(string.find(st, "Legacy HTTP 401", 1, true) ~= nil, "legacy still tried: " .. st)
+  local line
+  for _, p in ipairs(sim.prints) do
+    if string.find(p, "HTTP 200 but no session:", 1, true) then line = p end
+  end
+  t.ok(line ~= nil, "diagnostic line logged")
+  line = line or ""
+  t.ok(string.find(line, "content-type", 1, true) ~= nil and string.find(line, "x-something", 1, true) ~= nil,
+       "header names logged: " .. line)
+  t.ok(string.find(line, "keys=[token,unique_id]", 1, true) ~= nil, "body key names logged: " .. line)
+  t.ok(string.find(line, "hdr-value-77", 1, true) == nil and string.find(line, "body-tok-9", 1, true) == nil
+       and string.find(line, "u-secret-1", 1, true) == nil and string.find(line, "s3cretpw", 1, true) == nil,
+       "no values logged: " .. line)
+  local n = 0
+  for _, p in ipairs(sim.prints) do
+    if string.find(p, "HTTP 200 but no session:", 1, true) then n = n + 1 end
+  end
+  t.eq(n, 1, "diagnostic line logged once per login")
+end)
+
 t.test("unifi outlet child: status, proxy commands, and LUA_ACTION UO_REFRESH", function()
   local ok = sim.load_driver(OUTLET_LUA, {
     xml = OUTLET_XML,

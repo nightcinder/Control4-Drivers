@@ -1,4 +1,4 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.15 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.16 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
@@ -18,8 +18,14 @@
 --
 -- 1.0.15: a failed login now says why in Connection Status, one entry per attempt (HTTP code, transport
 -- error, or HTTP 200 without a session cookie), instead of only the generic "check host, admin account" text.
+--
+-- 1.0.16: UniFi OS 6.1.7 answers the login with HTTP 200 but the driver found no TOKEN / unifises /
+-- csrf_token cookie. Session capture no longer whitelists three cookie names: every cookie in the
+-- Set-Cookie header (one string, a table, or several folded into one string) is kept and sent back, the
+-- way a browser does. A 200 that still yields no session is retried once with Control4's cookie jar
+-- (cookies_enable) and then logged once, with values masked: header names, cookie names, body keys.
 
-local DRIVER_VERSION = "1.0.15"
+local DRIVER_VERSION = "1.0.16"
 -- The UniFi console uses a self-signed certificate that Control4 cannot verify, so certificate checks are
 -- turned off for this controller only. Passed as the 6th argument (options) of C4:urlGet / urlPost / urlPut
 -- (signature confirmed from the Snap One drivers-common-public url.lua). The key names are curl-style and
@@ -33,7 +39,7 @@ local MAX_UI_OUTLETS = 32
 
 local g_mode = nil          -- "unifi_os" or "legacy" after a good login
 local g_prefix = ""         -- "/proxy/network" on UniFi OS, "" on legacy
-local g_cookies = {}        -- name -> value, only TOKEN / unifises / csrf_token
+local g_cookies = {}        -- name -> value, every cookie the console set at login (TOKEN, unifises, ...)
 local g_csrf = nil
 local g_loggedIn = false
 local g_loginInFlight = false
@@ -232,18 +238,104 @@ local function getHeader(hdrs, name)
   return nil
 end
 
--- Keeps only the session cookies and the CSRF token from a response.
-local function captureSession(hdrs)
-  local setCookie = getHeader(hdrs, "set-cookie")
+-- Set-Cookie attribute names. These are never cookie names.
+local COOKIE_ATTRS = {
+  path = true, domain = true, expires = true, ["max-age"] = true, samesite = true, secure = true,
+  httponly = true, priority = true, partitioned = true, version = true, comment = true,
+}
+local MAX_COOKIES = 16
+
+-- Every Set-Cookie value in a header table: the key is matched ignoring case, the value may be one
+-- string (possibly several cookies folded together) or a table of strings.
+local function setCookieTexts(hdrs)
   local texts = {}
-  if type(setCookie) == "table" then texts = setCookie elseif setCookie then texts = { setCookie } end
+  if type(hdrs) ~= "table" then return texts end
+  for k, v in pairs(hdrs) do
+    if string.lower(tostring(k)) == "set-cookie" then
+      if type(v) == "table" then
+        for _, item in pairs(v) do texts[#texts + 1] = tostring(item) end
+      elseif v ~= nil then
+        texts[#texts + 1] = tostring(v)
+      end
+    end
+  end
+  return texts
+end
+
+-- name -> value for every non-empty cookie in the Set-Cookie text (attributes skipped).
+local function parseCookies(texts)
+  local found, order = {}, {}
   for _, text in ipairs(texts) do
-    for name, value in string.gmatch(tostring(text), "([%w_%-]+)=([^;,%s]+)") do
-      if name == "TOKEN" or name == "unifises" or name == "csrf_token" then g_cookies[name] = value end
+    for name, value in string.gmatch(text, "([%w_%-%.]+)=([^;,%s]*)") do
+      if not COOKIE_ATTRS[string.lower(name)] and value ~= "" then
+        if found[name] == nil then order[#order + 1] = name end
+        found[name] = value
+      end
+    end
+  end
+  return found, order
+end
+
+-- Keeps the session cookies and the CSRF token from a response. Returns how many cookies it holds.
+local function captureSession(hdrs)
+  local found, order = parseCookies(setCookieTexts(hdrs))
+  local n = 0
+  for _ in pairs(g_cookies) do n = n + 1 end
+  for _, name in ipairs(order) do
+    if g_cookies[name] ~= nil or n < MAX_COOKIES then
+      if g_cookies[name] == nil then n = n + 1 end
+      g_cookies[name] = found[name]
     end
   end
   local csrf = getHeader(hdrs, "x-updated-csrf-token") or getHeader(hdrs, "x-csrf-token")
   if csrf and csrf ~= "" then g_csrf = tostring(csrf) end
+  return n
+end
+
+-- Reads the session from Control4's cookie jar (needs cookies_enable on the request). The jar is
+-- C4:urlGetCookies(): url -> cookie name -> { value = ... } (shape from drivers-common-public url.lua).
+local function captureFromJar()
+  local ok, jar = pcall(function() return C4:urlGetCookies() end)
+  if not ok or type(jar) ~= "table" then return 0 end
+  local host = string.lower(prop("Host"))
+  local n = 0
+  for url, cookies in pairs(jar) do
+    if type(cookies) == "table" and (host == "" or string.find(string.lower(tostring(url)), host, 1, true)) then
+      for name, data in pairs(cookies) do
+        local value = type(data) == "table" and data.value or nil
+        if type(name) == "string" and value ~= nil and tostring(value) ~= "" and n < MAX_COOKIES then
+          g_cookies[name] = tostring(value); n = n + 1
+        end
+      end
+    end
+  end
+  return n
+end
+
+local function sortedKeys(t)
+  local keys = {}
+  if type(t) == "table" then
+    for k in pairs(t) do keys[#keys + 1] = tostring(k) end
+  end
+  table.sort(keys)
+  return keys
+end
+
+-- One line for the log when a login answers 200 but no session came out of it. Names only, never values.
+local function describeResponse(data, hdrs)
+  local hnames = {}
+  if type(hdrs) == "table" then
+    for _, k in ipairs(sortedKeys(hdrs)) do
+      local v = hdrs[k]
+      hnames[#hnames + 1] = string.lower(k) .. (type(v) == "table" and ("[" .. #v .. "]") or "")
+    end
+  end
+  local _, cnames = parseCookies(setCookieTexts(hdrs))
+  local bodyKeys = {}
+  local decoded = jsonDecode(tostring(data or ""))
+  if type(decoded) == "table" then bodyKeys = sortedKeys(decoded) end
+  return "headers=[" .. table.concat(hnames, ",") .. "] cookies=[" .. table.concat(cnames, ",") ..
+         "] body=" .. #tostring(data or "") .. " bytes keys=[" .. table.concat(bodyKeys, ",") .. "]"
 end
 
 local function cookieHeader()
@@ -298,22 +390,41 @@ local function login(cb)
     return "Login failed: " .. table.concat(reasons, "; ") .. " (check host, admin account, Controller Type)"
   end
 
-  local function try(i)
+  -- useJar: second try of the same candidate with Control4's cookie jar, after a 200 gave no session
+  -- cookie in the response headers. Not used on the first try, because the jar would send an old
+  -- TOKEN with the login and some consoles answer that with 403.
+  local function try(i, useJar)
     if i > #candidates then finishLogin(false, failMsg()); return end
     local c = candidates[i]
     g_cookies, g_csrf = {}, nil
     local body = jsonEncode({ username = prop("Username"), password = prop("Password"), remember = false })
     local headers = { Accept = "application/json", ["Content-Type"] = "application/json" }
+    local options = TLS_OPTIONS
+    if useJar then
+      options = {}
+      for k, v in pairs(TLS_OPTIONS) do options[k] = v end
+      options.cookies_enable = true
+    end
     setStatus("Logging in (" .. c.mode .. ")...")
-    logv("login attempt " .. c.mode .. " " .. baseUrl() .. c.login, false)
+    logv("login attempt " .. c.mode .. (useJar and " (cookie jar)" or "") .. " " .. baseUrl() .. c.login, false)
     local ok, err = pcall(function()
       C4:urlPost(baseUrl() .. c.login, body, headers, false, function(_, data, code, hdrs, e)
         logv("login " .. c.mode .. " HTTP " .. tostring(code) .. " " .. mask(e or ""), false)
         if tonumber(code) == 200 then
           captureSession(hdrs)
+          local fromJar = 0
+          if useJar and next(g_cookies) == nil then fromJar = captureFromJar() end
           if next(g_cookies) ~= nil then
             g_mode, g_prefix, g_loggedIn = c.mode, c.prefix, true
             finishLogin(true)
+            return
+          end
+          -- Once per login: what the console sent, names only. The jar try only adds its own count.
+          if useJar then
+            logv("login " .. c.mode .. " cookie jar try: " .. fromJar .. " cookie(s), still no session", false)
+          else
+            logv("login " .. c.mode .. " HTTP 200 but no session: " .. mask(describeResponse(data, hdrs)), false)
+            try(i, true)
             return
           end
           reasons[#reasons + 1] = label(c) .. " HTTP 200 but no session cookie"
@@ -324,7 +435,7 @@ local function login(cb)
           reasons[#reasons + 1] = why
         end
         try(i + 1)
-      end, TLS_OPTIONS)
+      end, options)
     end)
     if not ok then
       logv("login call error: " .. mask(err), false)

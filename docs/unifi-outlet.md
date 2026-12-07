@@ -22,7 +22,7 @@ Turning an outlet OFF from the web page asks for confirmation. Opening, refreshi
 
 ## Unverified assumptions (check on first real run; raw responses are logged at Debug level)
 
-- Login: `POST /api/auth/login` (UniFi OS) with fallback `POST /api/login` (legacy). Session comes from `Set-Cookie` (TOKEN / unifises), CSRF from `X-CSRF-Token` or `X-Updated-CSRF-Token`.
+- Login: `POST /api/auth/login` (UniFi OS) with fallback `POST /api/login` (legacy). Session comes from `Set-Cookie` (every cookie in it is kept since 1.0.16; TOKEN / unifises on older consoles), CSRF from `X-CSRF-Token` or `X-Updated-CSRF-Token`.
 - Read: `GET /proxy/network/api/s/<site>/stat/device` (legacy without the prefix). Power devices are detected by `outlet_table` / `outlet_overrides` entries or model USPPDUP / USPPLUG.
 - Outlet state from `relay_state`. Names from `outlet_overrides` then `outlet_table`. USP Plug fallback: index 1 from top-level `relay_state` when no outlet arrays exist.
 - Write: `PUT /proxy/network/api/s/<site>/rest/device/<_id>` with the full `outlet_overrides` array, only the target `relay_state` changed. Refused if the target index is missing from `outlet_overrides`.
@@ -33,6 +33,14 @@ Turning an outlet OFF from the web page asks for confirmation. Opening, refreshi
 ## Login failures (parent 1.0.15)
 
 A failed login sets Connection Status to `Login failed: <attempt> HTTP <code>; ... (check host, admin account, Controller Type)`. Read the code: 401 = wrong user or password (or an account that needs MFA); 403 = blocked or locked out; 429 = too many login attempts; 404 = wrong endpoint for that Controller Type; 0 with a text = no connection or a TLS error; `HTTP 200 but no session cookie` = the console answered but sent no TOKEN or unifises cookie.
+
+### Login answers 200 but no session (parent 1.0.16)
+
+UniFi OS 6.1.7 answered the login with HTTP 200 and the driver found no TOKEN, unifises or csrf_token cookie in it. The exact reply has not been captured yet, so the cause is not proven. 1.0.16 keeps every cookie from the `Set-Cookie` header (string, table, or several folded into one string), then retries the login once with Control4's cookie jar (`cookies_enable`, read with `C4:urlGetCookies()`; shape from drivers-common-public `url.lua`, unverified on a Director). If a 200 still gives no session, Log Mode On writes one line (values never logged):
+
+`[UniFi] login unifi_os HTTP 200 but no session: headers=[...] cookies=[...] body=<n> bytes keys=[...]`
+
+Read it: `headers` lists the response header names (`set-cookie[2]` = a table of 2), `cookies` the cookie names found, `keys` the top-level keys of the JSON body. No `set-cookie` in `headers` means the console sent none or Control4 did not pass it on. A token in `keys` means the session moved to the body.
 
 ## Re-login
 

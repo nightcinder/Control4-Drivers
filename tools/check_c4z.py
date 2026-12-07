@@ -820,7 +820,7 @@ KNOWN_C4_METHODS = {
     "PersistGetValue", "PersistSetValue", "RegisterVariableListener", "RoomGetId", "SendDataToUI", "SendToDevice",
     "SendToNetwork", "SendToProxy", "ServerCloseClient", "ServerSend", "SetTimer", "SetVariable",
     "UnregisterVariableListener", "UpdateProperty", "UpdatePropertyList", "url", "urlDo", "urlGet", "urlPost",
-    "urlPut", "urlSetTimeout",
+    "urlGetCookies", "urlPut", "urlSetTimeout",
 }
 PARAM_TYPES = {
     "STRING", "NUMBER", "BOOL", "BOOLEAN", "INTEGER", "FLOAT", "DOUBLE", "LONG", "RANGED_INTEGER",

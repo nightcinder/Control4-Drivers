@@ -88,6 +88,7 @@ function sim.reset(deviceId)
   sim.listeners = {}
   sim.prints = {}
   sim.logs = {}
+  sim.cookie_jar = {}
   sim.errors = {}
   sim.tracebacks = {}
   sim.warnings = {}
@@ -812,6 +813,11 @@ function urlPut(url, body, headers, a, b, c)
   return http_request("PUT", url, headers, body, a, b, c)
 end
 
+-- C4:urlGetCookies(): url -> cookie name -> { value = ... }. Tests fill sim.cookie_jar.
+function urlGetCookies()
+  return sim.cookie_jar or {}
+end
+
 function urlDo(method, url, headers, callback, context, body)
   return http_request(string.upper(tostring(method)), url, headers, body, callback, context)
 end
@@ -1019,7 +1025,7 @@ end
 -- Drivers call most of these as C4:Name(...) and some as globals. Both forms reach the same stub.
 do
   local names = { "JsonEncode", "JsonDecode", "Base64Encode", "Base64Decode", "urlGet", "urlPost", "urlPut", "urlDo",
-    "urlSetTimeout", "CreateNetworkConnection", "NetConnect", "SendToNetwork", "NetDisconnect", "CreateServer",
+    "urlSetTimeout", "urlGetCookies", "CreateNetworkConnection", "NetConnect", "SendToNetwork", "NetDisconnect", "CreateServer",
     "DestroyServer", "SendDataToUI", "UpdatePropertyList", "GetControllerNetworkAddress" }
   for _, n in ipairs(names) do
     local fn = _G[n]
