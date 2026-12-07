@@ -37,3 +37,21 @@ On HTTP 401 or 403 the driver logs in once and retries the request.
 ## Password field is not masked
 
 The controller driver's Password property is a plain STRING. Composer in this environment crashes on `<type>PASSWORD</type>` (the Moen drivers carry the same finding), so the value shows in clear text in Composer. Use a dedicated local UniFi admin account with a password used nowhere else.
+
+## Director variables (parent 1.0.14, child 1.0.5; UNTESTED on a real Director)
+
+Both drivers publish outlet state as Director variables on their own items, so readers that poll driver items (the c4-bridge event feed) see outlet changes. Each variable is written only when its value changes. Values are not reset on driver init.
+
+Parent (UniFi PDU Controls):
+
+| Variable | Type | Values |
+|---|---|---|
+| `Online` | BOOL | 1 after a poll whose login and device read succeed, 0 when either fails |
+| `Outlet_<mac>_<index>` | BOOL | 1 = relay on, 0 = off |
+
+`<mac>` is the MAC of the PDU or plug in lower-case hex without colons (the controller device id when the device has no MAC), and `<index>` is the outlet index. The name does not change when an outlet is renamed, reordered or added. Each outlet variable is created the first time the outlet is read, and it keeps its last value when a poll fails (check `Online`). Power draw is not published, because it changes on every poll; UniFi Poller already records it.
+
+`UI_STATE` (the web page snapshot) is now rewritten only when its content changes. Before 1.0.14 its `seq` counter changed it on every poll, which made one large event every 30 s for variable readers. The page still gets every snapshot through `SendDataToUI`.
+
+Child (UniFi Outlet): `OutletState` (STRING: on, off, unknown), set when `UO_STATUS` arrives from the parent. `unknown` means the parent does not see this outlet.
+

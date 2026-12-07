@@ -1,15 +1,19 @@
--- UniFi Outlet (child) driver for Control4 OS 3.4.x. Version 1.0.2 (UNTESTED on hardware).
+-- UniFi Outlet (child) driver for Control4 OS 3.4.x. Version 1.0.5 (UNTESTED on hardware).
 -- One instance per outlet. Bound to the UniFi Controller parent over connection 1. The relay proxy (5001)
 -- sends CLOSE (= outlet ON), OPEN (= outlet OFF) and TOGGLE to the parent; the parent polls state and pushes
 -- it back as UO_STATUS. Relay notifications: CLOSED = ON, OPENED = OFF.
 -- Proxy choice: "relay" (class RELAY), the same native on/off proxy family the repo uses for relay-style devices.
+-- Director variable (1.0.5) on this driver's own item, written only when it changes, when UO_STATUS arrives:
+--   OutletState  STRING  on | off | unknown (unknown = the parent does not see this outlet)
 
-local DRIVER_VERSION = "1.0.4"
+local DRIVER_VERSION = "1.0.5"
 local CONTROLLER_BINDING = 1
 local PROXY_BINDING = 5001
 
 local g_state = nil  -- true = ON, false = OFF, nil = unknown
 local g_startTimer = nil
+local g_varAdded = false
+local g_varValue = nil  -- last OutletState written (dedup)
 
 local function prop(name) return (Properties and Properties[name]) or "" end
 
@@ -36,6 +40,20 @@ local function sendToParent(cmd, params)
   end
   local ok = pcall(function() C4:SendToDevice(pid, cmd, params or {}) end)
   return ok
+end
+
+-- Once per driver load. AddVariable on an existing name (driver update) fails harmlessly and keeps the value.
+local function ensureVariable()
+  if g_varAdded then return end
+  pcall(function() C4:AddVariable("OutletState", "unknown", "STRING", true, false) end)
+  g_varAdded = true
+end
+
+local function setStateVar()
+  local v = g_state == nil and "unknown" or (g_state and "on" or "off")
+  if v == g_varValue then return end
+  local ok = pcall(function() C4:SetVariable("OutletState", v) end)
+  if ok then g_varValue = v end
 end
 
 local function publish()
@@ -67,6 +85,7 @@ end
 
 function OnDriverInit()
   pcall(function() C4:UpdateProperty("Driver Version", DRIVER_VERSION) end)
+  ensureVariable()
 end
 
 function OnDriverLateInit()
@@ -96,6 +115,7 @@ function ExecuteCommand(strCommand, tParams)
     elseif tParams.STATE == "OFF" then g_state = false
     else g_state = nil end
     publish()
+    setStateVar()
     return
   end
   if strCommand == "UO_REFRESH" then register(); return end

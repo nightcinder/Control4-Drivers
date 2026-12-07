@@ -1,6 +1,16 @@
 -- LIFX LAN Light driver for Control4 (Light V2 proxy)
 -- DRIVER_VERSION is bumped inside this file; the filename stays the same.
-DRIVER_VERSION = "1.1.2"
+DRIVER_VERSION = "1.1.3"
+--
+-- Director variables (1.1.3) on this driver's own item, so readers that poll driver items
+-- (c4-bridge -> Loki) see lamp changes; the light proxy item is not polled. They are written only
+-- from the bulb's own replies (LightState, StatePower), never from a command path, and only when
+-- the value changes. Never reset on init.
+--   Power      BOOL    1 = bulb reports power on, 0 = off
+--   Level      NUMBER  0-100 brightness percent the bulb reports; 0 when off (same as the proxy level)
+--   ColorTemp  NUMBER  Kelvin the bulb reports
+--   ColorMode  STRING  white | color | unknown (same rule as the proxy feedback: white-only bulb or <5% saturation = white)
+--   Online     BOOL    1 = the bulb answered, 0 = no reply to 3 polls in a row
 
 local PROXY    = 5001
 local NET_BCAST = 6001   -- UDP broadcast / discovery connection
@@ -43,12 +53,49 @@ local seq = 0
 local pollTimer = nil
 local lastNotified = ""
 
+local LIFX_VARS = {
+  { "Power",     "0",       "BOOL" },
+  { "Level",     "0",       "NUMBER" },
+  { "ColorTemp", "0",       "NUMBER" },
+  { "ColorMode", "unknown", "STRING" },
+  { "Online",    "0",       "BOOL" },
+}
+local OFFLINE_AFTER_POLLS = 3   -- unanswered polls in a row before Online goes to 0
+local varsAdded = false
+local varValues = {}            -- last value written per variable (dedup)
+local unanswered = 0            -- polls sent since the bulb last answered
+
 local function dbg(...)
   if Properties and Properties["Debug Mode"] == "On" then print("[LIFX]", ...) end
 end
 
 local function setStatus(s)
   C4:UpdateProperty("Status", s)
+end
+
+-- Once per driver load. AddVariable on an existing name (driver update) fails harmlessly
+-- and keeps the stored value.
+local function ensureVariables()
+  if varsAdded then return end
+  for _, d in ipairs(LIFX_VARS) do
+    pcall(function() C4:AddVariable(d[1], d[2], d[3], true, false) end)
+  end
+  varsAdded = true
+end
+
+-- Writes only when the value differs from the last write. Returns true when it wrote.
+local function setVar(name, value)
+  local v = tostring(value == nil and "" or value)
+  if varValues[name] == v then return false end
+  local ok = pcall(function() C4:SetVariable(name, v) end)
+  if ok then varValues[name] = v end
+  return ok
+end
+
+-- Any reply from this bulb proves it is reachable.
+local function markAnswered()
+  unanswered = 0
+  setVar("Online", "1")
 end
 
 -- ---------------------------------------------------------------- byte helpers (no bit ops: works on Lua 5.1)
@@ -240,6 +287,15 @@ local function notifyState()
   dbg("notify", sig)
 end
 
+-- Publishes the state the bulb itself reported. Called only from bulb replies.
+local function publishVars()
+  local on = S.power and true or false
+  setVar("Power", on and "1" or "0")
+  setVar("Level", on and round(S.bri * 100 / 65535) or 0)
+  setVar("ColorTemp", S.kelvin)
+  setVar("ColorMode", ((not caps.color) or S.sat < 3300) and "white" or "color")
+end
+
 local function applyProduct(pid)
   modelPid = pid
   local c = PRODUCTS[pid] or PRODUCT_DEFAULT
@@ -366,6 +422,7 @@ local function handleLightState(data)
   S.known = true
   setStatus("Online")
   notifyState()
+  publishVars()
 end
 
 function ReceivedFromNetwork(idBinding, nPort, strData)
@@ -395,18 +452,22 @@ function ReceivedFromNetwork(idBinding, nPort, strData)
     local mine = bulbMac()
     if idBinding == NET_BULB or mine == nil or mine == mac then
       if mine == nil and not unicast() then return end -- unconfigured broadcast mode: ignore strangers
+      markAnswered()
       handleLightState(strData)
     end
   elseif msgType == MSG.StateVersion then
     local mine = bulbMac()
     if idBinding == NET_BULB or mine == mac then
+      markAnswered()
       applyProduct(rd16(strData, 41) + 65536 * rd16(strData, 43))
     end
   elseif msgType == MSG.StatePower then
     local mine = bulbMac()
     if idBinding == NET_BULB or mine == mac then
+      markAnswered()
       S.power = rd16(strData, 37) > 0
       notifyState()
+      if S.known then publishVars() end
     end
   end
 end
@@ -491,6 +552,8 @@ local function startPolling()
   local secs = tonumber(Properties["Poll Seconds"]) or 15
   pollTimer = C4:SetTimer(secs * 1000, function()
     if bulbMac() or unicast() then
+      unanswered = unanswered + 1
+      if unanswered > OFFLINE_AFTER_POLLS then setVar("Online", "0") end
       sendGet()
       if not modelPid then sendVersion() end
     end
@@ -512,6 +575,7 @@ end
 -- ---------------------------------------------------------------- lifecycle / properties / actions
 function OnDriverInit()
   C4:UpdateProperty("Driver Version", DRIVER_VERSION)
+  ensureVariables()
 end
 
 function OnDriverLateInit()

@@ -5,8 +5,8 @@
 	<name>Haiku SenseME Fan</name>
 	<model>Haiku / Haiku H / Haiku L / Haiku C / i6</model>
 	<created>08/14/2026 12:00 PM</created>
-	<modified>11/21/2026 01:03 PM</modified>
-	<version>405</version>
+	<modified>12/06/2026 09:23 PM</modified>
+	<version>406</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
 	<control>lua_gen</control>
@@ -169,7 +169,7 @@
 				<name>Driver Version</name>
 				<type>STRING</type>
 				<readonly>true</readonly>
-				<default>405</default>
+				<default>406</default>
 			</property>
 			<property>
 				<name>Fan IP Address</name>
