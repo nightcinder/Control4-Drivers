@@ -1,4 +1,4 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.16 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.17 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
@@ -24,8 +24,13 @@
 -- Set-Cookie header (one string, a table, or several folded into one string) is kept and sent back, the
 -- way a browser does. A 200 that still yields no session is retried once with Control4's cookie jar
 -- (cookies_enable) and then logged once, with values masked: header names, cookie names, body keys.
+--
+-- 1.0.17: each login owns its 20 s watchdog. finishLogin cancels it, and login cancels an older one
+-- before it sets a new one. Before this, a successful login left its watchdog armed; the next login
+-- (session expired, or a 401 re-login) could be failed after a few seconds by that older timer with a
+-- false "Login timed out" message.
 
-local DRIVER_VERSION = "1.0.16"
+local DRIVER_VERSION = "1.0.17"
 -- The UniFi console uses a self-signed certificate that Control4 cannot verify, so certificate checks are
 -- turned off for this controller only. Passed as the 6th argument (options) of C4:urlGet / urlPost / urlPut
 -- (signature confirmed from the Snap One drivers-common-public url.lua). The key names are curl-style and
@@ -51,6 +56,7 @@ local g_children = {}       -- child device id -> outlet key
 local g_writeQueue = {}
 local g_writeBusy = false
 local g_loginWatch = nil
+local g_loginSeq = 0        -- which login owns g_loginWatch; a timer only fails its own login
 local g_timer = nil          -- keeps a reference so Lua does not garbage-collect the timer
 local g_gen = 0             -- poll timer generation
 local g_uiSeq = 0
@@ -350,8 +356,13 @@ local function baseUrl()
   return "https://" .. prop("Host") .. ":" .. port
 end
 
+local function clearLoginWatch()
+  if g_loginWatch then pcall(function() g_loginWatch:Cancel() end); g_loginWatch = nil end
+end
+
 local function finishLogin(ok, msg)
   g_loginInFlight = false
+  clearLoginWatch()   -- a finished login never leaves its watchdog behind for the next one
   local waiters = g_loginWaiters
   g_loginWaiters = {}
   if not ok then setStatus(msg or "Login failed") end
@@ -362,10 +373,13 @@ local function login(cb)
   if g_loggedIn then cb(true); return end
   table.insert(g_loginWaiters, cb)
   if g_loginInFlight then return end
+  clearLoginWatch()   -- cancel an older watchdog before this login sets its own
   g_loginInFlight = true
+  g_loginSeq = g_loginSeq + 1
+  local mySeq = g_loginSeq
   pcall(function()
     g_loginWatch = C4:SetTimer(20000, function()
-      if g_loginInFlight then
+      if g_loginInFlight and mySeq == g_loginSeq then
         logv("login watchdog fired: no response in 20 s from " .. baseUrl(), false)
         finishLogin(false, "Login timed out: no response from " .. baseUrl())
       end

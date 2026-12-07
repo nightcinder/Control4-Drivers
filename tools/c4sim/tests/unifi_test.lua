@@ -219,6 +219,49 @@ t.test("unifi login: 200 with no session logs header, cookie and body key names,
   t.eq(n, 1, "diagnostic line logged once per login")
 end)
 
+t.test("unifi login: a finished login's watchdog cannot fail the next login", function()
+  loadForLogin()
+  -- Login A answers at t=2 s. Its 20 s watchdog would be due at t=22 s.
+  sim.queue_http("/api/auth/login", '{"unique_id":"u1"}', 200, { ["Set-Cookie"] = "TOKEN=tokA; Path=/" })
+  sim.queue_http("/stat/device", DEVICES_JSON, 200)
+  sim.queue_http("/rest/user", USERS_JSON, 200)
+  sim.advance(2000)
+  t.eq(sim._store["Connection Status"], "Connected: 2 outlet(s)", "login A succeeded")
+
+  -- A session that expired: the next poll logs in again, this time at t=17 s, and gets no response.
+  sim.advance(13000)
+  sim.call("OnPropertyChanged", "Host")
+  sim.queue_http("/api/auth/login", "", 200, nil, "__HANG__")
+  sim.advance(2000)
+
+  -- t=23 s: A's timer has fired (due 22 s) while login B is in flight. B is only 6 s old.
+  sim.advance(6000)
+  local st = sim._store["Connection Status"] or ""
+  t.ok(string.find(st, "Login timed out", 1, true) == nil,
+       "A's stale watchdog did not fail login B: " .. st)
+  t.ok(string.find(st, "Logging in", 1, true) ~= nil, "login B is still waiting: " .. st)
+
+  -- t=37 s: B's own watchdog, 20 s after B started, fails it.
+  sim.advance(14000)
+  st = sim._store["Connection Status"] or ""
+  t.ok(string.find(st, "Login timed out: no response from", 1, true) ~= nil,
+       "login B times out on its own 20 s watchdog: " .. st)
+end)
+
+t.test("unifi login: a login with no response times out at 20 s, not before", function()
+  loadForLogin()
+  sim.queue_http("/api/auth/login", "", 200, nil, "__HANG__")
+  sim.advance(2000)
+  t.ok(string.find(sim._store["Connection Status"] or "", "Login timed out", 1, true) == nil,
+       "login starts")
+  sim.advance(19000)   -- t=21 s: 19 s into the login
+  t.ok(string.find(sim._store["Connection Status"] or "", "Login timed out", 1, true) == nil,
+       "no timeout before 20 s")
+  sim.advance(1000)    -- t=22 s
+  t.ok(string.find(sim._store["Connection Status"] or "", "Login timed out: no response from", 1, true) ~= nil,
+       "timed out at 20 s")
+end)
+
 t.test("unifi outlet child: status, proxy commands, and LUA_ACTION UO_REFRESH", function()
   local ok = sim.load_driver(OUTLET_LUA, {
     xml = OUTLET_XML,
