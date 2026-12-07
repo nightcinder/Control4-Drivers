@@ -1,6 +1,7 @@
 --[[==============================================================================
 	Moen Smart Shower / U by Moen Digital Shower Valve - Control4 Driver
 	STANDALONE VERSION - no external Python bridge required.
+	v308: UI_STATE is written only when its content changes (seq no longer makes every poll a new event).
 	v307: descriptions show device name and parameter values in Composer programming.
 	Unofficial / community driver. Not affiliated with or supported by
 	Moen, Fortune Brands, or Control4.
@@ -15,9 +16,10 @@
 	room. v300 swaps it for a uibutton proxy whose Navigator tile opens a
 	bundled page (www/shower<N>.html). The page and driver talk like this:
 	  driver -> page: ONE variable, UI_STATE, holding a JSON snapshot of the
-	                  whole shower (also sent with C4:SendDataToUI). Every
-	                  snapshot carries a fresh seq number so the page can drop
-	                  Navigator's duplicate deliveries.
+	                  whole shower (also sent with C4:SendDataToUI). seq is
+	                  bumped only when the snapshot content changes, so the
+	                  page can drop Navigator's duplicate deliveries without a
+	                  new variable event on every poll (v308).
 	  page -> driver: PARAMETER-FREE commands (UI_SHOWER_ON, UI_PRESET_2,
 	                  UI_TEMP_SET_104, UI_OUTLET_1_ON, ...) so nothing is lost
 	                  in Navigator's param translation. The value lives in the
@@ -186,7 +188,7 @@ WebSocket = require ('drivers-common-public.module.websocket')
 
 -- ===================== Constants ============================
 -- Keep in sync with <version> in driver.xml; shown in the read-only "Driver Version" property
-DRIVER_VERSION = "307"
+DRIVER_VERSION = "308"
 API_BASE_URL       = 'https://www.moen-iot.com'
 API_AUTHENTICATE   = '/v2/authenticate'
 API_CREDENTIALS    = '/v3/credentials'
@@ -241,7 +243,8 @@ g_channelName    = nil
 g_pendingSends   = {}
 
 g_online        = false
-g_uiSeq         = 0        -- bumped on every UI_STATE publish (page dedupes on it)
+g_uiSeq         = 0        -- bumped when the UI_STATE content changes (page dedupes on it)
+g_uiSig         = nil      -- UI_STATE content without seq, as last written
 g_lastMode      = nil      -- previous mode, for Started/Ready/Stopped events
 g_lastIcon      = nil
 
@@ -917,10 +920,10 @@ function BuildUIState ()
 			on = (o.active == true),
 		})
 	end
-	g_uiSeq = g_uiSeq + 1
+	-- The snapshot without seq: PublishUI compares this to the last content it wrote and
+	-- adds seq only when the content changes (v308, same as unifi-controller 1.0.14).
 	return {
 		t = 'moen',
-		seq = g_uiSeq,
 		build = PAGE_BUILD,
 		online = (IsBridge () and OnlineNow ()) or (not IsBridge () and g_online and g_cloudAuthenticated) or false,
 		configured = (IsBridge () and g_bridgeHost ~= '') or (g_email ~= '' and g_password ~= ''),
@@ -939,9 +942,25 @@ function BuildUIState ()
 	}
 end
 
-function PublishUI ()
-	local ok, json = pcall (function () return JSON:encode (BuildUIState ()) end)
+function PublishUI (bForce)
+	local ok, snap = pcall (BuildUIState)
 	if (not ok) then
+		LOG ('PublishUI build failed: ' .. tostring (snap))
+		return
+	end
+	local sok, sig = pcall (function () return JSON:encode (snap) end)
+	if (not sok) then
+		LOG ('PublishUI encode failed: ' .. tostring (sig))
+		return
+	end
+	-- UI_STATE changes only with its content. seq alone changing on every poll made it a
+	-- new event every poll for variable readers; the page still gets every change.
+	if (not bForce and sig == g_uiSig) then return end
+	g_uiSig = sig
+	g_uiSeq = g_uiSeq + 1
+	snap.seq = g_uiSeq
+	local eok, json = pcall (function () return JSON:encode (snap) end)
+	if (not eok) then
 		LOG ('PublishUI encode failed: ' .. tostring (json))
 		return
 	end
@@ -1589,7 +1608,7 @@ EC ['ACTION_REPAINT_KEYS'] = function () UpdateKeyLeds (true) end
 -- republishes UI_STATE straight away so the page's "Sending..." clears even
 -- if Moen's state hasn't changed yet; the post-command poll follows.
 EC ['UI_REFRESH'] = function ()
-	PublishUI ()
+	PublishUI (true)
 	if (IsBridge () or g_cloudAuthenticated) then PollDeviceDetails () end
 end
 EC ['UI_SHOWER_ON']  = function () Action_ShowerOn ();  PublishUI () end
@@ -1626,7 +1645,7 @@ for b = 1, 99 do
 			C4:UpdateProperty ('Web Page Status', 'PAGE IS STALE: page ' .. b .. ', driver expects ' .. PAGE_BUILD)
 			print ('[MoenShowerSA] PAGE IS STALE: page build ' .. b .. ', driver expects ' .. PAGE_BUILD)
 		end
-		PublishUI ()
+		PublishUI (true)
 	end
 end
 

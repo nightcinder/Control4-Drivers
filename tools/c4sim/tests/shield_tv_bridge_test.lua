@@ -2,6 +2,16 @@
 local sim = require("c4sim")
 local t = require("t")
 
+-- Permanent spy: counts every C4:SetVariable call per name; cleared per test.
+local spy = { sets = {} }
+local origSetVar = sim.C4.SetVariable
+sim.C4.SetVariable = function(self, n, v)
+  spy.sets[n] = (spy.sets[n] or 0) + 1
+  return origSetVar(self, n, v)
+end
+local function clear() spy.sets = {} end
+local function sets(n) return spy.sets[n] or 0 end
+
 local LUA = "drivers/shield-tv-bridge/driver.lua"
 local XML = "drivers/shield-tv-bridge/driver.xml"
 local MINI = 300   -- mini app device id bound to MiniApp 1 (input 3051)
@@ -711,6 +721,39 @@ t.test("fetchInlineArt retries after transient HTTP 502 once 30s cooldown expire
   t.ok(string.find(art, '"data":"data:image/jpeg;base64,', 1, true) ~= nil, "UI_ART data populated on retry")
   t.eq(#sim.errors, 0, "no driver error")
   C4.urlGet = origUrlGet
+end)
+
+local STATUS_PAUSED = '{"awake":true,"app":"com.plexapp.android","art":"/art/abc",'
+  .. '"now_playing":{"state":"paused","title":"Supernatural","artist":"S12E14 \\u2013 The Raid","album":"Season 12",'
+  .. '"app":"com.plexapp.android"}}'
+local STATUS_ASLEEP = '{"awake":false,"app":"com.plexapp.android","art":"/art/abc",'
+  .. '"now_playing":{"state":"playing","title":"Supernatural","artist":"S12E14 \\u2013 The Raid","album":"Season 12",'
+  .. '"app":"com.plexapp.android"}}'
+
+t.test("shield vars: UI_STATE and the now-playing variables are not rewritten by an identical poll", function()
+  start(nil)
+  feed_status(STATUS_EPISODE)
+  local first = sim.dvars["UI_STATE"] or ""
+  t.ok(string.find(first, '"seq":', 1, true) ~= nil, "baseline snapshot has seq")
+  clear()
+
+  -- Two republish ticks with no status change: nothing written at all.
+  sim.advance(20000)
+  t.eq(sets("UI_STATE"), 0, "identical republish writes no UI_STATE")
+  t.eq(sets("Play State"), 0, "identical republish writes no Play State")
+  t.eq(sets("Media Type"), 0, "identical republish writes no Media Type")
+  t.eq(sets("Service"), 0, "identical republish writes no Service")
+  t.eq(sim.dvars["UI_STATE"], first, "UI_STATE text unchanged")
+
+  -- A real change: one write each for the variables whose value changed.
+  feed_status(STATUS_ASLEEP)
+  t.eq(sets("UI_STATE"), 1, "changed status writes UI_STATE once")
+  t.ok(string.find(sim.dvars["UI_STATE"] or "", '"awake":false', 1, true) ~= nil, "new content published")
+
+  clear()
+  feed_status(STATUS_PAUSED)
+  t.eq(sets("Play State"), 1, "paused writes Play State once")
+  t.eq(sets("Media Type"), 0, "unchanged Media Type is not rewritten")
 end)
 
 t.finish("shield-tv-bridge")

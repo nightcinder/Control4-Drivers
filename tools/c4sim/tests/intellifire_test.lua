@@ -1,5 +1,16 @@
 local sim = require("c4sim")
 local t   = require("t")
+local C4  = sim.C4
+
+-- Permanent spy: counts every C4:SetVariable call per name; cleared per test.
+local spy = { sets = {} }
+local origSet = C4.SetVariable
+C4.SetVariable = function(self, n, v)
+  spy.sets[n] = (spy.sets[n] or 0) + 1
+  return origSet(self, n, v)
+end
+local function clear() spy.sets = {} end
+local function sets(n) return spy.sets[n] or 0 end
 
 local IF_LUA = "drivers/intellifire/IntelliFire_driver.lua"
 local IF_XML = "drivers/intellifire/IntelliFire_driver.xml"
@@ -28,7 +39,7 @@ end
 
 t.test("intellifire: poll state, FireEventByID transitions, and page hello", function()
   load_if()
-  t.eq(sim._store["Driver Version"], "215", "version bumped to 215")
+  t.eq(sim._store["Driver Version"], "216", "version bumped to 216")
 
   -- Pump initial poll queued during OnDriverLateInit.
   sim.advance(0)
@@ -88,6 +99,25 @@ t.test("intellifire: double-SHA256 challenge signing and debounced flame height"
   local expectedSig = sim.env.ComputeCommandSigning(CHALLENGE, API_KEY, "flame_height", 4)
   local expectedBody = "command=flame_height&value=4&user=user1&response=" .. expectedSig
   t.eq(sim.http[2].body, expectedBody, "POST body matches nested SHA-256 signature")
+end)
+
+t.test("intellifire: identical polls write UI_STATE once; a changed poll writes again", function()
+  load_if()
+  sim.advance(0)                      -- first poll sets the baseline
+  local first = sim.dvars["UI_STATE"] or ""
+  t.ok(string.find(first, '"seq":', 1, true) ~= nil, "baseline snapshot has seq: " .. first)
+  clear()
+
+  sim.queue_http("/poll", '{"power":0,"pilot":1,"height":2}', 200)
+  sim.advance(20000)                  -- next regular poll, same content
+  t.eq(sets("UI_STATE"), 0, "identical poll writes no UI_STATE")
+  t.eq(sim.dvars["UI_STATE"], first, "UI_STATE text unchanged")
+
+  sim.queue_http("/poll", '{"power":1,"pilot":1,"height":3}', 200)
+  sim.advance(20000)                  -- changed content
+  t.eq(sets("UI_STATE"), 1, "changed poll writes UI_STATE once")
+  local changed = sim.dvars["UI_STATE"] or ""
+  t.ok(string.find(changed, '"power":1', 1, true) ~= nil, "new content published: " .. changed)
 end)
 
 t.finish("intellifire")
