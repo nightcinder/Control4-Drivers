@@ -56,7 +56,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -euo pipefail
-          all="litter-bridge roborock-bridge smarthq-bridge shield-bridge"
+          all="c4-bridge litter-bridge roborock-bridge smarthq-bridge shield-bridge"
           zero=0000000000000000000000000000000000000000
 
           if [ "$EVENT" = "workflow_dispatch" ] && [ -n "$INPUT" ] && [ "$INPUT" != "all" ]; then

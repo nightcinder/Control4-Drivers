@@ -168,6 +168,7 @@ The driver fires `Cat Visit Detected` when the visit count rises. It fires `Visi
 - `tools/dls-presence/`: Home/Away reporter and per-room occupancy feed for the scheduler (Python). It reads a phone's Wi-Fi presence from UniFi Poller metrics in Prometheus and, optionally, Life360. It reads room occupancy from ESPHome sensors and the Roborock bridge. It runs as a systemd service on the home server. The unit file and its wrapper are in the folder. See the docstring at the top of `dls_presence.py` for settings
 - `tools/protect-arrival/`, `tools/tailwind-arrival/`, `tools/tailwind-cloud/`: arrival triggers for `tools/dls-presence`. They read UniFi Protect and Tailwind garage doors. The cloud probe is dormant
 - `tools/moen-bridge/`: HomeKit-to-TCP bridge for the web view Moen driver (Python, systemd). See its README
+- `tools/c4-bridge/`: Control4 Director REST and websocket bridge over pyControl4 (read-first; writes need `C4_BRIDGE_WRITE=1`). See its docstring
 - `tools/roborock-bridge/`: Docker LAN HTTP bridge around python-roborock. See its README
 - `tools/smarthq-bridge/`: Docker LAN HTTP bridge around `gehomesdk`. See its README
 - `tools/shield-bridge/`: Docker LAN HTTP bridge between the Shield TV Bridge driver and one or more NVIDIA Shield TVs. See its README

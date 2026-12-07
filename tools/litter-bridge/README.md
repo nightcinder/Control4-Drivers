@@ -5,9 +5,8 @@ robot about every 30 s, counts cat visits, and serves JSON on port 8793.
 
 ## Setup
 
-1. Fill in the two values in `/home/liesa/automation-pollers/secrets/litter-bridge.env`
-   (`LITTERROBOT_EMAIL`, `LITTERROBOT_PASSWORD`). Keep the file mode at 600.
-2. Build the image on liesa from `/home/liesa/automation-pollers/litter-bridge`, set its tag in the `litter-bridge` service of the `automation-pollers` stack, then redeploy the stack in Portainer. `compose.litter.yml` holds the service definition.
+1. Put `LITTERROBOT_EMAIL` and `LITTERROBOT_PASSWORD` in the service's environment file and keep it mode 600.
+2. `publish-images` publishes `ghcr.io/nightcinder/litter-bridge:<VERSION>` on merge; pin that tag in the `litter-bridge` service of the stack. `compose.litter.yml` holds the service definition.
 
 ## Endpoints
 
