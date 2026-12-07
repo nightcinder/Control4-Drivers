@@ -5,8 +5,8 @@
 	<name>IntelliFire_driver</name>
 	<model>IntelliFire Fireplace</model>
 	<created>08/15/2026 12:00 PM</created>
-	<modified>12/07/2026 03:05 AM</modified>
-	<version>216</version>
+	<modified>12/07/2026 07:25 AM</modified>
+	<version>217</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
 	<control>lua_gen</control>
@@ -18,6 +18,9 @@
 	</search_types>
 
 	<!--
+		v217 - online goes false only after 5 consecutive failed /poll results, not on one miss;
+		a single dropped or delayed /poll answer no longer flips the tile offline. A poller that
+		stops producing results still counts each interval as a miss.
 		v216 - UI_STATE is written only when its content changes; seq no longer makes every poll a new event.
 		v212 - command descriptions show device name and parameter values in Composer programming.
 		v203 - controls stay usable while a command is in flight: no greying out, 700 ms double-tap guard only,
@@ -231,7 +234,7 @@
 				<name>Driver Version</name>
 				<type>STRING</type>
 				<readonly>true</readonly>
-				<default>216</default>
+				<default>217</default>
 			</property>
 			<property>
 				<name>Web Page Status</name>
