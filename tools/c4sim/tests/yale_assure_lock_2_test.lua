@@ -81,4 +81,318 @@ t.test("yale-assure-lock-2: detail + status poll, DoorSense inversion, battery w
   t.eq(obj.pin, sim.env.JSON_NULL, "JsonDecode parses null into JSON_NULL sentinel")
 end)
 
+-- ===== Director variables (contract tests) =====
+local DETAIL = '{"LockName":"Front Door","HouseID":"H1","battery":0.35,"LockStatus":{"status":"kAugLockState_Locked","doorState":"kAugDoorState_Closed"}}'
+local STATUS_LOCKED = '{"status":"kAugLockState_Locked","doorState":"kAugDoorState_Closed"}'
+local ACT_LOCKED = '[{"action":"manual_lock","deviceID":"LOCK100","dateTime":1767225000000}]'
+
+local function spy()
+  local s = { counts = {}, writes = {}, adds = {}, origSet = C4.SetVariable, origAdd = C4.AddVariable }
+  C4.SetVariable = function(self, n, v)
+    s.counts[n] = (s.counts[n] or 0) + 1
+    s.writes[#s.writes + 1] = { n, v }
+    return s.origSet(self, n, v)
+  end
+  C4.AddVariable = function(self, n, v, ty, ro, hid)
+    s.adds[n] = s.adds[n] or {}
+    table.insert(s.adds[n], { v, ty })
+    return s.origAdd(self, n, v, ty, ro, hid)
+  end
+  function s.restore() C4.SetVariable = s.origSet; C4.AddVariable = s.origAdd end
+  function s.reset() s.counts = {}; s.writes = {} end
+  function s.total() local n = 0; for _, c in pairs(s.counts) do n = n + c end; return n end
+  return s
+end
+
+-- Loads the driver; activities = body of the first /activities reply (nil = none queued).
+local function loadYale(activities)
+  return sim.load_driver(YALE_LUA, { xml = YALE_XML, deviceId = 100,
+    persist = { access_token = "yale-jwt-token", install_id = "11111111-2222-4333-8444-555555555555" },
+    properties = { Brand = "Yale Access", ["Login Method"] = "Email", Username = "owner@example.test", Password = "pw",
+                   ["Lock ID"] = "LOCK100", ["Poll Interval (seconds)"] = "60" },
+    before = function(s)
+      -- OnPropertyChanged fires per property at load, so several detail reads happen.
+      for _ = 1, 6 do s.queue_http("/locks/LOCK100$", DETAIL, 200) end
+      if activities then s.queue_http("/activities", activities, 200) end
+    end })
+end
+
+-- Queue replies for the periodic status poll so it does not change state during a long advance.
+local function holdStatus(raw)
+  for _ = 1, 6 do sim.queue_http("/locks/LOCK100/status", '{"status":"' .. raw .. '"}', 200) end
+end
+
+local function noDupWrites(sp)
+  local last, dup = {}, nil
+  for _, w in ipairs(sp.writes) do
+    if last[w[1]] == w[2] and not dup then dup = w[1] .. "=" .. tostring(w[2]) end
+    last[w[1]] = w[2]
+  end
+  return dup
+end
+
+local function activityRequests()
+  local n = 0
+  for _, h in ipairs(sim.http) do if string.find(h.url, "/activities", 1, true) then n = n + 1 end end
+  return n
+end
+
+local EV_ACTIVITIES = '[{"action":"pin_unlock","deviceID":"LOCK100","dateTime":1767225500000,"callingUser":{"FirstName":"Jane","LastName":"Doe"}},' ..
+  '{"action":"doorclosed","deviceID":"LOCK100","dateTime":1767225600000},' ..
+  '{"action":"pin_lock","deviceID":"OTHERLOCK","dateTime":1767225700000,"callingUser":{"FirstName":"Sam","LastName":"Roe"}}]'
+
+t.test("yale vars: AddVariable once per name with right type, load writes each once", function()
+  local sp = spy()
+  local ok = loadYale(ACT_LOCKED)
+  sim.advance(0)
+  sp.restore()
+  t.ok(ok, "loaded")
+  local want = { LockStatus = "STRING", DoorStatus = "STRING", BatteryLevel = "NUMBER",
+                 BatteryStatus = "STRING", LastActionDescription = "STRING", Online = "BOOL" }
+  for n, ty in pairs(want) do
+    t.eq(sp.adds[n] and #sp.adds[n], 1, n .. " added once")
+    t.eq(sp.adds[n] and sp.adds[n][1][2], ty, n .. " type")
+  end
+  t.eq(sim.dvars.LockStatus, "locked", "LockStatus")
+  t.eq(sim.dvars.DoorStatus, "closed", "DoorStatus")
+  t.eq(sim.dvars.BatteryLevel, "35", "BatteryLevel")
+  t.eq(sim.dvars.BatteryStatus, "warning", "BatteryStatus")
+  t.eq(sim.dvars.Online, "1", "Online")
+  t.eq(sim.dvars.LastActionDescription, "Locked manually", "LastActionDescription")
+  t.eq(noDupWrites(sp), nil, "no variable written twice with the same value")
+  for n, _ in pairs(want) do
+    if n ~= "LockStatus" and n ~= "Online" then t.eq(sp.counts[n], 1, n .. " written exactly once on load") end
+  end
+  -- Online: default "0" from the init-time offline notify, then "1" after the first good reply.
+  t.eq(sp.counts.Online, 2, "Online written 0 then 1")
+  -- LockStatus: "unknown" from the Lock ID property event at load, then "locked"; never more.
+  t.eq(sp.counts.LockStatus, 2, "LockStatus written unknown then locked")
+end)
+
+t.test("yale vars: repeated identical updates write nothing; a changed field writes only its variable", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  local sp = spy()
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Locked", doorState = "kAugDoorState_Closed" })
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Locked", doorState = "kAugDoorState_Closed" })
+  sim.env.ApplyBattery(0.35)
+  sim.env.ApplyBattery(0.35)
+  local same = sp.total()
+  sp.reset()
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Locked", doorState = "kAugDoorState_Open" })
+  local doorOnly = { total = sp.total(), door = sp.counts.DoorStatus }
+  sp.reset()
+  sim.env.ApplyBattery(0.12)
+  local bat = { level = sp.counts.BatteryLevel, status = sp.counts.BatteryStatus, total = sp.total() }
+  sp.reset()
+  sim.env.ApplyBattery(0.12)
+  local bat2 = sp.total()
+  sp.reset()
+  sim.env.ApplyBattery(0.6)
+  local bat3 = sp.total()
+  sp.restore()
+  t.eq(same, 0, "identical status and battery updates: zero SetVariable")
+  t.eq(doorOnly.total, 1, "door change writes one variable")
+  t.eq(doorOnly.door, 1, "door change writes DoorStatus")
+  t.eq(sim.dvars.DoorStatus, "open", "DoorStatus open")
+  t.eq(bat.level, 1, "battery change writes BatteryLevel once")
+  t.eq(bat.status, 1, "battery change writes BatteryStatus once")
+  t.eq(bat.total, 2, "battery change writes only those two")
+  t.eq(bat2, 0, "same battery again writes nothing")
+  t.eq(bat3, 2, "battery 60 writes level and status")
+  t.eq(sim.dvars.BatteryLevel, "60", "BatteryLevel 60")
+  t.eq(sim.dvars.BatteryStatus, "normal", "BatteryStatus normal")
+end)
+
+t.test("yale vars: battery status thresholds and door disabled", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  sim.env.ApplyBattery(0.15)
+  t.eq(sim.dvars.BatteryStatus, "critical", "15% critical")
+  sim.env.ApplyBattery(0.40)
+  t.eq(sim.dvars.BatteryStatus, "warning", "40% warning")
+  sim.env.ApplyBattery(0.41)
+  t.eq(sim.dvars.BatteryStatus, "normal", "41% normal")
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Locked", doorState = "kAugDoorState_Init" })
+  t.eq(sim.dvars.DoorStatus, "disabled", "Init door state is disabled")
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Locked", doorState = "" })
+  t.eq(sim.dvars.DoorStatus, "disabled", "empty door state is disabled")
+end)
+
+t.test("yale vars: lock states, transitional, unknown hold, Lock ID change", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  local sp = spy()
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Locking" })
+  local trans = sp.counts.LockStatus
+  sim.env.ApplyStatusJson({ status = "kAugLockState_UnknownStaticPosition" })
+  local jam = sim.dvars.LockStatus
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Unlocked" })
+  local unl = sim.dvars.LockStatus
+  sp.reset()
+  sim.env.ApplyStatusJson({ status = "unknown" })
+  local held = { v = sim.dvars.LockStatus, n = sp.counts.LockStatus }
+  for _ = 1, 3 do sim.env.ApplyStatusJson({ status = "unknown" }) end
+  local still = sim.dvars.LockStatus
+  sim.env.ApplyStatusJson({ status = "unknown" })
+  local unk = sim.dvars.LockStatus
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Locked" })
+  local back = sim.dvars.LockStatus
+  sp.restore()
+  t.eq(trans, nil, "transitional status writes no LockStatus")
+  t.eq(jam, "jammed", "UnknownStaticPosition -> jammed")
+  t.eq(unl, "unlocked", "Unlocked -> unlocked")
+  t.eq(held.v, "unlocked", "single unknown read holds last value")
+  t.eq(held.n, nil, "single unknown read does not write LockStatus")
+  t.eq(still, "unlocked", "four unknown reads still hold")
+  t.eq(unk, "unknown", "fifth unknown read publishes unknown")
+  t.eq(back, "locked", "recovers to locked")
+
+  sim.Properties["Lock ID"] = "LOCK200"
+  sim.call("OnPropertyChanged", "Lock ID")
+  t.eq(sim.dvars.LockStatus, "unknown", "Lock ID change sets LockStatus unknown")
+end)
+
+t.test("yale vars: Online follows transport failure and recovery", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  t.eq(sim.dvars.Online, "1", "online after successful reply")
+  sim.queue_http("/locks/LOCK100/status", nil, 0, nil, "timeout", 28)
+  sim.env.RefreshStatus()
+  sim.advance(0)
+  t.eq(sim.dvars.Online, "0", "transport failure sets Online 0")
+  sim.queue_http("/locks/LOCK100/status", STATUS_LOCKED, 200)
+  sim.env.RefreshStatus()
+  sim.advance(0)
+  t.eq(sim.dvars.Online, "1", "next good reply sets Online 1")
+end)
+
+t.test("yale last action: newest matching event for this lock wins, other lock and wrong action ignored", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  t.eq(sim.dvars.LastActionDescription, "Locked manually", "initial description")
+  sim.http = {}
+  sim.queue_http("/activities", EV_ACTIVITIES, 200)
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Unlocked" })
+  sim.advance(0)
+  t.eq(activityRequests(), 1, "one activities request")
+  t.ok(string.find(sim.http[1].url, "/houses/H1/activities?limit=10", 1, true) ~= nil, "activities URL")
+  t.eq(sim.dvars.LastActionDescription, "Unlocked by keypad PIN (Jane Doe)", "matching newest event described")
+
+  sim.queue_http("/activities", '{"events":[{"action":"pin_unlock","deviceID":"LOCK100","dateTime":1767225500000},' ..
+    '{"action":"auto_lock","deviceID":"LOCK100","dateTime":1767225800000}]}', 200)
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Locked" })
+  sim.advance(0)
+  t.eq(sim.dvars.LastActionDescription, "Auto-locked", "events wrapper, auto_lock text")
+end)
+
+t.test("yale last action: retry at 10 s and 30 s, then source-unknown fallback", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  sim.http = {}
+  sim.queue_http("/activities", '[]', 200)
+  sim.queue_http("/activities", '[]', 200)
+  sim.queue_http("/activities", '[]', 200)
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Unlocked" })
+  sim.advance(0)
+  t.eq(activityRequests(), 1, "first fetch")
+  sim.advance(9000)
+  t.eq(activityRequests(), 1, "no retry before 10 s")
+  sim.advance(1000)
+  t.eq(activityRequests(), 2, "retry at 10 s")
+  sim.advance(29000)
+  t.eq(activityRequests(), 2, "no second retry before 30 s more")
+  sim.advance(1000)
+  t.eq(activityRequests(), 3, "retry 30 s later")
+  t.eq(sim.dvars.LastActionDescription, "Unlocked (source unknown)", "fallback text")
+  holdStatus("kAugLockState_Unlocked")
+  sim.advance(120000)
+
+  sim.http = {}
+  sim.queue_http("/activities", '[]', 200)
+  sim.queue_http("/activities", '[{"action":"remote_lock","deviceID":"LOCK100","dateTime":1767226000000}]', 200)
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Locked" })
+  sim.advance(0)
+  sim.advance(10000)
+  t.eq(sim.dvars.LastActionDescription, "Locked remotely", "event found on retry")
+end)
+
+t.test("yale last action: newer change cancels older pending retry; jammed fallback", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  sim.http = {}
+  sim.queue_http("/activities", '[]', 200)
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Unlocked" })
+  sim.advance(0)
+  t.eq(activityRequests(), 1, "unlock fetch")
+  sim.queue_http("/activities", '[{"action":"pin_lock","deviceID":"LOCK100","dateTime":1767226500000,"callingUser":{"FirstName":"Jane","LastName":"Doe"}}]', 200)
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Locked" })
+  sim.advance(0)
+  t.eq(sim.dvars.LastActionDescription, "Locked by keypad PIN (Jane Doe)", "relock described")
+  local n = activityRequests()
+  holdStatus("kAugLockState_Locked")
+  sim.advance(60000)
+  t.eq(activityRequests(), n, "older pending retry cancelled")
+
+  sim.queue_http("/activities", '[]', 200)
+  sim.queue_http("/activities", '[]', 200)
+  sim.queue_http("/activities", '[]', 200)
+  sim.env.ApplyStatusJson({ status = "kAugLockState_UnknownStaticPosition" })
+  holdStatus("kAugLockState_UnknownStaticPosition")
+  sim.advance(60000)
+  t.eq(sim.dvars.LastActionDescription, "Jammed (source unknown)", "jammed fallback")
+end)
+
+t.test("yale last action: re-assert of same state does not fetch or write", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  sim.http = {}
+  local sp = spy()
+  sim.env.g_forceReassert = true
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Locked", doorState = "kAugDoorState_Closed" })
+  holdStatus("kAugLockState_Locked")
+  sim.advance(60000)
+  local total = sp.total()
+  sp.restore()
+  t.eq(activityRequests(), 0, "no activities request on re-assert")
+  t.eq(total, 0, "re-assert writes no variable")
+  t.eq(sim.dvars.LastActionDescription, "Locked manually", "description unchanged")
+end)
+
+t.test("yale last action: unknown House ID gives source-unknown text at once, no request", function()
+  local ok = sim.load_driver(YALE_LUA, { xml = YALE_XML, deviceId = 100,
+    persist = { access_token = "yale-jwt-token", install_id = "11111111-2222-4333-8444-555555555555" },
+    properties = { Brand = "Yale Access", ["Login Method"] = "Email", Username = "owner@example.test", Password = "pw",
+                   ["Lock ID"] = "LOCK100", ["Poll Interval (seconds)"] = "60" },
+    before = function(s)
+      s.queue_http("/locks/LOCK100$", '{"LockName":"Front Door","battery":0.9,"LockStatus":{"status":"kAugLockState_Locked","doorState":"kAugDoorState_Closed"}}', 200)
+      s.queue_http("/locks/LOCK100/status", STATUS_LOCKED, 200)
+    end })
+  t.ok(ok, "loaded")
+  sim.advance(0)
+  t.eq(sim.env.g_houseId, "", "house id unknown")
+  t.eq(sim.dvars.LastActionDescription, "Locked (source unknown)", "immediate fallback")
+  sim.http = {}
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Unlocked" })
+  t.eq(sim.dvars.LastActionDescription, "Unlocked (source unknown)", "immediate unlocked fallback")
+  sim.advance(60000)
+  t.eq(activityRequests(), 0, "no activities request")
+end)
+
+t.test("yale last action: a lagging feed is not mistaken for the new action", function()
+  -- Load describes manual_lock at 1767225000000. Then the lock unlocks, but the first
+  -- feed read only holds an OLDER unlock; it must be rejected and the retry used.
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  t.eq(sim.dvars.LastActionDescription, "Locked manually", "load description")
+  sim.queue_http("/activities", '[{"action":"pin_unlock","deviceID":"LOCK100","dateTime":1767224000000}]', 200)
+  sim.env.ApplyStatusJson({ status = "kAugLockState_Unlocked", doorState = "kAugDoorState_Closed" })
+  sim.advance(0)
+  t.eq(sim.dvars.LastActionDescription, "Locked manually", "older unlock not taken")
+  holdStatus("kAugLockState_Unlocked")
+  sim.queue_http("/activities", '[{"action":"manual_unlock","deviceID":"LOCK100","dateTime":1767225900000}]', 200)
+  sim.advance(10000)
+  t.eq(sim.dvars.LastActionDescription, "Unlocked manually", "retry takes the new unlock")
+end)
+
 t.finish("yale-assure-lock-2")
