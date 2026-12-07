@@ -369,4 +369,151 @@ t.test("SB_COMMAND gives up after three attempts and does not retry auth errors"
   t.eq(#sim.errors, 0, "no Lua errors")
 end)
 
+-- 2.1.7: STOPPED goes to the proxy (and to the log) only when the level changes. Audit 2026-12-06 found
+-- 502 of 521 remote log lines a day were the same LEVEL re-sent on every poll.
+local function stopped_sent()
+  local n = 0
+  for _, s in ipairs(sim.sent) do
+    if s.kind == "proxy" and s.cmd == "STOPPED" then n = n + 1 end
+  end
+  return n
+end
+
+local function stopped_logged()
+  local n = 0
+  for _, line in ipairs(sim.prints) do
+    if line:find("SendToProxy STOPPED", 1, true) then n = n + 1 end
+  end
+  return n
+end
+
+local function last_stopped_level()
+  for i = #sim.sent, 1, -1 do
+    local s = sim.sent[i]
+    if s.kind == "proxy" and s.cmd == "STOPPED" then return s.params.LEVEL end
+  end
+  return nil
+end
+
+local function load_curtain(props, deviceId)
+  deviceId = deviceId or 202
+  local ok = sim.load_driver(CHILD_LUA, {
+    xml = CHILD_XML,
+    deviceId = deviceId,
+    properties = props,
+    before = function(s) s.bind(deviceId, 1, 10) end,
+  })
+  t.ok(ok, "child load: " .. tostring(sim.errors[1]))
+  sim.advance(6000)   -- register (3 s) and the second proxy setup (5 s)
+end
+
+local function poll(id, pos)
+  sim.exec("SB_STATUS", { DEVICE_ID = id, POSITION = tostring(pos), MOVING = "false", BATTERY = "90" })
+end
+
+t.test("SwitchBot Curtain: repeated identical polls send and log STOPPED once", function()
+  load_curtain({ Device = "Den West [SB-DEN-WEST]" })
+  t.eq(stopped_sent(), 0, "no STOPPED before the first status")
+  for _ = 1, 10 do poll("SB-DEN-WEST", 40) end
+  t.eq(stopped_sent(), 1, "ten identical polls -> one STOPPED")
+  t.eq(stopped_logged(), 1, "ten identical polls -> one log line")
+  t.eq(last_stopped_level(), 40, "first status level sent")
+
+  poll("SB-DEN-WEST", 41)
+  t.eq(stopped_sent(), 2, "a level change -> one more STOPPED")
+  t.eq(last_stopped_level(), 41, "new level sent")
+  for _ = 1, 5 do poll("SB-DEN-WEST", 41) end
+  t.eq(stopped_sent(), 2, "the changed level is not repeated")
+  t.eq(stopped_logged(), 2, "log lines follow the notifications")
+
+  -- Decision [63]: a hand move reads exactly 0 or 100; both reach the proxy.
+  poll("SB-DEN-WEST", 0)
+  t.eq(stopped_sent(), 3, "hand move to 0 -> one STOPPED")
+  t.eq(last_stopped_level(), 0, "level 0 sent")
+  poll("SB-DEN-WEST", 0)
+  poll("SB-DEN-WEST", 100)
+  t.eq(stopped_sent(), 4, "hand move to 100 -> one STOPPED")
+  t.eq(last_stopped_level(), 100, "level 100 sent")
+  t.eq(#sim.errors, 0, "no Lua errors")
+end)
+
+t.test("SwitchBot Curtain: re-init and re-register each send the next status once", function()
+  load_curtain({ Device = "Den West [SB-DEN-WEST]" })
+  for _ = 1, 3 do poll("SB-DEN-WEST", 55) end
+  t.eq(stopped_sent(), 1, "one STOPPED before re-init")
+
+  -- Driver re-init (Director restart or driver update runs OnDriverLateInit again).
+  sim.call("OnDriverLateInit")
+  sim.advance(6000)
+  for _ = 1, 3 do poll("SB-DEN-WEST", 55) end
+  t.eq(stopped_sent(), 2, "after re-init the same level is sent once")
+  t.eq(last_stopped_level(), 55, "same level re-sent after re-init")
+
+  -- Parent restart or rebind: SB_HELLO makes the child register again.
+  sim.exec("SB_HELLO", {})
+  for _ = 1, 3 do poll("SB-DEN-WEST", 55) end
+  t.eq(stopped_sent(), 3, "after reconnect the same level is sent once")
+
+  -- Invert Level re-reads status: the remapped level is sent once.
+  sim._store["Invert Level"] = "True"
+  Properties["Invert Level"] = "True"
+  sim.call("OnPropertyChanged", "Invert Level")
+  for _ = 1, 3 do poll("SB-DEN-WEST", 55) end
+  t.eq(stopped_sent(), 4, "after Invert Level change one STOPPED")
+  t.eq(last_stopped_level(), 45, "inverted level sent")
+
+  -- A full reload of the driver starts clean too.
+  load_curtain({ Device = "Den West [SB-DEN-WEST]" })
+  for _ = 1, 3 do poll("SB-DEN-WEST", 55) end
+  t.eq(stopped_sent(), 1, "fresh load -> one STOPPED")
+  t.eq(#sim.errors, 0, "no Lua errors")
+end)
+
+t.test("SwitchBot Curtain: a motor pair sends one STOPPED per change, not two per poll", function()
+  load_curtain({ Device = "Hall Left [SB-HALL-1]", ["Second Device"] = "Hall Right [SB-HALL-2]" })
+  for _ = 1, 4 do
+    poll("SB-HALL-1", 30)
+    poll("SB-HALL-2", 30)
+  end
+  t.eq(stopped_sent(), 1, "four paired polls at the same level -> one STOPPED")
+  t.eq(last_stopped_level(), 30, "paired level sent")
+  t.eq(#sim.errors, 0, "no Lua errors")
+end)
+
+t.test("SwitchBot Curtain: a command still sends its target at once; the confirming poll is not repeated", function()
+  load_curtain({ Device = "Den West [SB-DEN-WEST]" })
+  poll("SB-DEN-WEST", 100)
+  t.eq(stopped_sent(), 1, "first status sent")
+
+  -- Open while already open: motion path unchanged, the target goes to the proxy at once.
+  sim.call("ReceivedFromProxy", 5001, "UP", {})
+  t.eq(stopped_sent(), 2, "command target always sent")
+  t.eq(last_stopped_level(), 100, "target 100")
+  sim.advance(1000)
+  t.eq(sim.last_sent("SB_COMMAND").params.PARAMETER, "0,ff,100", "setPosition 100 sent to the parent")
+  poll("SB-DEN-WEST", 100)
+  t.eq(stopped_sent(), 2, "confirming poll at the target is not re-sent")
+
+  -- Close: target 0 sent at once; a stale status (100) inside the hold is not sent; the arrival is not repeated.
+  sim.call("ReceivedFromProxy", 5001, "DOWN", {})
+  t.eq(stopped_sent(), 3, "close target sent")
+  t.eq(last_stopped_level(), 0, "target 0")
+  sim.advance(1000)
+  poll("SB-DEN-WEST", 100)
+  t.eq(stopped_sent(), 3, "stale status during the hold is not sent")
+  poll("SB-DEN-WEST", 0)
+  t.eq(stopped_sent(), 3, "arrival at the target is not re-sent")
+
+  -- A command the curtain did not follow: after the hold, the real level is sent once.
+  sim.call("ReceivedFromProxy", 5001, "SET_LEVEL_TARGET", { LEVEL_TARGET = 50 })
+  t.eq(stopped_sent(), 4, "target 50 sent")
+  sim.advance(31000)
+  poll("SB-DEN-WEST", 0)
+  t.eq(stopped_sent(), 5, "real level after the hold is sent")
+  t.eq(last_stopped_level(), 0, "real level 0")
+  poll("SB-DEN-WEST", 0)
+  t.eq(stopped_sent(), 5, "and not repeated")
+  t.eq(#sim.errors, 0, "no Lua errors")
+end)
+
 t.finish("switchbot")
