@@ -54,7 +54,7 @@ end
 
 t.test("haiku fan: bind, query on online, chunked SLIP RX updates fan + light", function()
   load_fan()
-  t.eq(sim._store["Driver Version"], "405", "fan version bumped to 405")
+  t.eq(sim._store["Driver Version"], "406", "fan version bumped to 406")
 
   sim.call("OnNetworkBindingChanged", 6001, true)
   t.ok(#sim.net.connects >= 1, "NetConnect triggered on bind")

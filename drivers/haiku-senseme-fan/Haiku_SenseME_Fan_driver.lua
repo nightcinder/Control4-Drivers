@@ -1,6 +1,8 @@
 --[[==============================================================================
 	Big Ass Fans - Haiku / i6 (BAF i6 protocol) - Control4 Driver
-	v402 - command descriptions show device name and parameter values in Composer programming.
+	v406 - publishes fan state as Director variables on this driver's own item (see
+	"Director variables" below). v402 - command descriptions show device name and
+	parameter values in Composer programming.
 	Unofficial / community driver. Not affiliated with or supported by
 	Big Ass Fans or Control4.
 
@@ -41,6 +43,17 @@
 	  capable at all - it silently falls back to showing only the LIGHT_V2
 	  proxy (filed under "Lights", no speed control). This was the root
 	  cause of that exact symptom on first deploy of this driver.
+
+	Director variables (v406) on this driver's own item, so readers that poll
+	driver items (c4-bridge -> Loki) see fan changes; the fan proxy item is not
+	polled. Each is written only when its value changes, where the fan's state
+	arrives (ApplyProperties) or the TCP link changes. Never reset on init.
+	  Power      BOOL    1 = fan running (mode ON or AUTO), 0 = off
+	  FanMode    STRING  off | on | auto | unknown (fan_mode as the fan reports it)
+	  FanSpeed   NUMBER  running speed step 0-7 as the fan reports it; 0 when off
+	  Direction  STRING  forward | reverse | unknown
+	  Whoosh     BOOL    1 = Whoosh on, 0 = off
+	  Online     BOOL    1 = TCP link to the fan is up, 0 = down
 ================================================================================]]
 
 -- ===================== Globals / Config ============================
@@ -88,7 +101,7 @@ PF_IP_ADDRESS                = 120 -- string
 
 -- Root2 / Commit / Query / QueryResult field numbers
 -- Keep in sync with <version> in driver.xml; shown in the read-only "Driver Version" property
-DRIVER_VERSION    = "405"
+DRIVER_VERSION    = "406"
 
 RF_ROOT2          = 2
 R2F_COMMIT        = 2
@@ -117,6 +130,53 @@ function LOG(msg)
 	if (g_logMode == "Log" or g_logMode == "Print and Log") then
 		C4:DebugLog("[Haiku] " .. tostring(msg))
 	end
+end
+
+-- ===================== Director variables (v406) ============================
+FAN_VARS = {
+	{ "Power",     "0",       "BOOL" },
+	{ "FanMode",   "unknown", "STRING" },
+	{ "FanSpeed",  "0",       "NUMBER" },
+	{ "Direction", "unknown", "STRING" },
+	{ "Whoosh",    "0",       "BOOL" },
+	{ "Online",    "0",       "BOOL" },
+}
+g_varsAdded  = false
+g_varValues  = {}   -- last value written per variable (dedup)
+
+-- Once per driver load. AddVariable on an existing name (driver update) fails harmlessly
+-- and keeps the stored value.
+function EnsureVariables()
+	if (g_varsAdded) then return end
+	for _, d in ipairs(FAN_VARS) do
+		pcall(function() C4:AddVariable(d[1], d[2], d[3], true, false) end)
+	end
+	g_varsAdded = true
+end
+
+-- Writes only when the value differs from the last write. Returns true when it wrote.
+function SetVar(name, value)
+	local v = tostring(value == nil and "" or value)
+	if (g_varValues[name] == v) then return false end
+	local ok = pcall(function() C4:SetVariable(name, v) end)
+	if (ok) then g_varValues[name] = v end
+	return ok
+end
+
+local FAN_MODE_NAMES = { [0] = "off", [1] = "on", [2] = "auto" }
+
+-- Publishes the fields this Properties message carried. Fields the fan did not send are left alone.
+function PublishFanVars(p)
+	if (p.fan_mode ~= nil) then
+		SetVar("FanMode", FAN_MODE_NAMES[p.fan_mode] or "unknown")
+		SetVar("Power", (g_fanState.power == "ON") and "1" or "0")
+	end
+	if (p.fan_mode ~= nil or p.speed ~= nil) then
+		local step = (g_fanState.power == "ON") and math.max(tonumber(g_fanState.speed) or 0, 0) or 0
+		SetVar("FanSpeed", step)
+	end
+	if (p.reverse_enable ~= nil) then SetVar("Direction", p.reverse_enable and "reverse" or "forward") end
+	if (p.whoosh_enable ~= nil) then SetVar("Whoosh", p.whoosh_enable and "1" or "0") end
 end
 
 -- ===================== Minimal protobuf (varint + length-delimited only) =========
@@ -330,6 +390,7 @@ end
 function OnDriverInit()
 	LoadProperties()
 	C4:UpdateProperty("Driver Version", DRIVER_VERSION)
+	EnsureVariables()
 	LOG("OnDriverInit - IP=" .. g_ip .. " Name=" .. g_name)
 end
 
@@ -340,6 +401,7 @@ function OnDriverLateInit()
 	BindTo(g_ip)
 	StartPolling()
 	NotifyOnline(false) -- will flip true once OnConnectionStatusChanged reports ONLINE
+	SetVar("Online", "0")
 end
 
 function OnDriverDestroyed()
@@ -416,6 +478,7 @@ function OnConnectionStatusChanged(idBinding, nPort, strStatus)
 	g_netOnline = (strStatus == "ONLINE")
 	C4:UpdateProperty("Connection Status", tostring(strStatus))
 	NotifyOnline(g_netOnline)
+	SetVar("Online", g_netOnline and "1" or "0")
 	if (g_netOnline and not wasOnline) then
 		g_rxBuffer = ""
 		RequestFullStatus()
@@ -595,6 +658,7 @@ function ApplyProperties(p)
 	if (lightDirty) then
 		NotifyLight()
 	end
+	PublishFanVars(p)
 end
 
 -- ===================== Proxy notifications (device -> Navigator) ============================
