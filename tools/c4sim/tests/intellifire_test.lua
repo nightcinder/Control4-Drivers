@@ -39,7 +39,7 @@ end
 
 t.test("intellifire: poll state, FireEventByID transitions, and page hello", function()
   load_if()
-  t.eq(sim._store["Driver Version"], "216", "version bumped to 216")
+  t.eq(sim._store["Driver Version"], "217", "version bumped to 217")
 
   -- Pump initial poll queued during OnDriverLateInit.
   sim.advance(0)
@@ -118,6 +118,51 @@ t.test("intellifire: identical polls write UI_STATE once; a changed poll writes 
   t.eq(sets("UI_STATE"), 1, "changed poll writes UI_STATE once")
   local changed = sim.dvars["UI_STATE"] or ""
   t.ok(string.find(changed, '"power":1', 1, true) ~= nil, "new content published: " .. changed)
+end)
+
+t.test("intellifire: one missed poll does not flip online; five consecutive do", function()
+  load_if()
+  sim.advance(0)                      -- first successful poll sets online true
+  local first = sim.dvars["UI_STATE"] or ""
+  t.ok(string.find(first, '"online":true', 1, true) ~= nil, "online true after first poll: " .. first)
+  clear()
+
+  -- One dropped answer (empty reply, the shape curl 52 sees from this module) must not publish.
+  sim.queue_http("/poll", nil, 0, nil, "empty reply", 52)
+  sim.advance(20000)
+  t.eq(sets("UI_STATE"), 0, "one missed poll writes no UI_STATE")
+  t.ok(string.find(sim.dvars["UI_STATE"] or "", '"online":true', 1, true) ~= nil,
+       "online stays true after one miss")
+
+  -- Four more misses: offline is published on the fifth consecutive failure, once.
+  for i = 2, 5 do
+    sim.queue_http("/poll", nil, 0, nil, "empty reply", 52)
+    sim.advance(20000)
+  end
+  t.eq(sets("UI_STATE"), 1, "fifth consecutive miss writes UI_STATE once")
+  local off = sim.dvars["UI_STATE"] or ""
+  t.ok(string.find(off, '"online":false', 1, true) ~= nil, "online false on fifth miss: " .. off)
+
+  -- The first successful poll after the run publishes online true again, once.
+  clear()
+  sim.queue_http("/poll", '{"power":0,"pilot":1,"height":2}', 200)
+  sim.advance(20000)
+  t.eq(sets("UI_STATE"), 1, "success after misses writes UI_STATE once")
+  local back = sim.dvars["UI_STATE"] or ""
+  t.ok(string.find(back, '"online":true', 1, true) ~= nil, "online true after recovery: " .. back)
+end)
+
+t.test("intellifire: a poller that produces no results still reports offline", function()
+  load_if()
+  sim.advance(0)                      -- first poll succeeds, online true
+  clear()
+  -- Call the tick handler with no advance in between: the first tick consumes the result
+  -- from the initial poll, the next five intervals produce no /poll result at all and must
+  -- count as misses, so a stuck poller still reports offline.
+  for i = 1, 6 do sim.env.OnPollTimer(nil) end
+  t.eq(sets("UI_STATE"), 1, "stuck poller writes UI_STATE once after 5 result-less ticks")
+  t.ok(string.find(sim.dvars["UI_STATE"] or "", '"online":false', 1, true) ~= nil,
+       "online false when the poller is stuck")
 end)
 
 t.finish("intellifire")
