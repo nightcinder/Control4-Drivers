@@ -1,0 +1,159 @@
+name: publish-images
+
+# Publish the bridge images that Control4 drivers talk to, so a Portainer GitOps
+# poll can pull them. Without this the images exist only in a host's local
+# Docker, and any redeploy that tries to pull a tag fails.
+#
+# One package per bridge: ghcr.io/<owner>/<service>:<VERSION>.
+# VERSION in the source is the single source of truth. Bump it in the same PR as
+# the code change. A version tag is immutable: if it already exists the build is
+# skipped, so a re-run is safe and a code change without a version bump cannot
+# silently overwrite a published image.
+#
+# This repository is public, so the packages it publishes expose no code that
+# is not already here. Pulls are anonymous: no registry credential on the host.
+#
+# Pull requests build the changed images without pushing, so a broken Dockerfile
+# fails before merge.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      services:
+        description: 'Comma list of services to build, or "all"'
+        required: false
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish images
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Choose the services to build
+        id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT: ${{ github.event.inputs.services }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          all="c4-bridge litter-bridge roborock-bridge smarthq-bridge shield-bridge"
+          zero=0000000000000000000000000000000000000000
+
+          if [ "$EVENT" = "workflow_dispatch" ] && [ -n "$INPUT" ] && [ "$INPUT" != "all" ]; then
+            selected=""
+            for svc in ${INPUT//,/ }; do
+              case " $all " in
+                *" $svc "*) selected="$selected $svc" ;;
+                *) echo "::error::unknown service: $svc"; exit 1 ;;
+              esac
+            done
+            echo "services=${selected# }" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            echo "services=$all" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # First push of a branch, or a base commit the runner does not have:
+          # build everything rather than guess.
+          if [ -z "$BASE" ] || [ "$BASE" = "$zero" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            changed="all"
+          else
+            changed="$(git diff --name-only "$BASE" HEAD)"
+          fi
+
+          selected=""
+          for svc in $all; do
+            if [ "$changed" = "all" ] || printf '%s\n' "$changed" | grep -qE "^tools/$svc/"; then
+              selected="$selected $svc"
+            fi
+          done
+          # A change to this workflow rebuilds everything, to prove the new file.
+          if [ "$changed" != "all" ] && printf '%s\n' "$changed" | grep -qx '.github/workflows/publish-images.yml'; then
+            selected="$all"
+          fi
+          echo "services=${selected# }" >> "$GITHUB_OUTPUT"
+
+      - name: Build and publish
+        if: steps.pick.outputs.services != ''
+        env:
+          SERVICES: ${{ steps.pick.outputs.services }}
+          PUBLISH: ${{ github.event_name != 'pull_request' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          registry="ghcr.io/${OWNER,,}"
+          short="${SHA:0:12}"
+
+          if [ "$PUBLISH" = "true" ]; then
+            printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          fi
+
+          echo "| Image | Version | Result |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+
+          for svc in $SERVICES; do
+            case "$svc" in
+              shield-bridge) source_file="bridge.py" ;;
+              *) source_file="app.py" ;;
+            esac
+            dir="tools/$svc"
+            version="$(tr -d '\r' < "$dir/$source_file" | sed -n 's/^VERSION = "\([0-9][^"]*\)"$/\1/p' | head -n1)"
+            if [ -z "$version" ]; then
+              echo "::error file=$dir/$source_file::no VERSION constant found"
+              exit 1
+            fi
+
+            image="$registry/$svc"
+            echo "::group::build $image:$version"
+            docker build \
+              --label "org.opencontainers.image.source=https://github.com/$REPO" \
+              --label "org.opencontainers.image.revision=$SHA" \
+              --label "org.opencontainers.image.version=$version" \
+              --label "org.opencontainers.image.title=$svc" \
+              --label "org.opencontainers.image.description=Control4 driver bridge image" \
+              -t "$image:$version" \
+              -t "$image:sha-$short" \
+              "$dir"
+            echo "::endgroup::"
+
+            if [ "$PUBLISH" != "true" ]; then
+              echo "| \`$svc\` | $version | built, not pushed (pull request) |" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+
+            if docker manifest inspect "$image:$version" >/dev/null 2>&1; then
+              echo "::notice::$image:$version already exists; leaving it alone (bump VERSION for a new image)"
+              echo "| \`$svc\` | $version | tag already published |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              docker push "$image:$version"
+              echo "| \`$svc\` | $version | pushed |" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            docker push "$image:sha-$short"
+          done
