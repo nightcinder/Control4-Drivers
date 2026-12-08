@@ -23,6 +23,8 @@ from pylitterbot import Account, LitterRobot4
 from pylitterbot.enums import LitterBoxStatus
 from pylitterbot.exceptions import LitterRobotLoginException
 
+VERSION = "0.1.2"
+
 STATE_FILE = os.environ.get("LITTER_STATE", "/data/litter-state.json")
 PORT = int(os.environ.get("PORT", "8793"))
 POLL_SECONDS = max(15, int(os.environ.get("POLL_SECONDS", "30")))
