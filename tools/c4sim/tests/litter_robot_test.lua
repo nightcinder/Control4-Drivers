@@ -26,7 +26,7 @@ t.test("litter-robot: baseline, cat visits, settle wait, threshold reset, drawer
     end,
   })
   t.ok(ok, "litter-robot loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "1.0.6", "version bumped to 1.0.6")
+  t.eq(sim._store["Driver Version"], "1.0.7", "version bumped to 1.0.7")
 
   -- Initial poll runs at 1s.
   sim.advance(1000)
@@ -82,6 +82,16 @@ t.test("litter-robot: baseline, cat visits, settle wait, threshold reset, drawer
   t.eq(sim._store["Status"], "Bridge unreachable", "Status Bridge unreachable")
   t.eq(#sim.events, 1, "Bridge Unreachable event fired")
   t.eq(sim.events[1].id, "Bridge Unreachable", "event name is Bridge Unreachable")
+  t.eq(sim.dvars["ROBOT_STATUS"], "unreachable", "ROBOT_STATUS reports unreachable on the failure transition")
+
+  -- Recovery: the next successful poll clears the variable back to the reported status.
+  sim.queue_http("/status", string.format(
+    '{"ok":true,"status":"ready","visits_since_reset":2,"last_visit_ts":%d,"cat_in_box":false,"drawer_full":false,"waste_drawer_pct":30.0}',
+    sim.env.os.time() - 1200
+  ), 200)
+  sim.advance(30000)  -- failure schedules the 30 s retry
+  sim.advance(0)
+  t.eq(sim.dvars["ROBOT_STATUS"], "ready", "ROBOT_STATUS clears on recovery")
 end)
 
 t.finish("litter-robot")
