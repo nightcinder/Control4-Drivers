@@ -2,6 +2,7 @@
   Whisker Litter-Robot 4 cat visit counter via LAN HTTP bridge (Control4 DriverWorks, OS 3.4.x)
   Version: 1.0.7  (UNTESTED on real Composer/Director)
   1.0.7: ROBOT_STATUS reports unreachable when the bridge stops answering, so a
+         dead device no longer looks alive to programming.
   1.0.4: descriptions show device name and parameter values in Composer programming.
 
   Polls GET /status on litter-bridge every Poll Interval seconds (5 s minimum).
