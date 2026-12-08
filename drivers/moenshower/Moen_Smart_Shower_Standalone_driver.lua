@@ -188,7 +188,7 @@ WebSocket = require ('drivers-common-public.module.websocket')
 
 -- ===================== Constants ============================
 -- Keep in sync with <version> in driver.xml; shown in the read-only "Driver Version" property
-DRIVER_VERSION = "308"
+DRIVER_VERSION = "310"
 API_BASE_URL       = 'https://www.moen-iot.com'
 API_AUTHENTICATE   = '/v2/authenticate'
 API_CREDENTIALS    = '/v3/credentials'
@@ -243,6 +243,8 @@ g_channelName    = nil
 g_pendingSends   = {}
 
 g_online        = false
+g_unitConnected = nil      -- cloud-reported unit connectivity; nil when the payload has no flag
+g_loggedConnectivityGap = false
 g_uiSeq         = 0        -- bumped when the UI_STATE content changes (page dedupes on it)
 g_uiSig         = nil      -- UI_STATE content without seq, as last written
 g_lastMode      = nil      -- previous mode, for Started/Ready/Stopped events
@@ -376,6 +378,7 @@ function RestartEverything ()
 	g_channelName = nil
 	g_token = nil
 	g_cloudAuthenticated = false
+	g_unitConnected = nil
 	g_activePollInterval = nil
 	if (g_ws) then
 		g_ws:delete ()
@@ -497,6 +500,32 @@ function OnShowersResponse (strError, code, headers, data, context, url)
 	PollDeviceDetails ()
 end
 
+-- The /v5/showers/{serial} payload sometimes carries the controller's own
+-- connection state. When it does, it wins over a successful poll: the cloud
+-- keeps answering with the last known state for a unit that is offline, so
+-- authentication success alone must not raise "online" (v309).
+CONNECTIVITY_KEYS = { 'connected', 'is_connected', 'connection_status', 'unit_connected', 'online' }
+CONNECTED_STRINGS = { connected = true, online = true, ['true'] = true }
+DISCONNECTED_STRINGS = {
+	disconnected = true, offline = true, ['false'] = true,
+	['not_connected'] = true, ['not connected'] = true,
+}
+
+function DeviceConnectivity (data)
+	if (type (data) ~= 'table') then return nil end
+	for _, key in ipairs (CONNECTIVITY_KEYS) do
+		local value = data [key]
+		if (type (value) == 'boolean') then
+			return value
+		elseif (type (value) == 'string') then
+			local lower = string.lower (value)
+			if (CONNECTED_STRINGS [lower]) then return true end
+			if (DISCONNECTED_STRINGS [lower]) then return false end
+		end
+	end
+	return nil
+end
+
 function PollDeviceDetails ()
 	if (IsBridge ()) then
 		Bridge_Send ({ cmd = 'get_state' })
@@ -524,6 +553,14 @@ function OnDeviceDetailsResponse (strError, code, headers, data, context, url)
 	g_device = data
 	g_cloudAuthenticated = true
 	g_lastError = ''
+	g_unitConnected = DeviceConnectivity (data)
+	if (g_unitConnected == nil and not g_loggedConnectivityGap) then
+		local keys = {}
+		for key in pairs (data) do table.insert (keys, tostring (key)) end
+		table.sort (keys)
+		LOG ('device details carry no connection flag; keys: ' .. table.concat (keys, ','))
+		g_loggedConnectivityGap = true
+	end
 
 	UpdatePollRate ()
 
@@ -533,7 +570,8 @@ function OnDeviceDetailsResponse (strError, code, headers, data, context, url)
 	end
 
 	SyncProxiesFromState ()
-	NotifyOnline (true)
+	-- false only when the cloud explicitly reports the unit disconnected.
+	NotifyOnline (g_unitConnected ~= false)
 end
 
 -- ===================== Pusher WebSocket (persistent connection) ============================
@@ -880,6 +918,10 @@ function SyncProxiesFromState ()
 	local cloudStr
 	if (not g_cloudAuthenticated) then
 		cloudStr = 'Not authenticated with Moen'
+	elseif (g_unitConnected == false) then
+		cloudStr = 'Authenticated (unit offline)'
+	elseif (g_unitConnected == nil) then
+		cloudStr = 'Authenticated (unit state not reported)'
 	else
 		cloudStr = 'Authenticated'
 	end
