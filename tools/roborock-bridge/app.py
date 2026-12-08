@@ -7,6 +7,8 @@ serves a small HTTP JSON API on the LAN.
   python app.py login   one-time email-code login; writes DATA_FILE (mode 600)
   python app.py serve   HTTP API + poller (default)
 
+0.2.4: log stdout state transitions (state, mode, error, room, progress/battery
+buckets) once per change; keep HTTP access logs off without hiding errors.
 0.2.3: per-run cleaning mode (vacuum / vac_and_mop / mop). The mode is a
 persistent device setting, so the bridge saves the previous fan, water and
 route codes, sets the mode, starts the job, and puts the saved codes back when
@@ -22,7 +24,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 DATA_FILE = os.environ.get("ROBOROCK_DATA", "/data/roborock.json")
 # Saved fan / water / route codes waiting to be put back after a per-run mode job. Not secret.
 RESTORE_FILE = os.environ.get(
@@ -61,15 +63,16 @@ SKIP_WATER_CODES = {200, 204, 209}           # off, custom (per room), smart
 SKIP_ROUTE_CODES = {302, 306}                # custom (per room), smart
 MODE_KEYS = ("fan_power", "water_box_mode", "mop_mode")
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
 log = logging.getLogger("roborock-bridge")
 
 state_lock = threading.Lock()
 STATE = {"state": None, "battery": None, "error": None, "rooms": [],
          "last_success": None, "last_error": None}
-RUNTIME = {"loop": None, "props": None, "wake": None}
+RUNTIME = {"loop": None, "props": None, "wake": None, "device_name": "roborock"}
 MAP = {"segment": None, "at": None}  # latest vacuum_room from the parsed map and its fetch time
 RESTORE = {"pending": None}          # {"prev": {codes}, "mode": str, "at": epoch, "seen_active": bool}
+LAST_LOGGED = {"poll": None, "room": None}
 
 
 class ModeUnsupported(Exception):
@@ -228,12 +231,110 @@ async def build_manager(saved):
     return await create_device_manager(params)
 
 
+def _battery_bucket(battery):
+    if battery is None:
+        return None
+    if battery <= 0:
+        return "0%"
+    hi = min(100, ((battery - 1) // 25 + 1) * 25)
+    lo = hi - 24 if hi > 25 else 1
+    return f"{lo}-{hi}%"
+
+
+def _progress_bucket(pct, state):
+    if pct is None or not _is_cleaning(state):
+        return None
+    return (pct // 25) * 25
+
+
+def _error_name(snap):
+    err = snap.get("error")
+    code = snap.get("error_code")
+    if code == 0 or (isinstance(err, str) and err.lower() in ("none", "no_error")):
+        return None
+    return err
+
+
+def _room_label(segment, rooms):
+    if segment is None:
+        return None
+    name = next((r["name"] for r in (rooms or []) if r["id"] == segment), None)
+    return name or str(segment)
+
+
+def _roborock_context(snap, room=None, exclude=()):
+    parts = []
+    fields = (
+        ("state", snap.get("state")),
+        ("battery", f"{snap['battery']}%" if snap.get("battery") is not None else None),
+        ("mode", snap.get("cleaning_mode")),
+        ("error", _error_name(snap)),
+        ("room", room),
+        ("progress", f"{snap['clean_percent']}%" if snap.get("clean_percent") is not None else None),
+        ("area", f"{snap['clean_area_m2']}m2" if snap.get("clean_area_m2") is not None and _is_cleaning(snap.get("state")) else None),
+        ("time", f"{snap['clean_time_s']}s" if snap.get("clean_time_s") is not None and _is_cleaning(snap.get("state")) else None),
+    )
+    for k, v in fields:
+        if k not in exclude and v is not None:
+            parts.append(f"{k}={v}")
+    return " ".join(parts)
+
+
+def log_poll_transition(snap, device="roborock", room=None):
+    """Log one line on real poll state transitions; silent when unchanged."""
+    cur = {
+        "state": snap.get("state"),
+        "error": _error_name(snap),
+        "mode": snap.get("cleaning_mode"),
+        "battery": _battery_bucket(snap.get("battery")),
+        "progress": _progress_bucket(snap.get("clean_percent"), snap.get("state")),
+    }
+    prev = LAST_LOGGED["poll"]
+    if prev is None:
+        LAST_LOGGED["poll"] = cur
+        ctx = _roborock_context(snap, room=room, exclude={"state"})
+        log.info("state %s state: None -> %s%s", device, cur["state"], f" ({ctx})" if ctx else "")
+        return
+    changes = []
+    for key in ("state", "error", "mode"):
+        if prev.get(key) != cur[key]:
+            changes.append((key, prev.get(key), cur[key]))
+    if cur["state"] == prev.get("state"):
+        if cur["progress"] is not None and cur["progress"] != prev.get("progress"):
+            changes.append(("progress", prev.get("progress"), cur["progress"]))
+        if cur["battery"] != prev.get("battery"):
+            changes.append(("battery", prev.get("battery"), cur["battery"]))
+    LAST_LOGGED["poll"] = cur
+    if not changes:
+        return
+    diff = ", ".join(f"{k}: {old} -> {new}" for k, old, new in changes)
+    ctx = _roborock_context(snap, room=room, exclude={k for k, _, _ in changes})
+    log.info("state %s %s%s", device, diff, f" ({ctx})" if ctx else "")
+
+
+def log_room_transition(segment, rooms, state, device="roborock"):
+    """Log one line when the robot enters a different map segment."""
+    if segment is None:
+        return
+    room_name = _room_label(segment, rooms)
+    prev = LAST_LOGGED["room"]
+    if prev is not None and prev[0] == segment:
+        return
+    prev_name = None if prev is None else prev[1]
+    LAST_LOGGED["room"] = (segment, room_name)
+    ctx = f" (state={state})" if state is not None else ""
+    log.info("state %s room: %s -> %s%s", device, prev_name, room_name, ctx)
+
+
 async def poll_once(manager):
     for device in await manager.get_devices():
         props = getattr(device, "v1_properties", None)
         if props is None:
             continue
         await props.status.refresh()
+        raw_name = getattr(device, "name", None)
+        if isinstance(raw_name, str) and raw_name.strip():
+            RUNTIME["device_name"] = " ".join(raw_name.split())
         return props, status_snapshot(props.status)
     raise RuntimeError("no v1 vacuum found on this account")
 
@@ -266,6 +367,9 @@ async def map_loop():
                     MAP["segment"] = segment
                     MAP["at"] = time.time()
                     cleaning = _is_cleaning(STATE["state"])
+                    rooms = list(STATE["rooms"] or [])
+                    cur_state = STATE["state"]
+                log_room_transition(segment, rooms, cur_state, device=RUNTIME.get("device_name") or "roborock")
                 if cleaning:
                     wait = MAP_REFRESH_ACTIVE
             except Exception as exc:  # map is optional; status keeps working
@@ -412,6 +516,8 @@ async def poller(saved):
                 STATE.update(snap)
                 STATE["last_success"] = time.time()
                 STATE["last_error"] = None
+                room = _room_label(MAP["segment"], STATE["rooms"])
+            log_poll_transition(snap, device=RUNTIME.get("device_name") or "roborock", room=room)
             await maybe_restore(props, snap)
             if time.time() - rooms_at >= ROOMS_REFRESH_SECONDS:
                 rooms_at = time.time()  # on failure, also wait the full interval
@@ -567,8 +673,11 @@ def parse_command(raw):
 class Handler(BaseHTTPRequestHandler):
     server_version = "roborock-bridge/" + VERSION
 
-    def log_message(self, fmt, *args):  # no per-request logs
+    def log_request(self, code="-", size="-"):  # no per-request access logs
         return
+
+    def log_message(self, fmt, *args):
+        log.warning("http %s: %s", self.address_string(), fmt % args if args else fmt)
 
     def _send(self, code, body):
         data = json.dumps(body).encode()

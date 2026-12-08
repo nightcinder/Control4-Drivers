@@ -16,6 +16,7 @@ UNTESTED against real appliances.
 import asyncio
 import getpass
 import json
+import logging
 import os
 import sys
 import threading
@@ -29,23 +30,29 @@ import aiohttp
 from gehomesdk import (
     EVENT_APPLIANCE_INITIAL_UPDATE,
     EVENT_APPLIANCE_UPDATE_RECEIVED,
+    EVENT_CONNECTED,
     ErdCode,
     GeSmartHqLogin,
     GeWebsocketClient,
 )
 from gehomesdk.erd.values.hood.common_enums import ErdHoodLightLevel
 
+VERSION = "0.2.1"
 CREDS_PATH = os.environ.get("SMARTHQ_CREDS", "/data/smarthq.json")
 PORT = int(os.environ.get("SMARTHQ_PORT", "8789"))
 MAX_AGE_S = 300      # /health is 503 when the last data is older than this
 RETRY_S = 30         # pause before reconnecting, and while waiting for login
 REFRESH_S = 60       # ask every appliance for a full update this often
 
-STATE = {"last_success": None, "error": None, "appliances": 0}
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
+log = logging.getLogger("smarthq-bridge")
+
+STATE = {"last_success": None, "error": None, "appliances": 0, "connected": False}
 LOCK = threading.Lock()
 # Dishwasher cycle tracking, keyed by appliance id (mac address).
 DW_SEEN_ACTIVE = set()
 DW_DONE = set()
+PREV_STATES = {}
 
 OVEN_PREHEAT_STATES = {
     "BAKE_PREHEAT", "CONV_BAKE_PREHEAT", "CONV_MULTI_BAKE_PREHEAT", "CONV_ROAST_BAKE_PREHEAT",
@@ -253,7 +260,79 @@ def _client():
         return STATE.get("client")
 
 
+def _device_name(app):
+    nick = _plain(_get(app, "NICKNAME"))
+    if isinstance(nick, str) and nick.strip():
+        return " ".join(nick.split())
+    name = getattr(app, "name", None)
+    if isinstance(name, str) and name.strip():
+        return " ".join(name.split())
+    return f"{_kind(app)}-{app.mac_addr}"
+
+
+def _tracked_fields(snap):
+    kind = snap.get("type")
+    tracked = {"online": snap.get("online")}
+    if kind == "hood":
+        for k in ("light_level", "fan_speed"):
+            tracked[k] = snap.get(k)
+    elif kind == "dishwasher":
+        for k in ("cycle_state", "cycle_done", "door_status"):
+            tracked[k] = snap.get(k)
+    elif kind == "oven":
+        for pfx in ("upper", "lower"):
+            for suf in ("cook_state", "cook_mode", "target_temp_f", "preheating"):
+                k = f"{pfx}_{suf}"
+                if k in snap:
+                    tracked[k] = snap.get(k)
+    return tracked
+
+
+def _state_context(snap, exclude=()):
+    parts = []
+    for k, v in snap.items():
+        if k in ("id", "type") or k in exclude or v is None:
+            continue
+        parts.append(f"{k}={v}")
+    return " ".join(parts)
+
+
+def log_appliance_transitions(client):
+    """Log one stdout line per appliance state transition; silent when unchanged."""
+    for app in list(client.appliances.values()):
+        mac = app.mac_addr
+        snap = _state_of(app)
+        cur = _tracked_fields(snap)
+        name = _device_name(app)
+        with LOCK:
+            prev = PREV_STATES.get(mac)
+            if prev is None:
+                PREV_STATES[mac] = cur
+            else:
+                changes = [(k, prev.get(k), v) for k, v in cur.items() if prev.get(k) != v]
+                if not changes:
+                    continue
+                PREV_STATES[mac] = cur
+        if prev is None:
+            ctx = _state_context(snap, exclude={"online"})
+            log.info("state %s online: None -> %s%s", name, cur["online"], f" ({ctx})" if ctx else "")
+        else:
+            diff = ", ".join(f"{k}: {old} -> {new}" for k, old, new in changes)
+            ctx = _state_context(snap, exclude={k for k, _, _ in changes})
+            log.info("state %s %s%s", name, diff, f" ({ctx})" if ctx else "")
+
+
 # ------------------------------------------------------------ websocket side
+
+async def _on_connected(*_args, **_kwargs):
+    # gehomesdk schedules event handlers as coroutines; a plain def raises TypeError.
+    with LOCK:
+        was_connected = STATE.get("connected", False)
+        STATE["connected"] = True
+        STATE["error"] = None
+    if not was_connected:
+        log.info("smarthq connected")
+
 
 async def _on_update(*_args, **_kwargs):
     # gehomesdk schedules event handlers as coroutines; a plain def raised TypeError.
@@ -263,8 +342,9 @@ async def _on_update(*_args, **_kwargs):
         try:
             _track_dishwashers(c)
             STATE["appliances"] = len(c.appliances)
-        except Exception:
-            pass
+            log_appliance_transitions(c)
+        except Exception as exc:
+            log.warning("update handling failed: %s", type(exc).__name__)
 
 
 async def _refresh_loop(client, creds):
@@ -289,6 +369,7 @@ async def _bridge(creds):
             event_loop=asyncio.get_running_loop(),
             refresh_token=creds["refresh_token"],
         )
+        client.add_event_handler(EVENT_CONNECTED, _on_connected)
         client.add_event_handler(EVENT_APPLIANCE_INITIAL_UPDATE, _on_update)
         client.add_event_handler(EVENT_APPLIANCE_UPDATE_RECEIVED, _on_update)
         with LOCK:
@@ -302,28 +383,52 @@ async def _bridge(creds):
                 STATE["client"] = None
 
 
-def _bridge_thread():
-    while True:
-        creds = load_creds()
-        if creds is None:
+def _bridge_step(last_err):
+    creds = load_creds()
+    if creds is None:
+        with LOCK:
+            STATE["connected"] = False
             STATE["error"] = "not logged in"
-            time.sleep(RETRY_S)
-            continue
-        try:
-            asyncio.run(_bridge(creds))
-            STATE["error"] = "client stopped"
-        except Exception as exc:  # keep the message short; never log secrets
-            STATE["error"] = type(exc).__name__
+        if last_err != "not logged in":
+            log.warning("smarthq-bridge not logged in")
+            last_err = "not logged in"
+        return last_err
+    with LOCK:
+        STATE["connected"] = False
+    try:
+        asyncio.run(_bridge(creds))
+        err = "client stopped"
+    except Exception as exc:  # keep the message short; never log secrets
+        err = type(exc).__name__
+    with LOCK:
+        connected = STATE.get("connected", False)
+        STATE["connected"] = False
+        STATE["error"] = err
+    if connected:
+        last_err = None
+    if err != last_err:
+        log.warning("smarthq connection ended: %s", err)
+        last_err = err
+    return last_err
+
+
+def _bridge_thread():
+    last_err = None
+    while True:
+        last_err = _bridge_step(last_err)
         time.sleep(RETRY_S)
 
 
 # ---------------------------------------------------------------- HTTP side
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "smarthq-bridge/0.2"
+    server_version = "smarthq-bridge/" + VERSION
+
+    def log_request(self, code="-", size="-"):  # suppress per-request access logs
+        return
 
     def log_message(self, fmt, *args):
-        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+        log.warning("http %s: %s", self.address_string(), fmt % args if args else fmt)
 
     def _send(self, code, body):
         data = json.dumps(body, indent=2).encode()
@@ -346,6 +451,7 @@ class Handler(BaseHTTPRequestHandler):
             code, status = 200, "ok"
         self._send(code, {
             "status": status,
+            "version": VERSION,
             "last_success_age_s": age,
             "appliances": STATE["appliances"],
             "last_error": STATE["error"],
@@ -381,6 +487,7 @@ class Handler(BaseHTTPRequestHandler):
                 c.loop,
             ).result(timeout=20)
         except Exception as exc:
+            log.warning("hood command failed: %s", type(exc).__name__)
             return self._send(502, {"error": "write failed", "detail": type(exc).__name__})
         time.sleep(2)  # the hood reports its new level by push update
         return self._send(200, _state_of(app))
@@ -425,7 +532,7 @@ def main(argv):
         return 0
     threading.Thread(target=_bridge_thread, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"smarthq-bridge listening on :{PORT}", file=sys.stderr)
+    log.info("smarthq-bridge %s listening on :%d", VERSION, PORT)
     server.serve_forever()
     return 0
 

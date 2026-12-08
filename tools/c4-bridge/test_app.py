@@ -1,0 +1,1078 @@
+"""Tests for the c4-bridge using a fake Director (no network). Run: pytest tools/c4-bridge"""
+import asyncio
+import json
+import logging
+import os
+import sys
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+sys.path.insert(0, os.path.dirname(__file__))
+import app as c4  # noqa: E402
+
+TOKEN = "test-bridge-token"
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+RAW_ITEMS = [
+    {"id": 1, "name": "Home", "typeName": "site", "parentId": 0},
+    {"id": 10, "name": "Kitchen Light", "typeName": "light", "parentId": 5, "roomName": "Kitchen"},
+    {"id": 99, "name": "Roborock Driver", "typeName": "control4_roborock", "parentId": 1},
+]
+
+
+class FakeAccount:
+    calls = 0
+
+    def __init__(self, user, password):
+        pass
+
+    async def get_account_bearer_token(self):
+        self.account_bearer_token = "acct-token"
+        return self.account_bearer_token
+
+    async def get_account_controllers(self):
+        # The real library raises AttributeError when the account token was never requested.
+        if not hasattr(self, "account_bearer_token"):
+            raise AttributeError("account_bearer_token")
+        return {"controllerCommonName": "control4_test_000"}
+
+    async def get_director_bearer_token(self, name):
+        FakeAccount.calls += 1
+        return {"token": f"tok{FakeAccount.calls}", "validSeconds": 86400}
+
+
+class FakeDirector:
+    def __init__(self, ip, token, session=None):
+        self.token = token
+        self.posts = []
+        self.reject_once = False
+        self.down = False
+
+    def _check(self):
+        if self.down:
+            raise OSError("unreachable")
+        if self.reject_once:
+            self.reject_once = False
+            from pyControl4.error_handling import BadToken
+
+            raise BadToken("bad")
+
+    async def get_all_item_info(self):
+        self._check()
+        return RAW_ITEMS
+
+    async def get_all_items_by_category(self, category):
+        self._check()
+        return [{"id": 10}] if category == "lights" else []
+
+    async def get_item_variables(self, item_id):
+        self._check()
+        return [{"varName": "LIGHT_LEVEL", "value": 40}, {"varName": "X", "value": "Undefined"}]
+
+    async def send_get_request(self, uri):
+        self._check()
+        assert "varnames=LIGHT_LEVEL" in uri
+        return json.dumps([{"varName": "LIGHT_LEVEL", "value": 40}])
+
+    async def send_post_request(self, uri, command, params, is_async=True):
+        self._check()
+        self.posts.append((uri, command, params))
+        return "{}"
+
+
+class FakeWebsocket:
+    last = None
+
+    def __init__(self, ip, session=None):
+        self.callbacks = {}
+        self.connected_with = []
+        FakeWebsocket.last = self
+
+    def add_item_callback(self, item_id, cb):
+        self.callbacks[item_id] = cb
+
+    async def sio_connect(self, token):
+        self.connected_with.append(token)
+        self._sio = FakeSio()
+
+    async def sio_disconnect(self):
+        if getattr(self, "_sio", None) is not None:
+            self._sio.connected = False
+
+
+class FakeSio:
+    def __init__(self):
+        self.connected = True
+
+
+class FakeSession:
+    async def close(self):
+        pass
+
+
+def make_bridge():
+    FakeAccount.calls = 0
+    return c4.Bridge(
+        "u", "p", "host",
+        account_factory=FakeAccount,
+        director_factory=FakeDirector,
+        websocket_factory=FakeWebsocket,
+        session_factory=FakeSession,
+    )
+
+
+async def make_client(write=False, login=True):
+    bridge = make_bridge()
+    cfg = {"username": "u", "password": "p", "host": "host", "token": TOKEN, "write": write}
+    application = c4.create_app(cfg, bridge=bridge, autostart=False)
+    client = TestClient(TestServer(application))
+    await client.start_server()
+    if login:
+        await bridge.login()
+    return client, bridge
+
+
+@pytest.mark.asyncio
+async def test_token_required():
+    with pytest.raises(RuntimeError):
+        c4.create_app({"token": ""})
+
+
+@pytest.mark.asyncio
+async def test_auth_and_healthz():
+    client, bridge = await make_client()
+    try:
+        assert (await client.get("/items")).status == 401
+        assert (await client.get("/items", headers={"Authorization": "Bearer nope"})).status == 401
+        r = await client.get("/healthz")
+        assert r.status == 200
+        body = await r.json()
+        assert body["ok"] is True and body["director"] is True and "token_age_s" in body
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_healthz_503_when_director_down():
+    client, bridge = await make_client(login=False)
+    try:
+        r = await client.get("/healthz")  # no auth needed, served while Director is down
+        assert r.status == 503
+        assert (await client.get("/items", headers=AUTH)).status == 503
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_items_keeps_driver_without_proxy_and_filters():
+    client, _ = await make_client()
+    try:
+        items = await (await client.get("/items", headers=AUTH)).json()
+        assert {i["id"] for i in items} == {1, 10, 99}
+        kitchen = next(i for i in items if i["id"] == 10)
+        assert kitchen["room"] == "Kitchen" and kitchen["type"] == "light" and kitchen["parent"] == 5
+        by_cat = await (await client.get("/items?category=lights", headers=AUTH)).json()
+        assert [i["id"] for i in by_cat] == [10]
+        by_search = await (await client.get("/items?search=roborock", headers=AUTH)).json()
+        assert [i["id"] for i in by_search] == [99]
+        one = await client.get("/items/99", headers=AUTH)
+        assert (await one.json())["name"] == "Roborock Driver"
+        assert (await client.get("/items/12345", headers=AUTH)).status == 404
+        assert (await client.get("/items/abc", headers=AUTH)).status == 400
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_variables():
+    client, _ = await make_client()
+    try:
+        r = await client.get("/items/10/variables?names=LIGHT_LEVEL", headers=AUTH)
+        assert await r.json() == [{"name": "LIGHT_LEVEL", "value": 40}]
+        r = await client.get("/items/10/variables", headers=AUTH)
+        assert (await r.json())[1] == {"name": "X", "value": None}
+        r = await client.get("/items/10/variables?names=a;b", headers=AUTH)
+        assert r.status == 400
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_command_blocked_by_default_and_allowed_when_enabled():
+    client, bridge = await make_client(write=False)
+    try:
+        r = await client.post("/items/10/command", json={"command": "ON"}, headers=AUTH)
+        assert r.status == 403
+        assert bridge.director.posts == []
+    finally:
+        await client.close()
+    client, bridge = await make_client(write=True)
+    try:
+        r = await client.post("/items/10/command", json={"command": "SET_LEVEL", "params": {"LEVEL": 50}}, headers=AUTH)
+        assert r.status == 200
+        assert bridge.director.posts == [("/api/v1/items/10/commands", "SET_LEVEL", {"LEVEL": 50})]
+        assert (await client.post("/items/10/command", json={"params": {}}, headers=AUTH)).status == 400
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_command_allowlist_items_and_commands():
+    client, bridge = await make_client(write=True)
+    try:
+        # Item 99 (a driver, not in "lights") is refused even with a light command.
+        r = await client.post("/items/99/command", json={"command": "ON"}, headers=AUTH)
+        assert r.status == 403
+        # A non-light command to a light is refused (e.g. an unlock).
+        r = await client.post("/items/10/command", json={"command": "UNLOCK"}, headers=AUTH)
+        assert r.status == 403
+        r = await client.post("/items/10/command", json={"command": "ON; X"}, headers=AUTH)
+        assert r.status == 403
+        assert bridge.director.posts == []
+        # Lower-case allowed command is normalised.
+        r = await client.post("/items/10/command", json={"command": "on"}, headers=AUTH)
+        assert r.status == 200
+        assert bridge.director.posts == [("/api/v1/items/10/commands", "ON", {})]
+        # Auth still required on the command route with writes on.
+        assert (await client.post("/items/10/command", json={"command": "ON"})).status == 401
+        bad = {"Authorization": "Bearer nope"}
+        assert (await client.post("/items/10/command", json={"command": "ON"}, headers=bad)).status == 401
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_command_explicit_item_allowlist():
+    bridge = make_bridge()
+    cfg = {"token": TOKEN, "write": True, "write_items": frozenset({99}), "write_categories": ()}
+    application = c4.create_app(cfg, bridge=bridge, autostart=False)
+    client = TestClient(TestServer(application))
+    await client.start_server()
+    await bridge.login()
+    try:
+        assert (await client.post("/items/99/command", json={"command": "OFF"}, headers=AUTH)).status == 200
+        # With no categories, the light is no longer allowed.
+        assert (await client.post("/items/10/command", json={"command": "OFF"}, headers=AUTH)).status == 403
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_item_commands_exact_name_and_item_only():
+    bridge = make_bridge()
+    cfg = {"token": TOKEN, "write": True, "write_categories": (),
+           "item_commands": {483: frozenset({"Release Room Override"})}}
+    application = c4.create_app(cfg, bridge=bridge, autostart=False)
+    client = TestClient(TestServer(application))
+    await client.start_server()
+    await bridge.login()
+    try:
+        ok = await client.post("/items/483/command", headers=AUTH,
+                               json={"command": "Release Room Override", "params": {"ROOM": "Living Room"}})
+        assert ok.status == 200
+        # Exact case only, that item only, no other command on it, no nested params.
+        assert (await client.post("/items/483/command", headers=AUTH,
+                                  json={"command": "RELEASE ROOM OVERRIDE"})).status == 403
+        assert (await client.post("/items/99/command", headers=AUTH,
+                                  json={"command": "Release Room Override"})).status == 403
+        assert (await client.post("/items/483/command", headers=AUTH,
+                                  json={"command": "OFF"})).status == 403
+        assert (await client.post("/items/483/command", headers=AUTH,
+                                  json={"command": "Release Room Override",
+                                        "params": {"ROOM": {"x": 1}}})).status == 400
+    finally:
+        await client.close()
+
+
+def test_item_commands_parsing():
+    parsed = c4._item_commands("483=Release Room Override| Bad!;Name ;abc=X;500=A|B|two  spaces")
+    assert parsed == {483: frozenset({"Release Room Override"}), 500: frozenset({"A", "B"})}
+    assert c4._item_commands("") == {}
+
+
+@pytest.mark.asyncio
+async def test_category_injection_refused():
+    client, _ = await make_client()
+    try:
+        for bad in ("../items/5/commands", "lights?x=1", "LIGHTS", "a" * 40):
+            r = await client.get("/items", params={"category": bad}, headers=AUTH)
+            assert r.status == 400, bad
+    finally:
+        await client.close()
+
+
+def test_cfg_from_env_parsing(monkeypatch):
+    monkeypatch.setenv("C4_BRIDGE_WRITE", " 1 ")
+    monkeypatch.setenv("C4_BRIDGE_WRITE_ITEMS", "476, 478,abc")
+    monkeypatch.setenv("C4_BRIDGE_WRITE_COMMANDS", "on,off")
+    monkeypatch.delenv("C4_BRIDGE_WRITE_CATEGORIES", raising=False)
+    cfg = c4.cfg_from_env()
+    assert cfg["write"] is True
+    assert cfg["write_items"] == frozenset({476, 478})
+    assert cfg["write_commands"] == frozenset({"ON", "OFF"})
+    assert cfg["write_categories"] == ("lights",)
+    monkeypatch.setenv("C4_BRIDGE_WRITE", "true")
+    monkeypatch.delenv("C4_BRIDGE_WRITE_COMMANDS")
+    cfg = c4.cfg_from_env()
+    assert cfg["write"] is False
+    assert cfg["write_commands"] == c4.DEFAULT_WRITE_COMMANDS
+
+
+@pytest.mark.asyncio
+async def test_refresh_on_401_retries_with_new_token():
+    client, bridge = await make_client()
+    try:
+        bridge._items_cache = None
+        bridge.director.reject_once = True
+        r = await client.get("/items", headers=AUTH)
+        assert r.status == 200
+        assert bridge.director.token == "tok2"
+        assert FakeAccount.calls == 2
+        assert FakeWebsocket.last.connected_with == ["tok1", "tok2"]
+    finally:
+        await client.close()
+
+
+class RejectingDirector(FakeDirector):
+    """A Director that rejects every token it is given (fresh ones too)."""
+
+    def _check(self):
+        from pyControl4.error_handling import BadToken
+
+        raise BadToken("bad")
+
+
+@pytest.mark.asyncio
+async def test_login_does_not_deadlock_when_fresh_token_is_rejected():
+    # 0.1.3: login() held the non-reentrant login lock while registering websocket
+    # callbacks; an auth error there called login() again and waited forever.
+    FakeAccount.calls = 0
+    bridge = c4.Bridge(
+        "u", "p", "host",
+        account_factory=FakeAccount,
+        director_factory=RejectingDirector,
+        websocket_factory=FakeWebsocket,
+        session_factory=FakeSession,
+    )
+    await asyncio.wait_for(bridge.login(), timeout=2)
+    assert FakeAccount.calls == 1  # no nested login from inside the websocket connect
+    assert FakeWebsocket.last.connected_with == ["tok1"]
+    assert not bridge._login_lock.locked()
+    # A REST call with a rejected token logs in once more, retries once, then gives up.
+    with pytest.raises(Exception):
+        await asyncio.wait_for(bridge.get_variables(483, []), timeout=2)
+    assert FakeAccount.calls == 2
+    assert not bridge._login_lock.locked()
+
+
+class SlowRejectOnceDirector(FakeDirector):
+    """Rejects every call made with the first token; yields so callers overlap."""
+
+    async def get_item_variables(self, item_id):
+        await asyncio.sleep(0.01)
+        if self.token == "tok1":
+            from pyControl4.error_handling import BadToken
+
+            raise BadToken("expired")
+        return [{"varName": "HEARTBEAT", "value": "00:00:00"}]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_expired_requests_share_one_login():
+    FakeAccount.calls = 0
+    bridge = c4.Bridge(
+        "u", "p", "host",
+        account_factory=FakeAccount,
+        director_factory=SlowRejectOnceDirector,
+        websocket_factory=FakeWebsocket,
+        session_factory=FakeSession,
+    )
+    await bridge.login()
+    assert FakeAccount.calls == 1
+    results = await asyncio.wait_for(
+        asyncio.gather(*(bridge.get_variables(483, []) for _ in range(5))), timeout=2
+    )
+    assert all(r == [{"name": "HEARTBEAT", "value": "00:00:00"}] for r in results)
+    assert FakeAccount.calls == 2  # one cloud login for all five, not five
+    assert bridge.director.token == "tok2"
+
+
+@pytest.mark.asyncio
+async def test_items_cache_30s():
+    client, bridge = await make_client()
+    try:
+        await client.get("/items", headers=AUTH)
+        bridge.director.down = True  # cached answer must still work
+        assert (await client.get("/items", headers=AUTH)).status == 200
+        bridge._items_cache = None
+        assert (await client.get("/items", headers=AUTH)).status == 503
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_websocket_forwards_events_and_auth():
+    client, bridge = await make_client()
+    try:
+        assert (await client.get("/ws")).status == 401
+        ws = await client.ws_connect("/ws?token=" + TOKEN)
+        await asyncio.sleep(0.05)
+        cb = FakeWebsocket.last.callbacks[10]
+        await cb(10, {"iddevice": 10, "data": {"LIGHT_LEVEL": 75}})
+        await cb(10, {"iddevice": 10, "data": [{"varName": "LIGHT_STATE", "value": 1}]})
+        msg1 = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        msg2 = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert msg1 == {"item": 10, "var": "LIGHT_LEVEL", "value": 75}
+        assert msg2 == {"item": 10, "var": "LIGHT_STATE", "value": 1}
+        await ws.close()
+        ws2 = await client.ws_connect("/ws", headers=AUTH)
+        await ws2.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_login_retries_with_backoff(monkeypatch):
+    bridge = make_bridge()
+    attempts = {"n": 0}
+    real = bridge.login
+
+    async def flaky():
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise ConnectionError("no net")
+        await real()
+
+    async def fast_sleep(_):
+        return None
+
+    monkeypatch.setattr(bridge, "login", flaky)
+    monkeypatch.setattr(c4.asyncio, "sleep", fast_sleep)
+    await bridge._login_with_backoff()
+    assert attempts["n"] == 3 and bridge.director_ok
+
+
+def test_configure_logging_quiets_socketio_and_engineio(caplog):
+    c4.configure_logging()
+    assert logging.getLogger("socketio").level == logging.WARNING
+    assert logging.getLogger("engineio").level == logging.WARNING
+    assert logging.getLogger("socketio_v4.client").getEffectiveLevel() == logging.WARNING
+    assert logging.getLogger("engineio_v3.client").getEffectiveLevel() == logging.WARNING
+    with caplog.at_level(logging.INFO):
+        logging.getLogger("socketio.client").info("packet")
+        logging.getLogger("engineio.client").info("packet")
+        c4.log.info("bridge ready")
+    messages = [r.getMessage() for r in caplog.records]
+    assert "bridge ready" in messages
+    assert "packet" not in messages
+
+
+def test_parse_event_good_odd_and_malformed(caplog):
+    assert c4.parse_event(10, {"iddevice": 10, "data": {"LIGHT_LEVEL": 75}}) == [
+        {"item": 10, "var": "LIGHT_LEVEL", "value": 75}
+    ]
+    assert c4.parse_event(10, {"iddevice": 10, "data": [{"varName": "LIGHT_STATE", "value": 1}]}) == [
+        {"item": 10, "var": "LIGHT_STATE", "value": 1}
+    ]
+
+    # Odd but valid shapes: JSON string, UTF-8 bytes, top-level list, mixed list with metadata
+    assert c4.parse_event(10, '{"data": {"TEMP": 72}}') == [{"item": 10, "var": "TEMP", "value": 72}]
+    assert c4.parse_event(
+        10, b'[{"varname": "MODE", "value": "Cool"}, {"name": "X", "value": "Undefined"}]'
+    ) == [{"item": 10, "var": "MODE", "value": "Cool"}, {"item": 10, "var": "X", "value": None}]
+    assert c4.parse_event(10, [None, "bad", {"A": 1, "nested": {"x": 2}, "evtName": "ignored"}]) == [
+        {"item": 10, "var": "A", "value": 1}
+    ]
+
+    # Malformed shapes: must not raise and must log truncated copy at DEBUG
+    long_bad = "x" * 300
+    with caplog.at_level(logging.DEBUG, logger="c4-bridge"):
+        for bad in (
+            None,
+            123,
+            b"\xff\xfe",
+            "{bad json",
+            {"data": "not-a-dict"},
+            {"data": None},
+            [{"varName": None, "value": 1}],
+            [{"varName": 123, "value": 1}],
+            long_bad,
+        ):
+            assert c4.parse_event(10, bad) == []
+
+    debug_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+    assert len(debug_msgs) >= 9
+    truncated = [m for m in debug_msgs if "..." in m]
+    assert truncated and all("x" * 250 not in m for m in truncated)
+
+
+@pytest.mark.asyncio
+async def test_websocket_listener_survives_malformed_and_unserializable_events(caplog):
+    client, _bridge = await make_client()
+    try:
+        ws = await client.ws_connect("/ws?token=" + TOKEN)
+        await asyncio.sleep(0.05)
+        cb = FakeWebsocket.last.callbacks[10]
+        with caplog.at_level(logging.DEBUG, logger="c4-bridge"):
+            await cb(10, None)
+            await cb(10, {"data": {"BAD": object()}})
+            await cb(10, {"data": {"LIGHT_LEVEL": 88}})
+        msg = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert msg == {"item": 10, "var": "LIGHT_LEVEL", "value": 88}
+        await ws.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_websocket_reconnect_on_login_and_after_connect_failure():
+    bridge = make_bridge()
+    fail_once = {"flag": True}
+    orig_connect = FakeWebsocket.sio_connect
+
+    async def flaky_connect(self, token):
+        if fail_once["flag"]:
+            fail_once["flag"] = False
+            raise ConnectionError("ws down")
+        await orig_connect(self, token)
+
+    FakeWebsocket.sio_connect = flaky_connect
+    try:
+        await bridge.login()
+        assert bridge.director_ok is True
+        assert FakeWebsocket.last.connected_with == []
+        registered_count = len(bridge._registered)
+        assert registered_count == len(RAW_ITEMS)
+
+        await bridge.login()
+        assert FakeWebsocket.last.connected_with == ["tok2"]
+        assert len(bridge._registered) == registered_count
+    finally:
+        FakeWebsocket.sio_connect = orig_connect
+
+
+@pytest.mark.asyncio
+async def test_supervisor_token_refresh_before_expiry_and_retry_on_failure(monkeypatch, caplog):
+    bridge = make_bridge()
+    now = {"t": 0.0}
+    real_sleep = asyncio.sleep
+    attempts = {"n": 0}
+    login_times = []
+    real_login = bridge.login
+
+    async def fake_sleep(dt):
+        now["t"] += dt
+        await real_sleep(0)
+
+    async def flaky_refresh():
+        attempts["n"] += 1
+        if attempts["n"] == 2:
+            raise ConnectionError("cloud down")
+        await real_login()
+        login_times.append(now["t"])
+
+    monkeypatch.setattr(c4.time, "monotonic", lambda: now["t"])
+    monkeypatch.setattr(c4.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(bridge, "login", flaky_refresh)
+
+    with caplog.at_level(logging.WARNING, logger="c4-bridge"):
+        await bridge.start()
+        try:
+            for _ in range(20):
+                if len(login_times) >= 2:
+                    break
+                await real_sleep(0)
+        finally:
+            await bridge.stop()
+
+    assert len(login_times) >= 2
+    assert login_times[0] == 0.0
+    assert 20 * 3600 <= login_times[1] < 86400
+    assert FakeAccount.calls >= 2
+    assert bridge.director_ok is True
+    assert any("login failed (ConnectionError), retry in 5s" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_healthz_reports_websocket_flag_without_failing_rest():
+    client, bridge = await make_client()
+    try:
+        body = await (await client.get("/healthz")).json()
+        assert body["websocket"] is True and body["ws_reconnects"] == 0
+        FakeWebsocket.last._sio.connected = False
+        r = await client.get("/healthz")
+        body = await r.json()
+        # REST health follows the Director only; websocket is informational.
+        assert r.status == 200 and body["ok"] is True and body["websocket"] is False
+    finally:
+        await client.close()
+
+
+async def _run_watchdog(bridge, monkeypatch, until):
+    real_sleep = asyncio.sleep
+    sleeps = []
+
+    async def fake_sleep(dt):
+        sleeps.append(dt)
+        await real_sleep(0)
+
+    monkeypatch.setattr(c4.asyncio, "sleep", fake_sleep)
+    task = asyncio.ensure_future(bridge._ws_watchdog())
+    try:
+        for _ in range(200):
+            if until():
+                break
+            await real_sleep(0)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    return sleeps
+
+
+@pytest.mark.asyncio
+async def test_ws_watchdog_reconnects_after_failed_first_connect(monkeypatch):
+    bridge = make_bridge()
+    orig_connect = FakeWebsocket.sio_connect
+
+    async def failing_connect(self, token):
+        raise ConnectionError("ws down")
+
+    FakeWebsocket.sio_connect = failing_connect
+    try:
+        await bridge.login()
+    finally:
+        FakeWebsocket.sio_connect = orig_connect
+    assert bridge.websocket_up() is False
+
+    await _run_watchdog(bridge, monkeypatch, lambda: bridge.websocket_up())
+    assert bridge.websocket_up() is True
+    assert bridge.ws_reconnects == 1
+    assert FakeWebsocket.last.connected_with == ["tok1"]
+
+
+@pytest.mark.asyncio
+async def test_ws_watchdog_waits_two_checks_and_backs_off(monkeypatch):
+    bridge = make_bridge()
+    await bridge.login()
+    FakeWebsocket.last._sio.connected = False
+
+    async def failing_connect(self, token):
+        raise ConnectionError("ws down")
+
+    monkeypatch.setattr(FakeWebsocket, "sio_connect", failing_connect)
+    sleeps = await _run_watchdog(bridge, monkeypatch, lambda: bridge.ws_reconnects >= 3)
+    assert bridge.ws_reconnects >= 3
+    # First reconnect only after WS_DOWN_CHECKS checks at the normal interval, then doubling.
+    assert sleeps[:2] == [c4.WS_CHECK_S, c4.WS_CHECK_S]
+    assert sleeps[2] == c4.WS_CHECK_S * 2 and sleeps[3] == c4.WS_CHECK_S * 4
+    assert max(sleeps) <= c4.WS_RETRY_MAX_S
+
+
+@pytest.mark.asyncio
+async def test_ws_watchdog_leaves_healthy_socket_alone(monkeypatch):
+    bridge = make_bridge()
+    await bridge.login()
+    sleeps = await _run_watchdog(bridge, monkeypatch, lambda: False)
+    assert bridge.ws_reconnects == 0
+    assert FakeWebsocket.last.connected_with == ["tok1"]
+    assert set(sleeps) == {c4.WS_CHECK_S}
+
+
+@pytest.mark.asyncio
+async def test_write_attempts_are_logged_with_name_and_caller(caplog):
+    """0.1.7: every write attempt leaves a trace. This is the fix for the 2026-12-02 Laundry
+    dimmer change (35% then 30%) that nothing recorded."""
+    caplog.set_level(logging.INFO, logger="c4-bridge")
+    client, bridge = await make_client(write=True)
+    try:
+        r = await client.post(
+            "/items/10/command",
+            json={"command": "SET_LEVEL", "params": {"LEVEL": 35}},
+            headers={**AUTH, "User-Agent": "mcp-gateway/1.0"},
+        )
+        assert r.status == 200
+        r = await client.post("/items/99/command", json={"command": "ON"}, headers=AUTH)
+        assert r.status == 403
+        r = await client.post("/items/10/command", json={"command": "UNLOCK"}, headers=AUTH)
+        assert r.status == 403
+    finally:
+        await client.close()
+    text = "\n".join(rec.getMessage() for rec in caplog.records if rec.name == "c4-bridge")
+    assert "write ok=True item=10 name='Kitchen Kitchen Light' command=SET_LEVEL" in text
+    assert "params={'LEVEL': 35}" in text
+    assert "ua=mcp-gateway/1.0" in text
+    assert "write ok=False item=99" in text and "item not allowed for writes" in text
+    assert "command not allowed: UNLOCK" in text
+    # Credentials and tokens must never reach the log.
+    assert TOKEN not in text and "Bearer" not in text
+
+
+# ---- 0.1.8 Loki event sink ----------------------------------------------------------
+
+from aiohttp import web as _web  # noqa: E402
+
+
+class FakeLoki:
+    def __init__(self, fail_first=0, status=500):
+        self.pushes = []
+        self.fail_first = fail_first
+        self.status = status
+        self.server = None
+
+    async def handle(self, request):
+        if self.fail_first > 0:
+            self.fail_first -= 1
+            return _web.Response(status=self.status)
+        self.pushes.append(await request.json())
+        return _web.Response(status=204)
+
+    async def start(self):
+        app = _web.Application()
+        app.router.add_post("/loki/api/v1/push", self.handle)
+        self.server = TestServer(app)
+        await self.server.start_server()
+        return f"http://{self.server.host}:{self.server.port}"
+
+    async def close(self):
+        await self.server.close()
+
+    def lines(self):
+        out = []
+        for p in self.pushes:
+            for st in p["streams"]:
+                for ts, line in st["values"]:
+                    out.append((st["stream"], ts, json.loads(line)))
+        return out
+
+
+def make_loki_bridge(url, **kw):
+    FakeAccount.calls = 0
+    kw.setdefault("loki_flush_s", 0.1)
+    return c4.Bridge("u", "p", "host", account_factory=FakeAccount, director_factory=FakeDirector,
+                     websocket_factory=FakeWebsocket, session_factory=FakeSession, loki_url=url, **kw)
+
+
+async def _wait_for(cond, timeout=3.0):
+    end = asyncio.get_event_loop().time() + timeout
+    while not cond():
+        assert asyncio.get_event_loop().time() < end, "timeout"
+        await asyncio.sleep(0.02)
+
+
+@pytest.mark.asyncio
+async def test_loki_labels_line_content_old_value_and_batching():
+    loki = FakeLoki()
+    url = await loki.start()
+    bridge = make_loki_bridge(url)
+    try:
+        await bridge.login()
+        await bridge.start()
+        cb = FakeWebsocket.last.callbacks[10]
+        await cb(10, {"iddevice": 10, "data": {"LIGHT_LEVEL": 75}})
+        await cb(10, {"iddevice": 10, "data": {"LIGHT_LEVEL": 50}})
+        await cb(99, {"iddevice": 99, "data": [{"varName": "STATE", "value": "idle"}]})
+        await cb(12345, {"iddevice": 12345, "data": {"X": 1}})  # unknown id
+        await _wait_for(lambda: len(loki.lines()) == 4)
+        assert len(loki.pushes) == 1  # one batch
+        lines = loki.lines()
+        by_item = {}
+        for stream, ts, body in lines:
+            by_item.setdefault(body["item"], []).append((stream, body))
+        s10, b10 = by_item[10][0]
+        assert s10 == {"job": "control4-events", "room": "Kitchen", "category": "light"}
+        assert b10 == {"item": 10, "name": "Kitchen Light", "var": "LIGHT_LEVEL", "value": 75}
+        assert by_item[10][1][1]["old"] == 75 and by_item[10][1][1]["value"] == 50
+        s99, b99 = by_item[99][0]
+        assert s99["room"] == "none" and s99["category"] == "control4_roborock"
+        assert by_item[12345][0][1]["name"] == "item-12345"
+        assert bridge.events_pushed == 4 and bridge.last_push_ok is True and bridge.push_errors == 0
+    finally:
+        await bridge.stop()
+        await loki.close()
+
+
+@pytest.mark.asyncio
+async def test_loki_batch_size_limit():
+    loki = FakeLoki()
+    url = await loki.start()
+    bridge = make_loki_bridge(url, loki_batch_max=3, loki_flush_s=5)
+    try:
+        await bridge.login()
+        await bridge.start()
+        cb = FakeWebsocket.last.callbacks[10]
+        for i in range(3):
+            await cb(10, {"iddevice": 10, "data": {"V": i}})
+        await _wait_for(lambda: len(loki.lines()) == 3, timeout=2)  # full batch flushes before 5 s
+    finally:
+        await bridge.stop()
+        await loki.close()
+
+
+@pytest.mark.asyncio
+async def test_loki_disabled_without_url_and_with_events_off():
+    bridge = make_bridge()
+    assert bridge.loki_enabled is False
+    await bridge.login()
+    await FakeWebsocket.last.callbacks[10](10, {"iddevice": 10, "data": {"V": 1}})
+    assert bridge._loki_queue.qsize() == 0
+    await bridge.start()
+    assert len(bridge._tasks) == 3  # supervisor + watchdog + variable poller, no loki task
+    await bridge.stop()
+    off = make_loki_bridge("http://x:1", loki_events=False)
+    assert off.loki_enabled is False
+    cfg = c4.cfg_from_env()
+    assert cfg["loki_url"] == "" and cfg["loki_events"] is True
+
+
+def test_loki_url_normalising(monkeypatch):
+    assert c4._loki_push_url("") == ""
+    assert c4._loki_push_url("http://a:3500") == "http://a:3500/loki/api/v1/push"
+    assert c4._loki_push_url("http://a:3500/") == "http://a:3500/loki/api/v1/push"
+    assert c4._loki_push_url("http://a/loki/api/v1/push") == "http://a/loki/api/v1/push"
+    monkeypatch.setenv("LOKI_URL", "http://a:1")
+    monkeypatch.setenv("LOKI_EVENTS", "0")
+    cfg = c4.cfg_from_env()
+    assert cfg["loki_url"] == "http://a:1" and cfg["loki_events"] is False
+
+
+@pytest.mark.asyncio
+async def test_loki_queue_overflow_drops_oldest():
+    bridge = make_loki_bridge("http://127.0.0.1:1", loki_queue_max=3)
+    await bridge.login()
+    cb = FakeWebsocket.last.callbacks[10]
+    for i in range(5):
+        await cb(10, {"iddevice": 10, "data": {"V": i}})
+    assert bridge._loki_queue.qsize() == 3 and bridge.events_dropped == 2
+    kept = [bridge._loki_queue.get_nowait()["value"] for _ in range(3)]
+    assert kept == [2, 3, 4]
+    await bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_loki_push_error_retries_and_does_not_break_events(caplog):
+    caplog.set_level(logging.INFO, logger="c4-bridge")
+    loki = FakeLoki(fail_first=3, status=500)
+    url = await loki.start()
+    bridge = make_loki_bridge(url, loki_retry_start_s=0.05, loki_retry_max_s=0.1)
+    client = None
+    try:
+        await bridge.login()
+        await bridge.start()
+        ws_q = bridge.subscribe()
+        cb = FakeWebsocket.last.callbacks[10]
+        await cb(10, {"iddevice": 10, "data": {"V": 1}})
+        assert json.loads(ws_q.get_nowait())["value"] == 1  # websocket clients still served
+        await cb(10, {"iddevice": 10, "data": {"V": 2}})  # handler keeps working during failures
+        await _wait_for(lambda: len(loki.lines()) == 2)
+        assert bridge.push_errors == 3 and bridge.last_push_ok is True and bridge.events_pushed == 2
+        warns = [r for r in caplog.records if r.levelno == logging.WARNING and "loki push failing" in r.message]
+        assert len(warns) == 1  # one warning per failure streak
+    finally:
+        await bridge.stop()
+        await loki.close()
+
+
+@pytest.mark.asyncio
+async def test_loki_unreachable_does_not_break_on_event_or_healthz():
+    bridge = make_loki_bridge("http://127.0.0.1:1", loki_retry_start_s=0.05, loki_retry_max_s=0.1)
+    cfg = {"username": "u", "password": "p", "host": "host", "token": TOKEN, "write": False}
+    client = TestClient(TestServer(c4.create_app(cfg, bridge=bridge, autostart=False)))
+    await client.start_server()
+    try:
+        await bridge.login()
+        await bridge.start()
+        await FakeWebsocket.last.callbacks[10](10, {"iddevice": 10, "data": {"V": 1}})
+        await _wait_for(lambda: bridge.push_errors >= 1)
+        r = await client.get("/healthz")
+        body = await r.json()
+        assert r.status == 200
+        assert body["loki"]["push_errors"] >= 1 and body["loki"]["last_push_ok"] is False
+        assert body["loki"]["enabled"] is True and "events_pushed" in body["loki"] and "events_dropped" in body["loki"]
+        assert (await client.get("/items", headers=AUTH)).status == 200
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_loki_rejected_batch_is_dropped_not_resent():
+    loki = FakeLoki(fail_first=1, status=400)
+    url = await loki.start()
+    bridge = make_loki_bridge(url)
+    try:
+        await bridge.login()
+        await bridge.start()
+        cb = FakeWebsocket.last.callbacks[10]
+        await cb(10, {"iddevice": 10, "data": {"V": 1}})
+        await _wait_for(lambda: bridge.events_dropped == 1)
+        await cb(10, {"iddevice": 10, "data": {"V": 2}})
+        await _wait_for(lambda: bridge.events_pushed == 1)
+    finally:
+        await bridge.stop()
+        await loki.close()
+
+
+@pytest.mark.asyncio
+async def test_healthz_has_no_loki_block_when_disabled():
+    client, bridge = await make_client()
+    try:
+        assert "loki" not in await (await client.get("/healthz")).json()
+    finally:
+        await client.close()
+
+
+# ---- 0.1.9 variable poller ------------------------------------------------------------
+# Ground truth (live capture 2026-12-06): the Director websocket delivers UI notifications and
+# driver commands for item 483 (Daylight Lighting Scheduler) but never a variable change; its
+# HEARTBEAT variable changed twice over REST in 340 s with zero HEARTBEAT messages on the socket.
+
+POLL_ITEMS = [
+    {"id": 10, "name": "Kitchen Light", "typeName": "light", "filename": "light_v2.c4i", "roomName": "Kitchen"},
+    {"id": 483, "name": "Daylight Lighting Scheduler", "typeName": "device",
+     "filename": "daylight_lighting_scheduler.c4z", "roomName": "Equipment"},
+    {"id": 531, "name": "roborock", "typeName": "device", "filename": "roborock.c4z"},
+]
+
+
+class PollDirector(FakeDirector):
+    """Variables are a mutable script: PollDirector.vars[item_id] = [{"varName", "value"}]."""
+    vars: dict = {}
+    fail_items: set = set()
+    asked: list = []
+
+    async def get_all_item_info(self):
+        self._check()
+        return POLL_ITEMS
+
+    async def get_item_variables(self, item_id):
+        self._check()
+        PollDirector.asked.append(item_id)
+        if item_id in PollDirector.fail_items:
+            raise ValueError("boom")
+        return [dict(v) for v in PollDirector.vars.get(item_id, [])]
+
+
+def make_poll_bridge(loki_url="", **kw):
+    FakeAccount.calls = 0
+    PollDirector.asked = []
+    PollDirector.fail_items = set()
+    PollDirector.vars = {
+        10: [{"varName": "LIGHT_LEVEL", "value": 0}],
+        483: [{"varName": "HEARTBEAT", "value": "2026-12-06T15:52:51"}, {"varName": "PRESENCE", "value": "HOME"}],
+        531: [{"varName": "UI_STATE", "value": "s1"}, {"varName": "UI_ART", "value": "data:image/jpeg;base64,AAAA"}],
+    }
+    return c4.Bridge("u", "p", "host", account_factory=FakeAccount, director_factory=PollDirector,
+                     websocket_factory=FakeWebsocket, session_factory=FakeSession, loki_url=loki_url,
+                     loki_flush_s=0.1, **kw)
+
+
+def drain(q):
+    out = []
+    while not q.empty():
+        out.append(json.loads(q.get_nowait()))
+    return out
+
+
+@pytest.mark.asyncio
+async def test_poll_driver_variable_change_reaches_ws_and_loki():
+    """Fails on 0.1.8 (no poller: AttributeError on poll_once, and the websocket never carries it)."""
+    loki = FakeLoki()
+    url = await loki.start()
+    bridge = make_poll_bridge(url)
+    try:
+        await bridge.login()
+        await bridge.start()
+        q = bridge.subscribe()
+        assert await bridge.poll_once() == 0  # first pass: baseline only
+        assert drain(q) == []
+        PollDirector.vars[483][0]["value"] = "2026-12-06T15:57:51"
+        assert await bridge.poll_once() == 1
+        assert drain(q) == [{"item": 483, "var": "HEARTBEAT", "value": "2026-12-06T15:57:51"}]
+        await _wait_for(lambda: len(loki.lines()) == 1)
+        stream, _ts, body = loki.lines()[0]
+        assert stream == {"job": "control4-events", "room": "Equipment", "category": "device"}
+        assert body == {"item": 483, "name": "Daylight Lighting Scheduler", "var": "HEARTBEAT",
+                        "value": "2026-12-06T15:57:51", "old": "2026-12-06T15:52:51"}
+    finally:
+        await bridge.stop()
+        await loki.close()
+
+
+@pytest.mark.asyncio
+async def test_poll_unchanged_emits_nothing_and_only_drivers_are_polled():
+    bridge = make_poll_bridge()
+    await bridge.login()
+    q = bridge.subscribe()
+    await bridge.poll_once()
+    assert await bridge.poll_once() == 0
+    assert await bridge.poll_once() == 0
+    assert drain(q) == []
+    assert set(PollDirector.asked) == {483, 531}  # the light_v2.c4i proxy (item 10) is not polled
+    await bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_poll_new_variable_and_new_item_after_baseline():
+    bridge = make_poll_bridge()
+    await bridge.login()
+    q = bridge.subscribe()
+    await bridge.poll_once()
+    PollDirector.vars[483].append({"varName": "LAST_ERROR", "value": "x"})  # C4:AddVariable at runtime
+    assert await bridge.poll_once() == 1
+    assert drain(q) == [{"item": 483, "var": "LAST_ERROR", "value": "x"}]
+    PollDirector.vars[483][2]["value"] = "Undefined"
+    await bridge.poll_once()
+    assert drain(q) == [{"item": 483, "var": "LAST_ERROR", "value": None}]
+    await bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_poll_skips_ui_art_cuts_long_values_and_survives_item_errors():
+    bridge = make_poll_bridge(poll_value_max=10)
+    await bridge.login()
+    q = bridge.subscribe()
+    await bridge.poll_once()
+    PollDirector.vars[531][1]["value"] = "data:image/jpeg;base64,BBBB"  # UI_ART: skipped
+    PollDirector.vars[531][0]["value"] = "x" * 50
+    PollDirector.fail_items = {483}
+    assert await bridge.poll_once() == 1
+    assert drain(q) == [{"item": 531, "var": "UI_STATE", "value": "x" * 10 + "..."}]
+    assert bridge.poll_errors == 1
+    PollDirector.fail_items = set()
+    PollDirector.vars[483][0]["value"] = 7
+    assert await bridge.poll_once() == 1  # 483 recovers with its old baseline intact
+    await bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_runs_from_start_and_can_be_switched_off():
+    bridge = make_poll_bridge(poll_s=0.05)
+    await bridge.login()
+    q = bridge.subscribe()
+    await bridge.start()
+    await _wait_for(lambda: bridge.poll_cycles >= 1)
+    PollDirector.vars[483][1]["value"] = "AWAY"
+    await _wait_for(lambda: bridge.poll_events >= 1)
+    assert {"item": 483, "var": "PRESENCE", "value": "AWAY"} in drain(q)
+    await bridge.stop()
+    off = make_poll_bridge(poll_s=0)
+    await off.login()
+    await off.start()
+    await asyncio.sleep(0.1)
+    assert off.poll_cycles == 0
+    await off.stop()
+
+
+def test_poll_cfg_from_env(monkeypatch):
+    for k in ("C4_POLL_S", "C4_POLL_SKIP_VARS", "C4_POLL_VALUE_MAX"):
+        monkeypatch.delenv(k, raising=False)
+    cfg = c4.cfg_from_env()
+    assert cfg["poll_s"] == 30.0 and cfg["poll_skip_vars"] == {"UI_ART"} and cfg["poll_value_max"] == 1000
+    monkeypatch.setenv("C4_POLL_S", "0")
+    monkeypatch.setenv("C4_POLL_SKIP_VARS", "UI_ART, UI_STATE")
+    monkeypatch.setenv("C4_POLL_VALUE_MAX", "abc")
+    cfg = c4.cfg_from_env()
+    assert cfg["poll_s"] == 0 and cfg["poll_skip_vars"] == {"UI_ART", "UI_STATE"} and cfg["poll_value_max"] == 1000
