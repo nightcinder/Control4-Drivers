@@ -1,6 +1,8 @@
 --[[
   Whisker Litter-Robot 4 cat visit counter via LAN HTTP bridge (Control4 DriverWorks, OS 3.4.x)
-  Version: 1.0.6  (UNTESTED on real Composer/Director)
+  Version: 1.0.7  (UNTESTED on real Composer/Director)
+  1.0.7: ROBOT_STATUS reports unreachable when the bridge stops answering, so a
+         dead device no longer looks alive to programming.
   1.0.4: descriptions show device name and parameter values in Composer programming.
 
   Polls GET /status on litter-bridge every Poll Interval seconds (5 s minimum).
@@ -10,7 +12,7 @@
   retried without firing the event again.
 ]]
 
-local DRIVER_VERSION = "1.0.6"
+local DRIVER_VERSION = "1.0.7"
 local DEFAULT_HOST = ""
 local DEFAULT_PORT = "8793"
 local DEFAULT_POLL = 15
@@ -159,6 +161,9 @@ local function setUnreachable(reason)
   setProp("Last Error", tostring(reason))
   if not state.unreachable then
     state.unreachable = true
+    -- A dead bridge must not leave the last status ("ready") in the variable:
+    -- programming reads ROBOT_STATUS, so report the failure transition once.
+    setVar(VAR_STATUS, "unreachable")
     logmsg("bridge unreachable: " .. tostring(reason))
     fire(EVT_UNREACHABLE)
   end
