@@ -327,8 +327,8 @@ def test_cfg_from_env_host_defaults_when_unset_or_blank(monkeypatch):
         assert c4.cfg_from_env()["host"] == "ea1.onyxlens.com"
     monkeypatch.delenv("C4_HOST", raising=False)
     assert c4.cfg_from_env()["host"] == "ea1.onyxlens.com"
-    monkeypatch.setenv("C4_HOST", "10.0.0.5")
-    assert c4.cfg_from_env()["host"] == "10.0.0.5"
+    monkeypatch.setenv("C4_HOST", "192.0.2.10")
+    assert c4.cfg_from_env()["host"] == "192.0.2.10"
 
 
 def test_create_app_refuses_to_start_without_a_host():
