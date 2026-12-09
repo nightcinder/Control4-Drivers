@@ -319,6 +319,24 @@ def test_cfg_from_env_parsing(monkeypatch):
     assert cfg["write_commands"] == c4.DEFAULT_WRITE_COMMANDS
 
 
+def test_cfg_from_env_host_defaults_when_unset_or_blank(monkeypatch):
+    """0.1.10: the compose passes C4_HOST as "" (no stack value), so an empty host must fall
+    back to the documented Director address instead of building wss:// with no host."""
+    for blank in ("", "  "):
+        monkeypatch.setenv("C4_HOST", blank)
+        assert c4.cfg_from_env()["host"] == "ea1.onyxlens.com"
+    monkeypatch.delenv("C4_HOST", raising=False)
+    assert c4.cfg_from_env()["host"] == "ea1.onyxlens.com"
+    monkeypatch.setenv("C4_HOST", "10.0.0.5")
+    assert c4.cfg_from_env()["host"] == "10.0.0.5"
+
+
+def test_create_app_refuses_to_start_without_a_host():
+    """A required setting that is empty must fail loudly, never start a bridge that retries."""
+    with pytest.raises(RuntimeError):
+        c4.create_app({"username": "u", "password": "p", "host": "", "token": TOKEN})
+
+
 @pytest.mark.asyncio
 async def test_refresh_on_401_retries_with_new_token():
     client, bridge = await make_client()
