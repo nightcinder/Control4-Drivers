@@ -4,7 +4,7 @@
 Read-first. Commands are blocked with 403 unless C4_BRIDGE_WRITE=1, and even then only
 allowlisted commands reach allowlisted items (default: light commands to the Director's
 "lights" category). Locks, garage relays, alarm panels and the like are refused.
-Env: C4_USERNAME, C4_PASSWORD, C4_HOST (required: the Director address),
+Env: C4_USERNAME, C4_PASSWORD, C4_HOST (default ea1.onyxlens.com: the Director address),
      C4_BRIDGE_TOKEN (required), C4_BRIDGE_WRITE (default 0), PORT (default 8792),
      C4_BRIDGE_WRITE_CATEGORIES (comma list, default "lights"),
      C4_BRIDGE_WRITE_ITEMS (comma list of extra item ids, default none),
@@ -29,6 +29,11 @@ name, the command and the outcome (0.1.7), so a light that changes by itself can
      C4_POLL_S (default 30, 0 = off), C4_POLL_SKIP_VARS (comma list, default UI_ART: a base64 image),
      C4_POLL_VALUE_MAX (default 1000: longer string values are cut in the event only).
      The first pass of an item only records a baseline and emits nothing.
+0.1.10: C4_HOST default. PR #29 dropped the "ea1.onyxlens.com" fallback, so a stack that passes
+     C4_HOST as "" (the compose does when the stack has no value) built wss:// with no host and
+     every reconnect failed with InvalidUrlClientError; REST failed the same way and the variable
+     poller never finished a pass. A blank or missing C4_HOST now falls back to the documented
+     address, and create_app refuses to build a bridge with no host at all.
 aiohttp access logging is off because /ws accepts ?token= in the query string.
 """
 from __future__ import annotations
@@ -47,8 +52,11 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-VERSION = "0.1.9"
+VERSION = "0.1.10"
 log = logging.getLogger("c4-bridge")
+
+# The Director address used when C4_HOST is unset or blank (the compose passes ${C4_HOST:-}).
+C4_HOST_DEFAULT = "ea1.onyxlens.com"
 
 ITEMS_TTL_S = 30.0
 TOKEN_REFRESH_S = 20 * 3600
@@ -943,13 +951,18 @@ def create_app(cfg: dict, bridge: Bridge | None = None, autostart: bool = True) 
         raise RuntimeError("C4_BRIDGE_TOKEN is required")
     app = web.Application(middlewares=[auth_middleware, error_middleware])
     app[CFG] = cfg
-    app[BRIDGE] = bridge or Bridge(
-        cfg["username"], cfg["password"], cfg["host"],
-        loki_url=cfg.get("loki_url", ""), loki_events=cfg.get("loki_events", True),
-        poll_s=cfg.get("poll_s", POLL_S),
-        poll_skip_vars=cfg.get("poll_skip_vars", POLL_SKIP_VARS),
-        poll_value_max=cfg.get("poll_value_max", POLL_VALUE_MAX),
-    )
+    if bridge is None:
+        if not str(cfg.get("host") or "").strip():
+            # Fail loudly instead of starting a bridge whose every connect raises InvalidUrlClientError.
+            raise RuntimeError("C4_HOST is required")
+        bridge = Bridge(
+            cfg["username"], cfg["password"], cfg["host"].strip(),
+            loki_url=cfg.get("loki_url", ""), loki_events=cfg.get("loki_events", True),
+            poll_s=cfg.get("poll_s", POLL_S),
+            poll_skip_vars=cfg.get("poll_skip_vars", POLL_SKIP_VARS),
+            poll_value_max=cfg.get("poll_value_max", POLL_VALUE_MAX),
+        )
+    app[BRIDGE] = bridge
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/items", items)
     app.router.add_get("/items/{id}", item)
@@ -998,7 +1011,7 @@ def cfg_from_env() -> dict:
         "item_commands": _item_commands(os.environ.get("C4_BRIDGE_ITEM_COMMANDS", "")),
         "username": os.environ.get("C4_USERNAME", ""),
         "password": os.environ.get("C4_PASSWORD", ""),
-        "host": os.environ.get("C4_HOST", ""),
+        "host": os.environ.get("C4_HOST", "").strip() or C4_HOST_DEFAULT,
         "token": os.environ.get("C4_BRIDGE_TOKEN", ""),
         "loki_url": os.environ.get("LOKI_URL", "").strip(),
         "loki_events": os.environ.get("LOKI_EVENTS", "1").strip() != "0",
