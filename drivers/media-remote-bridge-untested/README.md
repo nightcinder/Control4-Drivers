@@ -83,6 +83,8 @@ Properties and room IDs:
 
 `tools/shield_nowplaying.py` (Python 3, standard library only) reads what each Nvidia Shield is playing and pushes it to `POST /v1/nowplaying`. It runs `adb -s HOST:5555 shell dumpsys media_session`, takes the first session with `active=true`, and posts the title, artist, app and playing state for that Shield's room. It posts when the content changes and every 20 seconds as a heartbeat. adb errors are logged in one line and retried; the script does not exit on them.
 
+Stale sessions. A TV app can stop publishing a media session while it keeps playing (Plex for Android TV 2026.24.0 does), leaving only an old paused session from another app as `active=true`. The poller reads the app in front with `dumpsys activity activities` and, when the active session belongs to a different app and is not playing, reports the app in front instead. A different app that is still playing is background audio and is kept. This is what makes Plex show up while its own session is missing: the app in front is `com.plexapp.android`, so the Plex enrichment below fills in the title.
+
 Setup:
 
 1. Copy `tools/shield_nowplaying.example.json` to a local `tools/shield_nowplaying.json` and set `bridge_base_url` (controller address and `Server Port`). Set `adb` to the adb path. Replace the `REPLACE_...` host with the real IP, or delete that entry. Entries whose host starts with `REPLACE` are skipped.
@@ -97,8 +99,8 @@ Commands:
 
 Media server enrichment (optional). Plex and Jellyfin only show the show or movie in the Shield's session as a bare title (for example `Season Seven` with the episode name as subtitle), so the poller can ask the media server what the Shield is playing and use that instead:
 
-- `"plex": {"url": "http://192.0.2.10:32400", "token_file": "~/.config/c4-nowplaying/plex_token"}`. Used when the Shield's active app is `com.plexapp.android`. The poller calls `GET {url}/status/sessions` and matches the player whose address is the Shield's IP (falling back to a player named SHIELD).
-- `"jellyfin": {"url": "http://192.0.2.10:8096", "key_file": "~/.config/c4-nowplaying/jellyfin_key"}`. Used when the Shield's active app is `org.jellyfin.androidtv` (or any package containing `jellyfin`). The poller calls `GET {url}/Sessions` and matches the session whose remote address is the Shield's IP (falling back to a single Android TV session).
+- `"plex": {"url": "http://192.0.2.10:32400", "token_file": "~/.config/c4-nowplaying/plex_token"}`. Used when the Shield's active session or the app in front is `com.plexapp.android`. The poller calls `GET {url}/status/sessions` and matches the player whose address is the Shield's IP (falling back to a player named SHIELD).
+- `"jellyfin": {"url": "http://192.0.2.10:8096", "key_file": "~/.config/c4-nowplaying/jellyfin_key"}`. Used when the Shield's active session or the app in front is `org.jellyfin.androidtv` (or any package containing `jellyfin`). The poller calls `GET {url}/Sessions` and matches the session whose remote address is the Shield's IP (falling back to a single Android TV session).
 - Both sections are optional. Leave a section out and that server is never queried. The token or key is read from the file named in the config; it is never written to the config, the log or the `--once` output.
 - Episodes become title = show name, artist = `S7E3 - Episode title` (parts that are missing are left out). Movies become title = movie name, artist = year.
 - Each server request has a 3 second timeout. A section that is absent, or a server that returns no matching session, falls back silently to the Shield's own title and artist. A timeout, unreadable token file or other error also falls back to the Shield's values, and each distinct error is logged as one line, repeated at most every 5 minutes. Each Shield is queried at most once every 4 seconds.
