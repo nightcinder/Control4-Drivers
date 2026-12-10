@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-# version 0.6 (2026-11-11): keep paused now-playing while content is still on the TV
+# version 0.7 (2026-12-09): ignore a stale media session from an app that is not in front
 """Push Shield now-playing state to the Media Remote Bridge driver.
 
 Every poll interval, for each configured Shield, this runs
     adb -s HOST:5555 shell dumpsys media_session
 takes the first session in "Sessions Stack" with active=true (the stack is
-most-recent-first) and POSTs it to the bridge:
+most-recent-first). When that session belongs to an app that is not in front
+and is not playing, it is stale and the app in front is used instead (see
+choose_info). The result is POSTed to the bridge:
     POST /v1/nowplaying?room=..&title=..&artist=..&app=..&playing=1|0
 
 room_auto (optional config section): when exactly one Shield is playing, that room becomes the
@@ -387,7 +389,7 @@ def enrich_info(cfg, sh, info, state, quiet=False):
     else:
         return out
     room = sh["room"]
-    key = ("enrich", room)
+    key = ("enrich", room, source)
     now = time.monotonic()
     cached = state.get(key)
     if cached is not None and now - cached[0] < ENRICH_CACHE_SECONDS:
@@ -628,7 +630,12 @@ HOLD_CAP_SECONDS = 6 * 3600
 ADB_HOLD_SECONDS = 180
 FOREGROUND_CHECK_SECONDS = 20
 HOME_PACKAGES = ("com.google.android.tvlauncher", "com.google.android.apps.tv.launcherx")
-FOREGROUND_RE = re.compile(r"mResumedActivity:.*?\s([A-Za-z][\w.]*)/")
+# Shield Experience prints "mResumedActivity" or plain "ResumedActivity"; the focused
+# app is the fallback when neither line is present (seen with a launcher in front).
+FOREGROUND_PATTERNS = (
+    re.compile(r"(?:mResumedActivity|topResumedActivity|ResumedActivity)[:=][^\n]*?\s([A-Za-z][\w.]*)/"),
+    re.compile(r"mFocusedApp=[^\n]*?\s([A-Za-z][\w.]*)/"),
+)
 
 
 def new_hold_slot():
@@ -648,14 +655,71 @@ def is_home_package(package):
     return package in HOME_PACKAGES or "launcher" in package.lower()
 
 
+def foreground_from_text(text):
+    """Package named by the resumed/focused activity lines in dumpsys activity output."""
+    for pattern in FOREGROUND_PATTERNS:
+        m = pattern.search(text)
+        if m:
+            return m.group(1)
+    return None
+
+
 def foreground_package(adb, serial):
     """Package of the activity in front on the Shield, or None if it cannot be read."""
     try:
         text = run_adb(adb, serial, "shell", "dumpsys", "activity", "activities")
     except AdbError:
         return None
-    m = FOREGROUND_RE.search(text)
-    return m.group(1) if m else None
+    return foreground_from_text(text)
+
+
+def is_media_app(package):
+    """True for an app that plays media and can own the TV's now-playing."""
+    if not package:
+        return False
+    if package in APP_NAMES:
+        return True
+    low = package.lower()
+    return any(k in low for k in ("plex", "jellyfin", "spotify", "netflix"))
+
+
+def session_is_stale(info, foreground):
+    """True when the active media session is left over from an app that is not in front.
+
+    Some TV apps stop publishing a media session. Plex for Android TV 2026.24.0 keeps
+    playing through AudioTrack but registers no MediaSession, so dumpsys media_session
+    shows only an old paused session from another app (Spotify) as active=true. The app
+    in front is then the truth; a session from a different app that is not playing is
+    stale. A different app that is still playing is background audio and is kept.
+    """
+    package = info.get("package") or ""
+    if not foreground or not package or foreground == package:
+        return False
+    if not is_media_app(foreground):
+        return False
+    return not info.get("playing")
+
+
+def choose_info(info, foreground):
+    """Replace a stale session with the app in front, so enrichment can fill it in.
+
+    The empty-title info keeps the app name, which makes room_report treat it as a real
+    session (not as the "no session" hold path), and makes enrich_info query the media
+    server for the app that is actually on screen.
+    """
+    if is_home_package(foreground) and not info.get("playing"):
+        return build_info(None, None, None, "")
+    if session_is_stale(info, foreground):
+        out = build_info(None, foreground, None, "")
+        out["stale_session"] = info.get("package")
+        return out
+    return info
+
+
+def room_info(cfg, sh, dumpsys_text, foreground, state, quiet=False):
+    """Session info for one Shield: parse, drop a stale session, then enrich from the server."""
+    info = choose_info(parse_media_session(dumpsys_text), foreground)
+    return enrich_info(cfg, sh, info, state, quiet=quiet)
 
 
 def held_copy(slot):
@@ -738,18 +802,24 @@ def poll_once(cfg, token, state):
             continue
         serial = serial_for(host)
         slot = state.setdefault(("held", room), new_hold_slot())
+        foreground = None
+        live = None
         try:
-            live = parse_media_session(run_adb(adb, serial, "shell", "dumpsys", "media_session"))
+            text = run_adb(adb, serial, "shell", "dumpsys", "media_session")
         except AdbError as e:
             report_error(room, str(e), state)
             adb_connect(adb, serial)  # retry on the next cycle
-            live = None  # adb failed: keep re-sending the held session for a while
-        except Exception as e:  # unexpected output: log, never crash
-            report_error(room, "could not parse dumpsys: %s" % e, state)
-            live = None
+            # live stays None: keep re-sending the held session for a while
+        except Exception as e:  # unexpected adb output: log, never crash
+            report_error(room, "could not read media session: %s" % e, state)
         else:
-            live = enrich_info(cfg, sh, live, state)
-        info = room_report(slot, time.monotonic(), live, lambda: foreground_package(adb, serial))
+            try:
+                foreground = foreground_package(adb, serial)
+                live = room_info(cfg, sh, text, foreground, state)
+            except Exception as e:  # unexpected dumpsys output: log, never crash
+                report_error(room, "could not parse dumpsys: %s" % e, state)
+                live = None
+        info = room_report(slot, time.monotonic(), live, lambda fg=foreground: fg)
         if info is None:
             continue  # nothing to hold: let the report go stale as before
         infos[room] = info
@@ -778,11 +848,16 @@ def run_once(cfg):
             print(json.dumps({"room": room, "host": host, "skipped": "placeholder host"}))
             continue
         try:
-            info = parse_media_session(run_adb(cfg["adb"], serial_for(host), "shell", "dumpsys", "media_session"))
+            text = run_adb(cfg["adb"], serial_for(host), "shell", "dumpsys", "media_session")
         except Exception as e:
             print(json.dumps({"room": room, "host": host, "error": str(e)}))
             continue
-        info = enrich_info(cfg, sh, info, state, quiet=True)
+        foreground = foreground_package(cfg["adb"], serial_for(host))
+        try:
+            info = room_info(cfg, sh, text, foreground, state, quiet=True)
+        except Exception as e:
+            print(json.dumps({"room": room, "host": host, "error": str(e)}))
+            continue
         infos[room] = info
         out = dict(info)
         out["room"] = room
@@ -889,7 +964,8 @@ def selftest():
         ("room_auto lock on blocks", _room_auto_sim(["Upstairs"] * 4, applied="Downstairs", status={"lock_room": "On", "active_room": "Downstairs"})[0], []),
         ("room_auto controller down blocks", _room_auto_sim(["Upstairs"] * 4, applied="Downstairs", status=OSError("down"))[0], []),
         ("room_auto already on, no POST", _room_auto_sim(["Upstairs"] * 4, applied="Downstairs", status={"lock_room": "Off", "active_room": "Upstairs"})[0], []),
-        ("foreground package from dumpsys", FOREGROUND_RE.search("  mResumedActivity: ActivityRecord{ab12 u0 com.plexapp.android/tv.plex.app.MainActivity t4013}").group(1), "com.plexapp.android"),
+        ("foreground package from dumpsys", foreground_from_text("  mResumedActivity: ActivityRecord{ab12 u0 com.plexapp.android/tv.plex.app.MainActivity t4013}"), "com.plexapp.android"),
+        ("foreground falls back to focused app", foreground_from_text("  ResumedActivity: ActivityRecord{807298e u0 com.google.android.tvlauncher/.BootHelperEmptyActivity t4153}\n  mFocusedApp=ActivityRecord{807298e u0 com.google.android.tvlauncher/.BootHelperEmptyActivity t4153}"), "com.google.android.tvlauncher"),
         ("home screen detected, dream not", [is_home_package("com.google.android.tvlauncher"), is_home_package("com.android.systemui")], [True, False]),
         ("hold: session vanishes, shown paused", run_hold([(0, hold_play, hold_saver), (4, hold_empty, hold_saver)]), [["Example Movie", True], ["Example Movie", False]]),
         ("hold: launcher clears it", run_hold([(0, hold_play, hold_saver), (4, hold_empty, hold_home), (8, hold_empty, hold_saver)]), [["Example Movie", True], ["", False], ["", False]]),
