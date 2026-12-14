@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from aiohttp import web
 
-VERSION = "0.4.9"
+VERSION = "0.4.10"
 CLIENT_NAME = "shield-bridge"
 HEALTH_INTERVAL = 2.0
 BACKOFF_MIN = 1.0
@@ -497,6 +497,16 @@ class Shield:
                 await _disconnect_remote(remote)
             raise
         self._remote = remote
+        lost = getattr(getattr(remote, "_remote_message_protocol", None), "on_con_lost", None)
+        if lost is not None:
+            lost.add_done_callback(lambda fut, r=remote: self._on_v2_con_lost(r, fut))
+
+    def _on_v2_con_lost(self, remote: Any, fut: asyncio.Future[Any]) -> None:
+        """The library closed the socket (peer close, error, or its 16 s idle timeout)."""
+        if remote is not self._remote:
+            return  # an old remote we already replaced or closed ourselves
+        reason = "cancelled" if fut.cancelled() else (fut.result() or "closed by peer")
+        self.v2.fail(f"connection closed: {reason}")
 
     async def _v2_close(self) -> None:
         remote, self._remote = self._remote, None
@@ -504,7 +514,21 @@ class Shield:
             await _disconnect_remote(remote)
 
     def _v2_healthy(self) -> bool:
-        return self._remote is not None and bool(getattr(self._remote, "is_available", True))
+        """True only while the remote's socket is open.
+
+        AndroidTVRemote has no liveness flag of its own (0.3.x has no is_available),
+        so read its RemoteProtocol: on_con_lost resolves and the transport closes when
+        the socket drops, including the library's idle close after missed pings.
+        androidtvremote2 is pinned in requirements.txt; recheck this on any bump.
+        """
+        proto = getattr(self._remote, "_remote_message_protocol", None)
+        if proto is None:
+            return False
+        lost = getattr(proto, "on_con_lost", None)
+        if lost is None or lost.done():
+            return False
+        transport = getattr(proto, "transport", None)
+        return transport is not None and not transport.is_closing()
 
     async def _v2_probe(self) -> bool:
         return self._v2_healthy()
@@ -517,6 +541,10 @@ class Shield:
 
     def send_key(self, key: str, direction: str = "SHORT") -> None:
         if not self.v2.up or self._remote is None:
+            raise LinkDown("remote v2 not connected")
+        if not self._v2_healthy():
+            # Writing to a closed transport is silently dropped; refuse and reconnect.
+            self.v2.fail("socket closed")
             raise LinkDown("remote v2 not connected")
         try:
             self._remote.send_key_command(key, direction)

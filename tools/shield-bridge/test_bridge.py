@@ -739,14 +739,36 @@ class V2WatchdogTests(unittest.IsolatedAsyncioTestCase):
     ) -> object:
         import types
 
+        class FakeTransport:
+            def __init__(self) -> None:
+                self.closing = False
+
+            def is_closing(self) -> bool:
+                return self.closing
+
+            def close(self) -> None:
+                self.closing = True
+
+        class FakeProtocol:
+            # Shape of androidtvremote2's RemoteProtocol: transport + on_con_lost future.
+            def __init__(self) -> None:
+                self.transport = FakeTransport()
+                self.on_con_lost: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+
+            def lose(self, exc: object = None) -> None:
+                self.transport.close()
+                if not self.on_con_lost.done():
+                    self.on_con_lost.set_result(exc)
+
         class FakeRemote:
+            # No is_available attribute: the real AndroidTVRemote (0.3.x) has none.
             def __init__(self, client_name: str, cert: str, key: str, host: str) -> None:
                 self.idx = len(remotes)
                 self.client_name = client_name
                 self.cert = cert
                 self.key = key
                 self.host = host
-                self.is_available = True
+                self._remote_message_protocol: FakeProtocol | None = None
                 self.disconnected = False
                 self.disconnect_calls = 0
                 self.keys_sent: list[tuple[str, str]] = []
@@ -763,18 +785,26 @@ class V2WatchdogTests(unittest.IsolatedAsyncioTestCase):
                         await connect_hook(self)  # type: ignore[misc]
                 except BaseException:
                     raise
+                self._remote_message_protocol = FakeProtocol()
                 events.append(("connect", self.idx))
 
             def disconnect(self) -> None:
                 self.disconnect_calls += 1
+                if self._remote_message_protocol is not None:
+                    self._remote_message_protocol.lose()
+                    self._remote_message_protocol = None
                 if not self.disconnected:
                     self.disconnected = True
                     state["live"] = max(0, state["live"] - 1)
                     events.append(("disconnect", self.idx))
 
             def send_key_command(self, key: str, direction: str = "SHORT") -> None:
-                if self.disconnected or not self.is_available:
+                # Like the real library: a closed transport drops the write without raising.
+                if self.disconnected:
                     raise RuntimeError("disconnected")
+                proto = self._remote_message_protocol
+                if proto is None or proto.transport.is_closing():
+                    return
                 self.keys_sent.append((key, direction))
 
         mod = types.ModuleType("androidtvremote2")
@@ -845,6 +875,116 @@ class V2WatchdogTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(st2["v2_reconnects"], 1)
                     self.assertIsNotNone(st2["v2_last_ok"])
                     self.assertGreaterEqual(st2["v2_last_ok"], first_last_ok)
+                finally:
+                    await shield.stop()
+
+    async def _start_v2_only(self, shield: object, mod: object) -> None:
+        shield._tasks = [asyncio.create_task(shield.v2.run())]  # type: ignore[attr-defined]
+
+    def test_healthy_false_without_protocol_or_on_closed_socket(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            shield = _make_shield(Path(td), with_plex=False)
+
+            class Bare:  # a remote with no protocol yet (or after disconnect)
+                pass
+
+            shield._remote = None
+            self.assertFalse(shield._v2_healthy())
+            shield._remote = Bare()
+            self.assertFalse(shield._v2_healthy())
+
+            loop = asyncio.new_event_loop()
+            try:
+                class T:
+                    def __init__(self, closing: bool) -> None:
+                        self.c = closing
+
+                    def is_closing(self) -> bool:
+                        return self.c
+
+                class P:
+                    def __init__(self, closing: bool, lost: bool) -> None:
+                        self.transport = T(closing)
+                        self.on_con_lost = loop.create_future()
+                        if lost:
+                            self.on_con_lost.set_result(None)
+
+                r = Bare()
+                r._remote_message_protocol = P(False, False)  # type: ignore[attr-defined]
+                shield._remote = r
+                self.assertTrue(shield._v2_healthy())
+                r._remote_message_protocol = P(True, False)  # type: ignore[attr-defined]
+                self.assertFalse(shield._v2_healthy())
+                r._remote_message_protocol = P(False, True)  # type: ignore[attr-defined]
+                self.assertFalse(shield._v2_healthy())
+            finally:
+                loop.close()
+
+    async def test_silent_library_close_marks_down_and_reconnects(self) -> None:
+        # 2026-12-14: the library idle-closed the socket; status kept saying v2_connected
+        # and keys went nowhere until a container restart.
+        with tempfile.TemporaryDirectory() as td:
+            shield = _make_shield(Path(td), with_plex=False)
+            remotes: list[object] = []
+            events: list[tuple[str, int]] = []
+            state = {"live": 0, "max_live": 0}
+            mod = self._fake_remote_module(remotes, events, state)
+            with patch.dict(sys.modules, {"androidtvremote2": mod}):
+                await self._start_v2_only(shield, mod)
+                try:
+                    await self._wait_until(lambda: shield.v2.up)
+                    self.assertTrue(shield._v2_healthy())
+                    remotes[0]._remote_message_protocol.lose(Exception("Closed idle connection"))  # type: ignore[attr-defined]
+                    await asyncio.sleep(0)  # done-callbacks run on the next loop tick
+                    self.assertFalse(shield.v2.up)  # marked down without waiting for a probe
+                    self.assertFalse(shield.status()["v2_connected"])
+                    await self._wait_until(lambda: len(remotes) >= 2 and shield.v2.up)
+                    self.assertTrue(remotes[0].disconnected)  # type: ignore[attr-defined]
+                    self.assertEqual(shield.status()["v2_reconnects"], 1)
+                    shield.send_key("DPAD_UP")
+                    self.assertEqual(remotes[1].keys_sent, [("DPAD_UP", "SHORT")])  # type: ignore[attr-defined]
+                finally:
+                    await shield.stop()
+
+    async def test_send_key_on_closed_transport_raises_and_reconnects(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            shield = _make_shield(Path(td), with_plex=False)
+            remotes: list[object] = []
+            events: list[tuple[str, int]] = []
+            state = {"live": 0, "max_live": 0}
+            mod = self._fake_remote_module(remotes, events, state)
+            with patch.dict(sys.modules, {"androidtvremote2": mod}):
+                await self._start_v2_only(shield, mod)
+                try:
+                    await self._wait_until(lambda: shield.v2.up)
+                    # Transport closing but on_con_lost not resolved yet.
+                    remotes[0]._remote_message_protocol.transport.close()  # type: ignore[attr-defined]
+                    with self.assertRaises(bridge.LinkDown):
+                        shield.send_key("DPAD_UP")
+                    self.assertEqual(remotes[0].keys_sent, [])  # type: ignore[attr-defined]
+                    await self._wait_until(lambda: len(remotes) >= 2 and shield.v2.up)
+                finally:
+                    await shield.stop()
+
+    async def test_own_close_does_not_double_fail(self) -> None:
+        # Closing the old remote ourselves resolves its on_con_lost; that must not
+        # knock down the new connection.
+        with tempfile.TemporaryDirectory() as td:
+            shield = _make_shield(Path(td), with_plex=False)
+            remotes: list[object] = []
+            events: list[tuple[str, int]] = []
+            state = {"live": 0, "max_live": 0}
+            mod = self._fake_remote_module(remotes, events, state)
+            with patch.dict(sys.modules, {"androidtvremote2": mod}):
+                await self._start_v2_only(shield, mod)
+                try:
+                    await self._wait_until(lambda: shield.v2.up)
+                    shield.v2.fail("test")
+                    await self._wait_until(lambda: len(remotes) >= 2 and shield.v2.up)
+                    await asyncio.sleep(0.05)
+                    self.assertTrue(shield.v2.up)
+                    self.assertEqual(len(remotes), 2)
+                    self.assertEqual(state["max_live"], 1)
                 finally:
                     await shield.stop()
 
