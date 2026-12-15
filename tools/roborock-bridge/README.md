@@ -1,8 +1,8 @@
-# roborock-bridge (0.2.3)
+# roborock-bridge (0.2.5)
 
 Small LAN HTTP bridge around python-roborock (pinned 7.22.0). Polls the vacuum every 60 s, and every 5 s while it is cleaning, returning or busy at the dock.
 
-0.2.3 is NOT yet built or deployed on liesa and its new parts (cleaning mode, progress fields) are not yet checked on the vacuum. See "Bridge 0.2.3 notes" below.
+0.2.5 adds MQTT session renewal and map refresh error details. See "Bridge 0.2.5 notes" below.
 
 ## Files
 - app.py: `login` mode and `serve` mode
@@ -12,7 +12,7 @@ Small LAN HTTP bridge around python-roborock (pinned 7.22.0). Polls the vacuum e
 - data/: volume for roborock.json (mode 600). Holds login tokens. Never commit it.
 
 ## Build
-    docker build -t roborock-bridge:0.2.3 $HOME/automation-pollers/roborock-bridge
+    docker build -t roborock-bridge:0.2.5 $HOME/automation-pollers/roborock-bridge
 
 The build path is the one used for 0.1.0 (from the stack notes). Confirm it on liesa before building.
 
@@ -21,7 +21,7 @@ The container user is uid 10001, so give it ownership of data/ first:
 
     sudo chown 10001:10001 $HOME/automation-pollers/roborock-bridge/data
     cd $HOME/automation-pollers
-    docker run --rm -it -v $HOME/automation-pollers/roborock-bridge/data:/data roborock-bridge:0.2.3 python app.py login
+    docker run --rm -it -v $HOME/automation-pollers/roborock-bridge/data:/data roborock-bridge:0.2.5 python app.py login
 
 The login file from 0.1.0 is still valid; this step is only needed if the data/ folder is missing.
 
@@ -44,6 +44,14 @@ There is no authentication. The port is published on the LAN, so anyone on the L
 
 ## Open items
 - 0.2.3 on the real vacuum: `set_clean_motor_mode` accepted, the mode put back after the job, `clean_percent` reported or null, `clean_area` unit (the library says mm2), state names during a whole run.
+- 0.2.5 on the host: the new MQTT renewal and failure-restart paths are not checked against a full idle period or a real broker drop.
+
+## Bridge 0.2.5 notes
+
+- Proactively renews the cloud MQTT session every 9000 s (2.5 h) while idle, before the Roborock MQTT broker's ~3 h silent session timeout drops map responses.
+- On an unexpected map refresh failure while MQTT still appears connected, restarts the MQTT session on the first failure (with a 300 s cooldown) and retries after the 10 s reconnect instead of waiting 15 min for python-roborock's 3-timeout threshold.
+- Waits up to 15 s for an in-flight MQTT reconnect before fetching the map.
+- `map refresh failed` warnings now include the exception message and `__cause__` instead of only the exception class name.
 
 ## Bridge 0.2.3 notes (v0.7.0 driver)
 
