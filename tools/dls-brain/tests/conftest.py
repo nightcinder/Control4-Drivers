@@ -54,7 +54,7 @@ def _link_sends_a_on_after_auth(request, monkeypatch):
     that scripts `A off` still gets it after this. The judge suite (tests/judge)
     scripts its own `A` lines and is left alone.
     """
-    if "judge" in Path(str(request.node.fspath)).parts:
+    if "judge" in Path(str(request.node.fspath)).parts or "judge_night" in Path(str(request.node.fspath)).parts:
         yield
         return
     import dls.brain as brain_mod

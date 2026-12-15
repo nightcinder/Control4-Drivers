@@ -6,9 +6,12 @@ shadow: false
 vacation_jitter: 15m
 wake: { workday: "06:45", weekend: "08:00" }
 home_if_occupied: [living_room]
-# Open-Meteo daylight estimate (spec 7.4): outdoor lux = shortwave radiation (W/m2) x 110. Thresholds are set
-# from shadow-mode data; leave unset until then (the sun-position curve is the fallback).
-# outdoor_estimate: { dark: <lux>, bright: <lux> }
+# Open-Meteo daylight estimate (spec 7.4): outdoor lux = shortwave radiation (W/m2) x 110. Thresholds fitted from
+# DLS 2 shadow data 2026-12-04..12-14 (Open-Meteo logged 12-06..12-14): own_light=0 living_room daylight samples,
+# paired with the nearest 15 min radiation slot, minimising per-minute MAE of the room-lux factor. The fit uses
+# living_room only: upstairs (Bedroom EPP) lux was stuck at 6.90 lx in the shadow logs, so its samples are not
+# usable daylight (the sensor is fixed under a separate row).
+outdoor_estimate: { dark: 5000, bright: 17000 }
 
 profiles:
   living:

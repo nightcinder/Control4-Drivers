@@ -175,6 +175,18 @@ def test_daylight_own_light_fallback_and_hysteresis(house_config) -> None:
     assert dl.update_on_from_off_timer("living_room", t0 + timedelta(seconds=200), True, True, 0.5) is False
 
 
+def test_shipped_house_yaml_outdoor_estimate_fallback(house_config) -> None:
+    outdoor = house_config.outdoor_estimate
+    assert outdoor is not None and outdoor.dark == 5000 and outdoor.bright == 17000
+    dl = DaylightTracker(house_config)
+    t0 = datetime(2026, 6, 20, 14, 0, tzinfo=HOME_TZ)
+    # No room lux samples: the Open-Meteo estimate must drive the factor, not the sun curve.
+    dl.update_estimate(t0, 7000.0)
+    fac, est, fb = dl.factor("living_room", t0)
+    assert fb is True and est == 7000.0
+    assert fac == pytest.approx((outdoor.bright - 7000.0) / (outdoor.bright - outdoor.dark), abs=0.001)
+
+
 def test_desired_min_on_floor_and_caps(house_config) -> None:
     lt_331 = house_config.lights_by_id[331]
     t = datetime(2026, 6, 20, 14, 0, tzinfo=HOME_TZ)
