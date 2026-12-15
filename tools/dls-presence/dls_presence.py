@@ -340,15 +340,18 @@ def household():
 
 # ---------------------------------------------------------------- freshness
 def set_health(name, ok, poll_s, reason=None):
-    h = _extra_health.setdefault(name, {"last_ok": None, "ok": False, "poll_s": poll_s})
-    h["ok"], h["poll_s"] = ok, poll_s
-    if ok:
-        h["last_ok"] = time.time()
-        h.pop("reason", None)
-    elif reason:
-        h["reason"] = reason
-    else:
-        h.pop("reason", None)
+    # set_health runs in several threads (one per ESPHome device, the robot watcher) while the HTTP thread walks
+    # _extra_health in freshness(); _fresh_lock keeps that walk off a dict that is growing under it.
+    with _fresh_lock:
+        h = _extra_health.setdefault(name, {"last_ok": None, "ok": False, "poll_s": poll_s})
+        h["ok"], h["poll_s"] = ok, poll_s
+        if ok:
+            h["last_ok"] = time.time()
+            h.pop("reason", None)
+        elif reason:
+            h["reason"] = reason
+        else:
+            h.pop("reason", None)
 
 
 def freshness():
@@ -365,7 +368,9 @@ def freshness():
         last = _last_ok[name]
         age = now - (last if last else _started)  # never polled yet: age counts from startup
         out[name] = {"last_ok_age_s": round(age), "poll_s": poll, "ever_ok": last is not None, "stale": age > 3 * poll}
-    for name, h in list(_extra_health.items()):
+    with _fresh_lock:
+        extra = list(_extra_health.items())  # snapshot: set_health adds entries from the ESPHome threads
+    for name, h in extra:
         last = h["last_ok"]
         age = now - (last if last else _started)
         entry = {"last_ok_age_s": round(age), "poll_s": h["poll_s"], "ever_ok": last is not None,
@@ -768,6 +773,9 @@ class EsphomeWatcher:
                 delay = 5
                 while cli.is_connected:
                     self._tell("on_tick", host)
+                    # A push connection has no poll: the liveness ping, not the connect alone, is its freshness.
+                    # Without this stamp /health went stale 180 s after every connect (3 x poll_s, freshness()).
+                    set_health(f"esp:{host}", True, 60)
                     await asyncio.sleep(1)
                 raise ConnectionError("disconnected")
             except Exception as e:
