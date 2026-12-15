@@ -146,7 +146,7 @@ def test_j39_shipped_house_yaml_contains_go_live_values():
     assert raw["rooms"]["living_room"]["hours"] == "sunset-60..23:30"
     assert raw["rooms"]["downstairs_lamps"]["away_lamp"] == {"light": 480, "level": 30, "until": "22:30"}
     assert raw["vacation_jitter"] == "15m"
-    assert "outdoor_estimate" not in raw
+    assert raw["outdoor_estimate"] == {"dark": 5000, "bright": 17000}
     assert all(sensor["host"].startswith("<") and sensor["host"].endswith(">") for sensor in raw["sensors"].values())
     assert raw["profiles"]["bedroom"].get("daylight") is True
     curtain_schedule = {"open_at": "sunrise+5", "close_at": "sunset+10", "glare_threshold": 0.35, "glare_position": 25}
