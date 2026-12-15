@@ -7,6 +7,8 @@ serves a small HTTP JSON API on the LAN.
   python app.py login   one-time email-code login; writes DATA_FILE (mode 600)
   python app.py serve   HTTP API + poller (default)
 
+0.2.5: proactively renew the cloud MQTT session before its ~3 h silent timeout,
+restart on the first map refresh failure if MQTT is stuck, and log real exception text.
 0.2.4: log stdout state transitions (state, mode, error, room, progress/battery
 buckets) once per change; keep HTTP access logs off without hiding errors.
 0.2.3: per-run cleaning mode (vacuum / vac_and_mop / mop). The mode is a
@@ -24,7 +26,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.4"
+VERSION = "0.2.5"
 DATA_FILE = os.environ.get("ROBOROCK_DATA", "/data/roborock.json")
 # Saved fan / water / route codes waiting to be put back after a per-run mode job. Not secret.
 RESTORE_FILE = os.environ.get(
@@ -41,6 +43,9 @@ ROOMS_REFRESH_SECONDS = 600
 MAP_REFRESH_ACTIVE = 15     # seconds between map fetches while the robot is cleaning
 MAP_REFRESH_IDLE = 300      # seconds between map fetches otherwise
 MAP_MAX_AGE = 120           # current_room is null when the cached map is older than this
+MQTT_REFRESH_SECONDS = 9000     # renew cloud MQTT session before its ~3 h silent timeout
+MQTT_RESTART_COOLDOWN = 300     # minimum seconds between failure-triggered MQTT restarts
+MQTT_RECONNECT_WAIT = 15        # max seconds to wait for a 10 s MQTT reconnect before map fetch
 ACTIONS = {"start", "stop", "pause", "dock", "clean_rooms", "set_mode"}
 MODES = ("vacuum", "vac_and_mop", "mop")
 MAX_BODY = 4096
@@ -69,7 +74,7 @@ log = logging.getLogger("roborock-bridge")
 state_lock = threading.Lock()
 STATE = {"state": None, "battery": None, "error": None, "rooms": [],
          "last_success": None, "last_error": None}
-RUNTIME = {"loop": None, "props": None, "wake": None, "device_name": "roborock"}
+RUNTIME = {"loop": None, "props": None, "manager": None, "wake": None, "device_name": "roborock"}
 MAP = {"segment": None, "at": None}  # latest vacuum_room from the parsed map and its fetch time
 RESTORE = {"pending": None}          # {"prev": {codes}, "mode": str, "at": epoch, "seen_active": bool}
 LAST_LOGGED = {"poll": None, "room": None}
@@ -346,6 +351,112 @@ async def load_rooms(props):
             for seg, room in sorted(props.rooms.room_map.items())]
 
 
+def _exc_detail(exc):
+    """Format exception type, truncated message (or args), and __cause__ for logs."""
+    name = type(exc).__name__
+    msg = str(exc).strip()
+    if not msg and getattr(exc, "args", None):
+        msg = ", ".join(repr(a) for a in exc.args if a is not None)
+    if len(msg) > 200:
+        msg = msg[:200] + "..."
+    detail = f"{name}: {msg}" if msg else name
+    cause = getattr(exc, "__cause__", None)
+    if cause is not None:
+        cmsg = str(cause).strip()
+        if len(cmsg) > 100:
+            cmsg = cmsg[:100] + "..."
+        cdetail = f"{type(cause).__name__}: {cmsg}" if cmsg else type(cause).__name__
+        detail = f"{detail} (cause: {cdetail})"
+    return detail
+
+
+def _mqtt_session(manager):
+    """Return python-roborock's underlying MqttSession if present."""
+    return None if manager is None else getattr(manager, "_mqtt_session", None)
+
+
+async def _wait_for_mqtt_connected(session, timeout=MQTT_RECONNECT_WAIT):
+    """Wait briefly for an in-flight MQTT reconnect (10 s backoff) so map fetches don't race it."""
+    deadline = time.monotonic() + timeout
+    while not getattr(session, "connected", True):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(1.0, remaining))
+    return True
+
+
+async def map_step(tracker):
+    """Run one map refresh cycle and return seconds to wait before the next attempt."""
+    props = RUNTIME["props"]
+    session = _mqtt_session(RUNTIME.get("manager"))
+    if session is not tracker["last_session"]:
+        tracker["last_session"] = session
+        tracker["connected_at"] = None
+        tracker["fast_retry_used"] = False
+    if props is None:
+        return 5
+
+    if session is not None and not getattr(session, "connected", True):
+        await _wait_for_mqtt_connected(session)
+    now = time.monotonic()
+    if session is not None and getattr(session, "connected", False):
+        if tracker["connected_at"] is None:
+            tracker["connected_at"] = now
+    else:
+        tracker["connected_at"] = None
+
+    try:
+        await props.map_content.refresh()
+        map_data = props.map_content.map_data
+        segment = getattr(map_data, "vacuum_room", None) if map_data is not None else None
+        with state_lock:
+            MAP["segment"] = segment
+            MAP["at"] = time.time()
+            cleaning = _is_cleaning(STATE["state"])
+            busy = _is_busy(STATE["state"])
+            rooms = list(STATE["rooms"] or [])
+            cur_state = STATE["state"]
+        tracker["fast_retry_used"] = False
+        log_room_transition(segment, rooms, cur_state, device=RUNTIME.get("device_name") or "roborock")
+        now = time.monotonic()
+        if (not busy and session is not None and hasattr(session, "restart")
+                and tracker["connected_at"] is not None
+                and now - tracker["connected_at"] >= MQTT_REFRESH_SECONDS):
+            log.info("renewing MQTT session after %.0f s", now - tracker["connected_at"])
+            try:
+                await session.restart()
+                tracker["connected_at"] = None
+                tracker["last_restart_at"] = now
+            except Exception as exc:  # noqa: BLE001
+                log.warning("MQTT session renewal failed: %s", _exc_detail(exc))
+        return MAP_REFRESH_ACTIVE if cleaning else MAP_REFRESH_IDLE
+    except Exception as exc:  # noqa: BLE001  # map is optional; status keeps working
+        log.warning("map refresh failed: %s", _exc_detail(exc))
+        with state_lock:
+            MAP["segment"] = None
+            cleaning = _is_cleaning(STATE["state"])
+        now = time.monotonic()
+        restarted = False
+        if (session is not None and hasattr(session, "restart")
+                and (tracker["last_restart_at"] is None
+                     or now - tracker["last_restart_at"] >= MQTT_RESTART_COOLDOWN)
+                and getattr(session, "connected", True)):
+            log.info("restarting MQTT session after map refresh failure")
+            try:
+                await session.restart()
+                tracker["connected_at"] = None
+                tracker["last_restart_at"] = now
+                restarted = True
+            except Exception as restart_exc:  # noqa: BLE001
+                log.warning("MQTT session restart failed: %s", _exc_detail(restart_exc))
+        if restarted or (session is not None and not getattr(session, "connected", True)
+                         and not tracker["fast_retry_used"]):
+            tracker["fast_retry_used"] = True
+            return 2
+        return MAP_REFRESH_ACTIVE if cleaning else MAP_REFRESH_IDLE
+
+
 async def map_loop():
     """Refresh the parsed map so current_room tracks the robot.
 
@@ -353,31 +464,9 @@ async def map_loop():
     when it parses the map. The map is fetched every MAP_REFRESH_ACTIVE seconds
     while cleaning and every MAP_REFRESH_IDLE seconds otherwise.
     """
+    tracker = {"last_session": None, "connected_at": None, "last_restart_at": None, "fast_retry_used": False}
     while True:
-        wait = MAP_REFRESH_IDLE
-        props = RUNTIME["props"]
-        if props is None:
-            wait = 5
-        else:
-            try:
-                await props.map_content.refresh()
-                map_data = props.map_content.map_data
-                segment = getattr(map_data, "vacuum_room", None) if map_data is not None else None
-                with state_lock:
-                    MAP["segment"] = segment
-                    MAP["at"] = time.time()
-                    cleaning = _is_cleaning(STATE["state"])
-                    rooms = list(STATE["rooms"] or [])
-                    cur_state = STATE["state"]
-                log_room_transition(segment, rooms, cur_state, device=RUNTIME.get("device_name") or "roborock")
-                if cleaning:
-                    wait = MAP_REFRESH_ACTIVE
-            except Exception as exc:  # map is optional; status keeps working
-                log.warning("map refresh failed: %s", type(exc).__name__)
-                with state_lock:
-                    MAP["segment"] = None
-                    if _is_cleaning(STATE["state"]):
-                        wait = MAP_REFRESH_ACTIVE
+        wait = await map_step(tracker)
         # Sleep in 2 s slices so a clean that starts during an idle sleep
         # triggers an immediate map refresh instead of waiting out the idle wait.
         slept = 0.0
@@ -509,6 +598,7 @@ async def poller(saved):
         try:
             if manager is None:
                 manager = await build_manager(saved)
+                RUNTIME["manager"] = manager
             props, snap = await poll_once(manager)
             RUNTIME["props"] = props
             wait = POLL_ACTIVE if _is_busy(snap["state"]) else POLL_INTERVAL
@@ -532,6 +622,8 @@ async def poller(saved):
             with state_lock:
                 STATE["last_error"] = type(exc).__name__
             wait = POLL_INTERVAL
+            RUNTIME["props"] = None
+            RUNTIME["manager"] = None
             if manager is not None:
                 try:
                     await manager.close()

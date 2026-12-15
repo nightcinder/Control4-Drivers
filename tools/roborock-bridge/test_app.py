@@ -466,5 +466,85 @@ class StateTransitionLoggingTests(unittest.TestCase):
         self.assertIn("400", cm.output[0])
 
 
+class MapRefreshAndMqttTests(unittest.TestCase):
+    def setUp(self):
+        self.tracker = {"last_session": None, "connected_at": None, "last_restart_at": None, "fast_retry_used": False}
+        self.map_content = SimpleNamespace(map_data=SimpleNamespace(vacuum_room=17), refresh=AsyncMock())
+        self.props = SimpleNamespace(map_content=self.map_content)
+        self.session = SimpleNamespace(connected=True, restart=AsyncMock())
+        self.manager = SimpleNamespace(_mqtt_session=self.session)
+        for p in (patch.dict(app.RUNTIME, {"props": self.props, "manager": self.manager, "device_name": "Roborock"}),
+                  patch.dict(app.STATE, {"state": "charging", "rooms": [{"id": 17, "name": "Living room"}]}),
+                  patch.dict(app.MAP, {"segment": None, "at": None}),
+                  patch.dict(app.LAST_LOGGED, {"poll": None, "room": None})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_proactive_mqtt_renewal_defers_while_busy_and_renews_when_idle(self):
+        clock = [100.0]
+        with patch.object(app.time, "monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual(run(app.map_step(self.tracker)), app.MAP_REFRESH_IDLE)
+            self.session.restart.assert_not_awaited()
+
+            clock[0] = 9200.0
+            app.STATE["state"] = "segment_cleaning"
+            self.assertEqual(run(app.map_step(self.tracker)), app.MAP_REFRESH_ACTIVE)
+            self.session.restart.assert_not_awaited()
+
+            clock[0] = 9250.0
+            app.STATE["state"] = "charging"
+            with self.assertLogs(app.log, level="INFO") as cm:
+                self.assertEqual(run(app.map_step(self.tracker)), app.MAP_REFRESH_IDLE)
+            self.session.restart.assert_awaited_once()
+            self.assertTrue(any("renewing MQTT session" in line for line in cm.output))
+            self.assertIsNone(self.tracker["connected_at"])
+
+            # After reconnect, connected_at resets so the next poll does not renew again.
+            clock[0] = 9550.0
+            self.assertEqual(run(app.map_step(self.tracker)), app.MAP_REFRESH_IDLE)
+            self.session.restart.assert_awaited_once()
+            self.assertEqual(self.tracker["connected_at"], 9550.0)
+
+    def test_failure_logs_real_exception_and_restarts_once_within_cooldown(self):
+        class RoborockException(Exception):
+            pass
+
+        exc = RoborockException("Command timed out after 10.0s")
+        exc.__cause__ = TimeoutError()
+        self.map_content.refresh.side_effect = exc
+        app.MAP["segment"] = 17
+        clock = [50.0]
+
+        with patch.object(app.time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertLogs(app.log, level="WARNING") as cm:
+                wait = run(app.map_step(self.tracker))
+            self.assertEqual(wait, 2)
+            self.assertIsNone(app.MAP["segment"])
+            self.session.restart.assert_awaited_once()
+            self.assertIn("RoborockException: Command timed out after 10.0s (cause: TimeoutError)", cm.output[0])
+
+            # Second failure within cooldown does not restart again and backs off to idle interval.
+            clock[0] = 65.0
+            with self.assertLogs(app.log, level="WARNING"):
+                wait = run(app.map_step(self.tracker))
+            self.assertEqual(wait, app.MAP_REFRESH_IDLE)
+            self.session.restart.assert_awaited_once()
+
+    def test_waits_for_in_flight_reconnect_before_refreshing_map(self):
+        self.session.connected = False
+        sleeps = []
+
+        async def fake_sleep(delay):
+            sleeps.append(delay)
+            self.session.connected = True
+
+        with patch.object(app.asyncio, "sleep", side_effect=fake_sleep):
+            wait = run(app.map_step(self.tracker))
+        self.assertEqual(wait, app.MAP_REFRESH_IDLE)
+        self.assertEqual(len(sleeps), 1)
+        self.map_content.refresh.assert_awaited_once()
+        self.assertEqual(app.MAP["segment"], 17)
+
+
 if __name__ == "__main__":
     unittest.main()
