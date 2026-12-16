@@ -277,8 +277,9 @@ def luac_error(data, label, compiler="luac"):
     return f"{label}: " + text.replace(p, label)
 
 
-def check_folder(path, xml_override=None, version_check=True):
+def check_folder(path, xml_override=None, version_check=True, *, overrides=None):
     """Run checks a-j on one driver folder. xml_override replaces the on-disk driver.xml (dry-run bump).
+    overrides maps relative source paths to replacement bytes for a planned build.
     Returns (problems, warnings), both lists of one-line strings."""
     path = os.path.normpath(path)
     name = os.path.basename(path)
@@ -295,6 +296,8 @@ def check_folder(path, xml_override=None, version_check=True):
         fail("file", "expected one *_driver.xml and one *_driver.lua (or driver.xml and driver.lua) at the top level")
         return problems, warnings
     xml_rel, lua_rel = names
+    if overrides:
+        files.update(overrides)
     raw = files[xml_rel]
 
     # S001. the repository is public: no private addresses, personal paths or credentials in a driver folder.
@@ -383,7 +386,7 @@ def check_folder(path, xml_override=None, version_check=True):
 
     # i. the committed package must match the committed source. Compared at HEAD (not the working tree) so an
     # uncommitted edit can still be checked and built; a commit that changes the source without rebuilding fails.
-    if xml_override is None and head is not None:
+    if xml_override is None and not overrides and head is not None:
         head_pkg = head_package_layout(expected)
         if head_pkg is not None:
             if sig(head) != sig(head_pkg):

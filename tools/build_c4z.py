@@ -9,6 +9,8 @@ Before a driver is built, its pre-flight checks run (tools/check_c4z.py). If any
 If the driver's source differs from the existing c4z/<name>.c4z (ignoring <version> and <modified>), <version> is
 bumped to max(XML version, version at git HEAD, version in the c4z) + 1 and <modified> is set to the local time,
 in the same format the file already uses. Unchanged source is not bumped.
+The bump also syncs the Lua version constant, Driver Version default, and documentation header for integer-versioned
+drivers. Semver labels stay hand-managed.
 
 Moen Smart Shower also needs a few files from Control4's public Lua library, drivers-common-public. They are not
 stored in this repo (see README). Point C4_COMMON_PUBLIC at a clone of that library and they are copied in:
@@ -29,7 +31,8 @@ import zipfile
 from datetime import datetime
 
 from check_c4z import (
-    check_folder, head_layout, has_driver_files, layout, load_source, package_layout, script_name, sig, xml_facts,
+    DRIVER_CONST_RE, check_folder, head_layout, has_driver_files, layout, load_source, package_layout, script_name,
+    sig, xml_facts,
 )
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -55,6 +58,14 @@ PACKAGE_NAMES = {
     "unifi-outlet": "UniFi_Outlet",
 }
 REQUIRE_COMMON = re.compile(r"^\s*(?:\w+\s*=\s*)?require\s*\(?\s*['\"]drivers-common-public", re.M)
+PROPERTY_RE = re.compile(r"<property(?:\s[^>]*)?>.*?</property\s*>", re.S)
+VERSION_NAME_RE = re.compile(r"<name>\s*Driver Version\s*</name>")
+DEFAULT_RE = re.compile(r"<default\s*(?:/>|>.*?</default\s*>)|(?=</property\s*>)", re.S)
+DOC_VERSION_RE = re.compile(
+    rb"<!--.*?-->|<table\b[^>]*>.*?</table\s*>|"
+    rb"<(?:h[1-6]|p|header|div)\b[^>]*>\s*Driver\s+version\s+(\d+)\b(?!\.\d)", re.I | re.S,
+)
+DOC_PATH = "www/documentation.html"
 
 
 def format_modified(existing, now):
@@ -75,9 +86,17 @@ def set_tag(text, tag, value):
     return new
 
 
+def sync_version_default(xml, version):
+    for match in PROPERTY_RE.finditer(xml):
+        prop = match[0]
+        if VERSION_NAME_RE.search(prop):
+            updated = DEFAULT_RE.sub(f"<default>{version}</default>", prop, count=1)
+            return xml[:match.start()] + updated + xml[match.end():]
+    return xml
+
+
 def plan_bump(path):
-    """Return ((new_xml_bytes, old_version, new_version, new_modified), None) when the source differs from the
-    existing c4z, else (None, reason)."""
+    """Return ((updated files, summary), None) when source differs from the existing c4z, else (None, reason)."""
     names, files = load_source(path)
     xml_rel, lua_rel = names
     name = os.path.basename(os.path.normpath(path))
@@ -101,7 +120,32 @@ def plan_bump(path):
     text = cur_xml.decode("utf-8")
     text = set_tag(text, "version", new_v)
     text = set_tag(text, "modified", new_mod)
-    return (text.encode("utf-8"), cur_v, new_v, new_mod), None
+    changes = {}
+    summary = [f"<version> {cur_v} -> {new_v}", f"<modified> {new_mod}"]
+
+    lua = files[lua_rel].decode("utf-8", "surrogateescape")
+    const = DRIVER_CONST_RE.search(lua)
+    version = str(new_v)
+    if const and const[1].isdecimal():
+        if const[1] != version:
+            lua = lua[:const.start(1)] + version + lua[const.end(1):]
+            changes[lua_rel] = lua.encode("utf-8", "surrogateescape")
+            summary.append(f"Lua version constant {const[1]} -> {version}")
+
+        updated = sync_version_default(text, version)
+        if updated != text:
+            text = updated
+            summary.append(f"Driver Version default -> {version}")
+
+        doc = files.get(DOC_PATH, b"")
+        # The alternatives without a capture consume comments and tables, including their version history.
+        header = next((match for match in DOC_VERSION_RE.finditer(doc) if match[1]), None)
+        if header and header[1] != version.encode("ascii"):
+            changes[DOC_PATH] = doc[:header.start(1)] + version.encode("ascii") + doc[header.end(1):]
+            summary.append(f"documentation header {header[1].decode('ascii')} -> {version}")
+
+    changes[xml_rel] = text.encode("utf-8")
+    return (changes, ", ".join(summary)), None
 
 
 C4SIM = os.path.join(ROOT, "tools", "c4sim")
@@ -175,27 +219,21 @@ def build(folder, dry_run=False):
         print(f"skip {name}: needs drivers-common-public. Set C4_COMMON_PUBLIC (see this script's header).")
         return False
 
-    # Auto-bump. In a dry run the bumped XML is only handed to the checks in memory.
+    # Check the planned source in memory before writing any changes.
     try:
         bump, why = plan_bump(path)
     except (ValueError, zipfile.BadZipFile) as e:
         print(f"FAIL {name} [b] {e}")
         return False
-    xml_override = None
-    to_write = None
+    changes = {}
     if bump:
-        new_bytes, old_v, new_v, new_mod = bump
+        changes, summary = bump
         if dry_run:
-            print(f"would bump {name}: <version> {old_v} -> {new_v}, <modified> {new_mod}")
-            xml_override = new_bytes
-        else:
-            # Checked in memory first; written to disk only after the checks pass.
-            to_write = bump
-            xml_override = new_bytes
+            print(f"would bump {name}: {summary}")
     else:
         print(f"no bump {name}: {why}")
 
-    problems, warnings = check_folder(path, xml_override=xml_override)
+    problems, warnings = check_folder(path, overrides=changes)
     for line in warnings:
         print(line)
     if problems:
@@ -209,11 +247,11 @@ def build(folder, dry_run=False):
     if not sim_ok:
         print(f"REFUSED {name}: c4sim check failed; nothing written, no c4z built")
         return False
-    if to_write:
-        new_bytes, old_v, new_v, new_mod = to_write
-        with open(xml_path, "wb") as fh:
-            fh.write(new_bytes)
-        print(f"bumped {name}: <version> {old_v} -> {new_v}, <modified> {new_mod}")
+    if changes and not dry_run:
+        for rel, data in changes.items():
+            with open(os.path.join(path, rel), "wb") as fh:
+                fh.write(data)
+        print(f"bumped {name}: {summary}")
 
     out = os.path.join(DIST, PACKAGE_NAMES.get(name, name) + ".c4z")
     if dry_run:
