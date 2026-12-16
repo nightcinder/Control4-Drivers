@@ -189,7 +189,7 @@ WebSocket = require ('drivers-common-public.module.websocket')
 
 -- ===================== Constants ============================
 -- Keep in sync with <version> in driver.xml; shown in the read-only "Driver Version" property
-DRIVER_VERSION = "311"
+DRIVER_VERSION = "312"
 API_BASE_URL       = 'https://www.moen-iot.com'
 API_AUTHENTICATE   = '/v2/authenticate'
 API_CREDENTIALS    = '/v3/credentials'
@@ -473,6 +473,8 @@ end
 
 -- A good poll: the auth chain is complete, so the failure streak is over.
 function ResetAuthFailures ()
+	-- A retry armed by an earlier failure is stale once a poll succeeds.
+	CancelTimer ('MoenAuthRetryTimer')
 	g_authFailCount = 0
 	g_authRejected = false
 	g_cloudMsg = ''
@@ -496,6 +498,8 @@ function StartAuthFlow ()
 		Bridge_Start ()
 		return
 	end
+	-- This flow replaces any pending retry; a second timer would restart it later.
+	CancelTimer ('MoenAuthRetryTimer')
 	g_cloudAuthenticated = false
 	-- The repeating poll cannot work without a token, and its 401 would start a
 	-- second auth flow beside this one. UpdatePollRate restarts it on success.

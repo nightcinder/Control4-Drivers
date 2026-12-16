@@ -20,18 +20,29 @@ end
 -- Record the delay of each named timer instead of running it.
 Delays = {}
 Active = {}
-function SetTimer(name, delay)
+Callbacks = {}
+Timer = {} -- the driver reads Timer[...] for the key LED pacer
+function SetTimer(name, delay, fn)
   Delays[#Delays + 1] = { name = name, seconds = delay / 1000 }
   Active[name] = true
+  Callbacks[name] = fn
 end
 function CancelTimer(name) Active[name] = nil end
+
+-- Advance time past a timer: run its callback only if it is still armed.
+local function fire_timer(name)
+  if not Active[name] then return false end
+  Active[name] = nil
+  Callbacks[name]()
+  return true
+end
 JSON = {
   encode = function(_, value) return JsonEncode(value) end,
   decode = function(_, text) return JsonDecode(text) end,
 }
 
 local function start()
-  Delays, Active = {}, {}
+  Delays, Active, Callbacks = {}, {}, {}
   local ok = sim.load_driver(LUA, {
     xml = XML,
     properties = {
@@ -133,6 +144,19 @@ local function test_first_failure_logged_once()
   t.eq(error_logs(), 2, "a new streak logs its first failure again")
 end
 
+-- A good poll can finish while a retry timer is armed (overlapping polls, or Refresh
+-- during backoff). The stale timer must not later restart the auth flow.
+local function test_good_poll_cancels_pending_retry()
+  start()
+  fail_auth(500)
+  t.ok(Active["MoenAuthRetryTimer"], "retry armed after a failure")
+  sim.call("OnDeviceDetailsResponse", nil, 200, {}, { serial_number = "S", mode = "off", presets = {}, outlets = {} })
+  t.ok(not Active["MoenAuthRetryTimer"], "good poll cancels the pending retry")
+  fire_timer("MoenAuthRetryTimer")
+  t.ok(cloud_status() ~= "Authenticating...", "status not Authenticating after recovery")
+  t.ok(string.find(tostring(cloud_status()), "Authenticated", 1, true), "still authenticated: " .. tostring(cloud_status()))
+end
+
 local function test_no_secrets_in_output()
   start()
   fail_auth(nil, "bad url ?email=" .. URLEncode(EMAIL) .. "&password=" .. URLEncode(TEST_SECRET) .. " " .. TEST_SECRET)
@@ -150,6 +174,7 @@ local cases = {
   test_backoff_schedule,
   test_reset_on_property_change_and_success,
   test_first_failure_logged_once,
+  test_good_poll_cancels_pending_retry,
   test_no_secrets_in_output,
 }
 for _, case in ipairs(cases) do case() end
