@@ -12,7 +12,8 @@ Lessons learned getting custom drivers to update in place in Composer Pro
    original package name. Add an entry for every new driver.
 2. **Bump `<version>` in driver.xml on every release**, and update `<modified>`.
    Composer ignores a package whose XML version is not higher. For integer-versioned drivers, the build syncs the Lua
-   version constant, `Driver Version` default, and documentation header with the XML version. Semver labels stay hand-managed.
+   version constant and `Driver Version` default with the XML version. The documentation sync covers only the
+   "Driver version N" header in `www/documentation.html`. Semver labels stay hand-managed.
 3. **driver.xml must begin directly with `<devicedata>`.**
    No `<?xml ...?>` declaration and no leading comment. Otherwise Composer
    shows "INFO: Unable to find/parse config data file." and the update fails.

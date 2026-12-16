@@ -23,6 +23,7 @@ local function load_if()
     xml = IF_XML,
     deviceId = 100,
     properties = {
+      ["Driver Version"] = "",
       ["Fireplace IP Address"] = "192.0.2.30",
       ["API User ID"] = "user1",
       ["API Key"] = API_KEY,
@@ -39,7 +40,7 @@ end
 
 t.test("intellifire: poll state, FireEventByID transitions, and page hello", function()
   load_if()
-  t.eq(sim._store["Driver Version"], "218", "version bumped to 218")
+  t.eq(sim._store["Driver Version"], sim.prop_types["Driver Version"].default, "Driver Version matches XML")
 
   -- Pump initial poll queued during OnDriverLateInit.
   sim.advance(0)

@@ -1,7 +1,7 @@
 """Regression checks for the c4sim hook in tools/build_c4z.py.
 
 Each case copies tools/ and one small driver into a temp repo, so no real driver file or c4z/ output is touched.
-Run: python tools/c4sim/test_build_hook.py -v   (needs git on PATH for the pre-flight check; lua for the first three cases)
+Run: python tools/c4sim/test_build_hook.py -v   (needs git for preflight and lua for the simulator cases)
 """
 import glob
 import os
@@ -81,6 +81,30 @@ class BuildHookTests(unittest.TestCase):
         self.assertIn("c4sim check failed", r.stdout)
         with open(self.c4z, "rb") as fh:
             self.assertEqual(fh.read(), prior)
+
+    def test_dry_run_simulates_planned_version_repair(self):
+        driver = "haiku-senseme-fan"
+        root = Path(self.tmp)
+        package = root / "c4z" / "Haiku_SenseME_Fan.c4z"
+        shutil.copyfile(Path(REPO) / "c4z" / package.name, package)
+        source = root / "drivers" / driver
+        xml = source / "Haiku_SenseME_Fan_driver.xml"
+        xml_text = xml.read_text()
+        version = ET.fromstring(xml_text).findtext("version")
+        default = f"<default>{version}</default>"
+        self.assertIn(default, xml_text)
+        # Only the proposed bump has matching Lua and XML labels.
+        xml.write_text(xml_text.replace(default, "<default>1</default>", 1))
+        files = [package, *(p for p in source.rglob("*") if p.is_file())]
+        before = [p.read_bytes() for p in files]
+
+        r = subprocess.run([sys.executable, root / "tools" / "build_c4z.py", "--dry-run", driver],
+                           cwd=root, capture_output=True, text=True)
+
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"would bump {driver}: <version> {version} -> {int(version) + 1}", r.stdout)
+        self.assertIn("c4sim tests:", r.stdout)
+        self.assertEqual([p.read_bytes() for p in files], before)
 
     def test_no_lua_skips_smoke_and_still_builds(self):
         git_dir = os.path.dirname(shutil.which("git") or "")

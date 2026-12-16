@@ -9,8 +9,8 @@ Before a driver is built, its pre-flight checks run (tools/check_c4z.py). If any
 If the driver's source differs from the existing c4z/<name>.c4z (ignoring <version> and <modified>), <version> is
 bumped to max(XML version, version at git HEAD, version in the c4z) + 1 and <modified> is set to the local time,
 in the same format the file already uses. Unchanged source is not bumped.
-The bump also syncs the Lua version constant, Driver Version default, and documentation header for integer-versioned
-drivers. Semver labels stay hand-managed.
+For integer-versioned drivers, the bump also syncs the Lua version constant and Driver Version default.
+The documentation sync covers only the "Driver version N" header in www/documentation.html. Semver labels stay hand-managed.
 
 Moen Smart Shower also needs a few files from Control4's public Lua library, drivers-common-public. They are not
 stored in this repo (see README). Point C4_COMMON_PUBLIC at a clone of that library and they are copied in:
@@ -20,13 +20,15 @@ stored in this repo (see README). Point C4_COMMON_PUBLIC at a clone of that libr
 
 Usage:  python3 tools/build_c4z.py [--dry-run] [driver-folder ...]   (no arguments = build everything)
 --dry-run runs the bump plan and all checks and reports what would be bumped and built, writing nothing.
-After the checks, the c4sim smoke and any matching tools/c4sim/tests/<name>_test.lua run; C4SIM_SKIP=1 bypasses them.
+After preflight, c4sim checks the planned driver and runs the full test suite. C4SIM_SKIP=1 bypasses c4sim.
 """
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from datetime import datetime
 
@@ -152,31 +154,50 @@ C4SIM = os.path.join(ROOT, "tools", "c4sim")
 TEST_SUMMARY = re.compile(r"c4sim \S+: (\d+) passed, (\d+) failed")
 
 
-def c4sim_check(name):
-    """Run the c4sim smoke for the driver, then the whole test suite.
-
-    The suite is run rather than only tests/<name>_test.lua because several drivers keep their tests
-    under a group prefix (the DLS tests are dls_*), and a name-based lookup silently skipped them.
-    Returns (ok, lines). Skipped entirely with C4SIM_SKIP=1; skipped with a note when no lua is found.
-    """
+def c4sim_check(path, changes):
+    """Check the driver and whole simulator suite with the planned source."""
     if os.environ.get("C4SIM_SKIP") == "1":
         return True, []
     sys.path.insert(0, C4SIM)
     import run as c4run
     try:
-        c4run.find_lua()
+        lua = c4run.find_lua()
     except SystemExit:
         return True, ["c4sim skipped: lua not found"]
-    runner = os.path.join(C4SIM, "run.py")
-    sm = subprocess.run([sys.executable, runner, "smoke", name], cwd=ROOT, capture_output=True, text=True)
+    # Keep any interpreter path relative to the repo when running from a staged copy.
+    if os.path.dirname(lua):
+        lua = os.path.join(ROOT, lua)
+    name = os.path.basename(os.path.normpath(path))
+    if not changes:
+        return run_c4sim(ROOT, name, lua)
+
+    # Lua tests open drivers by paths relative to the repo, including drivers outside this build.
+    with tempfile.TemporaryDirectory(prefix="c4sim-build-") as root:
+        staged_drivers = os.path.join(root, "drivers")
+        shutil.copytree(DRIVERS, staged_drivers,
+                        ignore=lambda directory, _: [name] if directory == DRIVERS else [])
+        staged_driver = os.path.join(staged_drivers, name)
+        shutil.copytree(path, staged_driver)
+        for rel, data in changes.items():
+            with open(os.path.join(staged_driver, rel), "wb") as fh:
+                fh.write(data)
+        shutil.copytree(C4SIM, os.path.join(root, "tools", "c4sim"))
+        return run_c4sim(root, name, lua)
+
+
+def run_c4sim(root, name, lua):
+    """Run the driver checks and full suite, including tests grouped by subsystem."""
+    runner = os.path.join(root, "tools", "c4sim", "run.py")
+    options = dict(cwd=root, env=dict(os.environ, C4SIM_LUA=lua), capture_output=True, text=True)
+    sm = subprocess.run([sys.executable, runner, "smoke", name], **options)
     out = [l for l in sm.stdout.splitlines() if l.strip()]
     if sm.returncode != 0 or not any(l.startswith("ok ") for l in out):
         return False, ([l for l in out if l.startswith("ERR")] or [f"ERR c4sim smoke failed for {name}"])[:2]
-    cm = subprocess.run([sys.executable, runner, "commands", name], cwd=ROOT, capture_output=True, text=True)
+    cm = subprocess.run([sys.executable, runner, "commands", name], **options)
     cout = [l for l in cm.stdout.splitlines() if l.strip()]
     if cm.returncode != 0:
         return False, ([l for l in cout if l.startswith(("ERR", "FAIL"))] or ["ERR c4sim commands failed for " + name])[:2]
-    pm = subprocess.run([sys.executable, runner, "props", name], cwd=ROOT, capture_output=True, text=True)
+    pm = subprocess.run([sys.executable, runner, "props", name], **options)
     pout = [l for l in pm.stdout.splitlines() if l.strip()]
     if pm.returncode != 0:
         return False, ([l for l in pout if l.startswith(("ERR", "FAIL"))] or ["ERR c4sim props failed for " + name])[:2]
@@ -184,7 +205,7 @@ def c4sim_check(name):
     lines = [f"c4sim smoke: ok {name}" + (f" ({len(warns)} warn)" if warns else "")]
     lines.append("c4sim commands: " + (cout[-1] if cout else "ok"))
     lines.append("c4sim props: " + (pout[-1] if pout else "ok"))
-    tr = subprocess.run([sys.executable, runner, "test", "all"], cwd=ROOT, capture_output=True, text=True)
+    tr = subprocess.run([sys.executable, runner, "test", "all"], **options)
     tout = [l for l in tr.stdout.splitlines() if l.strip()]
     summaries = [m for m in (TEST_SUMMARY.search(l) for l in tout) if m]
     if not summaries:
@@ -241,7 +262,7 @@ def build(folder, dry_run=False):
             print(line)
         print(f"REFUSED {name}: pre-flight check failed; nothing written, no c4z built")
         return False
-    sim_ok, sim_lines = c4sim_check(name)
+    sim_ok, sim_lines = c4sim_check(path, changes)
     for line in sim_lines:
         print(line)
     if not sim_ok:
