@@ -8,6 +8,7 @@ local LGT_XML  = "drivers/haiku-senseme-light/Haiku_SenseME_Light_driver.xml"
 
 local function load_fan(props)
   local p = {
+    ["Driver Version"] = "",
     ["Fan IP Address"] = "192.0.2.10",
     ["Max Fan Speed (0-7)"] = "7",
     ["Poll Interval (seconds)"] = "60",
@@ -54,7 +55,7 @@ end
 
 t.test("haiku fan: bind, query on online, chunked SLIP RX updates fan + light", function()
   load_fan()
-  t.eq(sim._store["Driver Version"], "406", "fan version bumped to 406")
+  t.eq(sim._store["Driver Version"], sim.prop_types["Driver Version"].default, "fan Driver Version matches XML")
 
   sim.call("OnNetworkBindingChanged", 6001, true)
   t.ok(#sim.net.connects >= 1, "NetConnect triggered on bind")
