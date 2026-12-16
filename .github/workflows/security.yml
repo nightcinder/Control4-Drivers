@@ -40,9 +40,30 @@ jobs:
       - name: Scan for secrets
         # Exit 1 means findings; betterleaks also returns 1 for a broken config or
         # a missing path, so the report has to back the exit code before failing.
+        # fetch-depth: 0 leaves every branch in the clone, and an unscoped `git`
+        # scan walks all of them, so one branch's test fixture fails every open
+        # PR. Scan only the commits this event brings, never another branch.
+        # The push range must not start at github.event.before: concurrency
+        # cancels a superseded run, and GitHub keeps one pending run per group,
+        # so a cancelled push A (X..A) would never be scanned by run B (A..B)
+        # and commits X..A on main would be skipped. HEAD is this ref's full
+        # history and cannot lose a commit that way.
+        # pull_request stays a base..HEAD range: the PR's own commits only.
+        # If the base sha is empty the range falls back to HEAD, which is the
+        # full history of this ref and still no other branch.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
+          set -euo pipefail
+          log_opts="HEAD"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            log_opts="${PR_BASE_SHA}..HEAD"
+          fi
+          echo "scanning commits: $log_opts"
           set +e
           "$RUNNER_TEMP/betterleaks/betterleaks" git . -c .betterleaks.toml --no-banner --redact \
+            --log-opts="$log_opts" \
             --report-format json --report-path betterleaks.json
           rc=$?
           set -e
