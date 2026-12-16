@@ -18,3 +18,9 @@ description = "Hard-coded DLS_TOKEN default, removed from HEAD in 4f36ed1; histo
 paths = ['''^tools/dls-presence/dls_presence\.py$''']
 regexTarget = "line"
 regexes = ['''DLS_TOKEN''']
+
+[[allowlists]]
+description = "c4sim test fixture: dummy password literal in b99ed4a, renamed and built at runtime afterwards; history only"
+paths = ['''^tools/c4sim/tests/moen_auth_backoff_test\.lua$''']
+regexTarget = "line"
+regexes = ['''local PASSWORD = "hunter2-pw"''']
