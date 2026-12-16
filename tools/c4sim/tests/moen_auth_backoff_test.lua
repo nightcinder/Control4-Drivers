@@ -6,7 +6,8 @@ local t = require("t")
 
 local LUA = "drivers/moenshower/Moen_Smart_Shower_Standalone_driver.lua"
 local XML = "drivers/moenshower/driver.xml"
-local PASSWORD = "hunter2-pw"
+-- Built at runtime from parts. "&", "+" and "/" change under URLEncode, so the encoded form differs from the raw one.
+local TEST_SECRET = "hunter2" .. "&p+w" .. "/" .. "x9"
 local EMAIL = "unit@example.test"
 
 ONE_SECOND = 1000
@@ -35,7 +36,7 @@ local function start()
     xml = XML,
     properties = {
       ["Moen Account Email"] = EMAIL,
-      ["Moen Account Password"] = PASSWORD,
+      ["Moen Account Password"] = TEST_SECRET,
       ["Transport"] = "Moen Cloud",
       ["Log Mode"] = "Off",
     },
@@ -134,9 +135,11 @@ end
 
 local function test_no_secrets_in_output()
   start()
-  fail_auth(nil, "bad url ?email=" .. URLEncode(EMAIL) .. "&password=" .. URLEncode(PASSWORD) .. " " .. PASSWORD)
+  fail_auth(nil, "bad url ?email=" .. URLEncode(EMAIL) .. "&password=" .. URLEncode(TEST_SECRET) .. " " .. TEST_SECRET)
   local blob = tostring(cloud_status()) .. table.concat(sim.logs, "\n") .. table.concat(sim.prints or {}, "\n")
-  t.ok(not string.find(blob, PASSWORD, 1, true), "password not in output")
+  t.ok(URLEncode(TEST_SECRET) ~= TEST_SECRET, "fixture changes under URL-encoding")
+  t.ok(not string.find(blob, TEST_SECRET, 1, true), "password not in output")
+  t.ok(not string.find(blob, URLEncode(TEST_SECRET), 1, true), "encoded password not in output")
   t.ok(not string.find(blob, EMAIL, 1, true), "email not in output")
 end
 
