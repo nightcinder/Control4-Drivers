@@ -24,7 +24,7 @@
 <body>
 
 <h1>Moen Smart Shower (U by Moen)</h1>
-<p class="sub">Driver version 301 &middot; unofficial driver, not affiliated with Moen, Fortune Brands or Control4</p>
+<p class="sub">Driver version 311 &middot; unofficial driver, not affiliated with Moen, Fortune Brands or Control4</p>
 
 <p>Controls a U by Moen digital shower valve from Control4. The driver signs in to the Moen cloud with the homeowner's
 U by Moen account, reads the shower's state, and sends commands over Moen's real-time channel. It runs entirely on the
@@ -205,7 +205,7 @@ while running, an event can arrive up to about 4 s after the change.</p>
 <table>
   <tr><th>Problem</th><th>What to do</th></tr>
   <tr><td>No Shower tile in Navigator</td><td>Check the room's Navigator settings in Composer, then refresh Navigators. The package must be named exactly <code>moenshower.c4z</code>; Navigator hides the tile if the page can't be found.</td></tr>
-  <tr><td>Page shows "Can't reach the shower"</td><td>Check Cloud Status and Pusher Status. A wrong password shows as an authenticate error and retries every 15 s.</td></tr>
+  <tr><td>Page shows "Can't reach the shower"</td><td>Check Cloud Status and Pusher Status. A wrong password shows in Cloud Status as <i>Moen rejected the login (404): check email/password</i> (or 401/403). The driver retries after 15 s, then 30 s, 60 s and so on, up to every 15 min (every 30 min after a rejected login). Changing the email or password, or a good poll, restarts the schedule. The first failure is written to the Lua tab and the error log even with Log Mode Off; later retries follow Log Mode.</td></tr>
   <tr><td>Page looks out of date after an update</td><td>Web Page Status says <i>PAGE IS STALE</i>. Close the Control4 app completely and reopen it.</td></tr>
   <tr><td>Page says "Connecting" forever</td><td>Set Log Mode to Print, reopen the page, and check the Lua tab for <code>UI_HELLO</code>. If it never appears, the page isn't reaching the driver.</td></tr>
   <tr><td>A key does nothing</td><td>Set Log Mode to Print and tap it. The Lua tab says why (for example, another preset is running, or the preset position doesn't exist).</td></tr>
@@ -217,6 +217,7 @@ while running, an event can arrive up to about 4 s after the change.</p>
 <h2>Version history</h2>
 <table>
   <tr><th>Version</th><th>Changes</th></tr>
+  <tr><td>311</td><td>Cloud Status always shows a failed Moen login (for example <i>Moen rejected the login (404): check email/password</i>) and a later poll no longer overwrites it. Login retries back off from 15 s to 15 min (30 min after a rejected login) instead of every 15 s. The first failure of a streak is logged even with Log Mode Off.</td></tr>
   <tr><td>301</td><td>Keypad Preset Keys 1&ndash;4 and Shower Key with LED status; Keypad Pause When Ready; this documentation.</td></tr>
   <tr><td>300</td><td>Shower tile and page in Navigator (replaces the thermostat device); variables and events; faster checks while running. New package name moenshower.c4z.</td></tr>
   <tr><td>200&ndash;204</td><td>Thermostat device with Extras buttons.</td></tr>
