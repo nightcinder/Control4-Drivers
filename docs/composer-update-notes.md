@@ -11,8 +11,9 @@ Lessons learned getting custom drivers to update in place in Composer Pro
    `tools/build_c4z.py` keeps a `PACKAGE_NAMES` map from driver folder to the
    original package name. Add an entry for every new driver.
 2. **Bump `<version>` in driver.xml on every release**, and update `<modified>`.
-   Composer ignores a package whose XML version is not higher. The Lua
-   `VERSION` / `DRIVER_VERSION` constant is separate; keep them aligned.
+   Composer ignores a package whose XML version is not higher. For integer-versioned drivers, the build syncs the Lua
+   version constant and `Driver Version` default with the XML version. The documentation sync covers only the
+   "Driver version N" header in `www/documentation.html`. Semver labels stay hand-managed.
 3. **driver.xml must begin directly with `<devicedata>`.**
    No `<?xml ...?>` declaration and no leading comment. Otherwise Composer
    shows "INFO: Unable to find/parse config data file." and the update fails.
