@@ -961,6 +961,7 @@ class PollDirector(FakeDirector):
     vars: dict = {}
     fail_items: set = set()
     asked: list = []
+    hold: dict = {}  # test hook: item -> asyncio.Event; the call answers the snapshot taken before the wait
 
     async def get_all_item_info(self):
         self._check()
@@ -971,13 +972,17 @@ class PollDirector(FakeDirector):
         PollDirector.asked.append(item_id)
         if item_id in PollDirector.fail_items:
             raise ValueError("boom")
-        return [dict(v) for v in PollDirector.vars.get(item_id, [])]
+        snap = [dict(v) for v in PollDirector.vars.get(item_id, [])]
+        if item_id in PollDirector.hold:
+            await PollDirector.hold[item_id].wait()
+        return snap
 
 
 def make_poll_bridge(loki_url="", **kw):
     FakeAccount.calls = 0
     PollDirector.asked = []
     PollDirector.fail_items = set()
+    PollDirector.hold = {}
     PollDirector.vars = {
         10: [{"varName": "LIGHT_LEVEL", "value": 0}],
         483: [{"varName": "HEARTBEAT", "value": "2026-12-06T15:52:51"}, {"varName": "PRESENCE", "value": "HOME"}],
@@ -1162,3 +1167,54 @@ async def test_change_sent_on_websocket_and_seen_by_poll_is_emitted_once():
     await cb(483, {"iddevice": 483, "data": [{"varName": "HEARTBEAT", "value": "C"}]})  # repeat
     assert drain(q) == []
     await bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_read_in_flight_cannot_emit_older_value_after_websocket_value():
+    """Fails on 11dd305: the websocket value B is emitted and sets the baseline to B; the read that
+    was already in flight then returns the older A, emits it after B, and sets the baseline back
+    to A, so the next poll emits B again. 0.1.11: the read skips HEARTBEAT (B arrived during its
+    call), so only B is emitted and the baseline stays B."""
+    bridge = make_poll_bridge(fast_read_s=0)
+    await bridge.login()
+    q = bridge.subscribe()
+    await bridge.poll_once()  # baseline: HEARTBEAT = 2026-12-06T15:52:51
+    PollDirector.vars[483][0]["value"] = "A"
+    gate = asyncio.Event()
+    PollDirector.hold[483] = gate
+    read = asyncio.create_task(bridge._read_item(483))
+    await asyncio.sleep(0.05)  # the read has taken its snapshot (A) and waits on the gate
+    PollDirector.vars[483][0]["value"] = "B"
+    cb = FakeWebsocket.last.callbacks[483]
+    ws = asyncio.create_task(cb(483, {"iddevice": 483, "data": [{"varName": "HEARTBEAT", "value": "B"}]}))
+    await asyncio.sleep(0.05)
+    assert ws.done()  # the websocket value does not wait behind the read's Director call
+    gate.set()
+    PollDirector.hold.clear()
+    await asyncio.gather(read, ws)
+    assert drain(q) == [{"item": 483, "var": "HEARTBEAT", "value": "B"}]  # never the older A
+    assert await bridge.poll_once() == 0  # the baseline is B: nothing is emitted again
+    assert drain(q) == []
+    await bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_fast_read_clears_pending_and_stop_leaves_no_fast_task():
+    """Fails on 11dd305: a fast read cancelled while it sleeps leaves its item pending forever, and
+    a websocket event after stop() starts a read that stop() never cancels."""
+    bridge = make_poll_bridge(fast_read_s=10)  # long window: the read is still sleeping
+    await bridge.login()
+    await bridge.poll_once()
+    cb = FakeWebsocket.last.callbacks[483]
+    msg = {"iddevice": 483, "data": {"evtName": "UPDATE_PROPERTY"}}
+    await cb(483, msg)
+    (task,) = bridge._fast_tasks
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert 483 not in bridge._fast_pending
+    await cb(483, msg)  # the next event schedules a new read
+    assert len(bridge._fast_tasks) == 1
+    await bridge.stop()
+    assert bridge._fast_tasks == set()
+    await cb(483, msg)  # after stop(): no read is scheduled
+    assert bridge._fast_tasks == set()

@@ -41,7 +41,10 @@ name, the command and the outcome (0.1.7), so a light that changes by itself can
      event; further events in that window are absorbed. Poll and read share one diff path and a
      per-item lock. A variable value carried on the websocket for a polled driver item updates
      the same baseline, so a change seen by both paths is emitted once; a repeated identical
-     value on such an item is no longer emitted. Items that are not polled are unchanged.
+     value on such an item is no longer emitted. A read whose Director call is still running when
+     a websocket value for a variable arrives skips that variable: the websocket value is newer,
+     and its own fast read follows. Items that are not polled are unchanged. stop() refuses new
+     fast reads and cancels the ones still running.
      The poll stays as the safety net for changes with no websocket event.
 aiohttp access logging is off because /ws accepts ?token= in the query string.
 """
@@ -179,8 +182,11 @@ class Bridge:
         self._parent_of: dict[int, int] = {}
         # 0.1.11: websocket-triggered reads (see module docstring)
         self._fast_read_s = fast_read_s
-        self._fast_pending: set[int] = set()
+        self._fast_pending: dict[int, asyncio.Task] = {}  # item -> the read task waiting for it
         self._fast_tasks: set[asyncio.Task] = set()
+        self._stopping = False  # set by stop(): no fast read is scheduled after it
+        self._ws_clock = 0  # 0.1.11: counts websocket values of polled items
+        self._ws_seen_at: dict[tuple[int, str], int] = {}  # (item, var) -> clock of its last websocket value
         self.fast_reads = 0
         self.poll_events = 0
         self.poll_cycles = 0
@@ -318,6 +324,12 @@ class Bridge:
                 # 0.1.11: a value of a polled driver item goes through the poll baseline, so the
                 # same change is emitted once whichever path sees it first.
                 if self._poll_s > 0 and device_id in self._poll_id_set and event["var"] not in self._poll_skip_vars:
+                    # 0.1.11: stamp the value so a read whose Director call is still running skips
+                    # this variable (see _read_item). No lock here: the socket reader runs this
+                    # callback, and a read holding the item lock can wait on the reader (_call ->
+                    # _connect_websocket), which would deadlock.
+                    self._ws_clock += 1
+                    self._ws_seen_at[(device_id, event["var"])] = self._ws_clock
                     if not self._note_value(device_id, event["var"], event["value"]):
                         continue
                 if not self._emit(event):
@@ -387,11 +399,14 @@ class Bridge:
 
     async def _read_item(self, iid: int) -> int:
         """Read the variables of one driver item and emit what changed. Reads of one item are
-        serialized, so a late read cannot emit an older value after a newer one. Returns the
-        number of events emitted. Raises on a Director error (the caller decides)."""
+        serialized. A variable that got a websocket value while this read's Director call was
+        running is skipped: that value is newer than the snapshot, and the fast read it scheduled
+        re-reads the variable. So a late read cannot emit or set an older value after a newer
+        one. Returns the number of events emitted. Raises on a Director error (the caller decides)."""
         async with self._poll_locks.setdefault(iid, asyncio.Lock()):
             if iid not in self._poll_id_set:
                 return 0  # removed from the Director since it was scheduled
+            clock0 = self._ws_clock
             rows = await self._call(lambda d, i=iid: d.get_item_variables(i))
             first = iid not in self._poll_seen
             self._poll_seen.add(iid)
@@ -400,6 +415,8 @@ class Bridge:
                 name = row.get("varName", row.get("name"))
                 if not isinstance(name, str) or not name or name in self._poll_skip_vars:
                     continue
+                if self._ws_seen_at.get((iid, name), 0) > clock0:
+                    continue  # 0.1.11: a websocket value arrived during this call
                 value = _undef(row.get("value"))
                 changed = self._note_value(iid, name, value)
                 shown = self._poll_cut(value)
@@ -416,20 +433,32 @@ class Bridge:
     def _schedule_fast_read(self, device_id: int) -> None:
         """0.1.11: a websocket event from a polled driver, or from an item whose parent is one,
         reads that driver's variables once, FAST_READ_S after the first event of the window."""
-        if self._poll_s <= 0 or self._fast_read_s <= 0 or not self._poll_id_set:
+        if self._poll_s <= 0 or self._fast_read_s <= 0 or not self._poll_id_set or self._stopping:
             return
         targets = {device_id, self._parent_of.get(device_id)} & self._poll_id_set
         for iid in targets:
             if iid in self._fast_pending:
                 continue
-            self._fast_pending.add(iid)
             task = asyncio.get_running_loop().create_task(self._fast_read(iid))
+            self._fast_pending[iid] = task
             self._fast_tasks.add(task)
-            task.add_done_callback(self._fast_tasks.discard)
+            # Runs however the task ends. A task cancelled before its first step never runs its
+            # body, so a finally inside _fast_read would not clear the pending entry.
+            task.add_done_callback(lambda t, i=iid: self._fast_done(i, t))
+
+    def _fast_unpend(self, iid: int, task: asyncio.Task) -> None:
+        """Drop the pending entry of iid only if it still belongs to task (a newer read may own it)."""
+        if self._fast_pending.get(iid) is task:
+            del self._fast_pending[iid]
+
+    def _fast_done(self, iid: int, task: asyncio.Task) -> None:
+        self._fast_tasks.discard(task)
+        self._fast_unpend(iid, task)
 
     async def _fast_read(self, iid: int) -> None:
         await asyncio.sleep(self._fast_read_s)
-        self._fast_pending.discard(iid)
+        # Clear pending before the read: an event during the read must schedule a new read.
+        self._fast_unpend(iid, asyncio.current_task())
         try:
             await self._read_item(iid)
             self.fast_reads += 1
@@ -616,6 +645,8 @@ class Bridge:
             log.info("loki event sink on (job=control4-events)")
 
     async def stop(self) -> None:
+        # First: no new fast read from here on, so the task list below is complete.
+        self._stopping = True
         pending = self._tasks + list(self._fast_tasks)
         for t in pending:
             t.cancel()
