@@ -34,6 +34,15 @@ name, the command and the outcome (0.1.7), so a light that changes by itself can
      every reconnect failed with InvalidUrlClientError; REST failed the same way and the variable
      poller never finished a pass. A blank or missing C4_HOST now falls back to the documented
      address, and create_app refuses to build a bridge with no host at all.
+0.1.11: websocket-triggered reads. A change that flips and flips back inside one poll interval
+     (0 -> 1 -> 0 in 26 s on the shower driver) was lost: the poll only sees the value at its
+     pass. Now a websocket event from a driver item, or from an item whose parentId is that
+     driver (a proxy), reads the driver's variables once, FAST_READ_S (1 s) after the first
+     event; further events in that window are absorbed. Poll and read share one diff path and a
+     per-item lock. A variable value carried on the websocket for a polled driver item updates
+     the same baseline, so a change seen by both paths is emitted once; a repeated identical
+     value on such an item is no longer emitted. Items that are not polled are unchanged.
+     The poll stays as the safety net for changes with no websocket event.
 aiohttp access logging is off because /ws accepts ?token= in the query string.
 """
 from __future__ import annotations
@@ -52,7 +61,7 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-VERSION = "0.1.10"
+VERSION = "0.1.11"
 log = logging.getLogger("c4-bridge")
 
 # The Director address used when C4_HOST is unset or blank (the compose passes ${C4_HOST:-}).
@@ -76,6 +85,7 @@ LOKI_LAST_VALUES_MAX = 50000
 POLL_S = 30.0
 POLL_SKIP_VARS = frozenset({"UI_ART"})
 POLL_VALUE_MAX = 1000
+FAST_READ_S = 1.0  # 0.1.11: one driver read per window after a websocket event (0 = off)
 LABEL_BAD_RE = re.compile(r"[^A-Za-z0-9_ .:/-]")
 NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 CATEGORY_RE = re.compile(r"^[a-z_]{1,32}$")
@@ -124,6 +134,7 @@ class Bridge:
         poll_s: float = POLL_S,
         poll_skip_vars: frozenset[str] | set[str] = POLL_SKIP_VARS,
         poll_value_max: int = POLL_VALUE_MAX,
+        fast_read_s: float = FAST_READ_S,
     ) -> None:
         if account_factory is None or director_factory is None or websocket_factory is None:
             from pyControl4.account import C4Account
@@ -161,8 +172,16 @@ class Bridge:
         self._poll_skip_vars = frozenset(poll_skip_vars)
         self._poll_value_max = poll_value_max
         self._poll_ids: list[int] = []
+        self._poll_id_set: set[int] = set()
         self._poll_values: dict[tuple[int, str], Any] = {}
         self._poll_seen: set[int] = set()
+        self._poll_locks: dict[int, asyncio.Lock] = {}
+        self._parent_of: dict[int, int] = {}
+        # 0.1.11: websocket-triggered reads (see module docstring)
+        self._fast_read_s = fast_read_s
+        self._fast_pending: set[int] = set()
+        self._fast_tasks: set[asyncio.Task] = set()
+        self.fast_reads = 0
         self.poll_events = 0
         self.poll_cycles = 0
         self.poll_errors = 0
@@ -296,10 +315,16 @@ class Bridge:
     async def _on_event(self, device_id: int, message: Any) -> None:
         try:
             for event in parse_event(device_id, message):
+                # 0.1.11: a value of a polled driver item goes through the poll baseline, so the
+                # same change is emitted once whichever path sees it first.
+                if self._poll_s > 0 and device_id in self._poll_id_set and event["var"] not in self._poll_skip_vars:
+                    if not self._note_value(device_id, event["var"], event["value"]):
+                        continue
                 if not self._emit(event):
                     log.debug("unserializable websocket event for item %s: %s", device_id, _truncate_payload(message))
         except Exception:
             log.debug("websocket event handler error for item %s: %s", device_id, _truncate_payload(message))
+        self._schedule_fast_read(device_id)
 
     def _emit(self, event: dict) -> bool:
         """Send one {"item","var","value"} event to /ws subscribers and the Loki sink.
@@ -334,7 +359,7 @@ class Bridge:
         emitted = 0
         for iid in ids:
             try:
-                rows = await self._call(lambda d, i=iid: d.get_item_variables(i))
+                emitted += await self._read_item(iid)
             except DirectorDown:
                 raise
             except asyncio.CancelledError:
@@ -342,26 +367,6 @@ class Bridge:
             except Exception:  # noqa: BLE001 - one bad item must not stop the pass
                 self.poll_errors += 1
                 continue
-            first = iid not in self._poll_seen
-            self._poll_seen.add(iid)
-            for row in rows:
-                name = row.get("varName", row.get("name"))
-                if not isinstance(name, str) or not name or name in self._poll_skip_vars:
-                    continue
-                key = (iid, name)
-                value = _undef(row.get("value"))
-                had = key in self._poll_values
-                changed = had and not _same(self._poll_values[key], value)
-                self._poll_values[key] = value
-                shown = self._poll_cut(value)
-                if first:
-                    if len(self._last_values) < LOKI_LAST_VALUES_MAX:
-                        self._last_values.setdefault(key, shown)  # so the first change has "old"
-                    continue
-                if had and not changed:
-                    continue
-                if self._emit({"item": iid, "var": name, "value": shown}):
-                    emitted += 1
         gone = set(self._poll_seen) - set(ids)
         if gone:
             self._poll_seen -= gone
@@ -370,6 +375,70 @@ class Bridge:
         self.poll_cycles += 1
         self.poll_events += emitted
         return emitted
+
+    def _note_value(self, iid: int, name: str, value: Any) -> bool:
+        """Record value as the baseline of (item, variable). True when it is a change to emit:
+        a new variable, or a value that differs from the baseline (same type, see _same)."""
+        key = (iid, name)
+        had = key in self._poll_values
+        same = had and _same(self._poll_values[key], value)
+        self._poll_values[key] = value
+        return not same
+
+    async def _read_item(self, iid: int) -> int:
+        """Read the variables of one driver item and emit what changed. Reads of one item are
+        serialized, so a late read cannot emit an older value after a newer one. Returns the
+        number of events emitted. Raises on a Director error (the caller decides)."""
+        async with self._poll_locks.setdefault(iid, asyncio.Lock()):
+            if iid not in self._poll_id_set:
+                return 0  # removed from the Director since it was scheduled
+            rows = await self._call(lambda d, i=iid: d.get_item_variables(i))
+            first = iid not in self._poll_seen
+            self._poll_seen.add(iid)
+            emitted = 0
+            for row in rows:
+                name = row.get("varName", row.get("name"))
+                if not isinstance(name, str) or not name or name in self._poll_skip_vars:
+                    continue
+                value = _undef(row.get("value"))
+                changed = self._note_value(iid, name, value)
+                shown = self._poll_cut(value)
+                if first:
+                    if len(self._last_values) < LOKI_LAST_VALUES_MAX:
+                        self._last_values.setdefault((iid, name), shown)  # so the first change has "old"
+                    continue
+                if not changed:
+                    continue
+                if self._emit({"item": iid, "var": name, "value": shown}):
+                    emitted += 1
+            return emitted
+
+    def _schedule_fast_read(self, device_id: int) -> None:
+        """0.1.11: a websocket event from a polled driver, or from an item whose parent is one,
+        reads that driver's variables once, FAST_READ_S after the first event of the window."""
+        if self._poll_s <= 0 or self._fast_read_s <= 0 or not self._poll_id_set:
+            return
+        targets = {device_id, self._parent_of.get(device_id)} & self._poll_id_set
+        for iid in targets:
+            if iid in self._fast_pending:
+                continue
+            self._fast_pending.add(iid)
+            task = asyncio.get_running_loop().create_task(self._fast_read(iid))
+            self._fast_tasks.add(task)
+            task.add_done_callback(self._fast_tasks.discard)
+
+    async def _fast_read(self, iid: int) -> None:
+        await asyncio.sleep(self._fast_read_s)
+        self._fast_pending.discard(iid)
+        try:
+            await self._read_item(iid)
+            self.fast_reads += 1
+        except DirectorDown:
+            pass  # the poll loop covers it on its next pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - a read error must not end the task silently
+            self.poll_errors += 1
 
     async def _poll_loop(self) -> None:
         """Poll driver variables every poll_s seconds. Never raises."""
@@ -547,9 +616,10 @@ class Bridge:
             log.info("loki event sink on (job=control4-events)")
 
     async def stop(self) -> None:
-        for t in self._tasks:
+        pending = self._tasks + list(self._fast_tasks)
+        for t in pending:
             t.cancel()
-        for t in self._tasks:
+        for t in pending:
             try:
                 await t
             except (asyncio.CancelledError, Exception):
@@ -601,6 +671,10 @@ class Bridge:
         raw = await self._call(lambda d: d.get_all_item_info(), relogin=relogin)
         items = [normalize_item(r) for r in raw]
         self._poll_ids = [int(r["id"]) for r in raw if _is_driver(r)]
+        self._poll_id_set = set(self._poll_ids)
+        self._parent_of = {
+            it["id"]: int(it["parent"]) for it in items if str(it.get("parent") or "").isdigit()
+        }
         self._items_cache = (now, items)
         self.director_ok = True
         return items
