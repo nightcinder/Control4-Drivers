@@ -36,9 +36,10 @@ def test_transition_table_rows(house_config) -> None:
         *sensor_baseline("bar_epp"),
     ])
 
-    # 1. walk_in (living 2000 ms, priority=True)
+    # 1. walk_in (living profile fade_in, priority=True)
+    walk_in_ms = int(house_config.profiles["living"].fade_in.total_seconds() * 1000)
     cmds = b.step(t0 + timedelta(seconds=1), [SensorEvent("bar_epp", occupancy=True, pir=True)])
-    assert cmds and all(c.transition == "walk_in" and c.fade_ms == 2000 and c.priority for c in cmds)
+    assert cmds and all(c.transition == "walk_in" and c.fade_ms == walk_in_ms and c.priority for c in cmds)
     for c in cmds:
         b.step(t0 + timedelta(seconds=1), [LightReportEvent(_lutron_rep(c.light_id, c.value, t0 + timedelta(seconds=1)))])
 

@@ -295,9 +295,10 @@ def test_F15_SOL5a_presence_with_home_edge_is_a_walk_in(jcfg, tmp_path):
     safe_run(r, "17:36")
     v = J.check_s1(r)
     first = [e for e in r.cmds(None, "17:35", "17:35:01", kind="SET") if e.cmd.light_id in LIVING]
-    bad = [e for e in first if not e.cmd.priority or e.cmd.fade_ms != 2000]
+    walk_in_ms = int(jcfg.profiles["living"].fade_in.total_seconds() * 1000)
+    bad = [e for e in first if not e.cmd.priority or e.cmd.fade_ms != walk_in_ms]
     if v or not first or bad:
-        fail("walk-in swallowed by arrival (expect priority lane, 2 s fade_in): " + "; ".join(v), r, None, "17:35", "17:36")
+        fail("walk-in swallowed by arrival (expect priority lane, living fade_in): " + "; ".join(v), r, None, "17:35", "17:36")
 
 
 def test_F16_OPUS10_priority_table_grace_restore_beats_arrival(jcfg, tmp_path):
