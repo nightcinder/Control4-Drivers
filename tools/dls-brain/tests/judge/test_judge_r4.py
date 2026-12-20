@@ -252,8 +252,8 @@ def test_R4_10_err_off_is_handled_as_automation_off(cfg6, tmp_path):
 # ------------------------------------------------------------- R4-11 ERR BUSY twice (M5)
 def test_R4_11_refused_command_is_not_read_as_a_hand(cfg6, tmp_path):
     """Spec v7 9.1 (M5). The actuator sends a periodic SNAP every 60 s. A person
-    is in the living room 20:45-22:00; the room empties and its vacancy fade
-    (about 22:20) to 331 is answered `ERR BUSY`, and so is the retry: the
+    is in the living room 20:45-22:20; the room empties and its vacancy fade
+    (at once, 22:20; no off delay since 2026-12-20) to 331 is answered `ERR BUSY`, and so is the retry: the
     command never reaches the light, which stays at about 32. Nobody touched
     it. The brain resets 331's last command to "ours at 32", so the next
     periodic SNAP is not a hand-on in a vacant room, and the vacancy rule sends
@@ -261,7 +261,7 @@ def test_R4_11_refused_command_is_not_read_as_a_hand(cfg6, tmp_path):
     (A one-point drift refused BUSY would be invisible: the 1-point Lutron
     tolerance makes the real level ours anyway.)"""
     r = rig_at(cfg6, DEC2, "20:40", tmp_path, acks=True, periodic_snap_s=60)
-    r.person("living_room", "20:45", "22:00", s1=False)
+    r.person("living_room", "20:45", "22:20", s1=False)
     r.call("22:19", lambda: r.act.busy_next(331, 2))
     safe_run(r, "22:30")
     v = []

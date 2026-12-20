@@ -88,7 +88,8 @@ def assumed_bedroom(data: dict[str, Any]) -> None:
 
 
 # Spec v5 section 10 keys that a stage-1 loader may not know yet.
-V5_PROFILE_KEYS = {"living": {"off_delay_night": "3m"}}
+# 2026-12-20: the house sets no off delay any more (standard room logic), so no profile keys are added.
+V5_PROFILE_KEYS: dict[str, dict[str, str]] = {}
 
 
 def judge_config(mutate=None, v5: bool = True) -> HouseConfig:

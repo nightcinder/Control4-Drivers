@@ -121,38 +121,25 @@ def test_scenario_december_workday(house_config, tmp_path: Path, december_workda
         (10, 21, 30, 0, "robot_off"),
     ]
 
-    # Dinner scene at 18:30, stays held through 18:32..19:00 kitchen break (off_delay_held = 60m)
-    # The sensor clears at 23:45, inside the night window (from 23:30): spec v5/v6
-    # off_delay_night 3 min, so vacant at 23:48 (was 00:05 with the 20 min delay).
+    # No off delay (2026-12-20): the 18:32 kitchen break empties the room at once, even with the Dinner scene
+    # held, and the 23:45 night clear does too. Each starts the 60 s vacancy fade in the same minute.
     lr_vacant_times = [tr.time for tr in res.occupancy_transitions if tr.room_id == "living_room" and tr.new_state == "vacant"]
-    assert lr_vacant_times == [datetime(2026, 12, 2, 23, 48, tzinfo=HOME_TZ)]
+    assert lr_vacant_times == [
+        datetime(2026, 12, 2, 18, 32, tzinfo=HOME_TZ),
+        datetime(2026, 12, 2, 23, 45, tzinfo=HOME_TZ),
+    ]
+    for vacant_at in lr_vacant_times:
+        assert {
+            (e.command.light_id, e.command.value, e.command.fade_ms, e.command.transition)
+            for e in res.commands if e.room_id == "living_room" and e.time == vacant_at
+        } == {(lid, 0, 60_000, "vacancy") for lid in (331, 333, 335)}
 
     # Downstairs lamps fade to 0 by midnight
     min_midnight = next(m for m in res.minutes if m.time == datetime(2026, 12, 3, 0, 0, tzinfo=HOME_TZ))
     assert min_midnight.levels[478] == 0 and min_midnight.levels[476] == 0
 
-    # OR16: leave the room empty after the 18:32 release to see the full held delay.
-    no_return = _load_scenario("december_workday")
-    no_return["duration_hours"] = 20
-    no_return["events"] = [
-        event for event in no_return["events"]
-        if not (event["at"] == "19:00" and event.get("sensor_id") == "bar_epp")
-    ]
     restart = datetime(2026, 12, 2, 18, 45, tzinfo=HOME_TZ)
-    expiry = datetime(2026, 12, 2, 19, 32, tzinfo=HOME_TZ)
-    held = run_scenario(house_config, no_return, restart_times=[restart], state_path=tmp_path / "held.json")
-    living_commands = [e for e in held.commands if e.room_id == "living_room" and e.time >= restart]
-    assert not [e for e in living_commands if e.time < expiry], "restart cut the held Dinner scene short"
-    held_minutes = [m for m in held.minutes if restart <= m.time < expiry]
-    assert len(held_minutes) == 47
-    assert all(m.occupancies["living_room"] == "clearing" for m in held_minutes)
-    assert all(m.levels[lid] == 60 for m in held_minutes for lid in (331, 333, 335))
-    assert {
-        (e.command.light_id, e.command.value, e.command.fade_ms, e.command.transition)
-        for e in living_commands if e.time == expiry
-    } == {(lid, 0, 30_000, "vacancy") for lid in (331, 333, 335)}
-
-    # Inject 3 restarts: mid-ramp (06:25), mid-drift (17:40), mid-clearing (18:45)
+    # Inject 3 restarts: mid-ramp (06:25), mid-drift (17:40), vacant during the kitchen break (18:45)
     _assert_restart_equivalence(
         house_config,
         "december_workday",
@@ -191,10 +178,16 @@ def test_scenario_june_saturday(house_config, tmp_path: Path) -> None:
     min_1600 = next(m for m in res.minutes if m.time == datetime(2026, 6, 20, 16, 0, tzinfo=HOME_TZ))
     assert min_1600.levels[331] == 1
 
-    # Clears at 01:00, inside the night window: off_delay_night 3 min -> vacant at
-    # 01:03 (spec v5/v6; was 01:20 with the 20 min delay)
+    # No off delay (2026-12-20): every clear empties the room at once - the 12:00, 14:00, 17:30 and 20:30
+    # breaks and the 01:00 night clear.
     lr_vac = [tr.time for tr in res.occupancy_transitions if tr.room_id == "living_room" and tr.new_state == "vacant"]
-    assert lr_vac == [datetime(2026, 6, 21, 1, 3, tzinfo=HOME_TZ)]
+    assert lr_vac == [
+        datetime(2026, 6, 20, 12, 0, tzinfo=HOME_TZ),
+        datetime(2026, 6, 20, 14, 0, tzinfo=HOME_TZ),
+        datetime(2026, 6, 20, 17, 30, tzinfo=HOME_TZ),
+        datetime(2026, 6, 20, 20, 30, tzinfo=HOME_TZ),
+        datetime(2026, 6, 21, 1, 0, tzinfo=HOME_TZ),
+    ]
 
     # The first restart is inside the daylight window. The Living Room loses its
     # lux sample buffer, and Upstairs must recover at the scheduled target (§4.3).
@@ -240,10 +233,10 @@ def test_scenario_night_visit(house_config, tmp_path: Path) -> None:
     assert_spec_invariants(res, house_config)
 
     # The PIR rise starts the walk-in immediately at the night level 5 (spec 4.1).
-    # The room clears at 03:02. The 3-minute night off delay ends at 03:05.
+    # The room clears at 03:02 and the 60 s vacancy fade starts at once (no off delay since 2026-12-20).
     assert len(res.commands) == 6
     assert all(e.time == datetime(2026, 12, 3, 3, 0, tzinfo=HOME_TZ) and e.command.value == 5 and e.command.transition == "walk_in" for e in res.commands[:3])
-    assert all(e.time == datetime(2026, 12, 3, 3, 5, tzinfo=HOME_TZ) and e.command.value == 0 and e.command.transition == "vacancy" for e in res.commands[3:])
+    assert all(e.time == datetime(2026, 12, 3, 3, 2, tzinfo=HOME_TZ) and e.command.value == 0 and e.command.transition == "vacancy" and e.command.fade_ms == 60_000 for e in res.commands[3:])
 
     # Inject restarts during the lit period, during clearing, and after vacancy.
     _assert_restart_equivalence(

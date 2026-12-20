@@ -17,16 +17,12 @@ profiles:
   living:
     hand: full
     daylight: true
-    off_delay: 20m
-    off_delay_held: 60m
-    off_delay_night: 3m
     fade_in: 3500ms   # walk-in; 2s read as a jagged pop from dark (owner 2026-12-19). 4s+ makes the daytime lux loop hunt in test_LUX_closed_loop
     night_glide_from: "23:30"
     curve: [["00:00", 5], ["wake-30", 5], ["wake", 30], ["sunrise+120", 70],
             ["sunset", 70], ["sunset+60", 45], ["21:00", 45], ["23:30", 20]]
   utility:
     hand: level
-    off_delay: 60s
     fade_in: 1s
     fixed_while_occupied: true
     interp: step

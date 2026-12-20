@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, time, timedelta
 
-from dls.config import HouseConfig, LightConfig, ProfileConfig, RoomConfig
+from dls.config import GRACE_AFTER_FADE, VACANCY_FADE, HouseConfig, LightConfig, ProfileConfig, RoomConfig
 from dls.curve import resolve_curve_anchors, evaluate_curve, resolve_time_expr, round_half_up
 from dls.state import (
     OverrideRecord,
@@ -261,7 +261,7 @@ def take_vacancy_snapshot(
     config: HouseConfig,
     state: PersistedState,
 ) -> VacancySnapshot:
-    """Capture snapshot on room becoming vacant (section 6, 150 s life)."""
+    """Capture snapshot on room becoming vacant (section 6, life: vacancy fade + 120 s)."""
     profile = config.profiles[room.profile]
     curve_val = round_half_up(
         evaluate_curve(
@@ -300,7 +300,7 @@ def snapshot_valid(
     snap: VacancySnapshot | None,
     now: datetime,
 ) -> bool:
-    """Grace window is 150 s total (30 s fade + 120 s after) (spec 5 & 6)."""
+    """Grace window is the vacancy fade plus 120 s after it (spec 5 & 6; 180 s since the 60 s fade, 2026-12-20)."""
     if snap is None:
         return False
-    return timedelta(0) <= (now - snap.time) <= timedelta(seconds=150)
+    return timedelta(0) <= (now - snap.time) <= VACANCY_FADE + GRACE_AFTER_FADE
