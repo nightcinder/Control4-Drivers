@@ -44,7 +44,7 @@ def _walk_in(rig):
 def _fade_now(rig, boot):
     assert [(cmd.time, cmd.value, cmd.fade_ms, cmd.transition)
             for cmd in rig.commands(boot.timestamp(), delivered=True)] == [
-        (boot, 0, 30_000, "vacancy")
+        (boot, 0, 60_000, "vacancy")
     ]
     assert rig.level() == 0 and rig.reason() == "vacant"
 
@@ -66,7 +66,7 @@ def test_j21_restart_recover_fast_forward_dinner(rig_factory):
 
     expired_boot = _december(19, 31)
     expired = dinner_restart(expired_boot)
-    expired.advance(35)
+    expired.advance(65)
     _fade_now(expired, expired_boot)
     expired.advance(181, step=10)
     _walk_in(expired)
@@ -80,7 +80,7 @@ def test_j21_restart_recover_fast_forward_dinner(rig_factory):
     assert held.level() == HELD
     assert [event.state for event in held.brain.occupancy_events if event.room_id == ROOM][-1] == "clearing"
     held.at(deadline)
-    held.advance(35)
+    held.advance(65)
     _fade_now(held, deadline)
 
 
@@ -115,7 +115,7 @@ def test_j21_restart_recover_fast_forward_snap_and_fallback(rig_factory):
         corrupt.state_path.write_text("{", encoding="utf-8")
         boot = H.clock(14)
         corrupt.restart(levels={LIGHT: level}, states={SENSOR: presence}, at=boot, save=False)
-        corrupt.advance(35)
+        corrupt.advance(65)
         if level and presence == CLEAR:
             _fade_now(corrupt, boot)
         else:

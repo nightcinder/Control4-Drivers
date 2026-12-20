@@ -248,11 +248,10 @@ def test_hand_level_laundry_re_on_and_clear_ends_visit(house_config) -> None:
     assert len(cmds) == 1
     assert cmds[0].transition == "re_on" and cmds[0].value == 55 and cmds[0].fade_ms == 1000
 
-    # Sensor clears, then hand turns off -> ends visit at once
-    b.step(t + timedelta(seconds=5), [SensorEvent("laundry_ep1", occupancy=False, pir=False)])
-    assert b.state.rooms["laundry"].occupancy == "clearing"
-    b.step(t + timedelta(seconds=6), [LightReportEvent(_lutron_rep(568, 0, t + timedelta(seconds=6)))])
+    # Sensor clears -> the visit ends at once and the light starts the 60 s vacancy fade (no off delay)
+    cmds = b.step(t + timedelta(seconds=5), [SensorEvent("laundry_ep1", occupancy=False, pir=False)])
     assert b.state.rooms["laundry"].occupancy == "vacant"
+    assert [(c.light_id, c.value, c.transition, c.fade_ms) for c in cmds] == [(568, 0, "vacancy", 60000)]
 
 
 def test_hand_outside_hours_persists_through_hours_start_and_end(house_config) -> None:

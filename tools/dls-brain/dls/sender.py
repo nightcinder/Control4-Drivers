@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 import math
 
-from dls.config import HouseConfig, LightConfig
+from dls.config import VACANCY_FADE, HouseConfig, LightConfig
 from dls.curve import round_half_up
 from dls.feedback import matches_target, reported_target
 from dls.state import (
@@ -17,6 +17,8 @@ from dls.state import (
     PersistedState,
     VolatileState,
 )
+
+VACANCY_FADE_MS = int(VACANCY_FADE.total_seconds() * 1000)
 
 # Priority order matching spec section 7 table (higher index = lower priority)
 TRANSITION_PRIORITY: dict[str, int] = {
@@ -322,7 +324,9 @@ class Sender:
             ms = 3000
         elif transition == "robot_on":
             ms = 2000
-        elif transition in ("robot_off", "people_to_robot", "vacancy", "on_from_off", "drift", "return", "grace_restore"):
+        elif transition == "vacancy":
+            ms = VACANCY_FADE_MS
+        elif transition in ("robot_off", "people_to_robot", "on_from_off", "drift", "return", "grace_restore"):
             ms = 30000
         elif transition == "wake":
             ms = 60000

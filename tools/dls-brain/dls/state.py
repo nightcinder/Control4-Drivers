@@ -129,7 +129,7 @@ class LastColourCommand:
 
 @dataclass
 class VacancySnapshot:
-    """Section 5 row 5: Vacancy snapshot per room (150 s life)."""
+    """Section 5 row 5: Vacancy snapshot per room (life: vacancy fade + 120 s)."""
 
     time: datetime
     levels: dict[int, int]

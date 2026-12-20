@@ -508,7 +508,7 @@ def test_j13_nopos_generic(target, rig_factory, trigger):
     rig.binary(sid, entity, False)
     _edge(rig, t, "release", room)
     if isinstance(rig, H.Dls2Rig):
-        rig.advance(H.OFF_DELAY + 31)
+        rig.advance(H.OFF_DELAY + 61)  # off delay + the 60 s vacancy fade
         assert rig.level() == 0
 
 
@@ -677,7 +677,7 @@ def test_j16_startup_reads_real_state(rig_factory, level, present):
         assert not _edges(rig), "continuation after SNAP is not a fresh PIR edge"
     elif level:
         assert rig.level() == 0 and not rig.people(), "startup did not fade the vacant lit room off"
-        assert any(cmd.value == 0 and cmd.fade_ms == 30_000 for cmd in rig.commands())
+        assert any(cmd.value == 0 and cmd.fade_ms == 60_000 for cmd in rig.commands())
     else:
         _dark(rig)
         t = rig.t
@@ -718,10 +718,10 @@ def test_j16_sensor_connects_after_snap(rig_factory, present):
             for ev in rig.brain.occupancy_events
         ), "startup continued the lit period before reading the late sensor"
     else:
-        rig.advance(35)
+        rig.advance(65)
         off = [cmd for cmd in rig.commands(connected, delivered=True) if cmd.value == 0]
-        assert off and off[0].fade_ms == 30_000, "late clear baseline must start the 30 s vacancy fade"
-        assert rig.level() == 0 and not rig.people(), "startup vacancy must fade off within 35 s of baseline"
+        assert off and off[0].fade_ms == 60_000, "late clear baseline must start the 60 s vacancy fade"
+        assert rig.level() == 0 and not rig.people(), "startup vacancy must fade off within 65 s of baseline"
 
 
 @pytest.mark.parametrize("hold", ["hand", "scene"])
@@ -748,9 +748,9 @@ def test_j16_restart_after_off_delay_clears_hold_on_vacancy(rig_factory, hold):
     boot = rig.now + timedelta(seconds=H.OFF_DELAY)
     restarted = boot.timestamp()
     rig.restart(levels={LIGHT: held_level}, states={SENSOR: CLEAR}, at=boot)
-    rig.advance(35)
+    rig.advance(65)
     off = [cmd for cmd in rig.commands(restarted, delivered=True) if cmd.value == 0]
-    assert off and off[0].time == boot and off[0].fade_ms == 30_000, (
+    assert off and off[0].time == boot and off[0].fade_ms == 60_000, (
         f"expired {hold} hold blocked the restart vacancy fade"
     )
     assert rig.level() == 0 and rig.reason() == "vacant", "vacancy must finish with the light off"

@@ -124,6 +124,10 @@ REMOVED_OWNER_MESSAGE = (
     "`owner` was removed (v4.4, OR25): go-live is whole house; "
     "set `shadow: false` and `DLS2_SHADOW_ONLY=0` instead"
 )
+# 2026-12-20: a vacant room fades off over 60 s (the longest single Control4 ramp), starting the moment it empties
+# (there is no off delay). The grace restore window is this fade plus GRACE_AFTER_FADE.
+VACANCY_FADE = timedelta(seconds=60)
+GRACE_AFTER_FADE = timedelta(seconds=120)
 DEFAULT_VACATION_JITTER = timedelta(minutes=15)
 
 
@@ -202,7 +206,7 @@ class ProfileConfig:
     hand: str
     curve: list[tuple[str, float]]
     daylight: bool = False
-    off_delay: timedelta = timedelta(minutes=20)
+    off_delay: timedelta = timedelta(0)  # 2026-12-20: no off delay; a vacant room starts its vacancy fade at once
     off_delay_held: timedelta | None = None
     off_delay_night: timedelta | None = None
     fade_in: timedelta = timedelta(seconds=2)
@@ -422,7 +426,7 @@ def _parse_profile(
 
     ng_raw = raw.get("night_glide_from")
     ng_time = parse_hhmm(str(ng_raw)) if ng_raw is not None else None
-    off_delay = parse_duration(raw.get("off_delay", "20m"))
+    off_delay = parse_duration(raw.get("off_delay", "0s"))
     off_delay_held = (
         parse_duration(raw["off_delay_held"]) if "off_delay_held" in raw else None
     )

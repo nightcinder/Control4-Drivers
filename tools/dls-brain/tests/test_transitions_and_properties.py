@@ -47,13 +47,10 @@ def test_transition_table_rows(house_config) -> None:
     cmds_sc = b.step(t0 + timedelta(seconds=2), [SceneEvent("Downstairs", "Dinner")])
     assert any(c.transition == "scene" and c.fade_ms == 2000 for c in cmds_sc)
 
-    # 3. vacancy and grace_restore (both 30000 ms, §4.2)
+    # 3. vacancy (60000 ms, no off delay since 2026-12-20) and grace_restore (30000 ms, §4.2)
     t_clr = t0 + timedelta(seconds=3)
     b.step(t_clr, [SensorEvent("bar_epp", occupancy=False, pir=False)])
-    # Before night_glide_from with Dinner scene override, off_delay_held = 60m
-    t_vac = t_clr + timedelta(minutes=60)
-    b.step(t_vac)
-    # 331/333/335 had Dinner scene override cleared at vacancy -> if they were at 0? Wait: scene only moved 478/476 unless lutron_moves arrived
+    # A held scene no longer stretches the delay: the room is vacant in the same step
     assert b.state.rooms["living_room"].occupancy == "vacant"
 
     # Re-test grace restore on clean walk-in -> vacancy -> quick return
@@ -67,12 +64,11 @@ def test_transition_table_rows(house_config) -> None:
     c_wi = b2.step(t0 + timedelta(seconds=1), [SensorEvent("bar_epp", occupancy=True, pir=True)])
     for c in c_wi:
         b2.step(t0 + timedelta(seconds=1), [LightReportEvent(_lutron_rep(c.light_id, c.value, t0 + timedelta(seconds=1)))])
-    b2.step(t0 + timedelta(seconds=2), [SensorEvent("bar_epp", occupancy=False, pir=False)])
-    c_vac = b2.step(t0 + timedelta(minutes=20, seconds=2))
-    assert any(c.transition == "vacancy" and c.fade_ms == 30000 for c in c_vac)
+    c_vac = b2.step(t0 + timedelta(seconds=2), [SensorEvent("bar_epp", occupancy=False, pir=False)])
+    assert any(c.transition == "vacancy" and c.fade_ms == 60000 for c in c_vac)
     for c in c_vac:
-        b2.step(t0 + timedelta(minutes=20, seconds=2), [LightReportEvent(_lutron_rep(c.light_id, 0, t0 + timedelta(minutes=20, seconds=2)))])
-    c_gr = b2.step(t0 + timedelta(minutes=21), [SensorEvent("bar_epp", occupancy=True, pir=True)])
+        b2.step(t0 + timedelta(seconds=2), [LightReportEvent(_lutron_rep(c.light_id, 0, t0 + timedelta(seconds=2)))])
+    c_gr = b2.step(t0 + timedelta(seconds=60), [SensorEvent("bar_epp", occupancy=True, pir=True)])
     assert len(c_gr) == 3
     assert all(c.transition == "grace_restore" and c.fade_ms == 30000 and not c.priority for c in c_gr)
 
@@ -90,11 +86,10 @@ def test_transition_table_rows(house_config) -> None:
     c_p = b3.step(t0 + timedelta(seconds=2), [SensorEvent("laundry_ep1", occupancy=True, pir=True)])
     assert len(c_p) == 1 and c_p[0].transition == "walk_in" and c_p[0].fade_ms == 1000
     b3.step(t0 + timedelta(seconds=2), [LightReportEvent(_lutron_rep(568, c_p[0].value, t0 + timedelta(seconds=2)))])
-    # Person leaves, robot stays -> people_to_robot (30000 ms to 35)
-    b3.step(t0 + timedelta(seconds=3), [SensorEvent("laundry_ep1", occupancy=False, pir=False)])
-    c_p2r = [c for c in b3.step(t0 + timedelta(seconds=63)) if c.light_id == 568]
+    # Person leaves, robot stays -> people_to_robot at once (30000 ms to 35)
+    c_p2r = [c for c in b3.step(t0 + timedelta(seconds=3), [SensorEvent("laundry_ep1", occupancy=False, pir=False)]) if c.light_id == 568]
     assert len(c_p2r) == 1 and c_p2r[0].transition == "people_to_robot" and c_p2r[0].fade_ms == 30000 and c_p2r[0].value == 35
-    b3.step(t0 + timedelta(seconds=63), [LightReportEvent(_lutron_rep(568, 35, t0 + timedelta(seconds=63)))])
+    b3.step(t0 + timedelta(seconds=3), [LightReportEvent(_lutron_rep(568, 35, t0 + timedelta(seconds=3)))])
     # Robot leaves -> 90 s later robot_off (30000 ms to 0)
     b3.step(t0 + timedelta(seconds=70), [RobotEvent("laundry", False)])
     assert b3.step(t0 + timedelta(seconds=159)) == []
@@ -126,15 +121,15 @@ def test_confirm_retry_and_not_responding_and_off_retry(house_config) -> None:
     assert cmds_r2 == []
 
     # Test off-command 5-minute retry on not_responding light
-    b.step(t0 + timedelta(seconds=12), [SensorEvent("laundry_ep1", occupancy=False, pir=False)])
-    cmds_off = b.step(t0 + timedelta(seconds=72))
+    # The room clears: the off goes out at once (no off delay)
+    cmds_off = b.step(t0 + timedelta(seconds=12), [SensorEvent("laundry_ep1", occupancy=False, pir=False)])
     assert [c.light_id for c in cmds_off if c.light_id == 568] == [568]
     # 5 s retry + 5 s second miss + 5 min off retry
-    b.step(t0 + timedelta(seconds=77))
-    b.step(t0 + timedelta(seconds=82))
+    b.step(t0 + timedelta(seconds=17))
+    b.step(t0 + timedelta(seconds=22))
     assert 568 in b.volatile.not_responding
-    assert [c for c in b.step(t0 + timedelta(seconds=381)) if c.light_id == 568] == []
-    cmds_5m = b.step(t0 + timedelta(seconds=382))
+    assert [c for c in b.step(t0 + timedelta(seconds=321)) if c.light_id == 568] == []
+    cmds_5m = b.step(t0 + timedelta(seconds=322))
     assert any(c.light_id == 568 and c.value == 0 for c in cmds_5m)
 
 

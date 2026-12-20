@@ -481,7 +481,7 @@ def test_j41_fallback_return_when_ready(rig_factory, missing):
         rig.advance(1)
         complete = rig.t
         rig.binary(H.SENSOR, H.PRESENCE, False)
-        rig.advance(31)
+        rig.advance(61)  # the 60 s vacancy fade
         assert [e.t for e in rig.edges() if e.t >= connected and e.kind == "to_sensor"] == [complete]
         assert [(c.transition, c.value) for c in rig.commands(complete, delivered=True)] == [("vacancy", 0)]
         assert rig.level() == 0
@@ -611,7 +611,7 @@ def test_j42_save_on_change_survives_crash(rig_factory):
     rig.at(expiry - timedelta(seconds=1), step=30)
     assert not rig.commands(boot.timestamp(), delivered=True), "crash lost the held off delay"
     assert rig.level() == 42
-    rig.at(expiry + timedelta(seconds=31), step=1)
+    rig.at(expiry + timedelta(seconds=61), step=1)  # the 60 s vacancy fade
     assert rig.level() == 0 and rig.commands(expiry.timestamp(), delivered=True)[0].submitted == expiry
     assert held["overrides"][str(H.LIGHT)]["kind"] == "scene"
     assert datetime.fromisoformat(held["overrides"][str(H.LIGHT)]["set_time"]) == H.clock(18, 30, 10)

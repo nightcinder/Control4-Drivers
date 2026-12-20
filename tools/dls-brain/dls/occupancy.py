@@ -32,6 +32,9 @@ LOGGER = logging.getLogger("dls.presence")
 AWAY_DEBOUNCE = timedelta(minutes=5)
 ARRIVAL_FORCED_HOME = timedelta(minutes=15)
 ROBOT_GONE_DELAY = timedelta(seconds=90)
+# Arrival lighting (spec 8.5) keeps the lights up this long for someone who has not been seen yet. It used to borrow
+# the room's off delay (20 min in the living room); with no off delay (2026-12-20) it has its own value.
+ARRIVAL_HOLD = timedelta(minutes=20)
 
 # Entity names used inside the core (the adapter maps the ESPHome object ids onto these fields).
 CORE_PIR = "pir"
@@ -295,7 +298,7 @@ class OccupancyManager:
                     rs.occupancy = "people"
                     rs.since = now
                     rs.last_people_time = now
-                    rs.arrival_end_time = now + effective_off_delay(room, now, self.config, self.state)
+                    rs.arrival_end_time = now + ARRIVAL_HOLD
                     events.append(
                         OccupancyTransition(
                             room_id=rid,

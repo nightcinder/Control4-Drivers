@@ -302,11 +302,12 @@ def test_F15_SOL5a_presence_with_home_edge_is_a_walk_in(jcfg, tmp_path):
 
 
 def test_F16_OPUS10_priority_table_grace_restore_beats_arrival(jcfg, tmp_path):
-    """Living Room empties (vacancy fade 20:24); the house went Away meanwhile. At
-    20:25 the phone comes home and the person walks back in the same second: grace
-    restore (30 s, normal lane) wins over arrival (3 s), one command per light."""
+    """Living Room empties at 20:24 (vacancy fade at once, no off delay since
+    2026-12-20); the house went Away meanwhile. At 20:25 the phone comes home and
+    the person walks back in the same second: grace restore (30 s, normal lane)
+    wins over arrival (3 s), one command per light."""
     r = rig_at(jcfg, DEC2, "19:00", tmp_path, ambient={"bar_epp": 0.2})
-    r.person("living_room", "19:00", "20:04")
+    r.person("living_room", "19:00", "20:24")
     r.phone("20:00", False)
     r.phone("20:25", True)
     r.person("living_room", "20:25", "21:00", s1=False)
