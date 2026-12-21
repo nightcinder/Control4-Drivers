@@ -98,7 +98,7 @@ Where v4.4 and an earlier version differ, v4.4 wins. Source: the owner rulings o
 | OR7 | At startup, restart and power recovery there is no saved lit flag and no guessing. DLS reads the real light levels and the real sensor presence. Lights on and presence: the lit period continues. Otherwise the room is not lit and needs a normal start. After a late start, the house comes up in the state that is right for the current time. A missed wake fade is never replayed. |
 | OR8 | A dropped sensor gets a 3 min grace. Then its room runs its scheduled lighting, as a room without a sensor does. When the sensor returns, the room goes straight back to sensor rules. |
 | OR9 | Keep the `/arrival` endpoint (Tailwind garage close, phone shortcut). It forces household Home for 15 min. Keep arrival lighting. A phone takes minutes to join the house Wi-Fi; a BLE proxy may replace this later. |
-| OR10 | A PIR return during the off delay fades the lights back up gradually to target. No instant jump. |
+| OR10 | (Superseded 2026-12-21, see 0.2a.) A PIR return during the off delay fades the lights back up gradually to target. No instant jump. |
 | OR11 | DLS never disables a light for being broken. An offline light is unavailable and falls back into line when it returns. No per-light `enabled: false` for this. |
 | OR12 | The EPP radar keeps its range and sensitivity across a reboot (tested 2026-12-04). dls-presence stops the `numbers` replay and `applyStatic` on connect. |
 | OR13 | Each room's lux comes from its own sensor. No lux entity is named in config. An Open-Meteo outdoor estimate is the daylight fallback. It replaces the outdoor station and the sun-angle fallback, before go-live. |
@@ -111,14 +111,18 @@ Where v4.4 and an earlier version differ, v4.4 wins. Source: the owner rulings o
 - O2: a ghost target, or a static latch that holds a room, is a sensor tuning problem (Appendix A). DLS has no ghost handling and adds no timers or caps on top of the sensor.
 - O3: for `xy` rooms only a PIR rise turns lights on, day and night. Radar and static never turn a room on. No time caps. No timer drops a still person. No entry zones. No position-specific rules in DLS. (The v3 Laundry carve-out in O3 is withdrawn by OR5.)
 
+### 0.2a Walk-in fade, owner decision 2026-12-21 (binding, supersedes OR10, OA3, OA4 and every 30 s return fade below)
+
+One walk-in fade for the whole house: 3 s, on the priority lane, straight to the current target. It is not a profile or room setting (`fade_in` is refused in house.yaml). A person who comes back soon after a room empties is a walk-in like any other: no slower return fade and no remembered automatic level. Only a level set by hand within the last 180 s of the room emptying comes back as it was, with the same 3 s fade. The bedroom wake ramp and the 60 s vacancy fade are unchanged. The earlier values (30 s, 3.5 s, 2 s, 1 s) were agent choices, not owner decisions.
+
 ### 0.3 Owner answers of 2026-12-04 22:33 (binding)
 
 | ID | Answer |
 |----|--------|
 | OA1 | DLS 1 is out of scope entirely. No requirement on the legacy OCC consumer. Presence-service work is kept only where DLS 2 depends on it: household Home/Away, `/arrival` forced Home 15 min, and the robot input (in the new DLS 2 instance, OA9). |
 | OA2 | Laundry has no fallback schedule. While its sensor is down DLS 2 does nothing automatic there: no on, lights left as they are; keypads still work. Living Room falls back to its old (DLS 1) schedule. A sensor room without `hours` simply has no fallback. |
-| OA3 | Lights coming back for a returning person always fade gradually. This includes the v8 grace restore (return within 120 s of vacancy). No 1 s jump on any presence return. |
-| OA4 | The return fade is the 30 s drift fade. |
+| OA3 | (Superseded 2026-12-21, see 0.2a.) Lights coming back for a returning person always fade gradually. This includes the v8 grace restore (return within 120 s of vacancy). No 1 s jump on any presence return. |
+| OA4 | (Superseded 2026-12-21, see 0.2a.) The return fade is the 30 s drift fade. |
 | OA5 | Daylight chain: room lux, then the Open-Meteo radiation estimate, then the sun-position curve. The sun curve is a local calculation, never missing, and is not a sensor workaround. (As in DLS 1, which uses the sun curve when cloud data is missing or older than 6 h.) |
 | OA6 | A room's sensors are one fused source. The room falls back to its schedule only when the fused source cannot answer (all its sensors down). While any sensor is up, the room uses the sensors that are up. |
 | OA7 | Late start: come up in the state that is right for the current time. A restart inside the wake window comes up at the wake level for that moment, with no fade replay. Outside it, the normal present-time state. |
@@ -382,7 +386,7 @@ A **lit period** starts at an on-edge and ends at the release edge.
 
 - After `release` DLS 2 runs its normal off delay (`clearing` with `off_delay` / `off_delay_night` / `off_delay_held`).
 - **Nothing rises during the off delay (OR24).** While a room is `clearing`, on-from-off and upward drift do not run: a light that is off stays off, and a lit light is never raised by the curve or the daylight factor (dusk included). Downward drift, the night glide and the vacancy transition at the end of the off delay still run. An on-edge during `clearing` returns the room to `people` (next bullet); from then on, on-from-off and drift run as usual.
-- **A returning person: lights always fade back gradually (OR10, OA3, OA4).** This is a general rule for every presence return: an on-edge during `clearing`, and the v8 grace restore (a person seen during the vacancy fade or within 120 s after it). The room returns to `people` at once, but no light jumps:
+- **(Superseded 2026-12-21, see 0.2a.) A returning person: lights always fade back gradually (OR10, OA3, OA4).** This is a general rule for every presence return: an on-edge during `clearing`, and the v8 grace restore (a person seen during the vacancy fade or within 120 s after it). The room returns to `people` at once, but no light jumps:
   - a light already at its target gets no command;
   - a light below its target rises to it by one 30 s fade (the drift fade) on the normal lane;
   - the grace restore keeps its v8 choice of level (snapshot, or the current target when the curve moved more than 10 points) and its re-adopted overrides; only its fade changes, from 1 s to 30 s;
@@ -470,7 +474,7 @@ A room's sensors are one fused source (OA6). While any of them is up, the room r
 | EA-1 to Lutron command start | about 0.3-0.5 s |
 | total, PIR rise to light starting to rise | **≤ 2 s** |
 
-The living profile `fade_in` (2 s) starts at the command. A Laundry EP1 that is slower than this budget is a sensor fix (Appendix B), not a DLS rule.
+The walk-in fade (3 s, 0.2a) starts at the command. A Laundry EP1 that is slower than this budget is a sensor fix (Appendix B), not a DLS rule.
 
 ## 5. Rooms (OR5, OR14)
 
@@ -573,7 +577,7 @@ The rewrite changes how a sensor room becomes and stops being occupied. It keeps
   - **At `hold_until` while occupied:** the session ends and the room's normal `people` target (the profile curve) takes over by drift, with no fade-out.
   - **Fallback mode (4.4):** the sensor cannot say vacant, so the room uses the assumed-room wake rule (hold to `hold_until`), as every fallback schedule does. Assumed rooms are unchanged.
   - **Restart (OR16):** no missed wake is replayed; the session and any early-end fade jump to their present-time position (4.3). Saved: session day, ended flag, early-end fade start and level.
-- **Fades and transitions (v8 7)**, with the change of 4.2: every presence return (during `clearing` or the grace restore) fades over 30 s.
+- **Fades and transitions (v8 7)**, with the change of 4.2: every walk-in, returns included, fades over 3 s (0.2a).
 - **Schedules**: curves, `hours`, `start_fade` / `end_fade`, night glide. The away lamp and the Vacation Pattern follow DLS 1 (7.8), not v8 8.2.
 - **Hand overrides (v8 6)**, colour holds and the `hand: level` re-on.
 - **Robot rules (v8 8.5)**, with lux from the room's own sensor (7.4).

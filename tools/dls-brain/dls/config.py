@@ -54,7 +54,6 @@ _PROFILE_KEYS = {
     "off_delay",
     "off_delay_held",
     "off_delay_night",
-    "fade_in",
     "night_glide_from",
     "curve",
     "fixed_while_occupied",
@@ -125,9 +124,12 @@ REMOVED_OWNER_MESSAGE = (
     "set `shadow: false` and `DLS2_SHADOW_ONLY=0` instead"
 )
 # 2026-12-20: a vacant room fades off over 60 s (the longest single Control4 ramp), starting the moment it empties
-# (there is no off delay). The grace restore window is this fade plus GRACE_AFTER_FADE.
+# (there is no off delay). A hand level is remembered for this fade plus GRACE_AFTER_FADE.
 VACANCY_FADE = timedelta(seconds=60)
 GRACE_AFTER_FADE = timedelta(seconds=120)
+# Owner decision 2026-12-21: one walk-in fade for the whole house. It is not a profile or room setting, and a person
+# who comes back soon after leaving is a walk-in like any other (no slower return fade, no remembered level).
+WALK_IN_FADE = timedelta(seconds=3)
 DEFAULT_VACATION_JITTER = timedelta(minutes=15)
 
 
@@ -209,7 +211,6 @@ class ProfileConfig:
     off_delay: timedelta = timedelta(0)  # 2026-12-20: no off delay; a vacant room starts its vacancy fade at once
     off_delay_held: timedelta | None = None
     off_delay_night: timedelta | None = None
-    fade_in: timedelta = timedelta(seconds=2)
     night_glide_from: time | None = None
     fixed_while_occupied: bool = False
     interp: str = "linear"
@@ -430,7 +431,6 @@ def _parse_profile(
     off_delay_held = (
         parse_duration(raw["off_delay_held"]) if "off_delay_held" in raw else None
     )
-    fade_in = parse_duration(raw.get("fade_in", "2s"))
     start_fade = parse_duration(raw.get("start_fade", "10m"))
     end_fade = parse_duration(raw.get("end_fade", "5m"))
     hold = parse_duration(raw.get("hold", "4h"))
@@ -452,7 +452,6 @@ def _parse_profile(
         off_delay_night=(
             parse_duration(raw["off_delay_night"]) if "off_delay_night" in raw else None
         ),
-        fade_in=fade_in,
         night_glide_from=ng_time,
         fixed_while_occupied=bool(raw.get("fixed_while_occupied", False)),
         interp=interp,

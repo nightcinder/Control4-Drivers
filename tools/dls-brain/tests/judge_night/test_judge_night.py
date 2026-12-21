@@ -169,10 +169,10 @@ def test_j06_release_when_both_false(target, rig_factory, pulse):
 
 
 @pytest.mark.parametrize("phase", ["at-target", "below-target", "vacancy-fade", "100s-after-fade"])
-def test_j06_gradual_return(rig_factory, phase):
+def test_j06_return_is_a_walk_in(rig_factory, phase, monkeypatch):
     doc = H.house(lifx=True)
     if phase == "below-target":
-        doc["profiles"]["judge"]["fade_in"] = "20s"
+        monkeypatch.setattr("dls.sender.WALK_IN_FADE_MS", 20_000)  # still rising when the person returns
     rig = rig_factory("dls2", H.clock(14), document=doc)
     _lit(rig)
     rig.binary(SENSOR, PIR, False)
@@ -188,6 +188,7 @@ def test_j06_gradual_return(rig_factory, phase):
             rig.advance(10)
     else:
         rig.advance(1)
+    monkeypatch.setattr("dls.sender.WALK_IN_FADE_MS", 3_000)
     before = rig.level()
     t = rig.t
     rig.binary(SENSOR, PIR, True)
@@ -199,8 +200,8 @@ def test_j06_gradual_return(rig_factory, phase):
         assert cmds == [], "return sent a redundant command to an at-target light"
     else:
         assert before < LEVEL
-        assert [(cmd.value, cmd.fade_ms, bool(cmd.priority)) for cmd in cmds] == [(LEVEL, 30_000, False)]
-        rig.advance(30)
+        assert [(cmd.value, cmd.fade_ms, bool(cmd.priority)) for cmd in cmds] == [(LEVEL, 3_000, True)]
+        rig.advance(4)
         assert rig.level() == LEVEL
     assert rig.people()
     _edge(rig, t, "on")

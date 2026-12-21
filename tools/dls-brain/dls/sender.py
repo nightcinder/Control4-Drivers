@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 import math
 
-from dls.config import VACANCY_FADE, HouseConfig, LightConfig
+from dls.config import VACANCY_FADE, WALK_IN_FADE, HouseConfig, LightConfig
 from dls.curve import round_half_up
 from dls.feedback import matches_target, reported_target
 from dls.state import (
@@ -19,11 +19,11 @@ from dls.state import (
 )
 
 VACANCY_FADE_MS = int(VACANCY_FADE.total_seconds() * 1000)
+WALK_IN_FADE_MS = int(WALK_IN_FADE.total_seconds() * 1000)
 
 # Priority order matching spec section 7 table (higher index = lower priority)
 TRANSITION_PRIORITY: dict[str, int] = {
     "return": 1,
-    "grace_restore": 1,
     "walk_in": 2,
     "re_on": 3,
     "scene": 4,
@@ -234,7 +234,7 @@ class Sender:
             ov is not None and ov.kind == "end_fade_raise" and transition == "hours_end"
             and ov.end_time is not None and now >= ov.end_time
         )
-        if ov is not None and (colour or (not glide and not held_fade and transition not in ("scene", "grace_restore"))):
+        if ov is not None and (colour or (not glide and not held_fade and transition not in ("scene", "walk_in"))):
             return False
         rep = self.volatile.latest_reports.get(lid)
         if rep is not None and rep.level is None:
@@ -315,7 +315,7 @@ class Sender:
         room = self.config.rooms[light.room_id]
         profile = self.config.profiles[room.profile]
         if transition == "walk_in":
-            ms = int(profile.fade_in.total_seconds() * 1000)
+            ms = WALK_IN_FADE_MS
         elif transition == "re_on":
             ms = 1000
         elif transition == "scene":
@@ -326,7 +326,7 @@ class Sender:
             ms = 2000
         elif transition == "vacancy":
             ms = VACANCY_FADE_MS
-        elif transition in ("robot_off", "people_to_robot", "on_from_off", "drift", "return", "grace_restore"):
+        elif transition in ("robot_off", "people_to_robot", "on_from_off", "drift", "return"):
             ms = 30000
         elif transition == "wake":
             ms = 60000
@@ -358,7 +358,10 @@ class Sender:
 
         curr = self.current_known_level(light.id)
         room_state = self.state.rooms[light.room_id]
-        if transition == "walk_in" and target < expected_level_at(
+        last = self.state.last_level_cmds.get(light.id)
+        falling = last is not None and now < last.fade_end and last.target < target
+        # A walk-in only raises a light, but it must stop a fade that is on its way below the target.
+        if transition == "walk_in" and not falling and target < expected_level_at(
             light.id, now, self.state, self.volatile, shadow=self.config.shadow,
         ):
             return []

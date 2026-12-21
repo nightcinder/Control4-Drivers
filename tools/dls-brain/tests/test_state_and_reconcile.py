@@ -116,7 +116,7 @@ def test_state_rows_across_restart(house_config, tmp_path: Path) -> None:
     assert b2.state.house.presence_latch is True
     assert b2.state.rooms["upstairs"].wake_early_end_level == 15
 
-    # Row 5: Vacancy snapshot (150 s life) survives restart and enables grace restore
+    # Row 5: Vacancy snapshot (150 s life) survives restart; the return is an ordinary walk-in
     b3 = Brain(house_config, state_path=p)
     b3.state.rooms["living_room"].occupancy = "vacant"
     b3.state.rooms["living_room"].snapshot = VacancySnapshot(
@@ -134,7 +134,7 @@ def test_state_rows_across_restart(house_config, tmp_path: Path) -> None:
         [SensorEvent("bar_epp", occupancy=True, pir=True)],
     )
     assert len(cmds_gr) == 3
-    assert all(c.transition == "grace_restore" and c.fade_ms == 30000 and not c.priority for c in cmds_gr)
+    assert all(c.transition == "walk_in" and c.fade_ms == 3000 and c.priority for c in cmds_gr)
 
 
 def test_reconcile_9_3_all_cells(house_config) -> None:

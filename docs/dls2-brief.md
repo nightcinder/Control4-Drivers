@@ -538,8 +538,8 @@ walk-in, not an arrival.
 
 | Transition | When | Fade |
 |---|---|---|
-| grace restore | room goes vacant -> people within the grace window (section 6) | 1 s, priority lane |
-| walk-in | room goes vacant or robot -> people outside the grace window (after the on-evidence of 8.1), target above 0. Entering is not a human request: a walk-in only ever raises a light. A light already at or above the people level (a robot-lit room) gets no walk-in command; it drifts down to the people level by the drift rule, which S2 allows | `fade_in` (2 s living, 1 s utility). Sent from the sensor event, not the 1 s tick, on the priority lane. |
+| grace restore | removed 2026-12-21: coming back is a walk-in | see walk-in |
+| walk-in | room goes vacant or robot -> people outside the grace window (after the on-evidence of 8.1), target above 0. Entering is not a human request: a walk-in only ever raises a light. A light already at or above the people level (a robot-lit room) gets no walk-in command; it drifts down to the people level by the drift rule, which S2 allows | 3 s, the same in every room (owner, 2026-12-21). Sent from the sensor event, not the 1 s tick, on the priority lane. |
 | re-on | `hand: level` room switched off while `people` or `uncertain` | 1 s to the room's current level (section 6), sent 2 s after the hand-off |
 | scene | keypad scene | 2 s for the lights the brain moves |
 | arrival | house Home edge after dark, room not already occupied | 3 s |
@@ -1235,14 +1235,12 @@ profiles:
     off_delay_held: 60m
     off_delay_night: 3m
     uncertain_off: 60m
-    fade_in: 2s
     night_glide_from: "23:30"
     curve: [["00:00", 5], ["wake-30", 5], ["wake", 30], ["sunrise+120", 70],
             ["sunset", 70], ["sunset+60", 45], ["21:00", 45], ["23:30", 20]]
   utility:
     hand: level
     off_delay: 60s
-    fade_in: 1s
     fixed_while_occupied: true
     interp: step
     curve: [["00:00", 20], ["06:30", 80], ["21:00", 20]]

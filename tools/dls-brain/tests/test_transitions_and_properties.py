@@ -36,8 +36,8 @@ def test_transition_table_rows(house_config) -> None:
         *sensor_baseline("bar_epp"),
     ])
 
-    # 1. walk_in (living profile fade_in, priority=True)
-    walk_in_ms = int(house_config.profiles["living"].fade_in.total_seconds() * 1000)
+    # 1. walk_in (3000 ms in every room, priority=True)
+    walk_in_ms = 3000
     cmds = b.step(t0 + timedelta(seconds=1), [SensorEvent("bar_epp", occupancy=True, pir=True)])
     assert cmds and all(c.transition == "walk_in" and c.fade_ms == walk_in_ms and c.priority for c in cmds)
     for c in cmds:
@@ -47,13 +47,13 @@ def test_transition_table_rows(house_config) -> None:
     cmds_sc = b.step(t0 + timedelta(seconds=2), [SceneEvent("Downstairs", "Dinner")])
     assert any(c.transition == "scene" and c.fade_ms == 2000 for c in cmds_sc)
 
-    # 3. vacancy (60000 ms, no off delay since 2026-12-20) and grace_restore (30000 ms, §4.2)
+    # 3. vacancy (60000 ms, no off delay since 2026-12-20) and a quick return (an ordinary walk-in, 2026-12-21)
     t_clr = t0 + timedelta(seconds=3)
     b.step(t_clr, [SensorEvent("bar_epp", occupancy=False, pir=False)])
     # A held scene no longer stretches the delay: the room is vacant in the same step
     assert b.state.rooms["living_room"].occupancy == "vacant"
 
-    # Re-test grace restore on clean walk-in -> vacancy -> quick return
+    # Clean walk-in -> vacancy -> quick return
     b2 = Brain(house_config)
     b2.state.house.home = False
     b2.step(t0, [
@@ -70,7 +70,7 @@ def test_transition_table_rows(house_config) -> None:
         b2.step(t0 + timedelta(seconds=2), [LightReportEvent(_lutron_rep(c.light_id, 0, t0 + timedelta(seconds=2)))])
     c_gr = b2.step(t0 + timedelta(seconds=60), [SensorEvent("bar_epp", occupancy=True, pir=True)])
     assert len(c_gr) == 3
-    assert all(c.transition == "grace_restore" and c.fade_ms == 30000 and not c.priority for c in c_gr)
+    assert all(c.transition == "walk_in" and c.fade_ms == 3000 and c.priority for c in c_gr)
 
     # 4. robot_on (2000 ms), people_to_robot (30000 ms), robot_off (30000 ms)
     b3 = Brain(house_config)
@@ -82,9 +82,9 @@ def test_transition_table_rows(house_config) -> None:
     c_ron = b3.step(t0 + timedelta(seconds=1), [RobotEvent("laundry", True)])
     assert len(c_ron) == 1 and c_ron[0].transition == "robot_on" and c_ron[0].fade_ms == 2000 and c_ron[0].value == 35
     b3.step(t0 + timedelta(seconds=1), [LightReportEvent(_lutron_rep(568, 35, t0 + timedelta(seconds=1)))])
-    # Person arrives while robot is present -> walk_in (1000 ms utility)
+    # Person arrives while robot is present -> walk_in (3000 ms)
     c_p = b3.step(t0 + timedelta(seconds=2), [SensorEvent("laundry_ep1", occupancy=True, pir=True)])
-    assert len(c_p) == 1 and c_p[0].transition == "walk_in" and c_p[0].fade_ms == 1000
+    assert len(c_p) == 1 and c_p[0].transition == "walk_in" and c_p[0].fade_ms == 3000
     b3.step(t0 + timedelta(seconds=2), [LightReportEvent(_lutron_rep(568, c_p[0].value, t0 + timedelta(seconds=2)))])
     # Person leaves, robot stays -> people_to_robot at once (30000 ms to 35)
     c_p2r = [c for c in b3.step(t0 + timedelta(seconds=3), [SensorEvent("laundry_ep1", occupancy=False, pir=False)]) if c.light_id == 568]

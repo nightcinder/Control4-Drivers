@@ -181,7 +181,7 @@ def test_j32_wake_occupied_only_release_and_return(rig_factory, returns):
         rig.at(t)
         rig.advance(1)
         returned = rig.commands(t, delivered=True)
-        assert [(c.value, c.fade_ms) for c in returned] == [(9, 30_000)]
+        assert [(c.value, c.fade_ms) for c in returned] == [(9, 3_000)]
         rig.at(H.clock(6, 45), step=5)
         assert rig.level() == 15
     else:
@@ -202,7 +202,7 @@ def test_j32_wake_occupied_only_walk_in_after_ramp(rig_factory):
     entry = rig.t
     rig.binary(BED_SENSOR, H.PIR, True)
     rig.advance(31)
-    assert [(c.value, c.fade_ms) for c in rig.commands(entry, delivered=True)] == [(15, 30_000)]
+    assert [(c.value, c.fade_ms) for c in rig.commands(entry, delivered=True)] == [(15, 3_000)]
     assert rig.level() == 15
 
 

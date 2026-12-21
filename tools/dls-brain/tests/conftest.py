@@ -158,7 +158,7 @@ def assert_spec_invariants(res: SimulationResult, config: HouseConfig) -> None:
 
         last_known_lvl[lid] = c.value
 
-    # S1: Walk-ins use the priority lane. Grace restores use the 30 s return fade.
+    # S1: Walk-ins use the priority lane. Every entry, returns included, is a 3 s walk-in.
     for tr in res.occupancy_transitions:
         if tr.new_state == "people" and tr.old_state in ("vacant", "robot"):
             # Check priority commands at tr.time (if target > 0)
@@ -167,10 +167,8 @@ def assert_spec_invariants(res: SimulationResult, config: HouseConfig) -> None:
                 for e in res.commands
                 if e.room_id == tr.room_id
                 and e.time == tr.time
-                and e.command.transition in ("walk_in", "grace_restore", "arrival")
+                and e.command.transition in ("walk_in", "arrival")
             ]
             for c in cmds_at_t:
                 if c.transition == "walk_in":
-                    assert c.priority is True, f"S1 priority=False on {c}"
-                elif c.transition == "grace_restore":
-                    assert c.fade_ms == 30000 and not c.priority, f"Invalid grace restore: {c}"
+                    assert c.priority is True and c.fade_ms == 3000, f"S1 not a 3 s priority walk-in: {c}"
