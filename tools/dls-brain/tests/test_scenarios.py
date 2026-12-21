@@ -169,8 +169,11 @@ def test_scenario_june_saturday(house_config, tmp_path: Path) -> None:
     assert wi and wi[0].time == datetime(2026, 6, 20, 9, 0, tzinfo=HOME_TZ)
 
     # High lux from 10:00 lowers living room to min_on=1 (never 0 while occupied!)
+    min_1159 = next(m for m in res.minutes if m.time == datetime(2026, 6, 20, 11, 59, tzinfo=HOME_TZ))
+    assert min_1159.levels[331] == 1
+    # Back at 12:03 into a bright room: a return is an ordinary walk-in, so the lights stay off (2026-12-21).
     min_1400 = next(m for m in res.minutes if m.time == datetime(2026, 6, 20, 14, 0, tzinfo=HOME_TZ))
-    assert min_1400.levels[331] == 1
+    assert min_1400.levels[331] == 0
 
     # Storm 15:00..15:20 rises lights and falls back to 1
     min_1518 = next(m for m in res.minutes if m.time == datetime(2026, 6, 20, 15, 18, tzinfo=HOME_TZ))

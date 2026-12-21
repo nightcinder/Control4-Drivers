@@ -17,7 +17,7 @@ from dls.curtains import (
     CurtainReportEvent,
     CurtainSentEvent,
 )
-from dls.curve import evaluate_curve, resolve_time_expr, round_half_up
+from dls.curve import resolve_time_expr, round_half_up
 from dls.daylight import DaylightTracker, own_light_lux
 from dls.feedback import (
     active_scene,
@@ -995,7 +995,7 @@ class Brain:
         for oev in occ_events:
             if oev.new_state == "people" and wake_session is not None and oev.old_state in ("vacant", "robot", "clearing"):
                 # A walk-in or return inside an open wake session (spec 7.3, W2): the lights go to the wake level for
-                # this moment by one 30 s fade, with no replay of missed steps; the ramp then goes on on the clock.
+                # this moment by the walk-in fade, with no replay of missed steps; the ramp then goes on on the clock.
                 rs.snapshot = None
                 for lt in room.lights:
                     if lt.id in self.state.overrides:
@@ -1003,98 +1003,39 @@ class Brain:
                     tgt_lvl = self._wake_moment_level(room, lt, now, wake_session)
                     present = expected_level_at(lt.id, now, self.state, self.volatile, shadow=self.config.shadow)
                     if tgt_lvl - present >= 1 and self._emit(
-                        commands, lt, tgt_lvl, "return", now, ignore_dead_band=True,
+                        commands, lt, tgt_lvl, "walk_in", now, ignore_dead_band=True,
                     ):
                         commanded_lights.add(lt.id)
             elif oev.new_state == "people" and oev.old_state in ("vacant", "robot"):
-                # Check grace restore first (spec 6)
+                # Every entry is a walk-in: priority lane, the current target, one fade (owner, 2026-12-21). Only a
+                # level set by hand shortly before the room emptied comes back as it was.
                 if oev.old_state == "vacant" and snapshot_valid(rs.snapshot, now):
-                    snap = rs.snapshot
-                    rs.snapshot = None
-                    assert snap is not None
-                    # Re-adopt overrides
-                    for lid, ov in snap.overrides.items():
-                        self.state.overrides[lid] = ov
-                    curr_curve = round_half_up(
-                        evaluate_curve(
-                            profile.curve,
-                            now,
-                            self.config.wake_workday,
-                            self.config.wake_weekend,
-                            interp=profile.interp,
-                            location=self.config.location,
-                        )
-                    )
-                    curve_moved = abs(curr_curve - snap.curve_level) > 10
-                    for lt in room.lights:
-                        if lt.id in self.state.overrides:
-                            ov = self.state.overrides[lt.id]
-                            if not ov.is_off and ov.level > 0:
-                                tgt_lvl = (
-                                    night_glide_target(lt, ov, now, self.config)
-                                    if profile.night_glide_from is not None
-                                    else ov.level
-                                )
-                                if tgt_lvl >= current_levels.get(lt.id, 0) and self._emit(
-                                    commands,
-                                    lt,
-                                    tgt_lvl,
-                                    "grace_restore",
-                                    now,
-                                ):
-                                    commanded_lights.add(lt.id)
-                        else:
-                            if curve_moved:
-                                tgt = desired(
-                                    lt,
-                                    now,
-                                    self.config,
-                                    "people",
-                                    daylight_factor=fac,
-                                    is_light_on=(snap.levels.get(lt.id, 0) > 0),
-                                    walk_in_level=rs.walk_in_level,
-                                )
-                                tgt_lvl = tgt.level
-                            else:
-                                tgt_lvl = snap.levels.get(lt.id, 0)
-                            if tgt_lvl > current_levels.get(lt.id, 0):
-                                if self._emit(
-                                    commands,
-                                    lt,
-                                    tgt_lvl,
-                                    "grace_restore",
-                                    now,
-                                ):
-                                    commanded_lights.add(lt.id)
-                else:
-                    # Walk-in (priority lane, immediate)
-                    rs.snapshot = None
-                    walk_in_factor, _, _ = self.daylight.factor(room.id, now, walk_in=True)
-                    for lt in room.lights:
-                        if lt.id in self.state.overrides:
+                    assert rs.snapshot is not None
+                    self.state.overrides.update(rs.snapshot.overrides)
+                rs.snapshot = None
+                walk_in_factor, _, _ = self.daylight.factor(room.id, now, walk_in=True)
+                for lt in room.lights:
+                    ov = self.state.overrides.get(lt.id)
+                    if ov is not None:
+                        if ov.is_off or ov.level <= 0:
                             continue
-                        tgt = desired(
-                            lt,
-                            now,
-                            self.config,
-                            "people",
-                            daylight_factor=walk_in_factor,
-                            is_light_on=(current_levels.get(lt.id, 0) > 0),
-                            walk_in_level=rs.walk_in_level,
+                        tgt_lvl = (
+                            night_glide_target(lt, ov, now, self.config)
+                            if profile.night_glide_from is not None else ov.level
                         )
-                        if tgt.level > current_levels.get(lt.id, 0):
-                            if self._emit(
-                                commands,
-                                lt,
-                                tgt.level,
-                                "walk_in",
-                                now,
-                            ):
-                                commanded_lights.add(lt.id)
+                    else:
+                        tgt_lvl = desired(
+                            lt, now, self.config, "people", daylight_factor=walk_in_factor,
+                            is_light_on=current_levels.get(lt.id, 0) > 0, walk_in_level=rs.walk_in_level,
+                        ).level
+                    if tgt_lvl > current_levels.get(lt.id, 0) and self._emit(
+                        commands, lt, tgt_lvl, "walk_in", now,
+                    ):
+                        commanded_lights.add(lt.id)
 
             elif oev.new_state == "people" and oev.old_state == "clearing":
-                # A returning person (spec 4.2, OR10): no light jumps. A light already at its target gets no
-                # command; a light below it rises to it by one 30 s fade on the normal lane.
+                # A returning person is a walk-in: a light already at its target gets no command, a light
+                # below it rises by the walk-in fade.
                 for lt in room.lights:
                     if lt.id in self.state.overrides:
                         continue
@@ -1106,7 +1047,7 @@ class Brain:
                         lt.id, now, self.state, self.volatile, shadow=self.config.shadow,
                     )
                     if tgt.level - present >= 1 and self._emit(
-                        commands, lt, tgt.level, "return", now, ignore_dead_band=True,
+                        commands, lt, tgt.level, "walk_in", now, ignore_dead_band=True,
                     ):
                         commanded_lights.add(lt.id)
 

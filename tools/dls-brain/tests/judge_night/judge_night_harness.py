@@ -133,7 +133,7 @@ def house(*, room=ROOM, sensors=None, hours=None, wake=False, lifx=False):
     profile = {
         "hand": "full", "curve": [["00:00", LEVEL], ["12:00", LEVEL]],
         "off_delay": f"{OFF_DELAY}s", "off_delay_night": "30s",
-        "fade_in": "2s", "start_fade": "4s", "end_fade": "4s",
+        "start_fade": "4s", "end_fade": "4s",
     }
     if lifx:
         profile["cct"] = [["00:00", 2700], ["12:00", 2700]]

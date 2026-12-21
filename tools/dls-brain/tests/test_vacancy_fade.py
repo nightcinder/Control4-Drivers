@@ -82,7 +82,7 @@ def test_return_during_the_fade_brings_the_lights_back(house_config) -> None:
     cmds = [c for c in b.step(t_back, [SensorEvent("bar_epp", occupancy=True, pir=True)]) if c.light_id in lights]
     assert b.state.rooms["living_room"].occupancy == "people"
     assert {c.light_id for c in cmds} == set(lights), cmds
-    assert all(c.value == 45 and c.transition in ("grace_restore", "return", "walk_in") for c in cmds), cmds
+    assert all(c.value == 45 and c.transition == "walk_in" and c.fade_ms == 3000 for c in cmds), cmds
 
 
 def test_arrival_lighting_keeps_its_20_min_hold(house_config) -> None:

@@ -295,17 +295,17 @@ def test_F15_SOL5a_presence_with_home_edge_is_a_walk_in(jcfg, tmp_path):
     safe_run(r, "17:36")
     v = J.check_s1(r)
     first = [e for e in r.cmds(None, "17:35", "17:35:01", kind="SET") if e.cmd.light_id in LIVING]
-    walk_in_ms = int(jcfg.profiles["living"].fade_in.total_seconds() * 1000)
+    walk_in_ms = 3000
     bad = [e for e in first if not e.cmd.priority or e.cmd.fade_ms != walk_in_ms]
     if v or not first or bad:
-        fail("walk-in swallowed by arrival (expect priority lane, living fade_in): " + "; ".join(v), r, None, "17:35", "17:36")
+        fail("walk-in swallowed by arrival (expect priority lane, 3 s): " + "; ".join(v), r, None, "17:35", "17:36")
 
 
-def test_F16_OPUS10_priority_table_grace_restore_beats_arrival(jcfg, tmp_path):
+def test_F16_OPUS10_priority_table_return_walk_in_beats_arrival(jcfg, tmp_path):
     """Living Room empties at 20:24 (vacancy fade at once, no off delay since
     2026-12-20); the house went Away meanwhile. At 20:25 the phone comes home and
-    the person walks back in the same second: grace restore (30 s, normal lane)
-    wins over arrival (3 s), one command per light."""
+    the person walks back in the same second: the walk-in (3 s, priority lane)
+    wins over arrival, one command per light."""
     r = rig_at(jcfg, DEC2, "19:00", tmp_path, ambient={"bar_epp": 0.2})
     r.person("living_room", "19:00", "20:24")
     r.phone("20:00", False)
@@ -315,9 +315,9 @@ def test_F16_OPUS10_priority_table_grace_restore_beats_arrival(jcfg, tmp_path):
     at = [e for e in r.cmds(None, "20:25", "20:25:01", kind="SET") if e.cmd.light_id in LIVING]
     per_light = {lid: [e for e in at if e.cmd.light_id == lid] for lid in LIVING}
     bad = [lid for lid, es in per_light.items()
-           if len(es) != 1 or es[0].cmd.fade_ms != 30000 or es[0].cmd.priority]
+           if len(es) != 1 or es[0].cmd.fade_ms != 3000 or not es[0].cmd.priority]
     if bad:
-        fail(f"expected exactly one 30 s normal-lane restore per light, lights {bad} differ", r, None, "20:23", "20:26")
+        fail(f"expected exactly one 3 s priority walk-in per light, lights {bad} differ", r, None, "20:23", "20:26")
 
 
 def test_F17_SOL2_sensor_loss_alerts(jcfg, tmp_path):

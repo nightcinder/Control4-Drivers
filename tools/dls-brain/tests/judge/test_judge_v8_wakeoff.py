@@ -35,7 +35,7 @@ def wake_sets(rig, start, end):
 def assert_return_at(rig, start):
     end = rig.t(start) + timedelta(seconds=30)
     commands = rig.cmds(UPSTAIRS_LIGHT, start, end - timedelta(milliseconds=1), kind="SET")
-    assert [(entry.cmd.value, entry.cmd.fade_ms) for entry in commands] == [(15, 30000)]
+    assert [(entry.cmd.value, entry.cmd.fade_ms) for entry in commands] == [(15, 3000)]
     assert rig.level(UPSTAIRS_LIGHT, end + timedelta(seconds=1)) == 15
 
 
