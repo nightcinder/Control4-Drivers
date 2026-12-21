@@ -20,7 +20,7 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 | `intellifire` | IntelliFire Fireplace | 218 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
 | `moen-smart-shower` | Moen Smart Shower, standalone (cloud) | 209 | `Moen_Smart_Shower_Standalone_driver_v200.c4z` | Depends on Moen's cloud service |
 | `moenshower` | Moen Smart Shower, web view (local bridge) | 314 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
-| `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 120 | `Yale_AssureLock2.c4z` | |
+| `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 121 | `Yale_AssureLock2.c4z` | |
 | `switchbot-cloud` | SwitchBot Cloud (parent) | 10 (2.1.4) | `switchbot-cloud.c4z` | Token, API, polling, optional child auto-create |
 | `switchbot-curtain` | SwitchBot Curtain (child) | 22 (2.1.7) | `switchbot-curtain.c4z` | One per window |
 | `roborock` | Roborock Vacuum | 24 (0.7.3) | `roborock.c4z` | Uses `tools/roborock-bridge`, untested |
@@ -33,7 +33,7 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 | `unifi-controller` | UniFi PDU Controls (parent) | 22 (1.0.17) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
 | `unifi-outlet` | UniFi Outlet (child relay) | 8 (1.0.5) | `UniFi_Outlet.c4z` | One per outlet, untested |
 | `room-light-helper` | Room Light Helper | 15 (1.4.1) | `room-light-helper.c4z` | One per room, lux-based light control |
-| `litter-robot` | Litter-Robot 4 (LAN bridge) | 8 (1.0.6) | `litter-robot.c4z` | Cat visit counter, untested; uses `tools/litter-bridge` |
+| `litter-robot` | Litter-Robot 4 (LAN bridge) | 10 (1.0.7) | `litter-robot.c4z` | Cat visit counter, untested; uses `tools/litter-bridge` |
 
 ### Daylight Lighting Scheduler
 
