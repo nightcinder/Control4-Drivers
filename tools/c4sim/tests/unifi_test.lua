@@ -451,4 +451,108 @@ t.test("unifi controller: UO_UNREGISTER stops UO_STATUS notifications to that ch
   t.ok(to502 > 0, "other child 502 still notified on next poll")
 end)
 
+t.test("unifi controller: OnBindingChanged sends UO_REFRESH on bind and drops child on unbind", function()
+  local ok = sim.load_driver(CTRL_LUA, {
+    xml = CTRL_XML,
+    deviceId = 100,
+    properties = {
+      Host = "198.51.100.10", Port = "443", ["Controller Type"] = "Auto",
+      Username = "admin", Password = "secret", Site = "default", ["Poll Interval Seconds"] = "30",
+    },
+  })
+  t.ok(ok, "controller loaded: " .. tostring(sim.errors[1]))
+  t.eq(sim._store["Driver Version"], "1.0.19", "controller version 1.0.19")
+
+  -- Unrelated binding change is ignored.
+  sim.sent = {}
+  sim.call("OnBindingChanged", 5001, "UIBUTTON", true, 501, 1)
+  t.eq(sim.last_sent("UO_REFRESH"), nil, "unrelated binding ignored")
+
+  -- Bind on connection 1 sends UO_REFRESH to the child so it registers.
+  sim.sent = {}
+  sim.call("OnBindingChanged", 1, "UNIFI_CONTROLLER", true, 501, 1)
+  local hello = sim.last_sent("UO_REFRESH")
+  t.ok(hello ~= nil and hello.id == 501, "bind sends UO_REFRESH to child 501")
+
+  -- Register child 501 and verify poll delivers UO_STATUS.
+  sim.exec("UO_REGISTER", { CHILD_ID = "501", KEY = "dev1:1" })
+  sim.queue_http("/api/auth/login", '{"unique_id":"u1"}', 200, {
+    ["Set-Cookie"] = "TOKEN=tok123; Path=/", ["X-CSRF-Token"] = "csrf99",
+  })
+  sim.queue_http("/stat/device", DEVICES_JSON, 200)
+  sim.queue_http("/rest/user", USERS_JSON, 200)
+  sim.sent = {}
+  sim.advance(5000)
+  local st = sim.last_sent("UO_STATUS")
+  t.ok(st ~= nil and st.id == 501 and st.params.STATE == "OFF", "child 501 notified before unbind")
+
+  -- Parent-side unbind clears g_children even without UO_UNREGISTER.
+  sim.call("OnBindingChanged", 1, "UNIFI_CONTROLLER", false, 501, 1)
+  sim.queue_http("/stat/device", DEVICES_JSON, 200)
+  sim.queue_http("/rest/user", USERS_JSON, 200)
+  sim.sent = {}
+  sim.advance(30000)
+  t.eq(sim.last_sent("UO_STATUS"), nil, "unbound child 501 gets no UO_STATUS on next poll")
+end)
+
+t.test("unifi controller: poll reconciles GetBoundConsumerDevices after parent reload / dropped UO_REGISTER", function()
+  local C4 = sim.C4
+  local origBound = C4.GetBoundConsumerDevices
+  C4.GetBoundConsumerDevices = function()
+    return { [501] = "Outlet 1", ["502"] = "Outlet 2" }
+  end
+  local okLoad, err = pcall(function()
+    local ok = sim.load_driver(CTRL_LUA, {
+      xml = CTRL_XML,
+      deviceId = 100,
+      properties = {
+        Host = "198.51.100.10", Port = "443", ["Controller Type"] = "Auto",
+        Username = "admin", Password = "secret", Site = "default", ["Poll Interval Seconds"] = "30",
+      },
+    })
+    t.ok(ok, "controller loaded: " .. tostring(sim.errors[1]))
+
+    -- Simulate parent reload or dropped UO_REGISTER: g_children is empty, 501 and 502 are bound.
+    sim.queue_http("/api/auth/login", '{"unique_id":"u1"}', 200, {
+      ["Set-Cookie"] = "TOKEN=tok123; Path=/", ["X-CSRF-Token"] = "csrf99",
+    })
+    sim.queue_http("/stat/device", DEVICES_JSON, 200)
+    sim.queue_http("/rest/user", USERS_JSON, 200)
+    sim.sent = {}
+    sim.advance(5000)
+
+    local got501, got502 = false, false
+    for _, m in ipairs(sim.sent) do
+      if m.cmd == "UO_REFRESH" and m.id == 501 then got501 = true end
+      if m.cmd == "UO_REFRESH" and m.id == 502 then got502 = true end
+    end
+    t.ok(got501 and got502, "poll asks both unregistered bound children to re-register")
+
+    -- Child 501 responds with UO_REGISTER and immediately gets fresh OFF state (not UNKNOWN).
+    sim.sent = {}
+    sim.exec("UO_REGISTER", { CHILD_ID = "501", KEY = "dev1:1" })
+    local st = sim.last_sent("UO_STATUS")
+    t.ok(st ~= nil and st.id == 501 and st.params.STATE == "OFF" and st.params.PARENT_ID == "100",
+         "child 501 receives immediate OFF status with PARENT_ID after re-registering")
+
+    -- Next poll sends UO_STATUS directly to 501 without repeating UO_REFRESH,
+    -- while still asking unregistered 502 to register.
+    sim.queue_http("/stat/device", DEVICES_JSON, 200)
+    sim.queue_http("/rest/user", USERS_JSON, 200)
+    sim.sent = {}
+    sim.advance(30000)
+    local refresh501, refresh502, status501 = 0, 0, 0
+    for _, m in ipairs(sim.sent) do
+      if m.cmd == "UO_REFRESH" and m.id == 501 then refresh501 = refresh501 + 1 end
+      if m.cmd == "UO_REFRESH" and m.id == 502 then refresh502 = refresh502 + 1 end
+      if m.cmd == "UO_STATUS" and m.id == 501 then status501 = status501 + 1 end
+    end
+    t.eq(refresh501, 0, "registered child 501 is not sent UO_REFRESH again")
+    t.eq(status501, 1, "registered child 501 gets UO_STATUS on next poll")
+    t.eq(refresh502, 1, "still-unregistered child 502 is asked to register again")
+  end)
+  C4.GetBoundConsumerDevices = origBound
+  t.ok(okLoad, tostring(err))
+end)
+
 t.finish("unifi")
