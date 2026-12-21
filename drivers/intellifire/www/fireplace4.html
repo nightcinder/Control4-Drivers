@@ -18,6 +18,7 @@
   .status .big { font-size:40px; font-weight:600; letter-spacing:.01em; }
   .status .sub { color:var(--muted); margin-top:4px; }
   .status.on .big { color:var(--ember); text-shadow:0 0 18px rgba(255,122,26,.45); }
+  .status.lighting .big { color:var(--gold); }
   .status.pilot .big { color:var(--blue); }
   .status.offline .big { color:var(--muted); }
   h2 { font-size:13px; font-weight:600; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:0 0 8px; }
@@ -32,10 +33,15 @@
   .modes button.act-off   { background:#5b4c44; border-color:#a18e83; color:#fff; }
   .modes button.act-pilot { background:linear-gradient(#5aa9ff,#2f7fd6); border-color:var(--blue); color:#06203f; }
   .modes button.act-on    { background:linear-gradient(#ff8c3a,#d9561a); border-color:#ff8c3a; color:#2b0f04; }
+  .modes button.act-lighting { background:#5a3420; border-color:var(--ember); color:var(--text); }
   .modes button[aria-pressed="true"] { cursor:default; }
   .levels { display:grid; grid-template-columns:repeat(5,1fr); gap:8px; }
   .levels button { min-height:64px; font-size:20px; }
   .levels button.cur { background:linear-gradient(#ffb347,#e0601e); color:#2b0f04; border-color:#ffb347; }
+  /* Picked while off or on pilot: the level On will start at, not a lit flame. */
+  .levels button.next { background:#5b4c44; border-color:#a18e83; color:#fff; }
+  .levels.timer button { font-size:16px; padding:0 4px; }
+  .levels.timer button.cur { background:#5b4c44; border-color:#a18e83; color:#fff; }
   .hint { color:var(--muted); font-size:14px; margin-top:8px; }
   [hidden] { display:none !important; }
 </style>
@@ -64,14 +70,23 @@
       <button type="button" data-n="1">1</button><button type="button" data-n="2">2</button><button type="button" data-n="3">3</button>
       <button type="button" data-n="4">4</button><button type="button" data-n="5">5</button>
     </div>
-    <div class="hint" id="hint">Set the mode to On to choose a flame level.</div>
+    <div class="hint" id="hint"></div>
+  </section>
+
+  <section>
+    <h2>Turn off after</h2>
+    <div class="levels timer" id="timer">
+      <button type="button" data-t="0">Never</button><button type="button" data-t="30">30 min</button><button type="button" data-t="60">1 hr</button>
+      <button type="button" data-t="120">2 hr</button><button type="button" data-t="180">3 hr</button>
+    </div>
+    <div class="hint" id="thint"></div>
   </section>
 </main>
 
 <script>
 (function () {
   "use strict";
-  var PAGE_BUILD = "3";              // must match PAGE_BUILD in the driver Lua
+  var PAGE_BUILD = "4";              // must match PAGE_BUILD in the driver Lua
   var S = null, lastSeq = null, gotState = false, pending = {};
   var hasC4 = typeof window.C4 !== "undefined" && window.C4 && typeof window.C4.sendCommand === "function";
   var $ = function (id) { return document.getElementById(id); };
@@ -140,18 +155,25 @@
     }, 5000);
   }
 
-  // Current mode from the snapshot: On beats Pilot beats Off.
+  // Current mode from the snapshot: On beats Pilot beats Off. "lighting" is On that the
+  // fireplace has not confirmed yet.
   function currentMode() {
     if (!S) return null;
+    if (S.power === 1 && S.igniting === 1) return "lighting";
     if (S.power === 1) return "on";
     if (S.pilot === 1) return "pilot";
     return "off";
   }
 
+  function duration(min) {
+    var h = Math.floor(min / 60), m = min % 60;
+    return (h ? h + " hr" : "") + (h && m ? " " : "") + (m || !h ? m + " min" : "");
+  }
+
   function render() {
     if (!S) return;
     var online = !!S.online, mode = currentMode();
-    var level = Math.max(1, Math.min(5, S.level || 1));
+    var level = Math.max(0, Math.min(5, S.level || 0));   // 0 = no level known yet
     var now = Date.now();
     var sending = lastSentAt > 0 && now - lastSentAt < 4000;
 
@@ -160,6 +182,7 @@
 
     var st = $("status"), big = $("big"), sub = $("sub");
     if (!online) { st.className = "status offline"; big.textContent = "Offline"; sub.textContent = "last known state shown below"; }
+    else if (mode === "lighting") { st.className = "status lighting"; big.textContent = "Lighting"; sub.textContent = "waiting for the fireplace to confirm"; }
     else if (mode === "on") { st.className = "status on"; big.textContent = "Flame " + level; sub.textContent = "main flame on"; }
     else if (mode === "pilot") { st.className = "status pilot"; big.textContent = "Pilot"; sub.textContent = "pilot lit, main flame off"; }
     else { st.className = "status"; big.textContent = "Off"; sub.textContent = "fireplace is off"; }
@@ -168,35 +191,57 @@
     var segs = $("modes").querySelectorAll("button");
     for (var i = 0; i < segs.length; i++) {
       var m = segs[i].getAttribute("data-m");
-      var active = (m === mode);
-      segs[i].className = active ? "act-" + m : "";
+      var active = (m === mode) || (m === "on" && mode === "lighting");
+      segs[i].className = active ? "act-" + (m === "on" ? mode : m) : "";
       segs[i].setAttribute("aria-pressed", active ? "true" : "false");
       segs[i].disabled = !online;
     }
 
-    $("hint").textContent = sending ? "Sending..." : (mode === "on" ? "Tap a level to change the flame height." :
-                                             "Set the mode to On to choose a flame level.");
+    var lit = (mode === "on" || mode === "lighting");
+    $("hint").textContent = sending ? "Sending..." : mode === "on" ? "Tap a level to change the flame height." :
+                            !level ? "Tap a level for On to start at." :
+                            mode === "lighting" ? "Goes to level " + level + " once it is lit." :
+                            "On will start at level " + level + ".";
     var btns = $("levels").querySelectorAll("button");
     for (var j = 0; j < btns.length; j++) {
       var n = +btns[j].getAttribute("data-n");
-      btns[j].className = (mode === "on" && n === level) ? "cur" : "";
-      btns[j].disabled = !online || mode !== "on";
+      btns[j].className = n !== level ? "" : mode === "on" ? "cur" : "next";
+      btns[j].setAttribute("aria-pressed", n === level ? "true" : "false");
+      btns[j].disabled = !online;
     }
+
+    // Off timer. The minutes left come from the fireplace; "timerPending" means it has not agreed yet.
+    var left = S.timer || 0, picked = left ? (S.timerSet || -1) : 0, on = online && mode === "on";
+    var tb = $("timer").querySelectorAll("button");
+    for (var k = 0; k < tb.length; k++) {
+      var sel = on && +tb[k].getAttribute("data-t") === picked;
+      tb[k].className = sel ? "cur" : "";
+      tb[k].setAttribute("aria-pressed", sel ? "true" : "false");
+      tb[k].disabled = !on;
+    }
+    $("thint").textContent = !online ? "" : !on ? "Available once the flame is on." :
+                             S.timerPending ? (left ? "Setting " + duration(left) + "..." : "Canceling...") :
+                             left ? "Turns off in " + duration(left) + "." : "No timer set.";
   }
 
   $("modes").addEventListener("click", function (e) {
     var b = e.target.closest ? e.target.closest("button") : null;
     if (!b || b.disabled || !S) return;
     var target = b.getAttribute("data-m");
-    if (target === currentMode()) return;          // tapping the active segment does nothing
+    if (target === currentMode() || (target === "on" && currentMode() === "lighting")) return;          // tapping the active segment does nothing
     if (target === "off") send("UI_POWER_OFF");
     else if (target === "on") send("UI_POWER_ON");
     else if (target === "pilot") send("UI_SET_PILOT");
   });
   $("levels").addEventListener("click", function (e) {
     var b = e.target.closest ? e.target.closest("button") : null;
+    if (!b || b.disabled || !S) return;
+    send("UI_FLAME_" + b.getAttribute("data-n"));   // while off, the driver only remembers it for the next On
+  });
+  $("timer").addEventListener("click", function (e) {
+    var b = e.target.closest ? e.target.closest("button") : null;
     if (!b || b.disabled || !S || currentMode() !== "on") return;
-    send("UI_FLAME_" + b.getAttribute("data-n"));
+    send("UI_TIMER_" + b.getAttribute("data-t"));
   });
 
   // Expire stale "sending" marks so nothing sticks if a reply never comes.
@@ -210,19 +255,23 @@
   // Browser preview, used only when not inside Navigator.
   // Off clears power and pilot. Pilot from On drops power to 0 and keeps pilot 1.
   // On restores the last flame level, which the mock keeps while it is off.
-  var P = null;
+  var P = null, later = null;
+  function settle(ms, fn) { clearTimeout(later); later = setTimeout(function () { fn(); preview(""); }, ms); }
   function preview(cmd) {
     if (!P) {
-      P = { t: "ifire", seq: 0, build: PAGE_BUILD, version: "203", online: true, power: 0, pilot: 0, level: 3 };
+      P = { t: "ifire", seq: 0, build: PAGE_BUILD, version: "220", online: true, power: 0, pilot: 0, level: 3,
+            igniting: 0, timer: 0, timerSet: 0, timerPending: 0 };
     }
-    if (cmd === "UI_POWER_ON") { P.power = 1; P.pilot = 1; }
-    else if (cmd === "UI_POWER_OFF") { P.power = 0; P.pilot = 0; }
-    else if (cmd === "UI_SET_PILOT") { P.power = 0; P.pilot = 1; }
-    else if (cmd.indexOf("UI_FLAME_") === 0 && P.power === 1) { P.level = +cmd.slice(9); }
+    if (cmd === "UI_POWER_ON") { P.power = 1; P.pilot = 1; P.igniting = 1; settle(5000, function () { P.igniting = 0; }); }
+    else if (cmd === "UI_POWER_OFF") { P.power = P.pilot = P.igniting = P.timer = P.timerSet = P.timerPending = 0; }
+    else if (cmd === "UI_SET_PILOT") { P.power = P.igniting = P.timer = P.timerSet = P.timerPending = 0; P.pilot = 1; }
+    else if (cmd.indexOf("UI_FLAME_") === 0) { P.level = +cmd.slice(9); }
+    else if (cmd.indexOf("UI_TIMER_") === 0) { P.timer = P.timerSet = +cmd.slice(9); P.timerPending = 1; settle(3000, function () { P.timerPending = 0; }); }
     P.seq++;
     lastSentAt = 0;
     S = { t: "ifire", seq: P.seq, build: P.build, version: P.version, online: P.online,
-          power: P.power, pilot: P.pilot, level: P.level };
+          power: P.power, pilot: P.pilot, level: P.level,
+          igniting: P.igniting, timer: P.timer, timerSet: P.timerSet, timerPending: P.timerPending };
     render();
   }
 

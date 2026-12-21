@@ -17,7 +17,7 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 | `lifx-lan` | LIFX LAN Light | 14 (1.1.3) | `lifx_lan.c4z` | Local UDP, no cloud |
 | `haiku-senseme-fan` | Haiku Fan (parent) | 406 | `Haiku_SenseME_Fan.c4z` | Fan only |
 | `haiku-senseme-light` | Haiku Fan Light (child) | 407 (406) | `Haiku_SenseME_Light.c4z` | Optional, one per fan with a light kit |
-| `intellifire` | IntelliFire Fireplace | 218 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
+| `intellifire` | IntelliFire Fireplace | 220 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
 | `moen-smart-shower` | Moen Smart Shower, standalone (cloud) | 210 | `Moen_Smart_Shower_Standalone_driver_v200.c4z` | Depends on Moen's cloud service |
 | `moenshower` | Moen Smart Shower, web view (local bridge) | 314 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
 | `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 121 | `Yale_AssureLock2.c4z` | |
@@ -69,6 +69,7 @@ Since 406 both drivers publish state as Director variables on their own items, e
 Controls IntelliFire Wi-Fi fireplace modules (IFT-WFM) over the local HTTP/JSON API. The driver has three states (off, pilot, flame) and variable flame height.
 
 - The Navigator tile is a web view button. Its icon follows the flame height, pilot state or on state. It replaces the earlier thermostat and light proxy approaches
+- The page shows Lighting until the fireplace confirms the flame, lets a flame level be picked before lighting, and has an off timer (30 min to 3 hr). The timer command (`time_remaining`) comes from `intellifire4py` and is untested on hardware
 - Requests go through `C4:url()` instead of a raw socket. The module handles only one connection and answers `/poll` slowly (about 5 s)
 - Known open risk: the `/post` command-signing scheme (`SHA256(challenge + api_key + payload)`) comes from community reverse-engineering (`intellifire4py` and related integrations), not vendor documentation
 - The commits for releases 205 to 211 mark their changes as untested. Later releases are not confirmed in Composer

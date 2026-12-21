@@ -242,9 +242,9 @@ clears g_pendingReq and requeues the interrupted request when this happens.
 
 -- ===================== Version ============================
 -- Keep in sync with <version> in driver.xml; shown in the read-only "Driver Version" property
-DRIVER_VERSION = "218"
-PAGE_FILE  = 'fireplace3.html'   -- renamed every page release (Navigator caches controller:// pages)
-PAGE_BUILD = '3'                 -- must match the page's PAGE_BUILD and web_view_url in driver.xml
+DRIVER_VERSION = "220"
+PAGE_FILE  = 'fireplace4.html'   -- renamed every page release (Navigator caches controller:// pages)
+PAGE_BUILD = '4'                 -- must match the page's PAGE_BUILD and web_view_url in driver.xml
 
 -- ===================== Globals / Config ============================
 g_ip         = "0.0.0.0"
@@ -278,6 +278,12 @@ g_desiredHeight     = nil
 g_restoreHeight    = nil   -- v202: flame height to re-apply once a poll confirms power on
 g_lastHeight       = nil   -- v202: last flame height 0-4 seen while ON (persisted as lastHeight)
 g_igniting        = false -- v203: true from a Heat command until a poll confirms power on
+g_coldStart       = false -- v220: the Heat command being confirmed started from off or pilot
+g_timerMin        = 0     -- v220: off timer, minutes left (0 = none)
+g_timerSet        = 0     -- v220: minutes picked on the page; 0 if the timer was set elsewhere
+g_timerWant       = nil   -- v220: minutes sent but not yet seen in a /poll (nil = nothing pending)
+g_timerWantUntil  = 0     -- v220: os.time() after which an unconfirmed timer is dropped
+TIMER_CONFIRM_SECS = 120  -- v220: room for about five polls at the 20 s default; this module drops about half of them
 g_pendingFlame    = nil   -- v203: flame height waiting for the debounce timer
 g_flameDebounceId = nil   -- v203: one-shot timer id for the flame debounce
 g_reconcileAttempts = 0
@@ -919,7 +925,11 @@ function OnPollResponse(statusCode, body)
 	local pilot  = JsonNumberField(body, "pilot")
 	local height = JsonNumberField(body, "height")
 	-- v203: ignition is over once a poll confirms power on. Cleared before the restore block below runs.
-	if (power == 1) then g_igniting = false end
+	-- v220: publish it here. On was shown optimistically, so nothing else below counts as a change.
+	if (power == 1 and g_igniting) then
+		g_igniting = false
+		PublishUI(false)
+	end
 	-- v205: a body without a parsed power field is a failed poll.
 	if (power == nil) then
 		LOG("Poll failed: empty or unparsable body (" .. tostring(#body) .. " bytes)")
@@ -977,6 +987,10 @@ function OnPollResponse(statusCode, body)
 	-- take height from a poll that does not say the fireplace is off.
 	if (height ~= nil and power ~= 0 and height ~= g_state.height) then g_state.height = height; changed = true end
 
+	if (UpdateTimerFromPoll(power, JsonNumberField(body, "timer"), JsonNumberField(body, "timeremaining"))) then
+		changed = true
+	end
+
 	-- v202: re-apply the last flame height once a poll confirms the fireplace is on.
 	local restoreSent = false
 	if (power == 1 and g_restoreHeight ~= nil) then
@@ -998,6 +1012,33 @@ function OnPollResponse(statusCode, body)
 	if (changed) then
 		NotifyRelayState(firstReal)
 	end
+end
+
+-- v220: off timer. /poll reports timer (0/1) and timeremaining (seconds). A timer just sent
+-- is kept as pending until a poll agrees with it, because polls already under way still carry
+-- the old value. If no poll agrees within TIMER_CONFIRM_SECS, the fireplace's own value wins,
+-- so the page never keeps showing an off timer the fireplace did not take.
+-- Returns true if anything the page shows has changed.
+function UpdateTimerFromPoll(power, timerOn, secs)
+	local left = 0
+	if (power == 1 and timerOn ~= 0 and secs ~= nil and secs > 0) then left = math.ceil(secs / 60) end
+	if (power == 1 and g_timerWant ~= nil) then
+		local agrees = (left == g_timerWant) or
+			(g_timerWant > 0 and left > 0 and left < g_timerWant and g_timerWant - left <= 2)
+		if (not agrees and os.time() < g_timerWantUntil) then return false end
+		if (not agrees) then LOG("Off timer was not confirmed by the fireplace") end
+		if (not agrees) then g_timerSet = 0 end
+	end
+	local wasPending = (g_timerWant ~= nil)
+	local before = g_timerMin
+	g_timerWant = nil
+	g_timerMin = left
+	if (left == 0) then g_timerSet = 0 end
+	return wasPending or before ~= left
+end
+
+function ClearTimer()
+	g_timerMin, g_timerSet, g_timerWant = 0, 0, nil
 end
 
 -- ===================== Control (/get_challenge + /post) ============================
@@ -1154,6 +1195,9 @@ function FireplaceProxyCommand(cmd, p)
 			-- which needs its own reconnect - see DrainQueue notes). The
 			-- debounced reconcile poll a moment later confirms/corrects this
 			-- against the real device.
+			-- v220: the page shows "Lighting" only for a real start, not for On sent while lit.
+			if (g_state.power ~= 1) then g_coldStart = true
+			elseif (not g_igniting) then g_coldStart = false end
 			g_state.power = 1
 			-- Track what we're waiting for so OnPollResponse knows not to
 			-- trust an early poll that still shows the fireplace mid-
@@ -1164,8 +1208,8 @@ function FireplaceProxyCommand(cmd, p)
 			-- flame_height is never sent before power.
 			g_restoreHeight = g_lastHeight
 			if (g_lastHeight ~= nil) then g_state.height = g_lastHeight end
+			g_igniting = true   -- v220: set before publishing, so the page never claims the flame is lit
 			NotifyRelayState(false)
-			g_igniting = true
 			TurnFlameOn()
 		else -- "Off" (or anything unrecognized - fail safe to off)
 			g_state.power = 0
@@ -1174,6 +1218,7 @@ function FireplaceProxyCommand(cmd, p)
 			g_desiredHeight = nil
 			g_igniting = false
 			CancelPendingFlame()
+			ClearTimer()
 			NotifyRelayState(false)
 			SendFireplaceCommand("power", 0)
 			SendFireplaceCommand("pilot", 0)
@@ -1219,7 +1264,7 @@ function FireplaceProxyCommand(cmd, p)
 	end
 end
 
--- ===================== Web view (uibutton proxy + www/fireplace3.html) ============================
+-- ===================== Web view (uibutton proxy + www/fireplace4.html) ============================
 -- Navigator opens PAGE_FILE. The page reads UI_STATE (JSON snapshot) and sends
 -- parameter-free UI_* commands, which reach ExecuteCommand and are dispatched
 -- through EC. Opening the page or tapping the tile never performs an action.
@@ -1262,14 +1307,32 @@ function UpdateTileIcon(bForce)
 	end
 end
 
+-- v220: true while a start from off or pilot is waiting for the fireplace to confirm it.
+function PageIgniting()
+	return g_state.power == 1 and g_igniting and g_coldStart
+end
+
+-- v220: level for the page. While off or lighting it is the level On will use, not the
+-- height from an off-state poll. 0 = none remembered yet, so On sends no level.
+function PageLevel()
+	if (g_state.power ~= 1 or PageIgniting()) then
+		return g_lastHeight ~= nil and g_lastHeight + 1 or 0
+	end
+	return FlameLevel()
+end
+
 -- Snapshot content without seq. UI_STATE is written only when this changes (v216,
 -- same fix as unifi-controller 1.0.14): seq alone made every poll a new event.
 function BuildUIState()
 	local bOn = (g_state.power == 1)
 	return string.format(
-		'"build":"%s","version":"%s","online":%s,"power":%d,"pilot":%d,"level":%d}',
+		'"build":"%s","version":"%s","online":%s,"power":%d,"pilot":%d,"level":%d,' ..
+		'"igniting":%d,"timer":%d,"timerSet":%d,"timerPending":%d}',
 		PAGE_BUILD, DRIVER_VERSION, g_uiOnline and "true" or "false",
-		bOn and 1 or 0, (g_state.pilot == 1) and 1 or 0, FlameLevel())
+		bOn and 1 or 0, (g_state.pilot == 1) and 1 or 0, PageLevel(),
+		PageIgniting() and 1 or 0,
+		bOn and (g_timerWant or g_timerMin) or 0, bOn and g_timerSet or 0,
+		(bOn and g_timerWant ~= nil) and 1 or 0)
 end
 
 function PublishUI(bForceIcon, bForceWrite)
@@ -1308,6 +1371,7 @@ EC["UI_PILOT_OFF"] = function ()
 	g_desiredPower = 0
 	g_igniting = false
 	CancelPendingFlame()
+	ClearTimer()
 	NotifyRelayState(false)
 	SendFireplaceCommand("power", 0)
 	SendFireplaceCommand("pilot", 0)
@@ -1322,6 +1386,7 @@ EC["UI_SET_PILOT"] = function ()
 		g_desiredPower = 0
 		g_igniting = false
 		CancelPendingFlame()
+		ClearTimer()
 		NotifyRelayState(false)
 		SendFireplaceCommand("power", 0)
 	else
@@ -1332,12 +1397,15 @@ EC["UI_SET_PILOT"] = function ()
 	end
 end
 
--- Flame height only acts while the main flame is on. It sends flame_height
--- and never re-sends power.
+-- While the main flame is on, a level sends flame_height and never re-sends power.
+-- v220: while off or on pilot it only remembers the level for the next On. Nothing is sent.
 for n = 1, 5 do
 	EC["UI_FLAME_" .. n] = function ()
 		if (g_state.power ~= 1) then
-			LOG("UI_FLAME_" .. n .. " ignored: fireplace is off")
+			LOG("UI_FLAME_" .. n .. " remembered for the next On")
+			SetLastHeight(n - 1)
+			-- A start that was given up on may still light late: it must use this pick.
+			if (g_restoreHeight ~= nil) then g_restoreHeight = n - 1 end
 			PublishUI(false)
 			return
 		end
@@ -1357,6 +1425,23 @@ for n = 1, 5 do
 			pcall(function() C4:KillTimer(g_flameDebounceId) end)
 		end
 		g_flameDebounceId = AddTimerCb(700, "MILLISECONDS", false, "OnFlameDebounceTimer")
+	end
+end
+
+-- v220: off timer in minutes; 0 cancels. The fireplace takes seconds in whole minutes, up to
+-- 3 hours (command name and range from intellifire4py). Only while the flame is confirmed on.
+for _, nMin in ipairs({ 0, 30, 60, 120, 180 }) do
+	EC["UI_TIMER_" .. nMin] = function ()
+		if (g_state.power ~= 1 or PageIgniting()) then
+			LOG("UI_TIMER_" .. nMin .. " ignored: flame is not on")
+			PublishUI(false)
+			return
+		end
+		g_timerSet = nMin
+		g_timerWant = nMin
+		g_timerWantUntil = os.time() + TIMER_CONFIRM_SECS
+		PublishUI(false)
+		SendFireplaceCommand("time_remaining", nMin * 60)
 	end
 end
 
