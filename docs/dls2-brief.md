@@ -591,7 +591,8 @@ walk-in, not an arrival.
 - **Confirm.** After a command a matching report must arrive within 5 s. If
   not, the same command is sent once more, in the same lane as the original
   (a walk-in retry keeps `P`), with a fade of `max(1 s, time remaining of the
-  original fade)`; a second miss marks the light not-responding, alerts once,
+  original fade)`. A resent walk-in `SET` keeps the full 3 s walk-in fade
+  (2026-12-21). A second miss marks the light not-responding, alerts once,
   and retries off commands every 5 minutes. Only the newest command per light
   is tracked. A colour preface and its retry share the lane of their `SET`.
 - **Recomputed steps.** A step of a stepped fade, wake ramp or hours fade that
@@ -1052,7 +1053,7 @@ an earlier session) is ignored. For the light's latest command:
 |---|---|
 | `OK <seq>` | Nothing more. `OK` means "sent to the device"; the confirm still comes from the report (7). |
 | `ERR <seq> REPLACED` | Nothing. A newer command to that light is queued and is now the last command. |
-| `ERR <seq> BUSY` | Retried once at once, as a confirm retry (7): same lane, fade = the time left of the original fade, at least 1 s. A second `BUSY` for the retry is handled as `LIGHT` below. |
+| `ERR <seq> BUSY` | Retried once at once, as a confirm retry (7): same lane, fade = the time left of the original fade, at least 1 s; a walk-in `SET` keeps the full 3 s fade. A second `BUSY` for the retry is handled as `LIGHT` below. |
 | `ERR <seq> LIGHT` or `RANGE` | The command never reached the light. Its last level command (or last colour command, for a `CCT`) becomes **ours at the latest reported level**: start and target = the latest reported level (LIFX: its reported target), sent now, no fade. With no report yet, the last command is removed. The pending confirm is dropped. Alert `Light <id> refused <reason>`, cleared when the light next confirms a command. |
 | `ERR <seq> OFF` | Handled exactly as `A off` (9.4), and the refused command is reset as in the row above (no alert). Automation stays off until the next `A on`. |
 
