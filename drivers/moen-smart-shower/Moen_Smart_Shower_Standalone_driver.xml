@@ -5,19 +5,20 @@
 	<name>Moen Smart Shower (U by Moen) - Standalone</name>
 	<model>TS3302 / TS3304 / S3102 / S3104 Digital Shower Valve + Controller</model>
 	<created>08/16/2026 12:00 PM</created>
-	<modified>11/16/2026 02:59 PM</modified>
-	<version>209</version>
+	<modified>12/21/2026 08:48 AM</modified>
+	<version>210</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
 	<control>lua_gen</control>
 	<controlmethod>ip</controlmethod>
 	<driver>DriverWorks</driver>
-	<templatedescription>Moen Smart Shower (U by Moen) - Local TCP bridge or direct cloud control, Thermostat + Extras proxy (v209)</templatedescription>
+	<templatedescription>Moen Smart Shower (U by Moen) - Local TCP bridge or direct cloud control, Thermostat + Extras proxy (v210)</templatedescription>
 	<search_types>
 		<type>Moen:shower:UbyMoen</type>
 	</search_types>
 
 	<!--
+		v210 - Cloud Status is derived from the real auth state; auth retries back off (15 s doubling, cap 15 min, 30 min after a rejected login); transport error URLs are redacted; first failure of a streak is logged even with Log Mode Off; good poll and new auth flow cancel stale retry/poll timers and polling restarts on recovery.
 		v209 - descriptions show device name and parameter values in Composer programming.
 		v208 - Bridge link moved to the Control4 TCPClient API. v206-v207 used
 		C4:SendToNetwork on dynamic binding 7001: the socket connected and state
@@ -372,7 +373,7 @@
 				<name>Driver Version</name>
 				<type>STRING</type>
 				<readonly>true</readonly>
-				<default>209</default>
+				<default>210</default>
 			</property>
 			<property>
 				<name>Moen Account Email</name>
