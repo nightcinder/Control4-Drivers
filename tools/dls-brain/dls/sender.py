@@ -500,7 +500,9 @@ class Sender:
         elapsed = now - pending.sent_time
         pending.retries = 1
         pending.sent_time = now
-        fade_ms = max(1000, pending.fade_ms - round_half_up(elapsed.total_seconds() * 1000))
+        # A resent walk-in keeps the whole walk-in fade: a lost command must not turn into a 1 s jump from dark.
+        floor_ms = WALK_IN_FADE_MS if pending.transition_type == "walk_in" and not pending.is_cct else 1000
+        fade_ms = max(floor_ms, pending.fade_ms - round_half_up(elapsed.total_seconds() * 1000))
         self._track(lid, pending)
         return self._retry(lid, pending, now, fade_ms)
 
