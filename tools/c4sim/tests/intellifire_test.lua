@@ -194,7 +194,7 @@ t.test("intellifire: a poller that produces no results still reports offline", f
        "online false when the poller is stuck")
 end)
 
--- ---------- v219: lighting state, level while off, off timer ----------
+-- ---------- v220: lighting state, level while off, off timer ----------
 local function ui() return sim.dvars["UI_STATE"] or "" end
 local function has(s) return string.find(ui(), s, 1, true) ~= nil end
 local function posts()
@@ -363,6 +363,41 @@ t.test("intellifire: timer commands do nothing while off or lighting", function(
   sim.exec("UI_POWER_ON", {})
   sim.exec("UI_TIMER_30", {})
   t.ok(has('"timer":0'), "lighting: no timer: " .. ui())
+end)
+
+t.test("intellifire: a level picked after ignition times out replaces the one waiting to be restored", function()
+  load_if()
+  sim.env.SetLastHeight(1)
+  sim.advance(0)
+  answer_commands(1)
+  for i = 1, 60 do sim.queue_http("/poll", '{"power":0,"pilot":1,"height":2}', 200) end
+  sim.exec("UI_POWER_ON", {})
+  sim.advance(300000)
+  t.ok(has('"power":0') and has('"level":2'), "gave up, level 2 remembered: " .. ui())
+  sim.exec("UI_FLAME_5", {})
+  sim._http_queue = {}
+  sim.http = {}
+  answer_commands(1)
+  for i = 1, 5 do sim.queue_http("/poll", '{"power":1,"pilot":1,"height":2}', 200) end
+  sim.advance(40000)                  -- it lights late, or from the wall switch
+  t.eq(posts()[1], "command=flame_height&value=4", "the new pick is applied, not the old level")
+end)
+
+t.test("intellifire: timer works right after On is sent to a lit fireplace", function()
+  load_on()
+  sim.exec("Fireplace On", {})
+  sim.exec("UI_TIMER_30", {})
+  t.ok(has('"timer":30') and has('"timerPending":1'), "tap is taken: " .. ui())
+end)
+
+t.test("intellifire: no level is claimed before one is known", function()
+  load_if()
+  sim.advance(0)
+  t.ok(has('"power":0') and has('"level":0'), "off, nothing remembered: " .. ui())
+  sim.exec("UI_POWER_ON", {})
+  t.ok(has('"igniting":1') and has('"level":0'), "lighting, nothing remembered: " .. ui())
+  sim.exec("UI_FLAME_3", {})
+  t.ok(has('"level":3'), "a tap while lighting sets it: " .. ui())
 end)
 
 t.finish("intellifire")

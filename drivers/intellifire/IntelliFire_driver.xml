@@ -5,8 +5,8 @@
 	<name>IntelliFire_driver</name>
 	<model>IntelliFire Fireplace</model>
 	<created>08/15/2026 12:00 PM</created>
-	<modified>12/21/2026 04:47 PM</modified>
-	<version>219</version>
+	<modified>12/21/2026 04:54 PM</modified>
+	<version>220</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
 	<control>lua_gen</control>
@@ -18,7 +18,7 @@
 	</search_types>
 
 	<!--
-		v219 - web page: shows Lighting until a /poll confirms the flame, lets a flame level be picked
+		v220 - web page: shows Lighting until a /poll confirms the flame, lets a flame level be picked
 		while off or on pilot (used by the next On, nothing is sent), and adds an off timer (30 min to
 		3 hr, or none). Page is www/fireplace4.html (page build 4). The timer command is UNTESTED on hardware.
 		v218 - `online` goes false only after 180 s without a successful /poll, measured on the
@@ -240,7 +240,7 @@
 				<name>Driver Version</name>
 				<type>STRING</type>
 				<readonly>true</readonly>
-				<default>219</default>
+				<default>220</default>
 			</property>
 			<property>
 				<name>Web Page Status</name>

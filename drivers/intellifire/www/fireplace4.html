@@ -173,7 +173,7 @@
   function render() {
     if (!S) return;
     var online = !!S.online, mode = currentMode();
-    var level = Math.max(1, Math.min(5, S.level || 1));
+    var level = Math.max(0, Math.min(5, S.level || 0));   // 0 = no level known yet
     var now = Date.now();
     var sending = lastSentAt > 0 && now - lastSentAt < 4000;
 
@@ -199,6 +199,7 @@
 
     var lit = (mode === "on" || mode === "lighting");
     $("hint").textContent = sending ? "Sending..." : mode === "on" ? "Tap a level to change the flame height." :
+                            !level ? "Tap a level for On to start at." :
                             mode === "lighting" ? "Goes to level " + level + " once it is lit." :
                             "On will start at level " + level + ".";
     var btns = $("levels").querySelectorAll("button");
@@ -258,7 +259,7 @@
   function settle(ms, fn) { clearTimeout(later); later = setTimeout(function () { fn(); preview(""); }, ms); }
   function preview(cmd) {
     if (!P) {
-      P = { t: "ifire", seq: 0, build: PAGE_BUILD, version: "219", online: true, power: 0, pilot: 0, level: 3,
+      P = { t: "ifire", seq: 0, build: PAGE_BUILD, version: "220", online: true, power: 0, pilot: 0, level: 3,
             igniting: 0, timer: 0, timerSet: 0, timerPending: 0 };
     }
     if (cmd === "UI_POWER_ON") { P.power = 1; P.pilot = 1; P.igniting = 1; settle(5000, function () { P.igniting = 0; }); }
