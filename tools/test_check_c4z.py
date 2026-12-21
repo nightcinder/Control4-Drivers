@@ -15,7 +15,7 @@ sys.path.insert(0, HERE)
 
 from check_c4z import (  # noqa: E402
     check_c4_methods, check_command_descriptions, check_command_handlers, check_destroy, check_duplicate_functions,
-    check_lua51, check_lua_sandbox, check_lua_vs_xml, check_params, check_timers, check_unique,
+    check_lua51, check_lua_sandbox, check_lua_vs_xml, check_params, check_readme_versions, check_timers, check_unique,
 )
 
 
@@ -367,6 +367,75 @@ class ParamTests(unittest.TestCase):
             "<command><name>Set</name><params>"
             "<param><name>LEVEL</name><type>RANGED_INTEGER</type></param>"
             "</params></command>"))), ([], []))
+
+
+class ReadmeVersionTests(unittest.TestCase):
+    def run_check(self, drivers, readme, folders=None, check_all=False):
+        with tempfile.TemporaryDirectory(prefix="c4readme_") as tmp:
+            drivers_dir = os.path.join(tmp, "drivers")
+            os.makedirs(drivers_dir)
+            for name, (xml_v, lua_v) in drivers.items():
+                d = os.path.join(drivers_dir, name)
+                os.makedirs(d)
+                with open(os.path.join(d, "driver.xml"), "w", encoding="utf-8") as fh:
+                    fh.write(f"<devicedata><version>{xml_v}</version></devicedata>")
+                lua = f'DRIVER_VERSION = "{lua_v}"\n' if lua_v is not None else ""
+                with open(os.path.join(d, "driver.lua"), "w", encoding="utf-8") as fh:
+                    fh.write(lua)
+            readme_path = os.path.join(tmp, "README.md")
+            with open(readme_path, "w", encoding="utf-8") as fh:
+                fh.write(readme)
+            target = list(drivers) if folders is None else folders
+            return check_readme_versions(target, readme_path=readme_path, drivers_dir=drivers_dir, check_all=check_all)
+
+    def test_matching_versions_pass(self):
+        readme = (
+            "## Drivers\n\n"
+            "| Folder | Driver | Version | Package (`c4z/`) | Notes |\n"
+            "|---|---|---|---|---|\n"
+            "| `alpha` | Alpha | 121 | `alpha.c4z` | |\n"
+            "| `beta` | Beta | 10 (1.0.7) | `beta.c4z` | note |\n"
+            "| `gamma` | Gamma | 5 | `gamma.c4z` | |\n"
+        )
+        drivers = {"alpha": (121, "121"), "beta": (10, "1.0.7"), "gamma": (5, None)}
+        self.assertEqual(self.run_check(drivers, readme, check_all=True), [])
+
+    def test_stale_version_fails(self):
+        readme = (
+            "## Drivers\n\n"
+            "| Folder | Driver | Version | Package (`c4z/`) | Notes |\n"
+            "|---|---|---|---|---|\n"
+            "| `alpha` | Alpha | 120 | `alpha.c4z` | |\n"
+            "| `beta` | Beta | 8 (1.0.6) | `beta.c4z` | |\n"
+        )
+        drivers = {"alpha": (121, "121"), "beta": (10, "1.0.7")}
+        fails = self.run_check(drivers, readme, check_all=True)
+        self.assertEqual(len(fails), 2, fails)
+        self.assertIn("alpha [readme] README.md version is '120' but source has '121'", fails[0])
+        self.assertIn("beta [readme] README.md version is '8 (1.0.6)' but source has '10 (1.0.7)'", fails[1])
+
+    def test_missing_and_extra_rows_fail_on_all(self):
+        readme = (
+            "## Drivers\n\n"
+            "| Folder | Driver | Version | Package (`c4z/`) | Notes |\n"
+            "|---|---|---|---|---|\n"
+            "| `ghost` | Ghost | 1 | `ghost.c4z` | |\n"
+        )
+        fails = self.run_check({"alpha": (2, "2")}, readme, check_all=True)
+        self.assertEqual(len(fails), 2, fails)
+        self.assertIn("alpha [readme] missing from README.md", fails[0])
+        self.assertIn("ghost [readme] listed in README.md", fails[1])
+
+    def test_stops_at_next_heading(self):
+        readme = (
+            "## Drivers\n\n"
+            "| Folder | Driver | Version | Package (`c4z/`) | Notes |\n"
+            "|---|---|---|---|---|\n"
+            "| `alpha` | Alpha | 2 | `alpha.c4z` | |\n\n"
+            "## Other\n\n"
+            "| `ignored` | Ignored | 99 | `ignored.c4z` | |\n"
+        )
+        self.assertEqual(self.run_check({"alpha": (2, "2")}, readme, check_all=True), [])
 
 
 if __name__ == "__main__":

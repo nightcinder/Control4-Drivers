@@ -978,6 +978,76 @@ def run_extra_checks(xml_rel, lua_rel, root, files, lua_text, fail, warn):
     check_timers(lua_rel, lua_text, fail)
 
 
+def parse_readme_versions(text):
+    """Map driver folder name -> version cell text from the README Drivers table."""
+    m = re.search(r"^## Drivers\s*$", text, re.M)
+    if not m:
+        return {}
+    versions = {}
+    for line in text[m.end():].splitlines():
+        if line.startswith("#"):
+            break
+        if not line.startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 4 or set(cells[0]) <= {"-", " ", ":"} or cells[0].lower() == "folder":
+            continue
+        versions[cells[0].strip("`").strip()] = cells[2]
+    return versions
+
+
+def driver_readme_version(path):
+    """Expected README Version cell: XML <version>, plus '(Lua DRIVER_VERSION)' when it differs."""
+    names, files = load_source(path)
+    if names is None:
+        return None
+    xml_rel, lua_rel = names
+    _, xml_v, _ = xml_facts(files[xml_rel])
+    if xml_v is None:
+        return None
+    lua_text = strip_bom(files[lua_rel]).decode("utf-8", "replace")
+    m = DRIVER_CONST_RE.search(lua_text)
+    lua_v = m.group(1).strip() if m else None
+    if lua_v and lua_v != str(xml_v):
+        return f"{xml_v} ({lua_v})"
+    return str(xml_v)
+
+
+def check_readme_versions(folders, readme_path=None, drivers_dir=None, check_all=False):
+    """Fail when a README Drivers table version disagrees with the driver's XML/Lua version."""
+    if readme_path is None:
+        readme_path = os.path.join(ROOT, "README.md")
+    if drivers_dir is None:
+        drivers_dir = DRIVERS
+    if not os.path.isfile(readme_path):
+        return [f"FAIL README.md [readme] file not found: {readme_path}"]
+    with open(readme_path, encoding="utf-8") as fh:
+        table = parse_readme_versions(fh.read())
+    if not table:
+        return ["FAIL README.md [readme] no driver rows found under '## Drivers'"]
+    problems = []
+    seen = set()
+    drivers_abs = os.path.abspath(drivers_dir)
+    for arg in folders:
+        path = os.path.normpath(arg if os.path.isdir(arg) else os.path.join(drivers_dir, arg))
+        if not os.path.isdir(path) or os.path.abspath(os.path.dirname(path)) != drivers_abs:
+            continue
+        name = os.path.basename(path)
+        expected = driver_readme_version(path)
+        if expected is None:
+            continue
+        seen.add(name)
+        if name not in table:
+            problems.append(f"FAIL {name} [readme] missing from README.md Drivers table (expected '{expected}')")
+        elif table[name] != expected:
+            problems.append(f"FAIL {name} [readme] README.md version is '{table[name]}' but source has '{expected}'")
+    if check_all:
+        for name in sorted(table):
+            if name not in seen:
+                problems.append(f"FAIL {name} [readme] listed in README.md Drivers table but no driver folder exists")
+    return problems
+
+
 def driver_path(arg):
     return arg if os.path.isdir(arg) else os.path.join(DRIVERS, arg)
 
@@ -996,6 +1066,7 @@ def main(argv=None):
         ap.error("give a driver folder or --all")
 
     checked = failed = 0
+    failed_drivers = set()
     for arg in folders:
         path = driver_path(arg)
         name = os.path.basename(os.path.normpath(path))
@@ -1013,10 +1084,18 @@ def main(argv=None):
             print(line)
         if problems:
             failed += 1
+            failed_drivers.add(name)
             for line in problems:
                 print(line)
         else:
             print(f"ok {name}")
+    readme_problems = check_readme_versions(folders, check_all=args.all)
+    for line in readme_problems:
+        print(line)
+        driver = line.split()[1] if len(line.split()) > 1 else line
+        if driver not in failed_drivers:
+            failed += 1
+            failed_drivers.add(driver)
     print(f"{checked} checked, {failed} with failures")
     return 1 if failed else 0
 
