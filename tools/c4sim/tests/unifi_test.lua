@@ -273,7 +273,7 @@ t.test("unifi outlet child: status, proxy commands, and LUA_ACTION UO_REFRESH", 
     before = function(s) s.bind(501, 1, 100) end,
   })
   t.ok(ok, "outlet loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "1.0.5", "outlet version 1.0.5")
+  t.eq(sim._store["Driver Version"], "1.0.6", "outlet version 1.0.6")
 
   sim.advance(3000)
   local reg = sim.last_sent("UO_REGISTER")
@@ -303,6 +303,65 @@ t.test("unifi outlet child: status, proxy commands, and LUA_ACTION UO_REFRESH", 
   sim.sent = {}
   sim.exec("LUA_ACTION", { ACTION = "UO_REFRESH" })
   t.ok(sim.last_sent("UO_REGISTER") ~= nil, "LUA_ACTION UO_REFRESH triggers UO_REGISTER")
+end)
+
+t.test("unifi outlet child: late bind, unbind cleanup, and rebind to replacement parent", function()
+  local ok = sim.load_driver(OUTLET_LUA, {
+    xml = OUTLET_XML,
+    deviceId = 501,
+    properties = {
+      ["Device ID"] = "dev1",
+      ["Outlet Index"] = "1",
+    },
+  })
+  t.ok(ok, "outlet loaded unbound: " .. tostring(sim.errors[1]))
+  t.eq(sim._store["Outlet State"], "Unknown", "initial Outlet State Unknown")
+  t.eq(sim.dvars.OutletState, "unknown", "initial OutletState unknown")
+
+  -- Startup timer fires while unbound: no UO_REGISTER can be sent.
+  sim.sent = {}
+  sim.advance(3000)
+  t.eq(sim.last_sent("UO_REGISTER"), nil, "no registration while unbound")
+
+  -- Late bind after OnDriverLateInit triggers UO_REGISTER to parent 100.
+  sim.sent = {}
+  sim.bind(501, 1, 100)
+  sim.call("OnBindingChanged", 1, "UNIFI_CONTROLLER", true, 100, 1)
+  local reg1 = sim.last_sent("UO_REGISTER")
+  t.ok(reg1 ~= nil and reg1.id == 100 and reg1.params.CHILD_ID == "501" and reg1.params.KEY == "dev1:1",
+       "late bind registers with parent 100")
+
+  -- Parent 100 replies with ON status.
+  sim.sent = {}
+  sim.exec("UO_STATUS", { KEY = "dev1:1", STATE = "ON" })
+  t.eq(sim._store["Outlet State"], "On", "Outlet State On after late bind")
+  t.eq(sim.dvars.OutletState, "on", "OutletState on after late bind")
+  t.ok(sim.last_sent("CLOSED") ~= nil, "proxy notified CLOSED")
+
+  -- Binding change on an unrelated binding ID is ignored.
+  sim.call("OnBindingChanged", 5001, "RELAY", false, 999, 1)
+  t.eq(sim._store["Outlet State"], "On", "unrelated unbind leaves Outlet State On")
+  t.eq(sim.dvars.OutletState, "on", "unrelated unbind leaves OutletState on")
+
+  -- Unbind from parent 100 clears state and publishes Unknown / unknown.
+  sim.sent = {}
+  sim.bind(501, 1, nil)
+  sim.call("OnBindingChanged", 1, "UNIFI_CONTROLLER", false, 100, 1)
+  t.eq(sim._store["Outlet State"], "Unknown", "unbind sets Outlet State Unknown")
+  t.eq(sim.dvars.OutletState, "unknown", "unbind sets OutletState unknown")
+
+  -- Rebind to replacement controller (200) registers with 200 and applies its status.
+  sim.sent = {}
+  sim.bind(501, 1, 200)
+  sim.call("OnBindingChanged", 1, "UNIFI_CONTROLLER", true, 200, 1)
+  local reg2 = sim.last_sent("UO_REGISTER")
+  t.ok(reg2 ~= nil and reg2.id == 200 and reg2.params.CHILD_ID == "501" and reg2.params.KEY == "dev1:1",
+       "rebind registers with replacement parent 200")
+  sim.sent = {}
+  sim.exec("UO_STATUS", { KEY = "dev1:1", STATE = "OFF" })
+  t.eq(sim._store["Outlet State"], "Off", "Outlet State Off from replacement parent")
+  t.eq(sim.dvars.OutletState, "off", "OutletState off from replacement parent")
+  t.ok(sim.last_sent("OPENED") ~= nil, "proxy notified OPENED from replacement parent")
 end)
 
 t.finish("unifi")

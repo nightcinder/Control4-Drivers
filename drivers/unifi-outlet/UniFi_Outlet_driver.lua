@@ -1,12 +1,14 @@
--- UniFi Outlet (child) driver for Control4 OS 3.4.x. Version 1.0.5 (UNTESTED on hardware).
+-- UniFi Outlet (child) driver for Control4 OS 3.4.x. Version 1.0.6 (UNTESTED on hardware).
 -- One instance per outlet. Bound to the UniFi Controller parent over connection 1. The relay proxy (5001)
 -- sends CLOSE (= outlet ON), OPEN (= outlet OFF) and TOGGLE to the parent; the parent polls state and pushes
 -- it back as UO_STATUS. Relay notifications: CLOSED = ON, OPENED = OFF.
 -- Proxy choice: "relay" (class RELAY), the same native on/off proxy family the repo uses for relay-style devices.
 -- Director variable (1.0.5) on this driver's own item, written only when it changes, when UO_STATUS arrives:
 --   OutletState  STRING  on | off | unknown (unknown = the parent does not see this outlet)
+-- 1.0.6: handle OnBindingChanged on connection 1 so late binds and rebinds re-register with the parent,
+-- and unbinds clear state and publish Unknown / OutletState=unknown.
 
-local DRIVER_VERSION = "1.0.5"
+local DRIVER_VERSION = "1.0.6"
 local CONTROLLER_BINDING = 1
 local PROXY_BINDING = 5001
 
@@ -69,7 +71,9 @@ local function register()
     return
   end
   local cid = C4:GetDeviceID()
-  sendToParent("UO_REGISTER", { CHILD_ID = tostring(cid), KEY = myKey() })
+  if sendToParent("UO_REGISTER", { CHILD_ID = tostring(cid), KEY = myKey() }) then
+    logv("Registered " .. myKey() .. " with UniFi Controller")
+  end
 end
 
 -- Page-free relay commands from Navigator / Composer / programming
@@ -98,6 +102,19 @@ end
 
 function OnDriverDestroyed()
   if g_startTimer then pcall(function() g_startTimer:Cancel() end); g_startTimer = nil end
+end
+
+function OnBindingChanged(idBinding, strClass, bIsBound, otherDeviceId, otherBindingId)
+  if idBinding ~= CONTROLLER_BINDING then return end
+  if bIsBound then
+    logv("Bound to UniFi Controller; registering")
+    register()
+  else
+    logv("Unbound from UniFi Controller; state set to Unknown")
+    g_state = nil
+    publish()
+    setStateVar()
+  end
 end
 
 function OnPropertyChanged(strProperty)
