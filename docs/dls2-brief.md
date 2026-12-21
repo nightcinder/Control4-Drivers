@@ -381,7 +381,7 @@ brain.
 | Stuck timer per sensor room: time motion evidence was last fresh, and whether the stuck rule has tripped this visit | stuck rule (8.1) | yes | Kept. The timer keeps counting from the saved time |
 | Static-only timer per sensor: since when presence has been held with no PIR or tracking from that sensor, and whether it is distrusted | stuck-static guard (8.1) | yes | Kept. Counts on from the saved time |
 | On-evidence per sensor room: time of the last PIR and of the last presence signal (for the agreement window), and the start of the night sustained-presence gate | lights-on rule (8.1) | no | Restarts from zero. The re-read after a restart is not an entry: a room whose sensors show presence at the re-read keeps its saved occupancy (8.1). (v7) Exception inside the sensor night window: a room saved `vacant` does not become `people` at the re-read; a radar signal at the re-read starts the night gate fresh at that moment (8.1) |
-| Vacancy snapshot per room: time, levels, overrides, curve level | grace restore | yes, 150 s life | Used if still within grace |
+| Vacancy snapshot per room: time, levels, overrides, curve level | hand levels only (since 2026-12-21) | yes, 180 s life | Overrides are re-adopted if still within 180 s; the other levels are not used |
 | Walk-in level per room (`fixed_while_occupied`) | level stays put for the visit; re-on level | yes | Kept while the visit lasts |
 | Robot presence per room: in the room or not, since when | robot light | yes | Kept until the Roborock bridge is re-read at start (below) |
 | Robot dark latch, and robot-gone time, per room | robot light | yes | Kept |
@@ -516,11 +516,10 @@ or an earlier target (9.2).
   lights and leaves overridden lights alone.
 - House goes Away: overrides in `vacant` sensor rooms are cleared.
 
-**Grace restore.** When a room empties the brain saves a snapshot and fades off
-over 30 s. If someone is seen during that fade or within 120 s after it, the
-snapshot is restored with a 1 s fade and its overrides are re-adopted. If the
-curve has moved more than 10 points since the snapshot, the current target is
-used instead of the saved automatic levels.
+**Coming back (2026-12-21, replaces the grace restore).** When a room empties
+the brain saves its hand levels and fades off over 60 s. Someone seen during
+that fade or within 120 s after it is an ordinary walk-in: 3 s to the current
+target. Only the saved hand levels come back as they were, with the same fade.
 
 **Known false positives**, accepted: a LIFX bulb that loses power and returns
 at full brightness reads as a hand; so do voice commands and "All Lights Off".
@@ -539,7 +538,7 @@ walk-in, not an arrival.
 | Transition | When | Fade |
 |---|---|---|
 | grace restore | removed 2026-12-21: coming back is a walk-in | see walk-in |
-| walk-in | room goes vacant or robot -> people outside the grace window (after the on-evidence of 8.1), target above 0. Entering is not a human request: a walk-in only ever raises a light. A light already at or above the people level (a robot-lit room) gets no walk-in command; it drifts down to the people level by the drift rule, which S2 allows | 3 s, the same in every room (owner, 2026-12-21). Sent from the sensor event, not the 1 s tick, on the priority lane. |
+| walk-in | room goes vacant or robot -> people (after the on-evidence of 8.1), target above 0. Entering is not a human request: a walk-in only ever raises a light. A light already at or above the people level (a robot-lit room) gets no walk-in command; it drifts down to the people level by the drift rule, which S2 allows | 3 s, the same in every room (owner, 2026-12-21). Sent from the sensor event, not the 1 s tick, on the priority lane. |
 | re-on | `hand: level` room switched off while `people` or `uncertain` | 1 s to the room's current level (section 6), sent 2 s after the hand-off |
 | scene | keypad scene | 2 s for the lights the brain moves |
 | arrival | house Home edge after dark, room not already occupied | 3 s |
@@ -585,7 +584,7 @@ walk-in, not an arrival.
   if that light's latest report agrees with the brain's last command to it.
   On Lutron the report arrives in the same second as the command, so this
   costs nothing. If the report disagrees, section 9.2 decides (a hand). Walk-in,
-  grace restore, re-on, scene, arrival and vacancy never wait for this.
+  re-on, scene, arrival and vacancy never wait for this.
 - **Confirm.** After a command a matching report must arrive within 5 s. If
   not, the same command is sent once more, in the same lane as the original
   (a walk-in retry keeps `P`), with a fade of `max(1 s, time remaining of the
@@ -1672,7 +1671,7 @@ Rulings on the round-2 judge's ten questions (2026-12-03) are written into the s
 ## 17. Owner decisions already recorded, kept as rules
 
 - Room occupancy outranks house Away. A room that empties while Away turns off normally.
-- Living Room: 20-minute vacancy delay, 30 s fade, 120 s grace restore, night walk-in about 5%.
+- Living Room: no vacancy delay, 60 s fade off, 3 s walk-in fade, night walk-in about 5%.
 - At 23:30 an occupied room glides down; it is never switched off under someone. Downstairs is finished fading by midnight.
 - Night is presence-only.
 - Small rooms: off about 1 minute after vacancy; fixed walk-in level, 80% by day and 20% after 21:00; a hand changes brightness only.

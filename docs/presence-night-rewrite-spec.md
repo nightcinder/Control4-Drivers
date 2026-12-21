@@ -33,7 +33,7 @@ Where an item below names DLS 1, rooms.json or "both consumers", v4.1 replaces i
 1. DLS 1 is out of scope. Every requirement on the legacy OCC consumer is removed: its room rules, rooms.json classes, alerts, `0 schedule`, fault clocks and DLS 1/DLS 2 parity. dls-presence stays only where DLS 2 depends on it: household Home/Away, `/arrival` (forced Home 15 min) and the robot input (OA1, 7.1).
 2. OR6 now covers house.yaml only. The rooms.json `sensors` block is dropped (OA1, OA8).
 3. Fallback schedules: Laundry has none; while its sensor is down DLS 2 does nothing automatic there. Living Room falls back to its DLS 1 schedule hours, copied into house.yaml at port time. The loader no longer requires `hours` on a sensor room; a sensor room without `hours` has no fallback (OA2, 4.4, 5).
-4. General rule: lights coming back for a returning person always fade gradually, with the 30 s drift fade. This covers the off-delay return and the v8 grace restore (no 1 s jump) (OA3, OA4, 4.2).
+4. (Superseded 2026-12-21, see 0.2a.) General rule: lights coming back for a returning person always fade gradually, with the 30 s drift fade. This covers the off-delay return and the v8 grace restore (no 1 s jump) (OA3, OA4, 4.2).
 5. Daylight chain: room lux, then the Open-Meteo radiation estimate, then the sun-position curve computed locally. The "factor 1.0" proposal is withdrawn (OA5, 7.4).
 6. A room's sensors are one fused source. The room goes to its schedule only when all its sensors are down (OA6, 4.4).
 7. Late start inside the wake window comes up at the wake level for that moment, with no fade replay. The "skip today's wake" text is removed (OA7, 4.3).
@@ -391,7 +391,7 @@ A **lit period** starts at an on-edge and ends at the release edge.
   - a light below its target rises to it by one 30 s fade (the drift fade) on the normal lane;
   - the grace restore keeps its v8 choice of level (snapshot, or the current target when the curve moved more than 10 points) and its re-adopted overrides; only its fade changes, from 1 s to 30 s;
   - a held light keeps its hold.
-  This replaces Build A's re-sent `SET` of `max(target, current)` and the v8 1 s grace restore fade. A walk-in into a vacant room outside the grace window keeps its v8 `fade_in`.
+  This replaces Build A's re-sent `SET` of `max(target, current)` and the v8 1 s grace restore fade. Since 2026-12-21 every walk-in uses the 3 s house fade (0.2a).
 - A presence re-rise with no PIR after release does not turn an `xy` room on. The sensor said vacant; O3 forbids a non-PIR on there.
 - The core adds no stillness timer. The only time values are the sensor's own timeouts (PIR motion timeout, device occupancy timeout), the DLS 2 off delay, and the 3 min drop grace (4.4).
 - No time-of-day edge causes an on, a hold change or a release.
