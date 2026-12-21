@@ -69,3 +69,6 @@ Parent (UniFi PDU Controls):
 
 Child (UniFi Outlet): `OutletState` (STRING: on, off, unknown), set when `UO_STATUS` arrives from the parent. `unknown` means the parent does not see this outlet.
 
+## Binding changes (child 1.0.7, parent 1.0.18)
+
+The child registers with its parent on bind, rebind and driver start. On unbind, or a rebind straight to another controller, it sends `UO_UNREGISTER` to the old parent, which drops it from its child list and stops sending `UO_STATUS`. The child ignores `UO_STATUS` while unbound, and ignores one whose `PARENT_ID` is not the bound parent. A stale parent therefore cannot overwrite `Outlet State` / `OutletState`. Reconciling children against `GetBoundConsumerDevices` is not done here.

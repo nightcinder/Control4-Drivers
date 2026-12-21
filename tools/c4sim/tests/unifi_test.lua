@@ -273,7 +273,7 @@ t.test("unifi outlet child: status, proxy commands, and LUA_ACTION UO_REFRESH", 
     before = function(s) s.bind(501, 1, 100) end,
   })
   t.ok(ok, "outlet loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "1.0.6", "outlet version 1.0.6")
+  t.eq(sim._store["Driver Version"], "1.0.7", "outlet version 1.0.7")
 
   sim.advance(3000)
   local reg = sim.last_sent("UO_REGISTER")
@@ -362,6 +362,93 @@ t.test("unifi outlet child: late bind, unbind cleanup, and rebind to replacement
   t.eq(sim._store["Outlet State"], "Off", "Outlet State Off from replacement parent")
   t.eq(sim.dvars.OutletState, "off", "OutletState off from replacement parent")
   t.ok(sim.last_sent("OPENED") ~= nil, "proxy notified OPENED from replacement parent")
+end)
+
+t.test("unifi outlet child: stale parent UO_STATUS is ignored after unbind and after rebind", function()
+  local ok = sim.load_driver(OUTLET_LUA, {
+    xml = OUTLET_XML,
+    deviceId = 501,
+    properties = { ["Device ID"] = "dev1", ["Outlet Index"] = "1" },
+  })
+  t.ok(ok, "outlet loaded: " .. tostring(sim.errors[1]))
+  sim.bind(501, 1, 100)
+  sim.call("OnBindingChanged", 1, "UNIFI_CONTROLLER", true, 100, 1)
+  sim.exec("UO_STATUS", { KEY = "dev1:1", STATE = "ON", PARENT_ID = "100" })
+  t.eq(sim.dvars.OutletState, "on", "bound parent status applied")
+
+  -- Unbind: outlet sends UO_UNREGISTER to the old parent with its KEY, then clears state.
+  sim.sent = {}
+  sim.bind(501, 1, nil)
+  sim.call("OnBindingChanged", 1, "UNIFI_CONTROLLER", false, 100, 1)
+  local un = sim.last_sent("UO_UNREGISTER")
+  t.ok(un ~= nil and un.id == 100 and un.params.KEY == "dev1:1" and un.params.CHILD_ID == "501",
+       "unbind sends UO_UNREGISTER to old parent 100 with KEY")
+  t.eq(sim._store["Outlet State"], "Unknown", "unbind clears Outlet State")
+
+  -- Stale parent polls anyway: both with and without PARENT_ID are ignored while unbound.
+  sim.exec("UO_STATUS", { KEY = "dev1:1", STATE = "ON", PARENT_ID = "100" })
+  sim.exec("UO_STATUS", { KEY = "dev1:1", STATE = "ON" })
+  t.eq(sim._store["Outlet State"], "Unknown", "stale UO_STATUS ignored while unbound (Outlet State)")
+  t.eq(sim.dvars.OutletState, "unknown", "stale UO_STATUS ignored while unbound (OutletState)")
+
+  -- Rebind to 200: old parent 100 status must not flap state; 200 status applies.
+  sim.bind(501, 1, 200)
+  sim.call("OnBindingChanged", 1, "UNIFI_CONTROLLER", true, 200, 1)
+  sim.exec("UO_STATUS", { KEY = "dev1:1", STATE = "OFF", PARENT_ID = "200" })
+  t.eq(sim.dvars.OutletState, "off", "new parent status applied")
+  sim.exec("UO_STATUS", { KEY = "dev1:1", STATE = "ON", PARENT_ID = "100" })
+  t.eq(sim._store["Outlet State"], "Off", "stale old-parent UO_STATUS does not flap Outlet State")
+  t.eq(sim.dvars.OutletState, "off", "stale old-parent UO_STATUS does not flap OutletState")
+
+  -- Direct rebind 200 -> 300 with no unbind event: old parent 200 is unregistered.
+  sim.sent = {}
+  sim.bind(501, 1, 300)
+  sim.call("OnBindingChanged", 1, "UNIFI_CONTROLLER", true, 300, 1)
+  local un2 = sim.last_sent("UO_UNREGISTER")
+  t.ok(un2 ~= nil and un2.id == 200, "direct rebind unregisters from previous parent 200")
+end)
+
+t.test("unifi controller: UO_UNREGISTER stops UO_STATUS notifications to that child", function()
+  local ok = sim.load_driver(CTRL_LUA, {
+    xml = CTRL_XML,
+    deviceId = 100,
+    properties = {
+      Host = "198.51.100.10", Port = "443", ["Controller Type"] = "Auto",
+      Username = "admin", Password = "secret", Site = "default", ["Poll Interval Seconds"] = "30",
+    },
+  })
+  t.ok(ok, "controller loaded: " .. tostring(sim.errors[1]))
+  sim.exec("UO_REGISTER", { CHILD_ID = "501", KEY = "dev1:1" })
+  sim.exec("UO_REGISTER", { CHILD_ID = "502", KEY = "dev1:2" })
+  sim.queue_http("/api/auth/login", '{"unique_id":"u1"}', 200, {
+    ["Set-Cookie"] = "TOKEN=tok123; Path=/", ["X-CSRF-Token"] = "csrf99",
+  })
+  sim.queue_http("/stat/device", DEVICES_JSON, 200)
+  sim.queue_http("/rest/user", USERS_JSON, 200)
+  sim.sent = {}
+  sim.advance(5000)
+  local to501, to502 = 0, 0
+  for _, m in ipairs(sim.sent) do
+    if m.cmd == "UO_STATUS" and m.id == 501 then
+      to501 = to501 + 1
+      t.eq(m.params.PARENT_ID, "100", "UO_STATUS carries PARENT_ID")
+    end
+    if m.cmd == "UO_STATUS" and m.id == 502 then to502 = to502 + 1 end
+  end
+  t.ok(to501 > 0 and to502 > 0, "both children notified before unregister")
+
+  sim.exec("UO_UNREGISTER", { CHILD_ID = "501", KEY = "dev1:1" })
+  sim.queue_http("/stat/device", DEVICES_JSON, 200)
+  sim.queue_http("/rest/user", USERS_JSON, 200)
+  sim.sent = {}
+  sim.advance(30000)
+  to501, to502 = 0, 0
+  for _, m in ipairs(sim.sent) do
+    if m.cmd == "UO_STATUS" and m.id == 501 then to501 = to501 + 1 end
+    if m.cmd == "UO_STATUS" and m.id == 502 then to502 = to502 + 1 end
+  end
+  t.eq(to501, 0, "unregistered child 501 gets no UO_STATUS on next poll")
+  t.ok(to502 > 0, "other child 502 still notified on next poll")
 end)
 
 t.finish("unifi")
