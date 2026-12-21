@@ -87,6 +87,17 @@ def test_return_mid_fade_below_the_physical_level_still_stops_the_fade(house_con
     assert len(back) == 3 and all(0 < c.value < 80 for c in back), back
 
 
+def test_a_resent_walk_in_keeps_the_whole_fade(house_config):
+    """No light report after the command: the brain sends it again, and it must not become a 1 s jump."""
+    b = _brain(house_config, "bar_epp")
+    b.step(T0 + timedelta(seconds=1), [SensorEvent("bar_epp", occupancy=True, pir=True)])
+    resent = []
+    for i in range(2, 20):
+        resent += [c for c in b.step(T0 + timedelta(seconds=i), []) if c.kind == "SET" and c.light_id in LIVING]
+    resent = [c for c in resent if c.transition == "walk_in"]
+    assert resent and all(c.fade_ms == 3000 for c in resent), resent
+
+
 def test_per_room_fade_is_refused():
     with pytest.raises(ConfigError):
         load_config_dict({"profiles": {"x": {"hand": "full", "curve": [["00:00", 5]], "fade_in": "1s"}}, "rooms": {}})

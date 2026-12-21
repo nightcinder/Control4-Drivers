@@ -315,7 +315,10 @@ factor   = clamp((bright - estimate) / (bright - dark), 0, 1)
   never used for occupancy. **CHECK 7**: ESPHome units equal the Control4 variable units the old
   thresholds were set in.
 - Starting thresholds for the Living Room (bar-cabinet EPP): `dark: 2`,
-  `bright: 12`, own-light table `[[0,0],[25,1.7],[50,5.1],[100,13.3]]`. These
+  `bright: 12`, own-light table `[[0,0],[25,1.7],[50,5.1],[100,13.3]]`
+  (bar cabinet, 2026-11-26). The sensor moved to the TV spot on 2026-12-12, so
+  since 2026-12-21 the table is the 2026-12-13 sweep there:
+  `[[0,0],[25,3.7],[50,11.0],[75,20.5],[100,28.8]]`. These
   are placeholders: shadow mode logs the estimate for a full day and they are
   set from that. **CHECK 8**: repeat the table at night, and see how much lamp
   and TV light reach that sensor.
@@ -588,7 +591,8 @@ walk-in, not an arrival.
 - **Confirm.** After a command a matching report must arrive within 5 s. If
   not, the same command is sent once more, in the same lane as the original
   (a walk-in retry keeps `P`), with a fade of `max(1 s, time remaining of the
-  original fade)`; a second miss marks the light not-responding, alerts once,
+  original fade)`. A resent walk-in `SET` keeps the full 3 s walk-in fade
+  (2026-12-21). A second miss marks the light not-responding, alerts once,
   and retries off commands every 5 minutes. Only the newest command per light
   is tracked. A colour preface and its retry share the lane of their `SET`.
 - **Recomputed steps.** A step of a stepped fade, wake ramp or hours fade that
@@ -1049,7 +1053,7 @@ an earlier session) is ignored. For the light's latest command:
 |---|---|
 | `OK <seq>` | Nothing more. `OK` means "sent to the device"; the confirm still comes from the report (7). |
 | `ERR <seq> REPLACED` | Nothing. A newer command to that light is queued and is now the last command. |
-| `ERR <seq> BUSY` | Retried once at once, as a confirm retry (7): same lane, fade = the time left of the original fade, at least 1 s. A second `BUSY` for the retry is handled as `LIGHT` below. |
+| `ERR <seq> BUSY` | Retried once at once, as a confirm retry (7): same lane, fade = the time left of the original fade, at least 1 s; a walk-in `SET` keeps the full 3 s fade. A second `BUSY` for the retry is handled as `LIGHT` below. |
 | `ERR <seq> LIGHT` or `RANGE` | The command never reached the light. Its last level command (or last colour command, for a `CCT`) becomes **ours at the latest reported level**: start and target = the latest reported level (LIFX: its reported target), sent now, no fade. With no report yet, the last command is removed. The pending confirm is dropped. Alert `Light <id> refused <reason>`, cleared when the light next confirms a command. |
 | `ERR <seq> OFF` | Handled exactly as `A off` (9.4), and the refused command is reset as in the row above (no alert). Automation stays off until the next `A on`. |
 
@@ -1260,7 +1264,7 @@ rooms:
     profile: living
     source: sensor
     sensors: [bar_epp]                 # the great room's only EPP since 2026-12-02
-    daylight: { lux: bar_epp, dark: 2, bright: 12, own_light: [[0,0],[25,1.7],[50,5.1],[100,13.3]] }
+    daylight: { lux: bar_epp, dark: 2, bright: 12, own_light: [[0,0],[25,3.7],[50,11.0],[75,20.5],[100,28.8]] }
     lights: [331, 333, 335]
     arrival: true
     dls_key: LivingRoom

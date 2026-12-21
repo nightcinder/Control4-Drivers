@@ -152,10 +152,10 @@ def test_daylight_own_light_fallback_and_hysteresis(house_config) -> None:
     fac, est, fb = dl.factor("living_room", t0)
     assert fb is True and fac == 0.0 and est is None
 
-    # Add 3 samples with lights at 50 (own_light = 5.1) and raw lux = 7.1 -> est = 2.0 -> factor = 1.0
-    dl.record_lux("living_room", t0, 7.1, 50.0)
-    dl.record_lux("living_room", t0 + timedelta(seconds=10), 7.2, 50.0)
-    dl.record_lux("living_room", t0 + timedelta(seconds=20), 7.1, 50.0)
+    # Add 3 samples with lights at 50 (own_light = 11.0) and raw lux = 13.0 -> est = 2.0 -> factor = 1.0
+    dl.record_lux("living_room", t0, 13.0, 50.0)
+    dl.record_lux("living_room", t0 + timedelta(seconds=10), 13.1, 50.0)
+    dl.record_lux("living_room", t0 + timedelta(seconds=20), 13.0, 50.0)
     fac, est, fb = dl.factor("living_room", t0 + timedelta(seconds=20))
     assert fb is False
     assert pytest.approx(est, abs=0.01) == 2.0
@@ -173,6 +173,17 @@ def test_daylight_own_light_fallback_and_hysteresis(house_config) -> None:
     # Dipping below 0.25 resets timer
     assert dl.update_on_from_off_timer("living_room", t0 + timedelta(seconds=190), True, True, 0.2) is False
     assert dl.update_on_from_off_timer("living_room", t0 + timedelta(seconds=200), True, True, 0.5) is False
+
+
+def test_own_lights_at_dusk_are_not_read_as_daylight(house_config) -> None:
+    """2026-12-21 16:15: 2.4 lx, then 18.9 lx with the lights at 67. The old table called 11 lx of that daylight and
+    dimmed the room to 34 while it got dark."""
+    dl = DaylightTracker(house_config)
+    t0 = datetime(2026, 12, 21, 16, 16, tzinfo=HOME_TZ)
+    for i in range(4):
+        dl.record_lux("living_room", t0 + timedelta(seconds=10 * i), 18.9, 67.0)
+    fac, est, fb = dl.factor("living_room", t0 + timedelta(seconds=30))
+    assert fb is False and est < 2.5 and fac > 0.95
 
 
 def test_shipped_house_yaml_outdoor_estimate_fallback(house_config) -> None:

@@ -44,7 +44,9 @@ rooms:
     source: sensor
     sensors: [bar_epp]
     hours: "sunset-60..23:30"          # fallback while the Bar EPP is down; from DLS 1 (spec 10.2, W9)
-    daylight: { dark: 2, bright: 12, own_light: [[0,0],[25,1.7],[50,5.1],[100,13.3]] }
+    # own_light: TV, Fireplace and Dining Lights stepped together on the Bar EPP at the TV spot, 2026-12-13 01:00.
+    # The earlier table was measured 2026-11-26 at the bar cabinet. Measure again whenever this sensor moves.
+    daylight: { dark: 2, bright: 12, own_light: [[0,0],[25,3.7],[50,11.0],[75,20.5],[100,28.8]] }
     lights: [{ id: 331, name: TV Lights }, { id: 333, name: Fireplace Lights }, { id: 335, name: Dining Lights }]
     arrival: true
     dls_key: LivingRoom
