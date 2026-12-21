@@ -1,12 +1,17 @@
--- UniFi Outlet (child) driver for Control4 OS 3.4.x. Version 1.0.5 (UNTESTED on hardware).
+-- UniFi Outlet (child) driver for Control4 OS 3.4.x. Version 1.0.7 (UNTESTED on hardware).
 -- One instance per outlet. Bound to the UniFi Controller parent over connection 1. The relay proxy (5001)
 -- sends CLOSE (= outlet ON), OPEN (= outlet OFF) and TOGGLE to the parent; the parent polls state and pushes
 -- it back as UO_STATUS. Relay notifications: CLOSED = ON, OPENED = OFF.
 -- Proxy choice: "relay" (class RELAY), the same native on/off proxy family the repo uses for relay-style devices.
 -- Director variable (1.0.5) on this driver's own item, written only when it changes, when UO_STATUS arrives:
 --   OutletState  STRING  on | off | unknown (unknown = the parent does not see this outlet)
+-- 1.0.6: handle OnBindingChanged on connection 1 so late binds and rebinds re-register with the parent,
+-- and unbinds clear state and publish Unknown / OutletState=unknown.
+-- 1.0.7: on unbind (or a rebind straight to another controller) send UO_UNREGISTER to the old parent so it
+-- stops sending UO_STATUS. UO_STATUS is ignored while unbound, and when it names a PARENT_ID that is not the
+-- bound parent (a stale parent still polling), so an old controller cannot overwrite state.
 
-local DRIVER_VERSION = "1.0.5"
+local DRIVER_VERSION = "1.0.7"
 local CONTROLLER_BINDING = 1
 local PROXY_BINDING = 5001
 
@@ -14,6 +19,7 @@ local g_state = nil  -- true = ON, false = OFF, nil = unknown
 local g_startTimer = nil
 local g_varAdded = false
 local g_varValue = nil  -- last OutletState written (dedup)
+local g_boundParent = nil  -- parent device id seen on the last bind event
 
 local function prop(name) return (Properties and Properties[name]) or "" end
 
@@ -69,7 +75,18 @@ local function register()
     return
   end
   local cid = C4:GetDeviceID()
-  sendToParent("UO_REGISTER", { CHILD_ID = tostring(cid), KEY = myKey() })
+  if sendToParent("UO_REGISTER", { CHILD_ID = tostring(cid), KEY = myKey() }) then
+    logv("Registered " .. myKey() .. " with UniFi Controller")
+  end
+end
+
+-- Tell an old parent to drop this child so its polls stop reaching us.
+local function unregisterFrom(oldParentId)
+  if not oldParentId or oldParentId <= 0 then return end
+  local ok = pcall(function()
+    C4:SendToDevice(oldParentId, "UO_UNREGISTER", { CHILD_ID = tostring(C4:GetDeviceID()), KEY = myKey() })
+  end)
+  if ok then logv("Unregistered " .. myKey() .. " from old UniFi Controller") end
 end
 
 -- Page-free relay commands from Navigator / Composer / programming
@@ -100,6 +117,24 @@ function OnDriverDestroyed()
   if g_startTimer then pcall(function() g_startTimer:Cancel() end); g_startTimer = nil end
 end
 
+function OnBindingChanged(idBinding, strClass, bIsBound, otherDeviceId, otherBindingId)
+  if idBinding ~= CONTROLLER_BINDING then return end
+  if bIsBound then
+    local newId = tonumber(otherDeviceId)
+    if g_boundParent and newId and g_boundParent ~= newId then unregisterFrom(g_boundParent) end
+    g_boundParent = newId
+    logv("Bound to UniFi Controller; registering")
+    register()
+  else
+    logv("Unbound from UniFi Controller; state set to Unknown")
+    unregisterFrom(tonumber(otherDeviceId) or g_boundParent)
+    g_boundParent = nil
+    g_state = nil
+    publish()
+    setStateVar()
+  end
+end
+
 function OnPropertyChanged(strProperty)
   if strProperty == "Device ID" or strProperty == "Outlet Index" then register() end
 end
@@ -111,6 +146,9 @@ function ExecuteCommand(strCommand, tParams)
   end
   if strCommand == "UO_STATUS" then
     if tostring(tParams.KEY or "") ~= myKey() then return end
+    local pid = parentId()
+    if not pid then return end  -- unbound: a stale parent must not republish state
+    if tParams.PARENT_ID and tonumber(tParams.PARENT_ID) ~= pid then return end  -- not the bound parent
     if tParams.STATE == "ON" then g_state = true
     elseif tParams.STATE == "OFF" then g_state = false
     else g_state = nil end

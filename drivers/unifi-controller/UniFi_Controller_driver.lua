@@ -1,4 +1,4 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.17 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.19 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
@@ -29,8 +29,16 @@
 -- before it sets a new one. Before this, a successful login left its watchdog armed; the next login
 -- (session expired, or a 401 re-login) could be failed after a few seconds by that older timer with a
 -- false "Login timed out" message.
+--
+-- 1.0.18: new UO_UNREGISTER from a child (sent when it is unbound or rebound) deletes it from g_children,
+-- so notifyChildren stops sending it UO_STATUS. UO_STATUS now carries PARENT_ID (this driver's device id)
+-- so a child can ignore a stale parent after a rebind.
+--
+-- 1.0.19: handle OnBindingChanged on connection 1 (ask newly bound children to register via UO_REFRESH,
+-- drop unbound children from g_children) and reconcile C4:GetBoundConsumerDevices on each successful poll
+-- so a parent reload or dropped UO_REGISTER recovers automatically.
 
-local DRIVER_VERSION = "1.0.17"
+local DRIVER_VERSION = "1.0.19"
 -- The UniFi console uses a self-signed certificate that Control4 cannot verify, so certificate checks are
 -- turned off for this controller only. Passed as the 6th argument (options) of C4:urlGet / urlPost / urlPut
 -- (signature confirmed from the Snap One drivers-common-public url.lua). The key names are curl-style and
@@ -684,11 +692,31 @@ local function publishOutletVars()
   end
 end
 
+local function helloChild(childId)
+  local cid = tonumber(childId)
+  if not cid or cid <= 0 then return end
+  pcall(function() C4:SendToDevice(cid, "UO_REFRESH", {}) end)
+end
+
 local function notifyChildren()
   for childId, key in pairs(g_children) do
     local o = g_outletByKey[key]
     local state = o and (o.on and "ON" or "OFF") or "UNKNOWN"
-    pcall(function() C4:SendToDevice(tonumber(childId), "UO_STATUS", { KEY = key, STATE = state }) end)
+    pcall(function() C4:SendToDevice(tonumber(childId), "UO_STATUS", { KEY = key, STATE = state, PARENT_ID = tostring(C4:GetDeviceID()) }) end)
+  end
+end
+
+-- Ask any bound child that is missing from g_children (for example after a parent reload
+-- or a dropped UO_REGISTER) to re-register so it receives UO_STATUS again.
+local function reconcileChildren()
+  local ok, bound = pcall(function() return C4:GetBoundConsumerDevices(C4:GetDeviceID(), CONTROLLER_BINDING) end)
+  if not ok or type(bound) ~= "table" then return end
+  for rawId in pairs(bound) do
+    local cid = tonumber(rawId)
+    if cid and cid > 0 and g_children[tostring(cid)] == nil then
+      logv("Requesting registration from bound child " .. cid, false)
+      helloChild(cid)
+    end
   end
 end
 
@@ -757,6 +785,7 @@ local function pollOnce()
         setStatus("Connected: " .. #g_outlets .. " outlet(s)")
         pcall(function() C4:UpdateProperty("Discovered Outlets", discoveredText()) end)
         notifyChildren()
+        reconcileChildren()
         setVar("Online", "1")
         publishOutletVars()
       else
@@ -845,6 +874,19 @@ function OnPropertyChanged(strProperty)
   end
 end
 
+function OnBindingChanged(idBinding, strClass, bIsBound, otherDeviceId, otherBindingId)
+  if idBinding ~= CONTROLLER_BINDING then return end
+  local cid = tonumber(otherDeviceId)
+  if not cid or cid <= 0 then return end
+  if bIsBound then
+    logv("Bound child " .. cid .. "; requesting registration", false)
+    helloChild(cid)
+  elseif g_children[tostring(cid)] ~= nil then
+    g_children[tostring(cid)] = nil
+    logv("Child " .. cid .. " unbound", false)
+  end
+end
+
 function ReceivedFromProxy(idBinding, strCommand, tParams)
   if idBinding == UI_BINDING and RFP[strCommand] then RFP[strCommand](idBinding, strCommand, tParams) end
 end
@@ -869,8 +911,16 @@ function ExecuteCommand(strCommand, tParams)
       g_children[childId] = tostring(tParams.KEY)
       local o = g_outletByKey[tParams.KEY]
       pcall(function()
-        C4:SendToDevice(tonumber(childId), "UO_STATUS", { KEY = tParams.KEY, STATE = o and (o.on and "ON" or "OFF") or "UNKNOWN" })
+        C4:SendToDevice(tonumber(childId), "UO_STATUS", { KEY = tParams.KEY, STATE = o and (o.on and "ON" or "OFF") or "UNKNOWN", PARENT_ID = tostring(C4:GetDeviceID()) })
       end)
+    end
+    return
+  end
+  if strCommand == "UO_UNREGISTER" then
+    local childId = tostring(tParams.CHILD_ID or "")
+    if childId ~= "" and g_children[childId] ~= nil then
+      g_children[childId] = nil
+      logv("Child " .. childId .. " unregistered", false)
     end
     return
   end
