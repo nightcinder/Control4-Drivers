@@ -58,8 +58,8 @@ t.test("intellifire: poll state, FireEventByID transitions, and page hello", fun
   t.ok(ic ~= nil and ic.params.icon == "Flame4", "tile icon updated to Flame4")
 
   -- Page build checks.
-  sim.exec("UI_HELLO_3", {})
-  t.eq(sim._store["Web Page Status"], "Page build 3 OK", "build 3 OK")
+  sim.exec("UI_HELLO_4", {})
+  t.eq(sim._store["Web Page Status"], "Page build 4 OK", "build 4 OK")
   sim.exec("UI_HELLO_1", {})
   t.ok(string.find(sim._store["Web Page Status"] or "", "PAGE IS STALE", 1, true) ~= nil, "stale page flagged")
 
@@ -192,6 +192,177 @@ t.test("intellifire: a poller that produces no results still reports offline", f
   t.eq(sets("UI_STATE"), 1, "stuck poller writes UI_STATE once")
   t.ok(string.find(sim.dvars["UI_STATE"] or "", '"online":false', 1, true) ~= nil,
        "online false when the poller is stuck")
+end)
+
+-- ---------- v219: lighting state, level while off, off timer ----------
+local function ui() return sim.dvars["UI_STATE"] or "" end
+local function has(s) return string.find(ui(), s, 1, true) ~= nil end
+local function posts()
+  local out = {}
+  for _, h in ipairs(sim.http) do
+    if h.method == "POST" then out[#out + 1] = string.match(h.body or "", "^(command=[%w_]+&value=%-?%d+)") end
+  end
+  return out
+end
+local function answer_commands(n)
+  for i = 1, n do
+    sim.queue_http("/get_challenge", CHALLENGE, 200)
+    sim.queue_http("/post", "OK", 200)
+  end
+end
+-- Load, settle the first poll, then take one ON poll.
+local function load_on(body)
+  load_if()
+  sim.advance(0)
+  sim.queue_http("/poll", body or '{"power":1,"pilot":1,"height":2,"timer":0,"timeremaining":0}', 200)
+  sim.advance(20000)
+  sim.http = {}
+end
+
+t.test("intellifire: page shows igniting until a poll confirms power on", function()
+  load_if()
+  sim.advance(0)
+  t.ok(has('"igniting":0'), "not igniting at rest: " .. ui())
+  answer_commands(1)
+  sim.queue_http("/poll", '{"power":0,"pilot":1,"height":2}', 200)   -- hardware still lighting
+  sim.exec("UI_POWER_ON", {})
+  t.ok(has('"power":1') and has('"igniting":1'), "igniting as soon as On is tapped: " .. ui())
+  sim.advance(15000)
+  t.ok(has('"igniting":1'), "a poll that still reads power 0 keeps igniting: " .. ui())
+  sim.queue_http("/poll", '{"power":1,"pilot":1,"height":2}', 200)
+  sim.advance(20000)
+  t.ok(has('"power":1') and has('"igniting":0'), "confirmed poll clears igniting: " .. ui())
+end)
+
+t.test("intellifire: igniting clears on Off, on Pilot, and when ignition never confirms", function()
+  for _, cmd in ipairs({ "UI_POWER_OFF", "UI_SET_PILOT" }) do
+    load_if()
+    sim.advance(0)
+    sim.exec("UI_POWER_ON", {})
+    sim.exec(cmd, {})
+    t.ok(has('"power":0') and has('"igniting":0'), cmd .. " clears igniting: " .. ui())
+  end
+  load_if()
+  sim.advance(0)
+  answer_commands(1)
+  for i = 1, 60 do sim.queue_http("/poll", '{"power":0,"pilot":1,"height":2}', 200) end
+  sim.exec("UI_POWER_ON", {})
+  sim.advance(300000)
+  t.ok(has('"power":0') and has('"igniting":0'), "gives up and shows the real state: " .. ui())
+end)
+
+t.test("intellifire: On sent while already lit does not show igniting", function()
+  load_on()
+  sim.exec("Fireplace On", {})
+  t.ok(has('"power":1') and has('"igniting":0'), "stays On: " .. ui())
+end)
+
+t.test("intellifire: a level picked while off sends nothing and is used by the next On", function()
+  load_if()
+  sim.advance(0)
+  sim.advance(20000)
+  sim.http = {}
+  sim.exec("UI_FLAME_5", {})
+  t.ok(has('"power":0') and has('"level":5'), "level 5 shown while off: " .. ui())
+  sim.advance(2000)
+  t.eq(#posts(), 0, "no command goes to the fireplace")
+
+  sim.queue_http("/poll", '{"power":0,"pilot":1,"height":2}', 200)
+  sim.advance(20000)
+  t.ok(has('"level":5'), "an off poll does not overwrite the picked level: " .. ui())
+
+  sim.http = {}
+  answer_commands(2)
+  sim.queue_http("/poll", '{"power":1,"pilot":1,"height":2}', 200)
+  sim.exec("UI_POWER_ON", {})
+  sim.advance(30000)
+  local p = posts()
+  t.eq(p[1], "command=power&value=1", "power goes first")
+  t.eq(p[2], "command=flame_height&value=4", "then the picked level")
+end)
+
+t.test("intellifire: a level picked on pilot sends nothing", function()
+  load_if()
+  sim.advance(0)
+  sim.http = {}
+  t.ok(has('"pilot":1'), "pilot lit")
+  sim.exec("UI_FLAME_4", {})
+  sim.advance(2000)
+  t.eq(#posts(), 0, "no command")
+  t.ok(has('"power":0') and has('"level":4'), "level kept for the next On: " .. ui())
+end)
+
+t.test("intellifire: remembered level shows while off after a driver restart", function()
+  load_if()
+  sim.env.SetLastHeight(3)
+  sim.env.PublishUI(false)
+  sim.advance(0)
+  t.ok(has('"power":0') and has('"level":4'), "level 4, not 1: " .. ui())
+end)
+
+t.test("intellifire: off timer is sent in seconds, pending until the fireplace reports it", function()
+  load_on()
+  t.ok(has('"timer":0') and has('"timerPending":0'), "no timer: " .. ui())
+  answer_commands(1)
+  sim.queue_http("/poll", '{"power":1,"pilot":1,"height":2,"timer":0,"timeremaining":0}', 200)  -- not applied yet
+  sim.exec("UI_TIMER_60", {})
+  t.ok(has('"timer":60') and has('"timerSet":60') and has('"timerPending":1'), "pending at once: " .. ui())
+  sim.advance(15000)
+  t.eq(posts()[1], "command=time_remaining&value=3600", "3600 seconds")
+  t.ok(has('"timerPending":1'), "a stale poll does not clear it: " .. ui())
+  sim.queue_http("/poll", '{"power":1,"pilot":1,"height":2,"timer":1,"timeremaining":3570}', 200)
+  sim.advance(30000)
+  t.ok(has('"timer":60') and has('"timerPending":0'), "confirmed: " .. ui())
+  sim.queue_http("/poll", '{"power":1,"pilot":1,"height":2,"timer":1,"timeremaining":2400}', 200)
+  sim.advance(20000)
+  t.ok(has('"timer":40') and has('"timerSet":60'), "counts down from the poll: " .. ui())
+end)
+
+t.test("intellifire: a longer timer is not confirmed by the old shorter one", function()
+  load_on('{"power":1,"pilot":1,"height":2,"timer":1,"timeremaining":1740}')
+  t.ok(has('"timer":29') and has('"timerSet":0'), "timer set elsewhere shows its time only: " .. ui())
+  answer_commands(1)
+  sim.queue_http("/poll", '{"power":1,"pilot":1,"height":2,"timer":1,"timeremaining":1730}', 200)
+  sim.exec("UI_TIMER_120", {})
+  sim.advance(15000)
+  t.ok(has('"timer":120') and has('"timerPending":1'), "still pending: " .. ui())
+end)
+
+t.test("intellifire: a timer the fireplace never takes disappears", function()
+  load_on()
+  answer_commands(1)
+  for i = 1, 20 do sim.queue_http("/poll", '{"power":1,"pilot":1,"height":2,"timer":0,"timeremaining":0}', 200) end
+  sim.exec("UI_TIMER_30", {})
+  sim.advance(60000)
+  t.ok(has('"timerPending":1'), "still pending at 60 s: " .. ui())
+  sim.advance(100000)
+  t.ok(has('"timer":0') and has('"timerSet":0') and has('"timerPending":0'), "real state shown: " .. ui())
+end)
+
+t.test("intellifire: timer cancel sends 0; Off drops the timer", function()
+  load_on('{"power":1,"pilot":1,"height":2,"timer":1,"timeremaining":1800}')
+  answer_commands(1)
+  sim.exec("UI_TIMER_0", {})
+  t.ok(has('"timer":0'), "cleared at once: " .. ui())
+  sim.advance(2000)
+  t.eq(posts()[1], "command=time_remaining&value=0", "cancel is value 0")
+
+  load_on('{"power":1,"pilot":1,"height":2,"timer":1,"timeremaining":1800}')
+  sim.exec("UI_POWER_OFF", {})
+  t.ok(has('"power":0') and has('"timer":0') and has('"timerPending":0'), "no timer when off: " .. ui())
+end)
+
+t.test("intellifire: timer commands do nothing while off or lighting", function()
+  load_if()
+  sim.advance(0)
+  sim.http = {}
+  sim.exec("UI_TIMER_30", {})
+  sim.advance(2000)
+  t.eq(#posts(), 0, "off: nothing sent")
+  t.ok(has('"timer":0'), "off: no timer")
+  sim.exec("UI_POWER_ON", {})
+  sim.exec("UI_TIMER_30", {})
+  t.ok(has('"timer":0'), "lighting: no timer: " .. ui())
 end)
 
 t.finish("intellifire")
