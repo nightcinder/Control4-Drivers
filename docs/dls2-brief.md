@@ -315,7 +315,10 @@ factor   = clamp((bright - estimate) / (bright - dark), 0, 1)
   never used for occupancy. **CHECK 7**: ESPHome units equal the Control4 variable units the old
   thresholds were set in.
 - Starting thresholds for the Living Room (bar-cabinet EPP): `dark: 2`,
-  `bright: 12`, own-light table `[[0,0],[25,1.7],[50,5.1],[100,13.3]]`. These
+  `bright: 12`, own-light table `[[0,0],[25,1.7],[50,5.1],[100,13.3]]`
+  (bar cabinet, 2026-11-26). The sensor moved to the TV spot on 2026-12-12, so
+  since 2026-12-21 the table is the 2026-12-13 sweep there:
+  `[[0,0],[25,3.7],[50,11.0],[75,20.5],[100,28.8]]`. These
   are placeholders: shadow mode logs the estimate for a full day and they are
   set from that. **CHECK 8**: repeat the table at night, and see how much lamp
   and TV light reach that sensor.
@@ -1260,7 +1263,7 @@ rooms:
     profile: living
     source: sensor
     sensors: [bar_epp]                 # the great room's only EPP since 2026-12-02
-    daylight: { lux: bar_epp, dark: 2, bright: 12, own_light: [[0,0],[25,1.7],[50,5.1],[100,13.3]] }
+    daylight: { lux: bar_epp, dark: 2, bright: 12, own_light: [[0,0],[25,3.7],[50,11.0],[75,20.5],[100,28.8]] }
     lights: [331, 333, 335]
     arrival: true
     dls_key: LivingRoom

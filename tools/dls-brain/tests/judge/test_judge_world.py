@@ -133,7 +133,7 @@ def test_world_sim_lux_includes_lights_own_output(jcfg, tmp_path):
         r.act.set_level(lid, 100)
     lit = r.measured_lux("bar_epp", T0)
     assert dark == pytest.approx(2.0)
-    assert lit == pytest.approx(2.0 + 13.3)
+    assert lit == pytest.approx(2.0 + 28.8)
 
 
 def test_world_restart_rereads_like_the_real_sources(jcfg, tmp_path):
