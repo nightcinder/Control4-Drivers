@@ -1,6 +1,7 @@
 --[[==============================================================================
 	Moen Smart Shower / U by Moen Digital Shower Valve - Control4 Driver
 	STANDALONE VERSION - no external Python bridge required.
+	v210: Cloud Status is derived from the real auth state; auth retries back off (15 s doubling, cap 15 min, 30 min after a rejected login); transport error URLs are redacted; first failure of a streak is always logged; poll timer restarts after recovery.
 	v209: descriptions show device name and parameter values in Composer programming.
 	Unofficial / community driver. Not affiliated with or supported by
 	Moen, Fortune Brands, or Control4.
@@ -161,7 +162,7 @@ WebSocket = require ('drivers-common-public.module.websocket')
 
 -- ===================== Constants ============================
 -- Keep in sync with <version> in driver.xml; shown in the read-only "Driver Version" property
-DRIVER_VERSION = "209"
+DRIVER_VERSION = "210"
 API_BASE_URL       = 'https://www.moen-iot.com'
 API_AUTHENTICATE   = '/v2/authenticate'
 API_CREDENTIALS    = '/v3/credentials'
@@ -177,7 +178,9 @@ PUSHER_CHANNEL_PREFIX = 'private-'
 -- the "Set Outlet" Composer command for programming use.
 MASTER_BINDING  = 5001
 
-AUTH_RETRY_SECONDS = 15
+AUTH_RETRY_SECONDS = 15          -- first retry delay; doubles on each failure in a streak
+AUTH_RETRY_MAX_SECONDS = 900     -- cap for transient failures (15 min)
+AUTH_REJECTED_MAX_SECONDS = 1800 -- cap after Moen rejected the login (401/403/404, 30 min)
 WS_RECONNECT_SECONDS = 5
 PENDING_SEND_TIMEOUT_SECONDS = 10
 
@@ -186,6 +189,7 @@ g_email          = ''
 g_password       = ''
 g_configuredSerial = ''
 g_pollInterval   = 20
+g_activePollInterval = nil -- interval the repeating poll timer is running at
 g_logMode        = 'Off'
 g_tempMin        = 60
 g_tempMax        = 115
@@ -200,6 +204,9 @@ g_serial         = nil
 g_device         = {}      -- last decoded /v5/showers/{serial} response
 g_cloudAuthenticated = false
 g_lastError      = ''
+g_cloudMsg       = ''      -- what Cloud Status says while not authenticated (see CloudStatusText)
+g_authFailCount  = 0       -- consecutive failed auth attempts; 0 = no failure streak
+g_authRejected   = false   -- the streak includes a 401/403/404 on /v2/authenticate
 
 g_ws             = nil
 g_wsSubscribed   = false
@@ -266,6 +273,7 @@ end
 function OnDriverDestroyed ()
 	Bridge_Stop ()
 	CancelTimer ('MoenPollTimer')
+	g_activePollInterval = nil
 	CancelTimer ('MoenAuthRetryTimer')
 	CancelTimer ('MoenWSReconnectTimer')
 	CancelTimer ('MoenSendTimeoutCheck')
@@ -315,10 +323,8 @@ end
 
 OPC ['Poll_Interval_(seconds)'] = function (value)
 	g_pollInterval = tonumber (value) or g_pollInterval
-	if (g_cloudAuthenticated) then
-		CancelTimer ('MoenPollTimer')
-		SetTimer ('MoenPollTimer', g_pollInterval * ONE_SECOND, PollDeviceDetails, true)
-	end
+	g_activePollInterval = nil
+	if (g_cloudAuthenticated) then EnsurePollTimer () end
 end
 
 OPC ['Log_Mode'] = function (value)
@@ -343,6 +349,7 @@ OPC ['Outlet_4_Position'] = function (value) g_outletPos [4] = tonumber (value) 
 function RestartEverything ()
 	Bridge_Stop ()
 	CancelTimer ('MoenPollTimer')
+	g_activePollInterval = nil
 	CancelTimer ('MoenAuthRetryTimer')
 	CancelTimer ('MoenWSReconnectTimer')
 	CancelTimer ('MoenSendTimeoutCheck')
@@ -352,6 +359,7 @@ function RestartEverything ()
 	g_channelName = nil
 	g_token = nil
 	g_cloudAuthenticated = false
+	ResetAuthFailures ()
 	if (g_ws) then
 		g_ws:delete ()
 		g_ws = nil
@@ -371,36 +379,135 @@ function AuthHeaders ()
 	return { ['User-Token'] = g_token }
 end
 
+function EnsurePollTimer ()
+	if (g_activePollInterval == g_pollInterval) then return end
+	g_activePollInterval = g_pollInterval
+	CancelTimer ('MoenPollTimer')
+	SetTimer ('MoenPollTimer', g_pollInterval * ONE_SECOND, PollDeviceDetails, true)
+end
+
+-- Remove the account email and password (raw and URL-encoded) from text before
+-- it reaches a log or a property, in case a transport error echoes the URL.
+function Redact (text)
+	text = tostring (text)
+	for _, secret in ipairs ({ g_password or '', g_email or '', URLEncode (g_password or ''), URLEncode (g_email or '') }) do
+		if (secret ~= nil and secret ~= '') then
+			local from, to = string.find (text, secret, 1, true)
+			while (from) do
+				text = string.sub (text, 1, from - 1) .. '***' .. string.sub (text, to + 1)
+				from, to = string.find (text, secret, from + 3, true)
+			end
+		end
+	end
+	return text
+end
+
+-- The one place the Cloud Status string is built, from the real auth state.
+-- While g_cloudAuthenticated is false it can only show g_cloudMsg (the auth
+-- failure or progress message), never an "Authenticated..." variant.
+function CloudStatusText ()
+	if (g_transport == 'Local Bridge') then return 'Not used (Local Bridge)' end
+	if (not g_cloudAuthenticated) then
+		if (g_cloudMsg ~= nil and g_cloudMsg ~= '') then return g_cloudMsg end
+		return 'Not authenticated with Moen'
+	end
+	local cloudStr = 'Authenticated'
+	if (g_lastError ~= nil and g_lastError ~= '') then
+		cloudStr = cloudStr .. ' (last error: ' .. g_lastError .. ')'
+	end
+	return cloudStr
+end
+
+function SetCloudMsg (msg)
+	g_cloudMsg = msg or ''
+	C4:UpdateProperty ('Cloud Status', CloudStatusText ())
+end
+
+-- A good poll: the auth chain is complete, so the failure streak is over.
+function ResetAuthFailures ()
+	-- A retry armed by an earlier failure is stale once a poll succeeds.
+	CancelTimer ('MoenAuthRetryTimer')
+	g_authFailCount = 0
+	g_authRejected = false
+	g_cloudMsg = ''
+end
+
+-- Next retry delay: AUTH_RETRY_SECONDS * 2^(failures-1), capped.
+function AuthRetryDelay ()
+	local cap = g_authRejected and AUTH_REJECTED_MAX_SECONDS or AUTH_RETRY_MAX_SECONDS
+	local delay = AUTH_RETRY_SECONDS
+	for _ = 2, g_authFailCount do
+		delay = delay * 2
+		if (delay >= cap) then break end
+	end
+	if (delay > cap) then delay = cap end
+	return delay
+end
+
 function StartAuthFlow ()
 	-- v206: Local Bridge transport replaces the cloud start-up path.
 	if (g_transport == 'Local Bridge') then
 		Bridge_Start ()
 		return
 	end
+	-- This flow replaces any pending retry; a second timer would restart it later.
+	CancelTimer ('MoenAuthRetryTimer')
 	g_cloudAuthenticated = false
-	C4:UpdateProperty ('Cloud Status', 'Authenticating...')
+	-- The repeating poll cannot work without a token, and its 401 would start a
+	-- second auth flow beside this one. EnsurePollTimer restarts it on success.
+	CancelTimer ('MoenPollTimer')
+	g_activePollInterval = nil
 	if (g_email == '' or g_password == '') then
 		g_lastError = 'Moen Account Email/Password not configured'
 		LOG (g_lastError)
-		C4:UpdateProperty ('Cloud Status', 'Not configured (missing email/password)')
+		SetCloudMsg ('Not configured (missing email/password)')
 		return
 	end
+	-- Keep a failure message on screen during a retry; show progress only on a first attempt.
+	if (g_authFailCount == 0) then SetCloudMsg ('Authenticating...') end
 	local url = API_BASE_URL .. API_AUTHENTICATE
 		.. '?email=' .. URLEncode (g_email) .. '&password=' .. URLEncode (g_password)
 	urlGet (url, {}, OnAuthenticateResponse)
 end
 
+-- Record one failed auth attempt and schedule the next, with backoff.
+-- reason: short text, no secrets. rejected: the HTTP code (string) when Moen
+-- answered 401/403/404 to the login, else nil.
+-- The first failure of a streak is logged even with Log Mode Off; later ones only follow Log Mode.
+function AuthFailed (reason, rejected)
+	g_cloudAuthenticated = false
+	reason = Redact (reason)
+	g_lastError = reason
+	g_authFailCount = g_authFailCount + 1
+	if (rejected) then g_authRejected = true end
+	if (rejected) then
+		g_cloudMsg = 'Moen rejected the login (' .. rejected .. '): check email/password'
+	else
+		g_cloudMsg = 'Error: ' .. reason
+	end
+	if (g_authFailCount == 1) then
+		print ('[MoenShowerSA] ' .. g_cloudMsg)
+		C4:ErrorLog ('[MoenShowerSA] ' .. g_cloudMsg)
+	end
+	LOG (reason .. ' (failure ' .. g_authFailCount .. ')')
+	ScheduleAuthRetry ()
+end
+
 function ScheduleAuthRetry ()
 	g_cloudAuthenticated = false
-	C4:UpdateProperty ('Cloud Status', 'Retrying... (' .. tostring (g_lastError) .. ')')
-	SetTimer ('MoenAuthRetryTimer', AUTH_RETRY_SECONDS * ONE_SECOND, StartAuthFlow)
+	CancelTimer ('MoenPollTimer')
+	g_activePollInterval = nil
+	local delay = AuthRetryDelay ()
+	C4:UpdateProperty ('Cloud Status', CloudStatusText ())
+	LOG ('Auth retry in ' .. delay .. 's')
+	CancelTimer ('MoenAuthRetryTimer')
+	SetTimer ('MoenAuthRetryTimer', delay * ONE_SECOND, StartAuthFlow)
 end
 
 function OnAuthenticateResponse (strError, code, headers, data, context, url)
 	if (strError or code ~= 200 or type (data) ~= 'table' or not data.token) then
-		g_lastError = 'authenticate failed: ' .. tostring (strError or code)
-		LOG (g_lastError)
-		ScheduleAuthRetry ()
+		local rejected = (not strError and (code == 401 or code == 403 or code == 404)) and tostring (code) or nil
+		AuthFailed ('authenticate failed: ' .. tostring (strError or code), rejected)
 		return
 	end
 	g_token = data.token
@@ -415,9 +522,7 @@ function OnCredentialsResponse (strError, code, headers, data, context, url)
 		return
 	end
 	if (strError or code ~= 200 or type (data) ~= 'table') then
-		g_lastError = 'credentials failed: ' .. tostring (strError or code)
-		LOG (g_lastError)
-		ScheduleAuthRetry ()
+		AuthFailed ('credentials failed: ' .. tostring (strError or code))
 		return
 	end
 	g_pusherKey = data.app_key
@@ -441,9 +546,7 @@ function OnShowersResponse (strError, code, headers, data, context, url)
 		return
 	end
 	if (strError or code ~= 200 or type (data) ~= 'table' or data [1] == nil) then
-		g_lastError = 'no showers found on account'
-		LOG (g_lastError)
-		ScheduleAuthRetry ()
+		AuthFailed ('no showers found on account')
 		return
 	end
 	g_serial = data [1].serial_number
@@ -467,22 +570,16 @@ function OnDeviceDetailsResponse (strError, code, headers, data, context, url)
 		return
 	end
 	if (strError or code ~= 200 or type (data) ~= 'table') then
-		g_cloudAuthenticated = false
-		g_lastError = 'device details failed: ' .. tostring (strError or code)
-		LOG (g_lastError)
-		C4:UpdateProperty ('Cloud Status', 'Error: ' .. g_lastError)
-		ScheduleAuthRetry ()
+		AuthFailed ('device details failed: ' .. tostring (strError or code))
 		return
 	end
 
-	local firstTime = (next (g_device) == nil)
 	g_device = data
 	g_cloudAuthenticated = true
 	g_lastError = ''
+	ResetAuthFailures ()
 
-	if (firstTime) then
-		SetTimer ('MoenPollTimer', g_pollInterval * ONE_SECOND, PollDeviceDetails, true)
-	end
+	EnsurePollTimer ()
 
 	if (g_channelName == nil and data.channel) then
 		g_channelName = PUSHER_CHANNEL_PREFIX .. data.channel
@@ -782,16 +879,7 @@ function SyncProxiesFromState ()
 	C4:UpdateProperty ('Device Serial Number', g_serial or '')
 	C4:UpdateProperty ('Device Name', g_device.name or '')
 
-	local cloudStr
-	if (not g_cloudAuthenticated) then
-		cloudStr = 'Not authenticated with Moen'
-	else
-		cloudStr = 'Authenticated'
-	end
-	if (g_lastError ~= nil and g_lastError ~= '') then
-		cloudStr = cloudStr .. ' (last error: ' .. g_lastError .. ')'
-	end
-	C4:UpdateProperty ('Cloud Status', (g_transport == 'Local Bridge') and 'Not used (Local Bridge)' or cloudStr)
+	C4:UpdateProperty ('Cloud Status', CloudStatusText ())
 
 	C4:UpdateProperty ('Pusher Status', (g_transport == 'Local Bridge') and 'Not used (Local Bridge)' or (g_wsSubscribed and 'Connected / subscribed' or 'Connecting...'))
 end

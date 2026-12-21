@@ -173,4 +173,187 @@ t.test("moen-smart-shower: Local Bridge TCPClient state sync, extras XML, setpoi
   t.ok(string.find(client.writes[#client.writes].data, '"off"', 1, true) ~= nil, "ACTION_SHOWER_OFF sends cmd=off")
 end)
 
+-- Auth retry backoff, credential redaction, timer cleanup and Cloud Status (matches moenshower v314 / commit 47fbb1b).
+-- Built at runtime from parts; "&", "+" and "/" change under URLEncode.
+local TEST_SECRET = "hunter2" .. "&p+w" .. "/" .. "x9"
+local TEST_EMAIL = "unit@example.test"
+
+local function url_encode(value)
+  return (tostring(value):gsub("([^%w%-_%.~])", function(c)
+    return string.format("%%%02X", string.byte(c))
+  end))
+end
+
+local function load_cloud_with_timers(delays, active, callbacks)
+  local ok = sim.load_driver(MOEN_LUA, {
+    xml = MOEN_XML,
+    deviceId = 101,
+    properties = {
+      ["Moen Account Email"] = TEST_EMAIL,
+      ["Moen Account Password"] = TEST_SECRET,
+      ["Transport"] = "Moen Cloud",
+      ["Log Mode"] = "Off",
+      ["Poll Interval (seconds)"] = "20",
+    },
+    before = function(s)
+      install_common_shims(s)
+      package.preload["drivers-common-public.global.timer"] = function()
+        local env = s.env
+        env.ONE_SECOND = 1000
+        env.ONE_MINUTE = 60000
+        env.Timer = env.Timer or {}
+        env.SetTimer = function(name, ms, fn, repeating)
+          delays[#delays + 1] = { name = name, seconds = ms / 1000, repeating = repeating == true }
+          active[name] = true
+          callbacks[name] = fn
+          return { Cancel = function() active[name] = nil end }
+        end
+        env.CancelTimer = function(name)
+          active[name] = nil
+        end
+        return true
+      end
+    end,
+  })
+  t.ok(ok, "moen-smart-shower cloud loaded: " .. tostring(sim.errors[1]))
+  t.eq(#sim.errors, 0, "no load errors")
+end
+
+local function retry_delays(delays)
+  local out = {}
+  for _, d in ipairs(delays) do
+    if d.name == "MoenAuthRetryTimer" then out[#out + 1] = d.seconds end
+  end
+  return out
+end
+
+local function fail_auth(code, err)
+  sim.call("OnAuthenticateResponse", err, code, {}, nil, nil, "https://www.moen-iot.com/v2/authenticate")
+end
+
+local function error_logs()
+  local n = 0
+  for _, line in ipairs(sim.logs) do
+    if string.find(line, "error:", 1, true) then n = n + 1 end
+  end
+  return n
+end
+
+local function fire_timer(active, callbacks, name)
+  if not active[name] then return false end
+  active[name] = nil
+  callbacks[name]()
+  return true
+end
+
+t.test("moen-smart-shower: rejected login status and non-rejected errors", function()
+  local delays, active, callbacks = {}, {}, {}
+  load_cloud_with_timers(delays, active, callbacks)
+  fail_auth(404)
+  t.eq(sim._store["Cloud Status"], "Moen rejected the login (404): check email/password", "404 message")
+  fail_auth(403)
+  t.eq(sim._store["Cloud Status"], "Moen rejected the login (403): check email/password", "403 message")
+  fail_auth(401)
+  t.eq(sim._store["Cloud Status"], "Moen rejected the login (401): check email/password", "401 message")
+
+  -- SyncProxiesFromState must not overwrite failure message with "Authenticated".
+  sim.call("SyncProxiesFromState")
+  t.eq(sim._store["Cloud Status"], "Moen rejected the login (401): check email/password", "status survives SyncProxiesFromState")
+
+  -- Retrying keeps the failure message instead of flashing "Authenticating...".
+  sim.call("StartAuthFlow")
+  t.eq(sim._store["Cloud Status"], "Moen rejected the login (401): check email/password", "failure message kept on retry")
+
+  delays, active, callbacks = {}, {}, {}
+  load_cloud_with_timers(delays, active, callbacks)
+  fail_auth(nil, "timeout")
+  t.eq(sim._store["Cloud Status"], "Error: authenticate failed: timeout", "transport error message")
+
+  delays, active, callbacks = {}, {}, {}
+  load_cloud_with_timers(delays, active, callbacks)
+  fail_auth(500)
+  t.eq(sim._store["Cloud Status"], "Error: authenticate failed: 500", "500 is not a rejected login")
+end)
+
+t.test("moen-smart-shower: auth retry exponential backoff schedule", function()
+  local delays, active, callbacks = {}, {}, {}
+  load_cloud_with_timers(delays, active, callbacks)
+  for _ = 1, 8 do fail_auth(500) end
+  local got = retry_delays(delays)
+  local want = { 15, 30, 60, 120, 240, 480, 900, 900 }
+  for i, v in ipairs(want) do t.eq(got[i], v, "transient delay " .. i) end
+
+  delays, active, callbacks = {}, {}, {}
+  load_cloud_with_timers(delays, active, callbacks)
+  for _ = 1, 9 do fail_auth(404) end
+  got = retry_delays(delays)
+  want = { 15, 30, 60, 120, 240, 480, 960, 1800, 1800 }
+  for i, v in ipairs(want) do t.eq(got[i], v, "rejected delay " .. i) end
+end)
+
+t.test("moen-smart-shower: backoff resets on RestartEverything and good poll; timers cleaned up", function()
+  local delays, active, callbacks = {}, {}, {}
+  load_cloud_with_timers(delays, active, callbacks)
+  for _ = 1, 4 do fail_auth(404) end
+  sim.call("RestartEverything")
+  for i = #delays, 1, -1 do delays[i] = nil end
+  fail_auth(404)
+  t.eq(retry_delays(delays)[1], 15, "backoff restarts after RestartEverything")
+
+  -- Good poll arms repeating MoenPollTimer and cancels pending MoenAuthRetryTimer.
+  for _ = 1, 3 do fail_auth(404) end
+  t.ok(active["MoenAuthRetryTimer"], "retry armed after failures")
+  sim.call("OnDeviceDetailsResponse", nil, 200, {}, { serial_number = "S", mode = "off", presets = {}, outlets = {} })
+  t.ok(not active["MoenAuthRetryTimer"], "good poll cancels pending retry")
+  t.ok(active["MoenPollTimer"], "good poll arms MoenPollTimer")
+  fire_timer(active, callbacks, "MoenAuthRetryTimer")
+  t.eq(sim._store["Cloud Status"], "Authenticated", "stale retry does not overwrite Authenticated")
+
+  -- StartAuthFlow cancels repeating poll timer and stale retry timer.
+  fail_auth(500)
+  t.ok(not active["MoenPollTimer"], "failure cancels MoenPollTimer")
+  sim.call("StartAuthFlow")
+  t.ok(not active["MoenPollTimer"], "StartAuthFlow cancels MoenPollTimer")
+  t.ok(not active["MoenAuthRetryTimer"], "StartAuthFlow cancels stale MoenAuthRetryTimer")
+
+  -- Recovery after g_device is already populated must restart MoenPollTimer.
+  sim.call("OnDeviceDetailsResponse", nil, 200, {}, { serial_number = "S", mode = "off", presets = {}, outlets = {} })
+  t.ok(active["MoenPollTimer"], "MoenPollTimer restarted on recovery even with existing g_device")
+  for i = #delays, 1, -1 do delays[i] = nil end
+  fail_auth(404)
+  t.eq(retry_delays(delays)[1], 15, "backoff restarts after good poll")
+end)
+
+t.test("moen-smart-shower: first failure logged once per streak even with Log Mode Off", function()
+  local delays, active, callbacks = {}, {}, {}
+  load_cloud_with_timers(delays, active, callbacks)
+  for _ = 1, 5 do fail_auth(404) end
+  t.eq(error_logs(), 1, "one ErrorLog for the whole streak with Log Mode Off")
+  local printed = 0
+  for _, line in ipairs(sim.prints or {}) do
+    if string.find(line, "Moen rejected the login", 1, true) then printed = printed + 1 end
+  end
+  t.eq(printed, 1, "one print for the whole streak")
+
+  sim.call("OnDeviceDetailsResponse", nil, 200, {}, { serial_number = "S", mode = "off", presets = {}, outlets = {} })
+  fail_auth(404)
+  t.eq(error_logs(), 2, "a new streak logs its first failure again")
+end)
+
+t.test("moen-smart-shower: transport error URLs redact email and password", function()
+  local delays, active, callbacks = {}, {}, {}
+  load_cloud_with_timers(delays, active, callbacks)
+  local encodedSecret = url_encode(TEST_SECRET)
+  local encodedEmail = url_encode(TEST_EMAIL)
+  t.ok(encodedSecret ~= TEST_SECRET, "fixture changes under URL-encoding")
+  fail_auth(nil, "bad url ?email=" .. encodedEmail .. "&password=" .. encodedSecret .. " " .. TEST_SECRET .. " " .. TEST_EMAIL)
+
+  local blob = tostring(sim._store["Cloud Status"]) .. "\n" .. table.concat(sim.logs, "\n") .. "\n" .. table.concat(sim.prints or {}, "\n")
+  t.ok(string.find(tostring(sim._store["Cloud Status"]), "***", 1, true) ~= nil, "redacted marker present in Cloud Status")
+  t.ok(not string.find(blob, TEST_SECRET, 1, true), "raw password not in output")
+  t.ok(not string.find(blob, encodedSecret, 1, true), "encoded password not in output")
+  t.ok(not string.find(blob, TEST_EMAIL, 1, true), "raw email not in output")
+  t.ok(not string.find(blob, encodedEmail, 1, true), "encoded email not in output")
+end)
+
 t.finish("moen-smart-shower")
