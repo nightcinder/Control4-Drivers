@@ -14,7 +14,7 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 | Folder | Driver | Version | Package (`c4z/`) | Notes |
 |---|---|---|---|---|
 | `daylight-lighting-scheduler` | Daylight Lighting Scheduler | 88 (1.17.15) | `daylight_lighting_scheduler.c4z` | Sun-based light and curtain scheduling |
-| `lifx-lan` | LIFX LAN Light | 14 (1.1.3) | `lifx_lan.c4z` | Local UDP, no cloud |
+| `lifx-lan` | LIFX LAN Light | 15 (1.1.4) | `lifx_lan.c4z` | Local UDP, no cloud |
 | `haiku-senseme-fan` | Haiku Fan (parent) | 407 | `Haiku_SenseME_Fan.c4z` | Fan only |
 | `haiku-senseme-light` | Haiku Fan Light (child) | 407 (406) | `Haiku_SenseME_Light.c4z` | Optional, one per fan with a light kit |
 | `intellifire` | IntelliFire Fireplace | 222 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
@@ -52,7 +52,7 @@ Drives Lutron lights (brightness only) and LIFX lights (brightness and color tem
 
 Local LIFX control over the LAN protocol (UDP 56700), with no cloud login. Discovery, on/off, brightness, HSV color and Kelvin color temperature go through the Light V2 proxy. The driver detects each bulb's model from the LIFX product registry. White-only bulbs (Mini Day & Dusk) hide the color tab and get the right temperature range. Near-white color targets are treated as color temperature, which stops bulbs turning pink when a scheduler sends white.
 
-Since 1.1.3 the driver publishes bulb state as Director variables on its own item. Each variable is written only when the value changes, and only from the bulb's own replies, never from a command. The variables are `Power` (1 or 0), `Level` (0-100, 0 when off), `ColorTemp` (Kelvin), `ColorMode` (white or color) and `Online` (1, or 0 after 3 unanswered polls). Untested on a real Director.
+Since 1.1.3 the driver publishes bulb state as Director variables on its own item. Each variable is written only when the value changes, and only from the bulb's own replies, never from a command. The variables are `Power` (1 or 0), `Level` (0-100, 0 when off), `ColorTemp` (Kelvin), `ColorMode` (white or color) and `Online` (1, or 0 after 3 unanswered polls). Since 1.1.4 the light in Navigator shows a new level or colour when the bulb acknowledges the command, and goes offline after 3 unanswered polls. Untested on a real Director.
 
 ### Haiku Fan and Haiku Fan Light
 
