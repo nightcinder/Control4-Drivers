@@ -51,10 +51,19 @@ from dls.state import (
     load_state,
     save_state,
 )
+from dls.wake import (
+    WAKE_FADE,
+    WakeAlarmStatus,
+    apply_alarm_report,
+    latch_fired_alarm,
+    wake_alarm_status,
+    wake_hold_end,
+    wake_time,
+    wake_withdrawn,
+)
 
 LOGGER = logging.getLogger(__name__)
 SAVE_INTERVAL = timedelta(minutes=1)
-WAKE_FADE = timedelta(minutes=5)  # the wake early-end fade (spec 7.3)
 RADIATION_TO_LUX = 110.0  # outdoor lux per W/m2 of shortwave radiation (spec 7.4)
 
 
@@ -110,6 +119,16 @@ class PhoneEvent:
 @dataclass(frozen=True)
 class ArrivalTriggerEvent:
     """The `/arrival` endpoint: household Home is forced for 15 min (OR9)."""
+
+
+@dataclass(frozen=True)
+class PhoneAlarmEvent:
+    """The `/alarm` endpoint: the phone's next alarm (None: none set), the app that owns it, and when the phone made
+    the report. Instants are aware."""
+
+    alarm_at: datetime | None
+    package: str | None
+    reported_at: datetime
 
 
 @dataclass(frozen=True)
@@ -178,6 +197,7 @@ BrainEvent = Union[
     RangeEvent,
     PhoneEvent,
     ArrivalTriggerEvent,
+    PhoneAlarmEvent,
     OutdoorEstimateEvent,
     RobotEvent,
     LightReportEvent,
@@ -321,11 +341,16 @@ class Brain:
         every hold. A change of any of them is written at once, not at the next once-a-minute save."""
         rooms = tuple(
             (rid, rs.occupancy, rs.since, rs.clearing_delay, rs.fallback_since, rs.wake_session_day,
-             rs.wake_ended_day, rs.wake_early_end_start)
+             rs.wake_ended_day, rs.wake_early_end_start, rs.wake_drove, tuple(rs.wake_cleared_holds))
             for rid, rs in sorted(self.state.rooms.items())
         )
         holds = tuple(sorted((lid, ov.kind, ov.set_time, ov.level) for lid, ov in self.state.overrides.items()))
-        return rooms, holds
+        house = self.state.house
+        alarm = (house.alarm_at, house.alarm_reported_at, house.alarm_ever_reported, house.alarm_fired_at)
+        return rooms, holds, alarm
+
+    def wake_alarm_status(self, now: datetime) -> WakeAlarmStatus:
+        return wake_alarm_status(now, self.config, self.state)
 
     def _next_curtain_seq(self) -> int:
         self.volatile.cmd_seq += 1
@@ -562,6 +587,10 @@ class Brain:
                 self.occupancy.phone_states[ev.phone_id] = ev.home
             elif isinstance(ev, ArrivalTriggerEvent):
                 arrival_trigger = True
+            elif isinstance(ev, PhoneAlarmEvent):
+                apply_alarm_report(
+                    self.state.house, ev.alarm_at, ev.package, ev.reported_at, now, self.config,
+                )
             elif isinstance(ev, RobotEvent):
                 rs = self.state.rooms.get(ev.room_id)
                 if rs is not None and ev.active != rs.robot_present:
@@ -647,6 +676,7 @@ class Brain:
                         self._log_writer(report, now, periodic=True)
                         handle_light_report(report, now, self.config, self.state, self.volatile, periodic=True)
 
+        latch_fired_alarm(self.state.house, now, self.config)
         self.occupancy.tick(now, grace=False)  # rooms start before a grace that ran out in a long gap
         for rid in sorted(self.volatile.rooms_awaiting_sensor_reread):
             if self.occupancy.core.room_ready(rid):
@@ -1006,6 +1036,7 @@ class Brain:
                         commands, lt, tgt_lvl, "walk_in", now, ignore_dead_band=True,
                     ):
                         commanded_lights.add(lt.id)
+                        rs.wake_drove = True
             elif oev.new_state == "people" and oev.old_state in ("vacant", "robot"):
                 # Every entry is a walk-in: priority lane, the current target, one fade (owner, 2026-12-21). Only a
                 # level set by hand shortly before the room emptied comes back as it was.
@@ -1105,6 +1136,7 @@ class Brain:
         wake_driving = (
             (wake_session is not None and (rs.occupancy == "people" or room.id in self._wake_people))
             or rs.wake_early_end_start is not None
+            or (room.wake is not None and self._wake_to_withdraw(room, now, self.occupancy.effectively_home()))
         )
         if rs.occupancy in ("people", "clearing"):
             any_zero = any(
@@ -1212,6 +1244,28 @@ class Brain:
             return level
         return round_half_up(level * (elapsed / room.wake.ramp))
 
+    def _wake_to_withdraw(self, room: RoomConfig, now: datetime, eff_home: bool) -> bool:
+        """Today's session is open and the phone alarm no longer calls for it. Away is not this: it ends the day."""
+        rs = self.state.rooms[room.id]
+        today = self._local_now(now).date().isoformat()
+        return (
+            eff_home and rs.wake_session_day == today and rs.wake_ended_day != today
+            and wake_withdrawn(room, now, self.config, self.state)
+        )
+
+    def _release_withdrawn_wake(self, room: RoomConfig) -> None:
+        """Once a withdrawn wake's light is out, the hand-off holds its ramp start cleared come back (a light switched
+        off at bedtime stays off). A session that ended normally has dropped them."""
+        rs = self.state.rooms[room.id]
+        if rs.wake_session_day is not None or rs.wake_early_end_start is not None:
+            return
+        for lt in room.lights:
+            hold = rs.wake_cleared_holds.get(lt.id)
+            if hold is not None:
+                self.state.overrides.setdefault(lt.id, hold)
+        rs.wake_cleared_holds = {}
+        rs.wake_drove = False
+
     def _step_sensor_wake(
         self, room: RoomConfig, now: datetime, local_now: datetime,
         commands: list[Command], eff_home: bool,
@@ -1223,6 +1277,18 @@ class Brain:
         today = local_now.date().isoformat()
         rs.wake_quiet_since = None  # the v8 quiet end is removed (v4.4)
         people = rs.occupancy == "people"
+        if rs.occupancy in ("vacant", "robot"):
+            rs.wake_cleared_holds = {}  # holds do not outlive the visit
+
+        if self._wake_to_withdraw(room, now, eff_home):
+            # Alarm removed or moved (spec 8.3): the wake light ends, the day does not, a later ramp still runs.
+            rs.wake_session_day = None
+            self._wake_people.discard(room.id)
+            if rs.wake_drove and rs.wake_early_end_start is None:
+                self._start_wake_early_end(room, now, commands)
+                if rs.wake_early_end_start is not None:
+                    return
+            self._release_withdrawn_wake(room)
 
         if rs.wake_early_end_start is not None:
             fade_start = rs.wake_early_end_start
@@ -1238,6 +1304,7 @@ class Brain:
                     for lt in room.lights:
                         if lt.id not in self.state.overrides and self.sender.current_known_level(lt.id) > 0:
                             self._emit(commands, lt, 0, "wake", now, explicit_fade_ms=1000)
+                    self._release_withdrawn_wake(room)
                     return
             else:
                 self._send_wake_early_end(room, now, commands)
@@ -1249,6 +1316,8 @@ class Brain:
                 # Away (after its debounce) ends the session with the early-end fade if the wake light is on. At
                 # `hold_until` the curve takes over by drift, with no fade-out.
                 rs.wake_ended_day = today
+                rs.wake_cleared_holds = {}
+                rs.wake_drove = False
                 if not eff_home and room.id in self._wake_people:
                     self._start_wake_early_end(room, now, commands)
             self._wake_people.discard(room.id)
@@ -1257,12 +1326,20 @@ class Brain:
         claim = room.id in self._wake_check_rooms
         self._wake_check_rooms.discard(room.id)
         if rs.wake_session_day != today:
+            if rs.wake_session_day is not None:  # an earlier day's leftovers, not a withdrawn wake of today
+                rs.wake_cleared_holds = {}
+                rs.wake_drove = False
             # The ramp start: a hand-off hold (light switched off at bedtime) is cleared so the ramp can run. A hold
             # above 0 is kept (W1). The sleeper seen now makes the room occupied (OR20).
             rs.wake_session_day = today
             for lt in room.lights:
                 ov = self.state.overrides.get(lt.id)
                 if ov is not None and (ov.is_off or ov.level <= 0):
+                    if room.wake.follow is not None:
+                        rs.wake_cleared_holds[lt.id] = ov
+                        # As `clear_room_overrides` does: a command older than the hand would fail the blind check of
+                        # every wake step (a keypad off at bedtime leaves one). Rooms without `follow` are unchanged.
+                        self.state.last_level_cmds.pop(lt.id, None)
                     del self.state.overrides[lt.id]
             claim = True
         if claim and not people:
@@ -1283,7 +1360,8 @@ class Brain:
             step = self.sender.wake_target(lt, now, start, room.wake.ramp, room.wake.level)
             if step is not None:
                 level, ms = step
-                self._emit(commands, lt, level, "wake", now, explicit_fade_ms=ms)
+                if self._emit(commands, lt, level, "wake", now, explicit_fade_ms=ms):
+                    rs.wake_drove = True
 
     def _start_wake_early_end(self, room: RoomConfig, now: datetime, commands: list[Command]) -> None:
         """The 5 min stepped early-end fade from the current level to 0 (spec 7.3)."""
@@ -1357,12 +1435,11 @@ class Brain:
 
         wake_fade = None
         if rs.occupancy == "vacant" and room.wake is not None:
-            hold = datetime.combine(
-                local_now.date(), room.wake.hold_until, tzinfo=self.config.location.tz,
-            )
+            wake = wake_time(room, local_now.date(), self.config, self.state)
+            hold = wake_hold_end(room, local_now.date(), self.config, self.state)
             if rs.wake_early_end_start is not None:
                 start = rs.wake_early_end_start
-                if now < start + timedelta(minutes=5):
+                if now < start + WAKE_FADE:
                     wake_fade = start
                 if local_now >= hold:
                     rs.wake_early_end_start = None
@@ -1370,11 +1447,11 @@ class Brain:
                     for lt in room.lights:
                         if lt.id in wake_holds and lt.id not in self.state.overrides:
                             self._emit(commands, lt, 0, "vacancy", now)
-            elif eff_home and local_now.weekday() in room.wake.days and hold <= local_now < hold + timedelta(minutes=5):
-                wake_fade = hold
+            elif eff_home and wake is not None and wake.hold_end <= local_now < wake.hold_end + WAKE_FADE:
+                wake_fade = wake.hold_end
         if wake_fade is not None:
             self._send_room_fade(
-                room, now, "wake", wake_fade, wake_fade + timedelta(minutes=5), commands,
+                room, now, "wake", wake_fade, wake_fade + WAKE_FADE, commands,
             )
             return
 

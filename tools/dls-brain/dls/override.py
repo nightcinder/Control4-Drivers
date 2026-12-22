@@ -12,6 +12,7 @@ from dls.state import (
     VacancySnapshot,
 )
 from dls import vacation
+from dls.wake import wake_hold_end
 
 
 def hours_end(
@@ -229,11 +230,8 @@ def expire_assumed_overrides(
         if ov.kind == "end_fade_off":
             expired = ov.end_time is not None and now >= ov.end_time
         elif ov.kind == "wake_hand" and room.wake is not None:
-            hold_until = datetime.combine(
-                ov.set_time.astimezone(config.location.tz).date(),
-                room.wake.hold_until, tzinfo=config.location.tz,
-            )
-            expired = local_now >= hold_until
+            day = ov.set_time.astimezone(config.location.tz).date()
+            expired = local_now >= wake_hold_end(room, day, config, state)
         else:
             expired = (
                 (end is not None and ov.set_time <= end)

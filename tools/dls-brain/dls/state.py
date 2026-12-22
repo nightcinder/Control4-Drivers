@@ -177,6 +177,10 @@ class RoomPersistedState:
     wake_session_day: str | None = None
     wake_ended_day: str | None = None
     wake_quiet_since: datetime | None = None
+    # A wake that follows the phone alarm can be withdrawn (spec 8.3): whether it drove the light, and the hand-off
+    # holds its ramp start cleared, which come back with the withdrawal.
+    wake_drove: bool = False
+    wake_cleared_holds: dict[int, OverrideRecord] = field(default_factory=dict)
     clearing_delay: timedelta | None = None
     robot_present: bool = False
     robot_since: datetime | None = None
@@ -198,6 +202,8 @@ class RoomPersistedState:
             "wake_session_day": self.wake_session_day,
             "wake_ended_day": self.wake_ended_day,
             "wake_quiet_since": _dt_to_iso(self.wake_quiet_since),
+            "wake_drove": self.wake_drove,
+            "wake_cleared_holds": {str(lid): ov.to_dict() for lid, ov in self.wake_cleared_holds.items()},
             "clearing_delay": (
                 self.clearing_delay.total_seconds() if self.clearing_delay is not None else None
             ),
@@ -235,6 +241,10 @@ class RoomPersistedState:
             wake_session_day=d.get("wake_session_day"),
             wake_ended_day=d.get("wake_ended_day"),
             wake_quiet_since=_iso_to_dt(d.get("wake_quiet_since")),
+            wake_drove=bool(d.get("wake_drove", False)),
+            wake_cleared_holds={
+                int(lid): OverrideRecord.from_dict(ov) for lid, ov in (d.get("wake_cleared_holds") or {}).items()
+            },
             clearing_delay=(
                 timedelta(seconds=d["clearing_delay"]) if d.get("clearing_delay") is not None else None
             ),
@@ -261,6 +271,12 @@ class HousePersistedState:
     # The actuator's Vacation Pattern switch (spec 7.8). Not saved: the actuator reports it in a `V` line after every
     # AUTH, and an actuator that sends none leaves it Off.
     vacation_pattern: bool = False
+    # The phone alarm (spec 8.3): the last accepted alarm time, when that report was made, whether any report ever
+    # came, and the alarm that already fired (its local date says which day). All aware.
+    alarm_at: datetime | None = None
+    alarm_reported_at: datetime | None = None
+    alarm_ever_reported: bool = False
+    alarm_fired_at: datetime | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -270,6 +286,10 @@ class HousePersistedState:
             "presence_latch_at": _dt_to_iso(self.presence_latch_at),
             "phone_came_home_while_latched": self.phone_came_home_while_latched,
             "forced_home_until": _dt_to_iso(self.forced_home_until),
+            "alarm_at": _dt_to_iso(self.alarm_at),
+            "alarm_reported_at": _dt_to_iso(self.alarm_reported_at),
+            "alarm_ever_reported": self.alarm_ever_reported,
+            "alarm_fired_at": _dt_to_iso(self.alarm_fired_at),
         }
 
     @classmethod
@@ -283,6 +303,10 @@ class HousePersistedState:
                 d.get("phone_came_home_while_latched", False)
             ),
             forced_home_until=_iso_to_dt(d.get("forced_home_until")),
+            alarm_at=_iso_to_dt(d.get("alarm_at")),
+            alarm_reported_at=_iso_to_dt(d.get("alarm_reported_at")),
+            alarm_ever_reported=bool(d.get("alarm_ever_reported", False)),
+            alarm_fired_at=_iso_to_dt(d.get("alarm_fired_at")),
         )
 
 

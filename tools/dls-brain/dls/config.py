@@ -46,6 +46,7 @@ _TOP_KEYS = {
     "outdoor_estimate",
     "curtains",
     "vacation_jitter",
+    "phone_alarm",
 }
 
 _PROFILE_KEYS = {
@@ -86,7 +87,8 @@ _LIGHT_KEYS = {"id", "name", "max", "min_on"}
 _DAYLIGHT_KEYS = {"dark", "bright", "own_light"}
 _ROBOT_KEYS = {"name", "dark", "level", "own_light"}
 _AWAY_LAMP_KEYS = {"light", "level", "until"}
-_WAKE_ROOM_KEYS = {"days", "ramp", "level", "hold_until"}
+_WAKE_ROOM_KEYS = {"days", "ramp", "level", "hold_until", "follow"}
+_PHONE_ALARM_KEYS = {"window", "hold", "max_age", "packages"}  # all required
 _SENSOR_KEYS = {"host", "class", "presence", "pir"}
 SENSOR_CLASSES = ("xy", "nopos", "nopos-nopir")
 
@@ -260,6 +262,18 @@ class WakeRoomConfig:
     ramp: timedelta
     level: int
     hold_until: time
+    follow: str | None = None  # "phone_alarm": the phone's next alarm; `days`/`hold_until` are the fallback
+
+
+@dataclass(frozen=True)
+class PhoneAlarmConfig:
+    """The house `phone_alarm` block: which phone alarms set the wake time (spec 8.3)."""
+
+    window_start: time  # local wall clock, both ends inclusive
+    window_end: time
+    hold: timedelta  # the wake light holds this long after the alarm
+    max_age: timedelta  # an older report means the alarm is unknown
+    packages: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -336,6 +350,7 @@ class HouseConfig:
     outdoor_estimate: OutdoorEstimateConfig | None = None
     curtains: dict[str, CurtainConfig] = field(default_factory=dict)
     vacation_jitter: timedelta = DEFAULT_VACATION_JITTER
+    phone_alarm: PhoneAlarmConfig | None = None
 
     def light_name(self, light_id: int) -> str:
         """The Control4 name of a light for alerts and logs (spec 7.10)."""
@@ -508,11 +523,35 @@ def _parse_own_light(raw: Any, label: str) -> list[tuple[float, float]]:
     return table
 
 
+def _parse_phone_alarm(raw: Any) -> PhoneAlarmConfig:
+    if not isinstance(raw, dict):
+        raise ConfigError("phone_alarm must be a mapping")
+    _check_keys(raw, _PHONE_ALARM_KEYS, "phone_alarm")
+    missing = _PHONE_ALARM_KEYS - set(raw)
+    if missing:
+        raise ConfigError(f"phone_alarm: missing key(s) {sorted(missing)}")
+    window = raw["window"]
+    if not isinstance(window, list) or len(window) != 2 or not all(isinstance(end, str) for end in window):
+        raise ConfigError("phone_alarm.window must be [\"HH:MM\", \"HH:MM\"]")
+    start, end = (parse_hhmm(text) for text in window)
+    if start >= end:
+        raise ConfigError("phone_alarm.window: the start must be before the end")
+    hold = parse_duration(raw["hold"])
+    max_age = parse_duration(raw["max_age"])
+    if hold <= timedelta(0) or max_age <= timedelta(0):
+        raise ConfigError("phone_alarm: hold and max_age must be greater than 0")
+    packages = raw["packages"]
+    if not isinstance(packages, list) or not packages or not all(isinstance(p, str) and p for p in packages):
+        raise ConfigError("phone_alarm.packages must be a non-empty list of package names")
+    return PhoneAlarmConfig(start, end, hold, max_age, frozenset(packages))
+
+
 def _parse_room(
     room_id: str,
     raw: Any,
     profiles: dict[str, ProfileConfig],
     sensors: dict[str, SensorConfig],
+    has_phone_alarm: bool = False,
 ) -> RoomConfig:
     if not isinstance(raw, dict):
         raise ConfigError(f"Room {room_id} must be a mapping")
@@ -651,6 +690,13 @@ def _parse_room(
         if not isinstance(wk, dict):
             raise ConfigError(f"Room {room_id}: wake must be a mapping")
         _check_keys(wk, _WAKE_ROOM_KEYS, f"room {room_id}.wake")
+        if "follow" in wk:
+            if wk["follow"] != "phone_alarm":
+                raise ConfigError(f"Room {room_id}.wake: follow must be phone_alarm, got {wk['follow']!r}")
+            if not has_phone_alarm:
+                raise ConfigError(f"Room {room_id}.wake: follow needs the house phone_alarm block")
+            if "days" not in wk or "hold_until" not in wk:
+                raise ConfigError(f"Room {room_id}.wake: days and hold_until are required (the fallback schedule)")
         days_raw = wk.get("days", [])
         days: set[int] = set()
         for dn in days_raw:
@@ -664,7 +710,7 @@ def _parse_room(
             raise ConfigError(f"Room {room_id}.wake: invalid level {w_lvl}")
         hold_until = parse_hhmm(str(wk["hold_until"]))
         wake_cfg = WakeRoomConfig(
-            days=frozenset(days), ramp=ramp, level=w_lvl, hold_until=hold_until
+            days=frozenset(days), ramp=ramp, level=w_lvl, hold_until=hold_until, follow=wk.get("follow")
         )
 
     if "end_fade_raise" in raw and hours_cfg is None:
@@ -778,6 +824,9 @@ def load_config_dict(
     wake_workday = parse_hhmm(str(wake_raw["workday"]))
     wake_weekend = parse_hhmm(str(wake_raw["weekend"]))
 
+    phone_alarm_raw = data.get("phone_alarm")
+    phone_alarm = _parse_phone_alarm(phone_alarm_raw) if phone_alarm_raw is not None else None
+
     alerts: list[str] = []
     curtains: dict[str, CurtainConfig] = {}
     for cname, craw in (data.get("curtains") or {}).items():
@@ -822,7 +871,7 @@ def load_config_dict(
             if isinstance(rraw, dict) and str(rraw.get("profile")) in profile_errors:
                 profile = str(rraw["profile"])
                 raise ConfigError(f"Profile {profile}: {profile_errors[profile]}")
-            room = _parse_room(rid_str, rraw, profiles, sensors)
+            room = _parse_room(rid_str, rraw, profiles, sensors, phone_alarm is not None)
             for lt in room.lights:
                 if lt.id in seen_lights:
                     raise ConfigError(
@@ -902,6 +951,7 @@ def load_config_dict(
         outdoor_estimate=outdoor_estimate,
         curtains=curtains,
         vacation_jitter=vacation_jitter,
+        phone_alarm=phone_alarm,
     )
 
 

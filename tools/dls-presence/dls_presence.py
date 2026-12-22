@@ -11,6 +11,8 @@ What it does:
               Each reading goes to DLS 2 as a phone event; DLS 2 owns the Away debounce.
   /arrival  - POST with the arrival token (Tailwind garage close, phone shortcut). DLS 2 forces household Home for
               15 min (OR9); arrival lighting follows by its own rules.
+  /alarm    - POST with the arrival token: the phone's next alarm, {"next_alarm_ms": int|null, "package": str|null,
+              "sent_at_ms": int}. A wake with `follow: phone_alarm` follows it.
   robot     - tools/roborock-bridge status (GET ROBOT_URL, JSON with state and current_room.name) -> DLS 2 robot rooms.
   sensors   - the ESPHome native API client for the DLS 2 sensor adapter (`dls2rt/adapter.py`). It only reads: it
               writes no number and presses no button on a sensor (OR12).
@@ -38,11 +40,12 @@ Env:  PROM_URL (default http://localhost:9090)  PHONE_NAME (default <phone_name>
       DLS2_* (config, state file, sensor hosts, actuator link, Loki): see dls2rt/runtime.py
   GET /health  -> JSON per source: seconds since last successful poll, poll interval, stale flag.
                   HTTP 200 when all sources are fresh, 503 if any is stale (older than 3x its poll interval).
-  GET /metrics -> Prometheus gauges: dls_presence_up, dls_presence_home and the DLS 2 sensor view
-                  (dls2_sensor_down{sensor}, dls2_sensor_alert{name}).
+  GET /metrics -> Prometheus gauges: dls_presence_up, dls_presence_home, dls_wake_alarm_report_age_seconds and the
+                  DLS 2 sensor view (dls2_sensor_down{sensor}, dls2_sensor_alert{name}).
 """
 import csv, hmac, json, math, os, smtplib, sys, threading, time, urllib.parse, urllib.request
 from contextlib import suppress
+from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -84,6 +87,12 @@ FRESH_BIND = os.environ.get("FRESH_BIND", "127.0.0.1")
 # Home for 15 min (OR9). The hold covers the phone's slow Wi-Fi association after Android Auto.
 ARRIVAL_TOKEN = os.environ.get("ARRIVAL_TOKEN", "").strip()
 _last_arrival = None  # epoch of the last accepted /arrival, for the status view only: DLS 2 owns the forced Home
+ALARM_MAX_BYTES = 4096
+ALARM_MAX_AWAY_MS = 365 * 24 * 3600 * 1000  # a time further than this from now is a broken report
+ALARM_MAX_AHEAD_MS = 5 * 60 * 1000          # phone clock skew allowed on sent_at_ms
+_last_alarm = None  # (next_alarm_ms, package) of the newest accepted /alarm: a heartbeat is not logged again
+_last_alarm_sent = None  # its sent_at_ms: DLS 2 drops an older report, so that is not logged as the next alarm
+_alarm_lock = threading.Lock()
 _last_state = None
 _started = time.time()
 _last_ok = {"unifi": None, "life360": None}  # time of last successful poll per source
@@ -383,6 +392,61 @@ def freshness():
     return out
 
 
+# ---------------------------------------------------------------- phone alarm
+def parse_alarm_report(raw, now_ms):
+    """The /alarm body -> (next_alarm_ms or None, package or None, sent_at_ms). ValueError says what is wrong."""
+    try:
+        body = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ValueError("body is not JSON") from None
+    if type(body) is not dict:
+        raise ValueError("body must be a JSON object")
+    for key in ("next_alarm_ms", "package", "sent_at_ms"):
+        if key not in body:
+            raise ValueError(f"missing key: {key}")
+    next_ms, package, sent_ms = body["next_alarm_ms"], body["package"], body["sent_at_ms"]
+    # type(), not isinstance(): a bool is an int to Python and is not a time.
+    if next_ms is not None and type(next_ms) is not int:
+        raise ValueError("next_alarm_ms must be an integer or null")
+    if package is not None and type(package) is not str:
+        raise ValueError("package must be a string or null")
+    if type(sent_ms) is not int:
+        raise ValueError("sent_at_ms must be an integer")
+    for key, value in (("next_alarm_ms", next_ms), ("sent_at_ms", sent_ms)):
+        if value is not None and abs(value - now_ms) > ALARM_MAX_AWAY_MS:
+            raise ValueError(f"{key} is more than 1 year away")
+    if sent_ms - now_ms > ALARM_MAX_AHEAD_MS:
+        raise ValueError("sent_at_ms is more than 5 min in the future")
+    return next_ms, package, sent_ms
+
+
+def _utc_from_ms(ms):
+    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=ms)
+
+
+def _wake_alarm_status():
+    """DLS 2's wake alarm snapshot, None while it is not running or has not stepped."""
+    read = getattr(_dls2, "wake_alarm_status", None)
+    return read() if read is not None else None
+
+
+def _wake_alarm_json(status):
+    if status is None:
+        return None
+
+    def iso(at):
+        return at.isoformat() if at is not None else None
+
+    return {
+        "next_alarm": iso(status.next_alarm),
+        "reported_at": iso(status.reported_at),
+        "rooms": {
+            room.room_id: {"source": room.source, "wake_at": iso(room.wake_at), "ramp_start": iso(room.ramp_start)}
+            for room in status.rooms
+        },
+    }
+
+
 # ---------------------------------------------------------------- status view
 def _tail_events(n=25):
     """Most recent EVENT_LOG rows, newest first. Empty when logging is off."""
@@ -419,6 +483,7 @@ def _status_snapshot():
         "ok": not any(v["stale"] for v in srcs.values()),
         "state": _last_state,
         "last_arrival": _last_arrival,
+        "wake_alarm": _wake_alarm_json(_wake_alarm_status()),
         "sources": srcs,
         "events": _tail_events(25),
         "generated": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now)),
@@ -475,6 +540,11 @@ def metrics_text():
     if _last_state in ("HOME", "AWAY"):
         lines += ["# HELP dls_presence_home Household presence as last read from the sources (1 HOME, 0 AWAY).",
                   "# TYPE dls_presence_home gauge", f"dls_presence_home {int(_last_state == 'HOME')}"]
+    alarm = _wake_alarm_status()
+    if alarm is not None and alarm.reported_at is not None:
+        lines += ["# HELP dls_wake_alarm_report_age_seconds Seconds since the phone made its last alarm report.",
+                  "# TYPE dls_wake_alarm_report_age_seconds gauge",
+                  f"dls_wake_alarm_report_age_seconds {max(0, round(time.time() - alarm.reported_at.timestamp()))}"]
     adapter = getattr(_dls2, "adapter", None)
     if adapter is not None:
         lines += adapter.metrics_text().splitlines()
@@ -482,6 +552,8 @@ def metrics_text():
 
 
 class _FreshHandler(BaseHTTPRequestHandler):
+    timeout = 10  # seconds without data: a client that drops off mid-request must not hold its thread for ever
+
     def _token_ok(self):
         if not ARRIVAL_TOKEN:
             return False
@@ -536,8 +608,55 @@ class _FreshHandler(BaseHTTPRequestHandler):
             return
         self.send_error(404)
 
+    def _post_alarm(self):
+        global _last_alarm, _last_alarm_sent
+        if not self._token_ok():
+            self._json(403, {"ok": False, "error": "forbidden"})
+            return
+        try:
+            n = int(self.headers.get("Content-Length"))
+        except (TypeError, ValueError):
+            n = -1
+        if n < 0:
+            self._json(400, {"ok": False, "error": "missing or invalid Content-Length"})
+            return
+        if n > ALARM_MAX_BYTES:
+            self._json(413, {"ok": False, "error": f"body over {ALARM_MAX_BYTES} bytes"})
+            return
+        if _dls2 is None:
+            self._json(503, {"ok": False, "error": "DLS 2 is not running"})
+            return
+        try:
+            next_ms, package, sent_ms = parse_alarm_report(self.rfile.read(n), int(time.time() * 1000))
+        except TimeoutError:
+            self.close_connection = True
+            self._json(408, {"ok": False, "error": "body not received in time"})
+            return
+        except ValueError as exc:
+            self._json(400, {"ok": False, "error": str(exc)})
+            return
+        from dls.brain import PhoneAlarmEvent
+        from dls.curve import DEFAULT_LOCATION
+
+        alarm_at = _utc_from_ms(next_ms) if next_ms is not None else None
+        dls2_submit(PhoneAlarmEvent(alarm_at, package, _utc_from_ms(sent_ms)))
+        local = alarm_at.astimezone(DEFAULT_LOCATION.tz).isoformat() if alarm_at is not None else None
+        with _alarm_lock:
+            newest = _last_alarm_sent is None or sent_ms >= _last_alarm_sent
+            changed = newest and (next_ms, package) != _last_alarm
+            if newest:
+                _last_alarm, _last_alarm_sent = (next_ms, package), sent_ms
+        if changed:
+            app = "".join(c for c in (package or "none") if c.isprintable())[:100]  # one plain line
+            print(time.strftime("%F %T"), f"phone alarm: next {local or 'none'} (package {app})", flush=True)
+            record("alarm", source=self.client_address[0], value=local or "none", detail=app)
+        self._json(200, {"ok": True, "next_alarm": local})
+
     def do_POST(self):
         global _last_arrival
+        if self.path.split("?")[0] == "/alarm":
+            self._post_alarm()
+            return
         if self.path.split("?")[0] != "/arrival":
             self.send_error(404)
             return
@@ -569,7 +688,8 @@ def start_freshness():
         return
     srv = ThreadingHTTPServer((FRESH_BIND, FRESH_PORT), _FreshHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    print(f"freshness endpoint: http://{FRESH_BIND}:{FRESH_PORT}/health  arrival: POST /arrival", flush=True)
+    print(f"freshness endpoint: http://{FRESH_BIND}:{FRESH_PORT}/health  arrival: POST /arrival  alarm: POST /alarm",
+          flush=True)
 
 
 def robot_state_url(url):

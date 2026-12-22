@@ -6,6 +6,8 @@ shadow: false
 vacation_jitter: 15m
 wake: { workday: "06:45", weekend: "08:00" }
 home_if_occupied: [living_room]
+# The phone's next alarm (spec 8.3), sent to POST /alarm. A room whose wake says `follow: phone_alarm` ramps to it.
+phone_alarm: { window: ["03:00", "12:00"], hold: 1h, max_age: 36h, packages: [com.google.android.deskclock] }
 # Open-Meteo daylight estimate (spec 7.4): outdoor lux = shortwave radiation (W/m2) x 110. Thresholds fitted from
 # DLS 2 shadow data 2026-12-04..12-14 (Open-Meteo logged 12-06..12-14): own_light=0 living_room daylight samples,
 # paired with the nearest 15 min radiation slot, minimising per-minute MAE of the room-lux factor. The fit uses
@@ -74,7 +76,7 @@ rooms:
     # own_light: Ceiling Lights measured on the Bedroom EPP 2026-12-02 22:45 (raw lux minus the 1.9 lx baseline).
     daylight: { dark: 2, bright: 12, own_light: [[0,0],[25,3.2],[50,12.6],[75,24.8],[100,31.3]] }
     lights: [{ id: 337, name: Ceiling Lights, max: 30 }]
-    wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45" }
+    wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45", follow: phone_alarm }
     end_fade_raise: stay
     dls_key: Upstairs
   guest_bedroom:
