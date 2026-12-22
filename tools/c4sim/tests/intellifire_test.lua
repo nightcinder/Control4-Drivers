@@ -404,7 +404,10 @@ end)
 -- Stateful fake module behind C4:url(). Each request is answered 50 ms later.
 -- fake.lose(path, cmd, val): "lost" = empty reply, nothing done; "mute" = done, but empty reply;
 -- a number = that HTTP status, nothing done.
+-- "refused" = no connection for that request (curl 7), nothing done.
 -- fake.light_ms: time from an accepted On until /poll reads power 1.
+-- fake.poll_ms: time /poll takes; its answer holds the state from the moment it was asked.
+-- fake.pilot_stays: the pilot never goes out.
 local fake
 local function fake_url()
   local t = {}
@@ -412,7 +415,8 @@ local function fake_url()
     local path = string.match(url, "(/[%w_]+)$")
     local cmd, val = string.match(body or "", "command=([%w_]+)&value=(%-?%d+)")
     fake.log[#fake.log + 1] = { t = sim.now(), path = path, cmd = cmd, val = tonumber(val) }
-    C4:SetTimer(fake.delay or 50, function()
+    local asked = fake.poll_ms and path == "/poll" and { fake.power, fake.pilot, fake.height } or nil
+    C4:SetTimer(asked and fake.poll_ms or fake.delay or 50, function()
       local how = fake.lose and fake.lose(path, cmd, tonumber(val)) or nil
       if cmd ~= nil and (how == nil or how == "mute") then
         if cmd == "power" and val == "1" then
@@ -420,16 +424,18 @@ local function fake_url()
         elseif cmd == "power" then
           fake.power, fake.lights_at = 0, nil
         elseif cmd == "pilot" then
-          fake.pilot = tonumber(val)
+          fake.pilot = fake.pilot_stays and 1 or tonumber(val)
         elseif cmd == "flame_height" then
           fake.height = tonumber(val)
         end
       end
       if fake.lights_at and sim.now() >= fake.lights_at then fake.power, fake.pilot, fake.lights_at = 1, 1, nil end
       if how == "lost" or how == "mute" then t.done(t, {}, 52, "empty reply") return end
+      if how == "refused" then t.done(t, {}, 7, "Couldn't connect") return end
       if type(how) == "number" then t.done(t, { { code = how, headers = {}, body = "" } }, 0, nil) return end
       local out = path == "/get_challenge" and CHALLENGE or path == "/post" and "OK" or
-        string.format('{"power":%d,"pilot":%d,"height":%d,"timer":0,"timeremaining":0}', fake.power, fake.pilot, fake.height)
+        string.format('{"power":%d,"pilot":%d,"height":%d,"timer":0,"timeremaining":0}',
+          asked and asked[1] or fake.power, asked and asked[2] or fake.pilot, asked and asked[3] or fake.height)
       t.done(t, { { code = 200, headers = {}, body = out } }, 0, nil)
     end)
   end
@@ -715,6 +721,239 @@ t.test("intellifire: a dropped connection does not make an old On go out again",
   sim.call("OnConnectionStatusChanged", 6001, 80, "OFFLINE")
   sim.advance(60000)
   t.eq(#sent("power", 1), 1, "not sent again after 10 s")
+end))
+
+-- ---------- v222: every Off is sent, and the pilot counts too ----------
+-- A fireplace on pilot only.
+local function with_pilot(fn)
+  return with_fake(0, function()
+    fake.pilot = 1
+    sim.advance(20000)
+    t.ok(has('"power":0') and has('"pilot":1'), "page shows Pilot: " .. ui())
+    fake.log = {}
+    fn()
+  end)
+end
+-- Moves to a moment when a /poll has just been sent; it takes 5 s.
+local function poll_under_way()
+  fake.poll_ms = 5000
+  local n = count("/poll")
+  for _ = 1, 300 do
+    if count("/poll") > n then return end
+    sim.advance(100)
+  end
+  error("no poll started")
+end
+
+for _, way in ipairs(OFF_WAYS) do
+  if way[1] ~= "page Pilot" then
+    t.test("intellifire: on pilot, " .. way[1] .. " tapped while a poll is under way is still sent", with_pilot(function()
+      poll_under_way()
+      way[2]()
+      sim.advance(60000)
+      t.eq(#sent("power", 0), 1, "power=0 sent once")
+      t.eq(#sent("pilot", 0), 1, "pilot=0 sent once")
+      t.eq(fake.pilot, 0, "pilot out")
+      t.ok(has('"power":0') and has('"pilot":0'), "page says Off: " .. ui())
+    end))
+  end
+end
+
+t.test("intellifire: Off with the fire already off is sent, also with a poll under way or a lost challenge", with_fake(0, function()
+  sim.exec("UI_POWER_OFF", {})
+  sim.advance(60000)
+  t.eq(#sent("power", 0), 1, "power=0 sent once")
+  t.eq(#sent("pilot", 0), 1, "pilot=0 sent once")
+
+  fake.log = {}
+  poll_under_way()
+  sim.exec("UI_POWER_OFF", {})
+  sim.advance(60000)
+  t.eq(#sent("power", 0), 1, "poll under way: power=0 sent once")
+  t.eq(#sent("pilot", 0), 1, "poll under way: pilot=0 sent once")
+
+  for _, how in ipairs({ "lost", "refused" }) do
+    for _, path in ipairs({ "/get_challenge", "/post" }) do
+      if how == "refused" or path == "/get_challenge" then
+        fake.log = {}
+        local stop = sim.now() + 40000
+        fake.lose = function(p) if p == path and sim.now() < stop then return how end end
+        sim.exec("UI_POWER_OFF", {})
+        sim.advance(40000)
+        t.ok(count("/poll") >= 1, "polls said off meanwhile")
+        fake.log = {}
+        sim.advance(60000)
+        t.eq(#sent("power", 0), 1, path .. " " .. how .. ": power=0 reaches it afterwards")
+        t.eq(#sent("pilot", 0), 1, path .. " " .. how .. ": pilot=0 reaches it afterwards")
+      end
+    end
+  end
+  t.eq(#sim.events, 0, "no event: nothing changed")
+end))
+
+t.test("intellifire: pilot=0 lost and power=0 taken: only the pilot is sent again", with_fake(1, function()
+  local stop = sim.now() + 15000
+  fake.lose = function(p, c) if c == "pilot" and sim.now() < stop then return "lost" end end
+  sim.exec("UI_POWER_OFF", {})
+  sim.advance(60000)
+  t.eq(fake.power, 0, "flame out")
+  t.eq(fake.pilot, 0, "pilot out")
+  t.eq(#sent("power", 0), 1, "power=0 not sent again")
+  local n = #sent("pilot", 0)
+  t.ok(n >= 2 and n <= 4, "pilot=0 sent again: " .. n)
+  t.ok(has('"power":0') and has('"pilot":0'), "page says Off: " .. ui())
+  sim.advance(200000)
+  t.eq(#sent("pilot", 0), n, "then quiet")
+end))
+
+t.test("intellifire: a pilot that never goes out: 3 more tries, then Pilot is shown at once", with_fake(1, function()
+  fake.pilot_stays = true
+  sim.exec("UI_POWER_OFF", {})
+  t.ok(has('"pilot":0'), "Off right after the tap")
+  local shown
+  for i = 1, 1800 do
+    sim.advance(100)
+    if has('"pilot":1') then shown = i / 10 break end
+  end
+  t.ok(shown ~= nil and shown < 90, "Pilot shown well before 3 minutes: " .. tostring(shown))
+  t.eq(sim.dvars["PILOT_ON"], "1", "variable too")
+  t.eq(#sent("pilot", 0), 4, "the Off and 3 more tries")
+  t.eq(#sent("power", 0), 1, "power=0 only once")
+  sim.advance(300000)
+  t.eq(#sent("pilot", 0), 4, "no more tries")
+  t.ok(has('"power":0') and has('"pilot":1'), "still Pilot: " .. ui())
+end))
+
+t.test("intellifire: the tries at the pilot wait for a poll; with none, Pilot shows at 3 minutes", with_pilot(function()
+  fake.pilot_stays = true
+  fake.lose = function(p) if p == "/poll" then return "lost" end end
+  sim.exec("UI_POWER_OFF", {})
+  sim.advance(179000)
+  t.ok(#sent("power", 0) >= 2, "no poll: keeps sending the whole Off: " .. #sent("power", 0))
+  sim.advance(2000)
+  t.ok(has('"power":0') and has('"pilot":1'), "last polled state: " .. ui())
+end))
+
+t.test("intellifire: pilot tries the fireplace never got do not use up the 3", with_fake(1, function()
+  local stop
+  fake.lose = function(p, c)
+    if c == "pilot" and not stop then stop = sim.now() + 60000 return "lost" end
+    if p == "/get_challenge" and stop and sim.now() < stop then return "lost" end
+  end
+  sim.exec("UI_POWER_OFF", {})
+  sim.advance(100000)
+  t.eq(fake.pilot, 0, "pilot out in the end")
+  t.eq(#sent("power", 0), 1, "power=0 once")
+end))
+
+-- Quick polls land in the pause between two tries, when nothing is queued.
+for _, case in ipairs({
+  { "every challenge is lost", function(p) return p == "/get_challenge" and "lost" end },
+  { "no command gets a connection", function(p) return p == "/post" and "refused" end },
+  { "only pilot=0 gets no connection", function(_, c) return c == "pilot" and "refused" end },
+}) do
+  t.test("intellifire: Off with the fire already off, quick polls, " .. case[1] .. ": still sent later", with_fake(0, function()
+    local stop = sim.now() + 40000
+    fake.lose = function(p, c) if sim.now() < stop then return case[2](p, c) or nil end end
+    sim.exec("UI_POWER_OFF", {})
+    sim.advance(40000)
+    t.ok(count("/poll") >= 2, "polls said off meanwhile")
+    sim.advance(60000)
+    fake.lose = nil
+    local late = 0
+    for _, at in ipairs(sent("pilot", 0)) do if at >= stop then late = late + 1 end end
+    t.eq(late, 1, "pilot=0 reaches it")
+    t.ok(#sent("power", 0) >= 1, "power=0 sent")
+    late = 0
+    for _, at in ipairs(sent("power", 0)) do if at >= stop then late = late + 1 end end
+    -- Once a poll has shown the flame out, only the pilot is repeated.
+    t.eq(late, case[1] == "only pilot=0 gets no connection" and 0 or 1, "power=0 afterwards")
+  end))
+end
+
+for _, on in ipairs(ON_WAYS) do
+  t.test("intellifire: " .. on[1] .. " right after an Off that still works on the pilot", with_fake(1, function()
+    fake.pilot_stays = true
+    sim.exec("UI_POWER_OFF", {})
+    sim.advance(20000)
+    t.ok(#sent("pilot", 0) >= 2, "in the pilot tries")
+    fake.log = {}
+    on[2]()
+    sim.advance(200000)
+    t.eq(#sent("power", 1), 1, "one On")
+    t.eq(#sent("pilot", 0), 0, "no pilot=0 after the On")
+    t.eq(#sent("power", 0), 0, "no power=0 after the On")
+    t.ok(fake.power == 1 and has('"power":1') and has('"igniting":0'), "lit: " .. ui())
+  end))
+
+  t.test("intellifire: " .. on[1] .. " right after Off on pilot, with a poll under way, is sent once", with_pilot(function()
+    poll_under_way()
+    sim.exec("UI_POWER_OFF", {})
+    on[2]()
+    sim.advance(100000)
+    t.eq(#sent("power", 1), 1, "one On")
+    t.eq(#sent("power", 0), 0, "the replaced Off is not sent")
+    t.ok(fake.power == 1 and has('"power":1'), "lit: " .. ui())
+  end))
+end
+
+t.test("intellifire: a fire lit elsewhere while only the pilot is left is not put out", with_fake(1, function()
+  fake.pilot_stays = true
+  sim.exec("UI_POWER_OFF", {})
+  sim.advance(14000)
+  t.eq(fake.power, 0, "flame out")
+  fake.power = 1                      -- wall switch
+  sim.advance(30000)
+  t.eq(#sent("power", 0), 1, "no second power=0")
+  t.ok(has('"power":1'), "shown lit: " .. ui())
+  local n = #sent("pilot", 0)
+  sim.advance(200000)
+  t.eq(#sent("pilot", 0), n, "and no more pilot=0")
+end))
+
+t.test("intellifire: an old poll does not settle an On that is still in the queue", with_fake(1, function()
+  -- The poll was asked while the fire burned; the wall switch then put it out; On is tapped.
+  fake.light_ms = 60000
+  poll_under_way()
+  fake.power, fake.pilot = 0, 0
+  sim.exec("UI_POWER_ON", {})
+  sim.advance(6000)
+  t.ok(has('"power":1') and not has('"power":0'), "On shown: " .. ui())
+  sim.advance(20000)
+  t.ok(has('"power":1'), "a poll while it lights does not flip the page to Off: " .. ui())
+  lose_until(30000, "/post")
+  sim.exec("UI_POWER_OFF", {})
+  sim.advance(120000)
+  t.eq(fake.power, 0, "a lost Off while lighting is still repeated")
+  t.eq(sim.dvars["FIREPLACE_ON"], "0", "shown off")
+end))
+
+t.test("intellifire: polls count again after a late On repeat was dropped", with_fake(0, function()
+  local n = 0
+  fake.lose = function(p)
+    if p == "/get_challenge" then
+      n = n + 1
+      if n == 1 then fake.delay = 9000 return "lost" end
+      fake.delay = 50
+    end
+  end
+  sim.exec("UI_POWER_ON", {})
+  sim.advance(300000)
+  t.eq(#sent("power", 1), 0, "late On dropped")
+  t.eq(sim.dvars["FIREPLACE_ON"], "0", "the page follows the polls")
+end))
+
+t.test("intellifire: an Off given while no IP address is set goes out once it is set", with_fake(1, function()
+  sim.Properties["Fireplace IP Address"] = "0.0.0.0"
+  sim.call("OnPropertyChanged", "Fireplace IP Address")
+  sim.exec("UI_POWER_OFF", {})
+  sim.advance(30000)
+  t.eq(#sent("power", 0), 0, "nothing can be sent")
+  sim.Properties["Fireplace IP Address"] = "192.0.2.30"
+  sim.call("OnPropertyChanged", "Fireplace IP Address")
+  sim.advance(30000)
+  t.eq(fake.power, 0, "flame out")
+  t.eq(fake.pilot, 0, "pilot out")
 end))
 
 t.finish("intellifire")
