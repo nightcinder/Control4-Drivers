@@ -3,6 +3,8 @@
     container_name: roborock-bridge
     profiles: ["roborock"]
     restart: unless-stopped
+    environment:
+      ROBOROCK_BRIDGE_TOKEN: ${ROBOROCK_BRIDGE_TOKEN:-}
     volumes:
       - ./roborock-bridge/data:/data
     ports:

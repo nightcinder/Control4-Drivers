@@ -1,4 +1,4 @@
-# smarthq-bridge 0.2.0
+# smarthq-bridge 0.2.3
 
 LAN HTTP JSON API for GE SmartHQ appliances (Cafe, etc.), built on `gehomesdk` 2026.8.0.
 
@@ -33,6 +33,12 @@ Build the image first if needed: `docker build -t smarthq-bridge:0.2.0 smarthq-b
 | `GET /appliances` | List of `{id, type, name, online}`. `id` is the appliance MAC address (unconfirmed as the API key; see below). |
 | `GET /appliances/{id}/state` | Flat JSON of readable values. Ovens: `upper_*` / `lower_*` current temp, target temp, cook mode and state, `preheating`, timer remaining. Dishwashers: `cycle_state`, `cycle_done`, `time_remaining_s`, `door_status`. Hood: `light_level` (OFF, DIM or HIGH; ERD HOOD_LIGHT_LEVEL) and `fan_speed`. |
 | `POST /appliances/{id}/command` | The only write. Body `{"action":"light","level":"off"|"dim"|"on"}`, where `on` sends HIGH. Hood only; anything else returns 400. Sends the SDK's `async_set_erd_value` for HOOD_LIGHT_LEVEL, waits about 2 s, and returns the hood state. Returns 502 if the SDK write fails. UNTESTED against the real hood. |
+
+## Access
+
+Set `SMARTHQ_BRIDGE_TOKEN` (for example `openssl rand -hex 24`) to require `Authorization: Bearer <token>` on every route but `/health`. Empty (default) means no check, and the bridge logs a warning at start. Put the same value in the SmartHQ Hub driver's Bridge Token property (0.3.9) **before** you set it on the bridge. Traffic is plain HTTP.
+
+The write always needs `Content-Type: application/json` (415 otherwise).
 
 ## ERD fields used
 

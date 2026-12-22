@@ -11,10 +11,14 @@ is only used for the login command and is never stored.
 Version 0.2.0 adds one narrow write, POST /appliances/{id}/command, which only
 switches the hood light (ERD HOOD_LIGHT_LEVEL). Everything else is read-only.
 
+Version 0.2.3 adds an optional shared token (SMARTHQ_BRIDGE_TOKEN) on every route
+but /health, and the write needs Content-Type application/json.
+
 UNTESTED against real appliances.
 """
 import asyncio
 import getpass
+import hmac
 import json
 import logging
 import os
@@ -37,9 +41,12 @@ from gehomesdk import (
 )
 from gehomesdk.erd.values.hood.common_enums import ErdHoodLightLevel
 
-VERSION = "0.2.1"
+VERSION = "0.2.3"
 CREDS_PATH = os.environ.get("SMARTHQ_CREDS", "/data/smarthq.json")
 PORT = int(os.environ.get("SMARTHQ_PORT", "8789"))
+# Shared secret, sent as "Authorization: Bearer <token>". Empty = no check, so a new image does not
+# break callers that have no token yet. /health stays open for the healthchecks.
+TOKEN = os.environ.get("SMARTHQ_BRIDGE_TOKEN", "").strip()
 MAX_AGE_S = 300      # /health is 503 when the last data is older than this
 RETRY_S = 30         # pause before reconnecting, and while waiting for login
 REFRESH_S = 60       # ask every appliance for a full update this often
@@ -457,6 +464,12 @@ class Handler(BaseHTTPRequestHandler):
             "last_error": STATE["error"],
         })
 
+    def _authorized(self):
+        if not TOKEN:
+            return True
+        got = self.headers.get("Authorization", "")
+        return hmac.compare_digest(got.encode("utf-8"), ("Bearer " + TOKEN).encode("utf-8"))
+
     def do_POST(self):
         # Single allowed write: POST /appliances/{hood id}/command {"action":"light","level":...}
         parts = urlparse(self.path).path.rstrip("/").split("/")
@@ -464,7 +477,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"error": "unsupported write"})
         try:
             length = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(min(max(length, 0), 4096)) or b"{}")
+            raw = self.rfile.read(min(max(length, 0), 4096))  # read first, so a refusal reaches the caller
+            if not self._authorized():
+                return self._send(401, {"error": "unauthorized"})
+            # A web page can send text/plain or form bodies cross-site without a preflight, not JSON.
+            if self.headers.get_content_type() != "application/json":
+                return self._send(415, {"error": "Content-Type must be application/json"})
+            body = json.loads(raw or b"{}")
         except (ValueError, TypeError):
             return self._send(400, {"error": "body must be JSON"})
         if not isinstance(body, dict) or body.get("action") != "light":
@@ -496,6 +515,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path.rstrip("/")
         if path == "/health":
             return self._health()
+        if not self._authorized():
+            return self._send(401, {"error": "unauthorized"})
         if path == "/inventory":
             # Read-only: every appliance on the account, with its cached ERDs.
             c = _client()
@@ -530,6 +551,8 @@ def main(argv):
     if len(argv) > 1 and argv[1] == "login":
         asyncio.run(_login())
         return 0
+    if not TOKEN:
+        log.warning("SMARTHQ_BRIDGE_TOKEN is not set: any LAN device can use the API")
     threading.Thread(target=_bridge_thread, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     log.info("smarthq-bridge %s listening on :%d", VERSION, PORT)
