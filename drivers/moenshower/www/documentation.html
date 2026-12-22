@@ -24,7 +24,7 @@
 <body>
 
 <h1>Moen Smart Shower (U by Moen)</h1>
-<p class="sub">Driver version 316 &middot; unofficial driver, not affiliated with Moen, Fortune Brands or Control4</p>
+<p class="sub">Driver version 317 &middot; unofficial driver, not affiliated with Moen, Fortune Brands or Control4</p>
 
 <p>Controls a U by Moen digital shower valve from Control4. The driver signs in to the Moen cloud with the homeowner's
 U by Moen account, reads the shower's state, and sends commands over Moen's real-time channel. It runs entirely on the
@@ -217,7 +217,7 @@ while running, an event can arrive up to about 4 s after the change.</p>
 <h2>Version history</h2>
 <table>
   <tr><th>Version</th><th>Changes</th></tr>
-  <tr><td>316</td><td>Local Bridge: after a refused command the driver asks the bridge for the real state. The Shower Key starts a preset from off. Starting a preset fires Shower Started once, and a bridge restart fires nothing. Shower Ready fires once per run, within 1&deg; of the set temperature. Moen Cloud: a failed Pusher authorisation is tried again after 5 s, then up to every 60 s.</td></tr>
+  <tr><td>317</td><td>Local Bridge: after a refused command the driver asks the bridge for the real state. The Shower Key starts a preset from off. Starting a preset fires Shower Started once, and a bridge restart fires nothing. Shower Ready fires once per run, within 1&deg; of the set temperature. Moen Cloud: a failed Pusher authorisation is tried again after 5 s, then up to every 60 s.</td></tr>
   <tr><td>315</td><td>A failed connect to the local bridge is retried also when the controller reports it as an error instead of a disconnect. Before, one such failure ended all retries until a reload.</td></tr>
   <tr><td>312&ndash;314</td><td>A good poll and a new login attempt cancel a stale login retry timer, so an old retry no longer fires after the login recovered. Version labels in the driver, properties and this page agree.</td></tr>
   <tr><td>311</td><td>Cloud Status always shows a failed Moen login (for example <i>Moen rejected the login (404): check email/password</i>) and a later poll no longer overwrites it. Login retries back off from 15 s to 15 min (30 min after a rejected login) instead of every 15 s. The first failure of a streak is logged even with Log Mode Off.</td></tr>

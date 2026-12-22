@@ -19,7 +19,7 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 | `haiku-senseme-light` | Haiku Fan Light (child) | 407 (406) | `Haiku_SenseME_Light.c4z` | Optional, one per fan with a light kit |
 | `intellifire` | IntelliFire Fireplace | 223 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
 | `moen-smart-shower` | Moen Smart Shower, standalone (cloud) | 210 | `Moen_Smart_Shower_Standalone_driver_v200.c4z` | Depends on Moen's cloud service |
-| `moenshower` | Moen Smart Shower, web view (local bridge) | 316 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
+| `moenshower` | Moen Smart Shower, web view (local bridge) | 317 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
 | `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 122 | `Yale_AssureLock2.c4z` | |
 | `switchbot-cloud` | SwitchBot Cloud (parent) | 10 (2.1.4) | `switchbot-cloud.c4z` | Token, API, polling, optional child auto-create |
 | `switchbot-curtain` | SwitchBot Curtain (child) | 23 (2.1.8) | `switchbot-curtain.c4z` | One per window |

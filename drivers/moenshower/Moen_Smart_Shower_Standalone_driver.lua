@@ -1,7 +1,7 @@
 --[[==============================================================================
 	Moen Smart Shower / U by Moen Digital Shower Valve - Control4 Driver
 	STANDALONE VERSION - no external Python bridge required.
-	v316: Local Bridge: a refused command is followed by a state read; the Shower Key works from off;
+	v317: Local Bridge: a refused command is followed by a state read; the Shower Key works from off;
 	      a start no longer fires Started, Stopped, Started; "Shower Ready" fires. Moen Cloud: a failed
 	      Pusher authorisation is tried again.
 	v315: a failed connect to the bridge is retried also when the controller reports it as an error.
@@ -193,7 +193,7 @@ WebSocket = require ('drivers-common-public.module.websocket')
 
 -- ===================== Constants ============================
 -- Keep in sync with <version> in driver.xml; shown in the read-only "Driver Version" property
-DRIVER_VERSION = "316"
+DRIVER_VERSION = "317"
 API_BASE_URL       = 'https://www.moen-iot.com'
 API_AUTHENTICATE   = '/v2/authenticate'
 API_CREDENTIALS    = '/v3/credentials'
@@ -259,7 +259,7 @@ g_pusherAuthFails = 0      -- failed Pusher authorisations since the last subscr
 
 g_bridgeMode     = nil     -- mode from the last bridge state line (never a guess)
 g_bridgeStarting = false   -- a start was sent and the bridge has not reported water on yet
-g_bridgeCmdOpen  = false   -- a command was sent since the last error or state line
+g_bridgeCmdOpen  = false   -- a command (not get_state) was sent since the last error reply; state lines do not clear it
 g_bridgeKeepError = false  -- keep the error text through the state line that follows it
 g_bridgeLastPreset = nil   -- last preset the bridge reported as active
 g_readyFired     = false   -- Local Bridge: "Shower Ready" is done for this run
@@ -769,7 +769,7 @@ end
 function OnPusherAuthResponse (strError, code, headers, data, context, url)
 	if (strError or code ~= 200 or type (data) ~= 'table' or not data.auth) then
 		LOG ('pusher-auth failed: ' .. tostring (strError or code))
-		-- v316: nothing asks again while the socket stays up, so close it. OnWSOffline
+		-- v317: nothing asks again while the socket stays up, so close it. OnWSOffline
 		-- opens a new one, which authorises again.
 		if (g_ws ~= nil and not g_wsSubscribed) then
 			g_pusherAuthFails = g_pusherAuthFails + 1
@@ -1355,7 +1355,7 @@ function Bridge_OnLine (line)
 	elseif (msg.event == 'error') then
 		LOG ('Bridge error: ' .. tostring (msg.msg))
 		Bridge_SetStatus ('Bridge error: ' .. tostring (msg.msg))
-		-- v316: the command was refused, so the optimistic state is wrong. Ask for the real
+		-- v317: the command was refused, so the optimistic state is wrong. Ask for the real
 		-- one, once per command. The command itself is not repeated.
 		if (g_bridgeCmdOpen) then
 			g_bridgeCmdOpen = false
