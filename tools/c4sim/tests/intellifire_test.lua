@@ -58,8 +58,8 @@ t.test("intellifire: poll state, FireEventByID transitions, and page hello", fun
   t.ok(ic ~= nil and ic.params.icon == "Flame4", "tile icon updated to Flame4")
 
   -- Page build checks.
-  sim.exec("UI_HELLO_4", {})
-  t.eq(sim._store["Web Page Status"], "Page build 4 OK", "build 4 OK")
+  sim.exec("UI_HELLO_5", {})
+  t.eq(sim._store["Web Page Status"], "Page build 5 OK", "build 5 OK")
   sim.exec("UI_HELLO_1", {})
   t.ok(string.find(sim._store["Web Page Status"] or "", "PAGE IS STALE", 1, true) ~= nil, "stale page flagged")
 
@@ -399,5 +399,322 @@ t.test("intellifire: no level is claimed before one is known", function()
   sim.exec("UI_FLAME_3", {})
   t.ok(has('"level":3'), "a tap while lighting sets it: " .. ui())
 end)
+
+-- ---------- v221: a lost Off is sent again; a lost On only within 10 s ----------
+-- Stateful fake module behind C4:url(). Each request is answered 50 ms later.
+-- fake.lose(path, cmd, val): "lost" = empty reply, nothing done; "mute" = done, but empty reply;
+-- a number = that HTTP status, nothing done.
+-- fake.light_ms: time from an accepted On until /poll reads power 1.
+local fake
+local function fake_url()
+  local t = {}
+  local function run(method, url, body)
+    local path = string.match(url, "(/[%w_]+)$")
+    local cmd, val = string.match(body or "", "command=([%w_]+)&value=(%-?%d+)")
+    fake.log[#fake.log + 1] = { t = sim.now(), path = path, cmd = cmd, val = tonumber(val) }
+    C4:SetTimer(fake.delay or 50, function()
+      local how = fake.lose and fake.lose(path, cmd, tonumber(val)) or nil
+      if cmd ~= nil and (how == nil or how == "mute") then
+        if cmd == "power" and val == "1" then
+          fake.lights_at = sim.now() + (fake.light_ms or 0)
+        elseif cmd == "power" then
+          fake.power, fake.lights_at = 0, nil
+        elseif cmd == "pilot" then
+          fake.pilot = tonumber(val)
+        elseif cmd == "flame_height" then
+          fake.height = tonumber(val)
+        end
+      end
+      if fake.lights_at and sim.now() >= fake.lights_at then fake.power, fake.pilot, fake.lights_at = 1, 1, nil end
+      if how == "lost" or how == "mute" then t.done(t, {}, 52, "empty reply") return end
+      if type(how) == "number" then t.done(t, { { code = how, headers = {}, body = "" } }, 0, nil) return end
+      local out = path == "/get_challenge" and CHALLENGE or path == "/post" and "OK" or
+        string.format('{"power":%d,"pilot":%d,"height":%d,"timer":0,"timeremaining":0}', fake.power, fake.pilot, fake.height)
+      t.done(t, { { code = 200, headers = {}, body = out } }, 0, nil)
+    end)
+  end
+  function t:SetOptions() return self end
+  function t:OnDone(fn) self.done = fn return self end
+  function t:Get(url) run("GET", url) return self end
+  function t:Post(url, body) run("POST", url, body) return self end
+  return t
+end
+local realUrl = C4.url
+local function with_fake(power, fn)
+  return function()
+    fake = { power = power, pilot = power, height = 2, log = {} }
+    C4.url = fake_url
+    local ok, err = pcall(function()
+      load_if()
+      sim.advance(1000)
+      fake.log = {}
+      sim.events = {}
+      fn()
+      t.eq(#sim.errors, 0, "no driver errors: " .. tostring(sim.errors[1]))
+    end)
+    C4.url = realUrl
+    if not ok then error(err, 0) end
+  end
+end
+-- POSTs of cmd=val, as a list of send times.
+local function sent(cmd, val)
+  local out = {}
+  for _, r in ipairs(fake.log) do
+    if r.cmd == cmd and r.val == val then out[#out + 1] = r.t end
+  end
+  return out
+end
+local function count(path)
+  local n = 0
+  for _, r in ipairs(fake.log) do if r.path == path then n = n + 1 end end
+  return n
+end
+local function lose_until(ms, path)
+  local stop = sim.now() + ms
+  fake.lose = function(p) if p == path and sim.now() < stop then return "lost" end end
+end
+
+local OFF_WAYS = {
+  { "page Off",          function() sim.exec("UI_POWER_OFF", {}) end },
+  { "Fireplace Off",     function() sim.exec("Fireplace Off", {}) end },
+  { "Off action",        function() sim.exec("LUA_ACTION", { ACTION = "ACTION_FIREPLACE_OFF" }) end },
+  { "Set Pilot Off",     function() sim.exec("Set Pilot", { State = "OFF" }) end },
+  { "Pilot Off action",  function() sim.exec("LUA_ACTION", { ACTION = "ACTION_PILOT_OFF" }) end },
+  { "UI_PILOT_OFF",      function() sim.exec("UI_PILOT_OFF", {}) end },
+  { "page Pilot",        function() sim.exec("UI_SET_PILOT", {}) end },
+  { "thermostat Off",    function() sim.call("ReceivedFromProxy", 5001, "SET_MODE_HVAC", { MODE = "Off" }) end },
+}
+local ON_WAYS = {
+  { "page On",           function() sim.exec("UI_POWER_ON", {}) end },
+  { "Fireplace On",      function() sim.exec("Fireplace On", {}) end },
+  { "thermostat Heat",   function() sim.call("ReceivedFromProxy", 5001, "SET_MODE_HVAC", { MODE = "Heat" }) end },
+  { "thermostat dial",   function() sim.call("ReceivedFromProxy", 5001, "SET_SETPOINT_HEAT", { FAHRENHEIT = 3 }) end },
+}
+
+for _, way in ipairs(OFF_WAYS) do
+  for _, path in ipairs({ "/get_challenge", "/post" }) do
+    t.test("intellifire: " .. way[1] .. " lost at " .. path .. " is sent again until the fire is off", with_fake(1, function()
+      lose_until(20000, path)
+      way[2]()
+      sim.advance(60000)
+      t.eq(fake.power, 0, "the real fire is off")
+      t.ok(has('"power":0'), "page says Off: " .. ui())
+      t.eq(#sent("power", 1), 0, "nothing lit it")
+      local n = count("/get_challenge")
+      sim.advance(200000)
+      t.eq(count("/get_challenge"), n, "no more commands once a poll showed it off")
+      t.eq(sim.dvars["FIREPLACE_ON"], "0", "still off after the 3 minutes")
+    end))
+  end
+end
+
+t.test("intellifire: an Off that is taken is sent once", with_fake(1, function()
+  sim.exec("UI_POWER_OFF", {})
+  sim.advance(240000)
+  t.eq(#sent("power", 0), 1, "power=0 once")
+  t.eq(#sent("pilot", 0), 1, "pilot=0 once")
+  t.eq(#sim.events, 1, "one Turned Off event")
+end))
+
+t.test("intellifire: an empty /post reply for an Off that worked is settled by the poll", with_fake(1, function()
+  fake.lose = function(p) if p == "/post" then return "mute" end end
+  sim.exec("UI_POWER_OFF", {})
+  sim.advance(240000)
+  t.eq(#sent("power", 0), 1, "not sent again: the poll shows it off")
+  t.eq(sim.dvars["FIREPLACE_ON"], "0", "off")
+end))
+
+t.test("intellifire: Off tries pause, stop at 3 minutes, and the page then tells the truth at once", with_fake(1, function()
+  fake.lose = function(p) if p == "/post" then return "lost" end end
+  sim.exec("UI_POWER_OFF", {})
+  t.ok(has('"power":0'), "Off shows at once")
+  sim.advance(179000)
+  local offs = sent("power", 0)
+  t.ok(#offs >= 5, "sent again and again: " .. #offs)
+  for i = 2, #offs do t.ok(offs[i] - offs[i - 1] >= 2000, "a pause between tries: " .. (offs[i] - offs[i - 1])) end
+  sim.advance(2000)
+  t.ok(has('"power":1'), "corrected as soon as the driver gives up: " .. ui())
+  t.eq(sim.dvars["FIREPLACE_ON"], "1", "variable corrected")
+  t.eq(sim.events[#sim.events].id, 1, "event Fireplace Turned On")
+  local n = #sent("power", 0)
+  sim.advance(120000)
+  t.eq(#sent("power", 0), n, "no more tries after giving up")
+  t.ok(has('"power":1'), "stays honest")
+  t.eq(#sent("power", 1), 0, "nothing lit it")
+end))
+
+t.test("intellifire: Off given up with every poll failing shows the last state a poll reported", with_fake(1, function()
+  fake.lose = function() return "lost" end
+  sim.exec("UI_POWER_OFF", {})
+  sim.advance(181000)
+  t.eq(sim.dvars["FIREPLACE_ON"], "1", "not shown as Off on a guess")
+end))
+
+t.test("intellifire: a second Off is sent at once and restarts the 3 minutes", with_fake(1, function()
+  fake.lose = function(p) if p == "/post" then return "lost" end end
+  sim.exec("UI_POWER_OFF", {})
+  sim.advance(100000)
+  local n = #sent("power", 0)
+  sim.exec("UI_POWER_OFF", {})
+  sim.advance(1000)
+  t.ok(#sent("power", 0) > n, "sent at once")
+  sim.advance(150000)
+  t.ok(has('"power":0'), "still trying 151 s after the second tap")
+  fake.lose = nil
+  sim.advance(20000)
+  t.eq(fake.power, 0, "taken in the end")
+end))
+
+t.test("intellifire: page file, page build and web_view_url agree; Off is sent even when Off is shown", function()
+  load_if()
+  local f = io.open("drivers/intellifire/www/" .. sim.env.PAGE_FILE, "rb")
+  t.ok(f ~= nil, "page file exists: " .. sim.env.PAGE_FILE)
+  local page = f:read("*a")
+  f:close()
+  t.eq(string.match(page, 'var PAGE_BUILD = "(%d+)"'), sim.env.PAGE_BUILD, "page build")
+  local x = io.open(IF_XML, "rb")
+  local xml = x:read("*a")
+  x:close()
+  t.eq(string.match(xml, "<web_view_url[^>]*>[^<]*/([%w]+%.html)<"), sim.env.PAGE_FILE, "web_view_url")
+  t.eq(string.match(page, 'version: "(%d+)"'), sim.env.DRIVER_VERSION, "preview version label")
+  local offAt = string.find(page, 'if (target === "off") { send("UI_POWER_OFF"); return; }', 1, true)
+  local guardAt = string.find(page, "target === currentMode()", 1, true)
+  t.ok(offAt ~= nil and guardAt ~= nil and offAt < guardAt, "Off is sent before the active-segment check")
+end)
+
+for _, on in ipairs(ON_WAYS) do
+  t.test("intellifire: " .. on[1] .. " cancels a pending Off retry", with_fake(1, function()
+    fake.lose = function(p) if p == "/post" then return "lost" end end
+    sim.exec("UI_POWER_OFF", {})
+    sim.advance(5000)
+    fake.lose = nil
+    local n = #sent("power", 0)
+    on[2]()
+    sim.advance(200000)
+    t.eq(#sent("power", 0), n, "no Off after the On")
+    t.eq(#sent("pilot", 0), n, "no pilot off after the On")
+    t.eq(fake.power, 1, "burning")
+    t.eq(sim.dvars["FIREPLACE_ON"], "1", "shown On")
+  end))
+
+  t.test("intellifire: " .. on[1] .. " lost at the challenge is sent again, only within 10 s", with_fake(0, function()
+    lose_until(3000, "/get_challenge")
+    local t0 = sim.now()
+    on[2]()
+    sim.advance(120000)
+    t.eq(fake.power, 1, "lit after a retry")
+    t.eq(#sent("power", 1), 1, "one On reached it")
+    t.ok(sent("power", 1)[1] - t0 < 10000, "within 10 s")
+
+    fake.power, fake.pilot, fake.log = 0, 0, {}
+    sim.advance(60000)
+    lose_until(10000, "/get_challenge")
+    on[2]()
+    sim.advance(400000)
+    t.eq(#sent("power", 1), 0, "never sent after 10 s")
+    t.eq(fake.power, 0, "stays off")
+    t.eq(sim.dvars["FIREPLACE_ON"], "0", "shown off in the end")
+  end))
+
+  for _, off in ipairs(OFF_WAYS) do
+    t.test("intellifire: " .. off[1] .. " during an On retry (" .. on[1] .. ") stops it for good", with_fake(0, function()
+      lose_until(2500, "/get_challenge")
+      on[2]()
+      sim.advance(1000)
+      off[2]()
+      sim.advance(400000)
+      t.eq(#sent("power", 1), 0, "no On after the Off")
+      t.eq(fake.power, 0, "stays off")
+      t.eq(sim.dvars["FIREPLACE_ON"], "0", "shown off")
+    end))
+  end
+end
+
+t.test("intellifire: an On whose repeat is held up in the queue past 10 s is dropped", with_fake(0, function()
+  -- First challenge lost; the repeat's own challenge is answered only after the 10 s are over.
+  local n = 0
+  fake.lose = function(p)
+    if p == "/get_challenge" then
+      n = n + 1
+      if n == 1 then fake.delay = 9000 return "lost" end
+      fake.delay = 50
+    end
+  end
+  sim.exec("UI_POWER_ON", {})
+  sim.advance(300000)
+  t.ok(n >= 2, "the repeat was started: " .. n)
+  t.eq(#sent("power", 1), 0, "but no late On went out")
+end))
+
+t.test("intellifire: a queued On is dropped when an Off comes before it is sent", with_fake(0, function()
+  fake.delay = 4000
+  sim.exec("UI_POWER_ON", {})
+  sim.advance(1000)
+  sim.exec("UI_POWER_OFF", {})
+  sim.advance(200000)
+  t.eq(#sent("power", 1), 0, "the On never leaves")
+  t.eq(fake.power, 0, "off")
+end))
+
+t.test("intellifire: an On with an empty /post reply is not repeated", with_fake(0, function()
+  fake.light_ms = 40000
+  fake.lose = function(p) if p == "/post" then return "mute" end end
+  sim.exec("UI_POWER_ON", {})
+  sim.advance(120000)
+  t.eq(#sent("power", 1), 1, "sent once: it may have been taken")
+  t.eq(sim.dvars["FIREPLACE_ON"], "1", "lit")
+end))
+
+t.test("intellifire: a fire that is slow to light keeps Lighting and gets one On", with_fake(0, function()
+  fake.light_ms = 60000
+  sim.exec("UI_POWER_ON", {})
+  sim.advance(50000)
+  t.ok(has('"power":1') and has('"igniting":1'), "still Lighting at 50 s: " .. ui())
+  sim.advance(30000)
+  t.ok(has('"power":1') and has('"igniting":0'), "lit: " .. ui())
+  t.eq(#sent("power", 1), 1, "one On")
+  t.eq(#sent("power", 0), 0, "no Off")
+end))
+
+t.test("intellifire: an Off lost while the fire is still lighting is not settled by an off poll", with_fake(0, function()
+  -- /poll reads power 0 until the flame is proven, so that alone does not show the Off was taken.
+  fake.light_ms = 60000
+  sim.exec("UI_POWER_ON", {})
+  sim.advance(5000)
+  lose_until(30000, "/post")
+  sim.exec("UI_POWER_OFF", {})
+  sim.advance(120000)
+  t.eq(fake.power, 0, "the fire did not come on after the Off")
+  t.eq(sim.dvars["FIREPLACE_ON"], "0", "shown off")
+end))
+
+t.test("intellifire: Pilot after a lost Off still puts the main flame out and keeps the pilot", with_fake(1, function()
+  for _, cmd in ipairs({ { "UI_SET_PILOT", {} }, { "UI_PILOT_ON", {} }, { "Set Pilot", { State = "ON" } } }) do
+    fake.power, fake.pilot = 1, 1
+    sim.advance(30000)
+    lose_until(15000, "/post")
+    sim.exec("UI_POWER_OFF", {})
+    sim.advance(16000)
+    fake.lose = function(p, c) if c == "power" then return "lost" end end
+    sim.exec(cmd[1], cmd[2])
+    sim.advance(3000)
+    fake.lose = nil
+    sim.advance(60000)
+    t.eq(fake.power, 0, cmd[1] .. ": main flame out")
+    t.eq(fake.pilot, 1, cmd[1] .. ": pilot lit")
+    t.ok(has('"power":0') and has('"pilot":1'), cmd[1] .. ": page says Pilot: " .. ui())
+  end
+end))
+
+t.test("intellifire: a dropped connection does not make an old On go out again", with_fake(0, function()
+  -- OnConnectionStatusChanged puts an interrupted request back in the queue. For an On that is a repeat.
+  fake.delay = 7000
+  sim.exec("UI_POWER_ON", {})
+  sim.advance(11000)                  -- challenge answered at 7 s, the On itself is in flight
+  t.eq(#sent("power", 1), 1, "On in flight")
+  sim.call("OnConnectionStatusChanged", 6001, 80, "OFFLINE")
+  sim.advance(60000)
+  t.eq(#sent("power", 1), 1, "not sent again after 10 s")
+end))
 
 t.finish("intellifire")

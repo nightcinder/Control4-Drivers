@@ -242,9 +242,9 @@ clears g_pendingReq and requeues the interrupted request when this happens.
 
 -- ===================== Version ============================
 -- Keep in sync with <version> in driver.xml; shown in the read-only "Driver Version" property
-DRIVER_VERSION = "220"
-PAGE_FILE  = 'fireplace4.html'   -- renamed every page release (Navigator caches controller:// pages)
-PAGE_BUILD = '4'                 -- must match the page's PAGE_BUILD and web_view_url in driver.xml
+DRIVER_VERSION = "221"
+PAGE_FILE  = 'fireplace5.html'   -- renamed every page release (Navigator caches controller:// pages)
+PAGE_BUILD = '5'                 -- must match the page's PAGE_BUILD and web_view_url in driver.xml
 
 -- ===================== Globals / Config ============================
 g_ip         = "0.0.0.0"
@@ -560,8 +560,9 @@ end
 -- request is built as a raw HTTP/1.1 message with "Connection: close" so we
 -- can rely on Content-Length to know when the body is complete.
 
-function QueueRequest(sMethod, sPath, sBody, fCallback)
-	table.insert(g_reqQueue, { method = sMethod, path = sPath, body = sBody, callback = fCallback })
+-- tCtl (v221) is set only on the requests of a power command, see PowerRequestExpired.
+function QueueRequest(sMethod, sPath, sBody, fCallback, tCtl)
+	table.insert(g_reqQueue, { method = sMethod, path = sPath, body = sBody, callback = fCallback, ctl = tCtl })
 	if (g_pendingReq == nil) then
 		DrainQueue()
 	end
@@ -589,6 +590,12 @@ function DrainQueue()
 	-- module sat on the connection ~5 s, then dropped it), while the same
 	-- request answers in 50 ms from a PC.
 	local req = table.remove(g_reqQueue, 1)
+	while (req ~= nil and PowerRequestExpired(req)) do
+		LOG("Dropped an outdated power request: " .. req.method .. " " .. req.path)
+		req = table.remove(g_reqQueue, 1)
+	end
+	if (req == nil) then return end
+	req.sent = true
 	g_pendingReq = req
 	do
 		local url = "http://" .. g_ip .. req.path
@@ -938,7 +945,27 @@ function OnPollResponse(statusCode, body)
 	end
 	g_lastPollOkAt = os.time()
 	LOG("Poll OK: power=" .. tostring(power) .. " pilot=" .. tostring(pilot) .. " height=" .. tostring(height))
+	g_polled = { power = power, pilot = pilot, height = height }
 	NotifyOnline(true)
+
+	-- v221: an Off is waiting for proof. Until then keep trying and keep showing Off.
+	if (power == 1) then
+		g_onUnproven = false
+		CancelOnRetry()
+	end
+	if (g_off ~= nil) then
+		if (power == 1) then g_off.wasLighting = false end
+		if (power ~= 0 or (g_off.wasLighting and not g_off.accepted)) then
+			LOG("Off is not confirmed yet")
+			if (g_off.left == 0) then ArmOffRetry(OFF_RETRY_MS) end
+			if (g_reconcileTimerId == nil) then
+				g_reconcileTimerId = AddTimerCb(RECONCILE_RETRY_MS, "MILLISECONDS", false, "OnReconcilePollTimer")
+			end
+			return
+		end
+		g_onUnproven = false
+		StopPowerRetries()
+	end
 
 	-- Still waiting to confirm a recently-issued command? Don't let a poll
 	-- that hasn't caught up yet (hardware still igniting/purging) stomp the
@@ -1057,20 +1084,29 @@ end
 --      Previously this was a single SHA256(challengeBytes .. apiKeyBytes .. payload)
 --      - wrong byte order AND missing the nesting entirely.
 
-function SendFireplaceCommand(sCmd, nVal)
+-- v221: tCtl.done(sCmd, result) is called once per command with "ok" (2xx reply), "failed" (the
+-- fireplace did not take it: no challenge, or a 4xx refusal) or "unknown" (no clear reply to
+-- /post, so it may have been taken and only a /poll can tell).
+function SendFireplaceCommand(sCmd, nVal, tCtl)
+	local function done(result)
+		if (tCtl ~= nil) then tCtl.done(sCmd, result) end
+	end
 	if (g_apiKey == nil or g_apiKey == "" or g_userId == nil or g_userId == "") then
 		LOG("Cannot send command '" .. sCmd .. "': API User ID / API Key not configured")
+		done("failed")
 		return
 	end
 	QueueRequest("GET", "/get_challenge", nil, function(statusCode, body)
 		if (statusCode ~= "200" or body == nil or body == "") then
 			LOG("get_challenge failed, status=" .. tostring(statusCode))
+			done("failed")
 			return
 		end
 		local challengeHex = body:gsub("%s+", "")
 		local responseHex = ComputeCommandSigning(challengeHex, g_apiKey, sCmd, nVal)
 		if (responseHex == nil) then
 			LOG("Failed to compute command signing (bad hex in challenge/api key?)")
+			done("failed")
 			return
 		end
 		local wireBody = "command=" .. sCmd .. "&value=" .. tostring(nVal)
@@ -1078,8 +1114,138 @@ function SendFireplaceCommand(sCmd, nVal)
 		QueueRequest("POST", "/post", postBody, function(sc, b)
 			LOG("POST /post [" .. sCmd .. "=" .. tostring(nVal) .. "] -> status=" .. tostring(sc))
 			ScheduleReconcilePoll() -- debounced refresh - see notes above
-		end)
-	end)
+			local class = tostring(sc):sub(1, 1)
+			done(class == "2" and "ok" or class == "4" and "failed" or "unknown")
+		end, tCtl)
+	end, tCtl)
+end
+
+-- ===================== Power command retries (v221) ============================
+-- A lost Off left the fire burning while the page said Off. An Off is now sent again, with a
+-- pause, until a /poll shows the fire is off, a newer power command arrives, or OFF_GIVE_UP_MS
+-- has passed. Then the last polled state is shown at once.
+-- SAFETY: a retry must never light the fire late. An On is repeated only when the fireplace
+-- certainly did not take it (an empty reply to /post does not count: it may be lighting), and
+-- only within ON_REPEAT_SECS of the request. Every power command raises g_powerSeq, which
+-- also drops older power requests that are still queued.
+OFF_GIVE_UP_MS   = 180000
+OFF_RETRY_MS     = 3000    -- pause after a try that failed, or after a poll that does not show Off
+OFF_RECHECK_MS   = 15000   -- after a try that may have worked: time for a poll to show it
+ON_REPEAT_SECS   = 10
+ON_RETRY_MS      = 2000
+g_powerSeq       = 0
+g_off            = nil     -- the Off being confirmed: { pilot, left, failed, accepted, wasLighting }
+g_offRetryId     = nil
+g_offGiveUpId    = nil
+g_onAt           = nil     -- os.time() of the last On request
+g_onRetryId      = nil
+g_onUnproven     = false   -- an On was sent and no /poll has shown the flame since. /poll reads
+                           -- power 0 while lighting, so that alone does not prove a later Off.
+g_polled         = nil     -- state from the last successful /poll
+
+function KillTimerId(id)
+	if (id ~= nil) then pcall(function() C4:KillTimer(id) end) end
+end
+
+function CancelOnRetry()
+	KillTimerId(g_onRetryId)
+	g_onRetryId = nil
+end
+
+-- Ends the retries of the current power command, On or Off, and outdates its queued requests.
+function StopPowerRetries()
+	CancelOnRetry()
+	KillTimerId(g_offRetryId)
+	KillTimerId(g_offGiveUpId)
+	g_offRetryId, g_offGiveUpId, g_off = nil, nil, nil
+	g_powerSeq = g_powerSeq + 1
+end
+
+function OnRepeatAllowed()
+	if (g_onAt == nil) then return false end
+	local age = os.time() - g_onAt
+	return age >= 0 and age < ON_REPEAT_SECS
+end
+
+-- Checked just before a request leaves the queue, so time spent waiting there counts too.
+function PowerRequestExpired(req)
+	local ctl = req.ctl
+	if (ctl == nil) then return false end
+	if (ctl.seq ~= g_powerSeq) then return true end
+	return ctl.isOn and (ctl.isRepeat or req.sent) and not OnRepeatAllowed()
+end
+
+-- Every way to put out the main flame ends here. bPilotToo: also put out the pilot.
+function TurnFlameOff(bPilotToo)
+	g_state.power = 0
+	g_state.pilot = bPilotToo and 0 or 1
+	g_desiredPower = 0
+	g_desiredHeight = nil
+	g_igniting = false
+	CancelPendingFlame()
+	ClearTimer()
+	NotifyRelayState(false)
+	StopPowerRetries()
+	g_off = { pilot = bPilotToo, left = 0, wasLighting = g_onUnproven }
+	g_offGiveUpId = AddTimerCb(OFF_GIVE_UP_MS, "MILLISECONDS", false, "OnOffGiveUp")
+	SendOff()
+end
+
+function SendOff()
+	local off = g_off
+	off.left = off.pilot and 2 or 1
+	off.failed = false
+	local ctl = { seq = g_powerSeq, done = function(sCmd, result)
+		if (g_off ~= off) then return end
+		off.left = off.left - 1
+		if (result == "failed") then off.failed = true end
+		if (sCmd == "power" and result == "ok") then off.accepted = true end
+		if (off.left == 0) then ArmOffRetry(off.failed and OFF_RETRY_MS or OFF_RECHECK_MS) end
+	end }
+	SendFireplaceCommand("power", 0, ctl)
+	if (off.pilot) then SendFireplaceCommand("pilot", 0, ctl) end
+end
+
+function ArmOffRetry(ms)
+	KillTimerId(g_offRetryId)
+	g_offRetryId = AddTimerCb(ms, "MILLISECONDS", false, "OnOffRetryTimer")
+end
+
+function OnOffRetryTimer(idTimer)
+	g_offRetryId = nil
+	if (g_off == nil or g_off.left > 0) then return end
+	LOG("Sending Off again")
+	SendOff()
+end
+
+function OnOffGiveUp(idTimer)
+	if (g_off == nil) then return end
+	LOG("Gave up on Off - showing what the last poll said")
+	StopPowerRetries()
+	g_desiredPower = nil
+	if (g_polled ~= nil) then
+		g_state.power = g_polled.power
+		if (g_polled.pilot ~= nil) then g_state.pilot = g_polled.pilot end
+		if (g_polled.power == 1 and g_polled.height ~= nil) then g_state.height = g_polled.height end
+		NotifyRelayState(false)
+	end
+	QueuePoll()
+end
+
+function SendOn(bRepeat)
+	local seq = g_powerSeq
+	SendFireplaceCommand("power", 1, { seq = seq, isOn = true, isRepeat = bRepeat, done = function(sCmd, result)
+		if (seq ~= g_powerSeq or result ~= "failed" or not OnRepeatAllowed()) then return end
+		CancelOnRetry()
+		g_onRetryId = AddTimerCb(ON_RETRY_MS, "MILLISECONDS", false, "OnOnRetryTimer")
+	end })
+end
+
+function OnOnRetryTimer(idTimer)
+	g_onRetryId = nil
+	if (not OnRepeatAllowed()) then return end
+	LOG("Sending On again")
+	SendOn(true)
 end
 
 function ComputeCommandSigning(challengeHex, apiKeyHex, sCmd, nVal)
@@ -1212,16 +1378,7 @@ function FireplaceProxyCommand(cmd, p)
 			NotifyRelayState(false)
 			TurnFlameOn()
 		else -- "Off" (or anything unrecognized - fail safe to off)
-			g_state.power = 0
-			g_state.pilot = 0
-			g_desiredPower = 0
-			g_desiredHeight = nil
-			g_igniting = false
-			CancelPendingFlame()
-			ClearTimer()
-			NotifyRelayState(false)
-			SendFireplaceCommand("power", 0)
-			SendFireplaceCommand("pilot", 0)
+			TurnFlameOff(true)
 		end
 	elseif (cmd == "SET_SETPOINT_HEAT") then
 		-- REAL BUG FOUND (2026-08-16, seventh session): the real thermostatV2
@@ -1264,7 +1421,7 @@ function FireplaceProxyCommand(cmd, p)
 	end
 end
 
--- ===================== Web view (uibutton proxy + www/fireplace4.html) ============================
+-- ===================== Web view (uibutton proxy + www/fireplace5.html) ============================
 -- Navigator opens PAGE_FILE. The page reads UI_STATE (JSON snapshot) and sends
 -- parameter-free UI_* commands, which reach ExecuteCommand and are dispatched
 -- through EC. Opening the page or tapping the tile never performs an action.
@@ -1359,6 +1516,7 @@ end
 EC["UI_POWER_ON"]  = function () FireplaceProxyCommand("SET_MODE_HVAC", { MODE = "Heat" }) end
 EC["UI_POWER_OFF"] = function () FireplaceProxyCommand("SET_MODE_HVAC", { MODE = "Off" }) end
 EC["UI_PILOT_ON"] = function ()
+	if (g_off ~= nil) then return EC["UI_SET_PILOT"]() end
 	g_state.pilot = 1
 	NotifyRelayState(false)
 	SendFireplaceCommand("pilot", 1)
@@ -1366,29 +1524,19 @@ EC["UI_PILOT_ON"] = function ()
 end
 EC["UI_PILOT_OFF"] = function ()
 	-- Same path as the Composer Set Pilot OFF: pilot off also drops the main flame.
-	g_state.power = 0
-	g_state.pilot = 0
-	g_desiredPower = 0
-	g_igniting = false
-	CancelPendingFlame()
-	ClearTimer()
-	NotifyRelayState(false)
-	SendFireplaceCommand("power", 0)
-	SendFireplaceCommand("pilot", 0)
+	TurnFlameOff(true)
 end
 
 -- v202: Pilot segment of the page's Off | Pilot | On selector.
 EC["UI_SET_PILOT"] = function ()
 	if (g_state.power == 1) then
 		-- Main flame drops to pilot only: power 0, pilot stays 1 (pilot=0 is NOT sent).
-		g_state.power = 0
-		g_state.pilot = 1
-		g_desiredPower = 0
-		g_igniting = false
-		CancelPendingFlame()
-		ClearTimer()
-		NotifyRelayState(false)
-		SendFireplaceCommand("power", 0)
+		TurnFlameOff(false)
+	elseif (g_off ~= nil) then
+		-- v221: an Off is not confirmed, so the main flame may still burn and the pilot may be
+		-- out. Keep trying to put out the main flame; ask for the pilot once.
+		TurnFlameOff(false)
+		SendFireplaceCommand("pilot", 1)
 	else
 		g_state.pilot = 1
 		NotifyRelayState(false)
@@ -1459,7 +1607,10 @@ for b = 1, 99 do
 end
 
 function TurnFlameOn()
-	SendFireplaceCommand("power", 1)
+	StopPowerRetries()
+	g_onAt = os.time()
+	g_onUnproven = true
+	SendOn(false)
 end
 
 -- ===================== Driver commands / Composer actions ============================
@@ -1502,11 +1653,10 @@ function ExecuteCommand(strCommand, tParams)
 		if (strCommand == "ACTION_PILOT_ON") then state = "ON" end
 		if (strCommand == "ACTION_PILOT_OFF") then state = "OFF" end
 		if (state == "ON") then
-			SendFireplaceCommand("pilot", 1)
+			if (g_off ~= nil) then EC["UI_SET_PILOT"]() else SendFireplaceCommand("pilot", 1) end
 		else
 			-- turning pilot off also implies the main flame can't stay lit
-			SendFireplaceCommand("power", 0)
-			SendFireplaceCommand("pilot", 0)
+			TurnFlameOff(true)
 		end
 
 	elseif (strCommand == "Fireplace On" or strCommand == "ACTION_FIREPLACE_ON") then
