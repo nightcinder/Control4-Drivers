@@ -260,7 +260,11 @@ t.test("yale vars: Online follows transport failure and recovery", function()
   sim.queue_http("/locks/LOCK100/status", nil, 0, nil, "timeout", 28)
   sim.env.RefreshStatus()
   sim.advance(0)
-  t.eq(sim.dvars.Online, "0", "transport failure sets Online 0")
+  t.eq(sim.dvars.Online, "1", "one transport failure changes nothing")
+  sim.queue_http("/locks/LOCK100/status", nil, 0, nil, "timeout", 28)
+  sim.env.RefreshStatus()
+  sim.advance(0)
+  t.eq(sim.dvars.Online, "0", "the second in a row sets Online 0")
   sim.queue_http("/locks/LOCK100/status", STATUS_LOCKED, 200)
   sim.env.RefreshStatus()
   sim.advance(0)
@@ -393,6 +397,205 @@ t.test("yale last action: a lagging feed is not mistaken for the new action", fu
   sim.queue_http("/activities", '[{"action":"manual_unlock","deviceID":"LOCK100","dateTime":1767225900000}]', 200)
   sim.advance(10000)
   t.eq(sim.dvars.LastActionDescription, "Unlocked manually", "retry takes the new unlock")
+end)
+
+-- ===== v122: cloud errors and the periodic battery read =====
+local FAULTS = {
+  { "401", '{"message":"jwt expired"}', 401 },
+  { "403", '{"message":"Forbidden"}', 403 },
+  { "500", '', 500 },
+  { "503", '<html>busy</html>', 503 },
+  { "no answer", nil, 0, "Timeout was reached", 28 },
+}
+-- One status read answered with a fault, or with raw as the lock status.
+local function poll_fault(f)
+  sim.queue_http("/locks/LOCK100/status", f[2], f[3], nil, f[4], f[5])
+  sim.env.RefreshStatus()
+  sim.advance(0)
+end
+local function poll_ok(raw)
+  sim.queue_http("/locks/LOCK100/status", '{"status":"' .. raw .. '","doorState":"kAugDoorState_Closed"}', 200)
+  sim.env.RefreshStatus()
+  sim.advance(0)
+end
+local function requests(pattern)
+  local n = 0
+  for _, h in ipairs(sim.http) do if string.find(h.url, pattern) then n = n + 1 end end
+  return n
+end
+
+for _, f in ipairs(FAULTS) do
+  t.test("yale cloud error " .. f[1] .. ": two in a row set Online 0, the fifth shows unknown, no wakeup", function()
+    loadYale(ACT_LOCKED)
+    sim.advance(0)
+    t.eq(sim.dvars.LockStatus, "locked", "starts locked")
+    sim.sent, sim.http = {}, {}
+    poll_fault(f)
+    t.eq(sim.dvars.Online, "1", "one failure: Online unchanged")
+    t.eq(#sim.sent, 0, "one failure: nothing sent to the proxy")
+    poll_fault(f)
+    t.eq(sim.dvars.Online, "0", "two failures: Online 0")
+    t.eq(sim.last_sent("ONLINE_CHANGED").params.STATE, "false", "proxy told offline")
+    t.eq(sim.count_sent("ONLINE_CHANGED"), 1, "told once")
+    poll_fault(f)
+    poll_fault(f)
+    t.eq(sim.dvars.LockStatus, "locked", "four failures still hold the last state")
+    t.eq(sim.count_sent("LOCK_STATUS_CHANGED"), 0, "and send no lock state")
+    poll_fault(f)
+    t.eq(sim.dvars.LockStatus, "unknown", "five failures: unknown")
+    t.eq(sim.last_sent("LOCK_STATUS_CHANGED").params.LOCK_STATUS, "unknown", "proxy told unknown")
+    for _ = 1, 10 do poll_fault(f) end
+    t.eq(sim.count_sent("LOCK_STATUS_CHANGED"), 1, "unknown is sent once, not on every failure")
+    t.eq(requests("intent=wakeup"), 0, "no wakeup for a cloud error")
+    poll_ok("kAugLockState_Unlocked")
+    t.eq(sim.dvars.Online, "1", "back online on the first good read")
+    t.eq(sim.dvars.LockStatus, "unlocked", "real state shown")
+    poll_fault(f)
+    t.eq(sim.dvars.Online, "1", "the counts start again after a good read")
+  end)
+end
+
+t.test("yale cloud error: a good read between two failures keeps Online", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  sim.sent = {}
+  for _ = 1, 6 do
+    poll_fault(FAULTS[4])
+    poll_ok("kAugLockState_Locked")
+  end
+  t.eq(sim.dvars.Online, "1", "never offline")
+  t.eq(sim.count_sent("ONLINE_CHANGED"), 0, "no flicker")
+  t.eq(sim.dvars.LockStatus, "locked", "still locked")
+end)
+
+t.test("yale cloud error: by the poll timer, Online drops at the second failed poll", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  for _ = 1, 5 do sim.queue_http("/locks/LOCK100/status", '', 503) end
+  sim.advance(60000)
+  t.eq(sim.dvars.Online, "1", "first failed poll")
+  sim.advance(60000)
+  t.eq(sim.dvars.Online, "0", "second failed poll")
+  sim.advance(180000)
+  t.eq(sim.dvars.LockStatus, "unknown", "fifth failed poll")
+end)
+
+t.test("yale cloud error: a read that is never answered counts too", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  for _ = 1, 3 do sim.queue_http("/locks/LOCK100/status", nil, 0, nil, "__HANG__") end
+  sim.advance(60000)
+  sim.advance(60000)
+  t.eq(sim.dvars.Online, "1", "one read known lost")
+  sim.advance(60000)
+  t.eq(sim.dvars.Online, "0", "two reads known lost")
+end)
+
+t.test("yale cloud error: a rejected API key tried on every known key is one failure", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  local bad = '{"code":"Forbidden","message":"API key is not valid"}'
+  sim.http = {}
+  for _ = 1, 3 do sim.queue_http("/locks/LOCK100/status", bad, 403) end
+  sim.env.RefreshStatus()
+  sim.advance(0)
+  t.eq(requests("/status"), 3, "all keys tried")
+  t.eq(sim.dvars.Online, "1", "counts once")
+  for _ = 1, 3 do sim.queue_http("/locks/LOCK100/status", bad, 403) end
+  sim.env.RefreshStatus()
+  sim.advance(0)
+  t.eq(sim.dvars.Online, "0", "second failed read")
+end)
+
+t.test("yale cloud error: sign-in and account calls do not count, in either direction", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  sim.sent = {}
+  for _ = 1, 6 do
+    sim.queue_http("/session", '{"message":"no"}', 401)
+    sim.exec("LUA_ACTION", { ACTION = "ACTION_SIGN_IN" })
+    sim.env.ActionSignIn()
+    sim.queue_http("/users/houses/mine", '', 503)
+    sim.env.RefreshAccessToken()
+    sim.advance(0)
+  end
+  t.ok(requests("/session") >= 6 and requests("/users/houses/mine") >= 6, "calls were made")
+  t.eq(sim.dvars.Online, "1", "still online")
+  t.eq(sim.dvars.LockStatus, "locked", "still locked")
+  poll_fault(FAULTS[4])
+  sim.queue_http("/users/houses/mine", '[]', 200)
+  sim.env.RefreshAccessToken()
+  sim.advance(0)
+  poll_fault(FAULTS[4])
+  t.eq(sim.dvars.Online, "0", "a good account call does not hide two failed lock reads")
+  sim.queue_http("/users/houses/mine", '[]', 200)
+  sim.env.RefreshAccessToken()
+  sim.advance(0)
+  t.eq(sim.dvars.Online, "0", "and does not bring the lock online")
+end)
+
+t.test("yale: a sleeping lock radio is handled as before", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  sim.sent, sim.http = {}, {}
+  sim.queue_http("intent=wakeup", '{}', 200)
+  poll_ok("unknown")
+  t.eq(sim.dvars.Online, "0", "the first sleeping read reports offline")
+  t.eq(sim.dvars.LockStatus, "locked", "and holds the state")
+  t.eq(requests("intent=wakeup"), 1, "and asks for a wakeup")
+  for _ = 1, 3 do poll_ok("unknown") end
+  t.eq(sim.dvars.LockStatus, "locked", "four reads hold")
+  poll_ok("unknown")
+  t.eq(sim.dvars.LockStatus, "unknown", "fifth read publishes unknown")
+  poll_ok("kAugLockState_Locked")
+  t.eq(sim.dvars.Online, "1", "awake: online")
+  t.eq(sim.dvars.LockStatus, "locked", "awake: locked")
+end)
+
+-- Runs minutes of normal polling. detail = body of the 6-hourly read.
+local function run_minutes(minutes, status)
+  for _ = 1, minutes do
+    sim.queue_http("/locks/LOCK100/status", '{"status":"' .. status .. '"}', 200)
+    sim.advance(60000)
+  end
+end
+
+t.test("yale battery: read every 6 hours, warns when low, does not wake or judge the lock", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  sim._http_queue = {}
+  sim.http, sim.sent = {}, {}
+  -- The detail record says the radio is asleep: that must not start a wakeup or touch the state.
+  for _ = 1, 4 do
+    sim.queue_http("/locks/LOCK100$", '{"battery":0.10,"LockStatus":{"status":"unknown"}}', 200)
+  end
+  run_minutes(359, "kAugLockState_Locked")
+  t.eq(requests("/locks/LOCK100$"), 0, "not before 6 h")
+  run_minutes(2, "kAugLockState_Locked")
+  t.eq(requests("/locks/LOCK100$"), 1, "at 6 h")
+  t.eq(sim.dvars.BatteryLevel, "10", "BatteryLevel")
+  t.eq(sim.last_sent("BATTERY_STATUS_CHANGED").params.BATTERY_STATUS, "critical", "proxy warned")
+  run_minutes(1080, "kAugLockState_Locked")
+  t.eq(requests("/locks/LOCK100$"), 4, "and every 6 h after that")
+  t.eq(requests("intent=wakeup"), 0, "no wakeup")
+  t.eq(sim.count_sent("ONLINE_CHANGED"), 0, "Online untouched")
+  t.eq(sim.dvars.LockStatus, "locked", "lock state untouched")
+  sim.call("OnDriverDestroyed")
+  local n = #sim.http
+  sim.advance(7 * 3600000)
+  t.eq(#sim.http, n, "stops with the driver")
+end)
+
+t.test("yale battery: a failed battery read together with one failed poll is not two failures", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  sim._http_queue = {}
+  run_minutes(359, "kAugLockState_Locked")
+  sim.queue_http("/locks/LOCK100$", '', 503)
+  sim.queue_http("/locks/LOCK100/status", '', 503)
+  sim.advance(60000)
+  t.eq(sim.dvars.Online, "1", "still online")
+  t.eq(sim.dvars.BatteryLevel, "35", "last battery kept")
 end)
 
 t.finish("yale-assure-lock-2")

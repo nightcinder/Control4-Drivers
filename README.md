@@ -20,7 +20,7 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 | `intellifire` | IntelliFire Fireplace | 221 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
 | `moen-smart-shower` | Moen Smart Shower, standalone (cloud) | 210 | `Moen_Smart_Shower_Standalone_driver_v200.c4z` | Depends on Moen's cloud service |
 | `moenshower` | Moen Smart Shower, web view (local bridge) | 314 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
-| `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 121 | `Yale_AssureLock2.c4z` | |
+| `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 122 | `Yale_AssureLock2.c4z` | |
 | `switchbot-cloud` | SwitchBot Cloud (parent) | 10 (2.1.4) | `switchbot-cloud.c4z` | Token, API, polling, optional child auto-create |
 | `switchbot-curtain` | SwitchBot Curtain (child) | 22 (2.1.7) | `switchbot-curtain.c4z` | One per window |
 | `roborock` | Roborock Vacuum | 24 (0.7.3) | `roborock.c4z` | Uses `tools/roborock-bridge`, untested |
@@ -86,6 +86,8 @@ Controls IntelliFire Wi-Fi fireplace modules (IFT-WFM) over the local HTTP/JSON 
 Driver for the Yale Assure Lock 2 with the Wi-Fi smart module.
 
 Since version 120 the driver publishes state as Director variables on its own item, each written only when the value changes: `LockStatus` (locked, unlocked, jammed, unknown), `DoorStatus` (open, closed, disabled, unknown), `BatteryLevel` (percent), `BatteryStatus` (normal, warning, critical), `LastActionDescription` (who or what moved the bolt, from the Yale activity feed, for example "Unlocked by keypad PIN (name)") and `Online` (1 or 0). On each real lock change the driver reads the activity feed once, with up to two retries. Untested on a real Director.
+
+Since version 122, two failed reads of the lock in a row (HTTP 401, 403, 5xx or no answer) set `Online` to 0, and five unanswered or failed reads in a row show the lock as unknown. The battery is read every 6 hours from the cloud record, without waking the lock.
 
 ### SwitchBot Cloud (parent) and SwitchBot Curtain (child)
 
