@@ -33,7 +33,7 @@ t.test("smarthq bridge: poll inventory, register children, hood cmd, unreachable
     },
   })
   t.ok(ok, "bridge loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "0.3.8", "bridge version 0.3.8")
+  t.eq(sim._store["Driver Version"], "0.3.9", "bridge version 0.3.9")
 
   -- Register one appliance child and one hood light child.
   sim.exec("SH_REGISTER", { CHILD_ID = "201", APPLIANCE_ID = "app-oven", KIND = "oven" })

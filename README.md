@@ -23,14 +23,14 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 | `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 122 | `Yale_AssureLock2.c4z` | |
 | `switchbot-cloud` | SwitchBot Cloud (parent) | 10 (2.1.4) | `switchbot-cloud.c4z` | Token, API, polling, optional child auto-create |
 | `switchbot-curtain` | SwitchBot Curtain (child) | 22 (2.1.7) | `switchbot-curtain.c4z` | One per window |
-| `roborock` | Roborock Vacuum | 24 (0.7.3) | `roborock.c4z` | Uses `tools/roborock-bridge`, untested |
-| `smarthq-bridge` | SmartHQ Hub (parent) | 17 (0.3.8) | `smarthq-bridge.c4z` | Uses `tools/smarthq-bridge`, untested |
+| `roborock` | Roborock Vacuum | 25 (0.7.4) | `roborock.c4z` | Uses `tools/roborock-bridge`, untested |
+| `smarthq-bridge` | SmartHQ Hub (parent) | 18 (0.3.9) | `smarthq-bridge.c4z` | Uses `tools/smarthq-bridge`, untested |
 | `smarthq-appliance` | SmartHQ Appliance (child) | 6 (0.3.4) | `smarthq-appliance.c4z` | Oven, fridge, dishwasher and more, untested |
 | `smarthq-hood-light` | SmartHQ Hood Light (child) | 8 (0.3.5) | `smarthq-hood-light.c4z` | Light proxy, untested |
 | `jellyfin` | Media Server Now Playing (Jellyfin and Plex) | 7 (0.3.2) | `jellyfin.c4z` | Untested, Plex backend unverified |
 | `media-remote-bridge-untested` | Media Remote Bridge | 11 (0.4.4) | `MediaRemoteBridge.c4z` | For the phone and watch remote app, untested |
-| `shield-tv-bridge` | NVIDIA Shield TV | 35 (1.5.7) | `shield-tv-bridge.c4z` | Keys, app slots and now playing through `tools/shield-bridge` |
-| `unifi-controller` | UniFi PDU Controls (parent) | 25 (1.0.20) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
+| `shield-tv-bridge` | NVIDIA Shield TV | 37 (1.5.9) | `shield-tv-bridge.c4z` | Keys, app slots and now playing through `tools/shield-bridge` |
+| `unifi-controller` | UniFi PDU Controls (parent) | 27 (1.0.21) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
 | `unifi-outlet` | UniFi Outlet (child relay) | 10 (1.0.7) | `UniFi_Outlet.c4z` | One per outlet, untested |
 | `room-light-helper` | Room Light Helper | 15 (1.4.1) | `room-light-helper.c4z` | One per room, lux-based light control |
 | `litter-robot` | Litter-Robot 4 (LAN bridge) | 10 (1.0.7) | `litter-robot.c4z` | Cat visit counter, untested; uses `tools/litter-bridge` |
@@ -138,6 +138,8 @@ Controls an NVIDIA Shield TV through the HTTP/JSON bridge in `tools/shield-bridg
 - A `uibutton` proxy (5003) named "Shield Remote" that opens the phone remote web page `www/remote5.html`
 
 The bridge sends keys, sleep and wake over the Android TV Remote v2 protocol. It launches apps, reads the foreground app and reads now playing over ADB. See `tools/shield-bridge/README.md` for bridge setup and pairing.
+
+The driver sends Bridge Token to whatever Bridge URL says. Over `http://` anyone on the path can read it. With an `https://` URL the driver checks the certificate; this needs a TLS route to the whole bridge API. After that, set Require HTTPS to On (default Off), so the token is never sent over `http://`. Untested on hardware.
 
 ### UniFi PDU Controls (parent) and UniFi Outlet (child)
 

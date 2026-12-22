@@ -707,7 +707,7 @@ class Bridge:
         peer = writer.get_extra_info("peername")
         ip = peer[0] if peer else "?"
         allowed = self.cfg.get("allowed_clients") or []
-        if allowed and ip not in allowed:
+        if ip not in allowed:   # an empty list refuses everyone: clients control water
             log.warning("rejected client %s (not in allowed_clients)", ip)
             writer.close()
             return
@@ -735,6 +735,9 @@ class Bridge:
         server = await asyncio.start_server(
             self._handle_client, self.cfg["bind"], int(self.cfg["port"]), limit=MAX_LINE)
         log.info("listening on %s:%s", self.cfg["bind"], self.cfg["port"])
+        if not self.cfg.get("allowed_clients"):
+            log.warning("allowed_clients is empty: every client is refused. "
+                        "List the client IP addresses in the config.")
         async with server:
             await server.serve_forever()
 

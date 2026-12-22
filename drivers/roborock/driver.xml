@@ -5,8 +5,8 @@
 	<name>roborock</name>
 	<model>Roborock Vacuum (LAN Bridge)</model>
 	<created>11/12/2026 12:00 PM</created>
-	<modified>12/07/2026 03:05 AM</modified>
-	<version>24</version>
+	<modified>12/22/2026 11:20 AM</modified>
+	<version>25</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
 	<control>lua_gen</control>
@@ -266,6 +266,13 @@
 				<default>8788</default>
 			</property>
 			<property>
+				<name>Bridge Token</name>
+				<type>STRING</type>
+				<password>true</password>
+				<readonly>false</readonly>
+				<default></default>
+			</property>
+			<property>
 				<name>Poll Interval</name>
 				<type>RANGED_INTEGER</type>
 				<minimum>5</minimum>
@@ -335,7 +342,7 @@
 				<name>Driver Version</name>
 				<type>STRING</type>
 				<readonly>true</readonly>
-				<default>0.7.3</default>
+				<default>0.7.4</default>
 			</property>
 			<property>
 				<name>Bridge Version</name>

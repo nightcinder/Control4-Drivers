@@ -1,1 +1,2 @@
-gehomesdk==2026.8.0
+# Pinned: CI replaces the library with a stand-in and published image tags are not rebuilt, so check the bridge against a new version before moving the pin.
+gehomesdk==2026.12.0

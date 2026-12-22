@@ -7,6 +7,8 @@ serves a small HTTP JSON API on the LAN.
   python app.py login   one-time email-code login; writes DATA_FILE (mode 600)
   python app.py serve   HTTP API + poller (default)
 
+0.2.7: optional shared token (ROBOROCK_BRIDGE_TOKEN) on /state and /command;
+/command needs Content-Type application/json. 0.2.6 was a rebuild of 0.2.5.
 0.2.5: proactively renew the cloud MQTT session before its ~3 h silent timeout,
 restart on the first map refresh failure if MQTT is stuck, and log real exception text.
 0.2.4: log stdout state transitions (state, mode, error, room, progress/battery
@@ -18,6 +20,7 @@ the job has ended. /state also carries the cleaning mode, clean area, clean
 time and the device's own clean percent (when the vacuum reports one).
 """
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -26,12 +29,15 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.5"
+VERSION = "0.2.7"
 DATA_FILE = os.environ.get("ROBOROCK_DATA", "/data/roborock.json")
 # Saved fan / water / route codes waiting to be put back after a per-run mode job. Not secret.
 RESTORE_FILE = os.environ.get(
     "ROBOROCK_RESTORE", os.path.join(os.path.dirname(DATA_FILE) or ".", "mode_restore.json"))
 PORT = int(os.environ.get("PORT", "8788"))
+# Shared secret for /state and /command, sent as "Authorization: Bearer <token>". Empty = no check, so
+# a new image does not break callers that have no token yet. /health stays open for the healthchecks.
+TOKEN = os.environ.get("ROBOROCK_BRIDGE_TOKEN", "").strip()
 # Status poll cadence. Idle uses POLL_INTERVAL (floor 15 s). While the robot is cleaning or returning,
 # POLL_ACTIVE (default 5 s, floor 5 s) is used so the driver sees state changes quickly. Each poll is one
 # python-roborock status read; the library prefers the local LAN link, so this is not a cloud call per poll
@@ -779,10 +785,19 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _authorized(self):
+        if not TOKEN:
+            return True
+        got = self.headers.get("Authorization", "")
+        return hmac.compare_digest(got.encode("utf-8"), ("Bearer " + TOKEN).encode("utf-8"))
+
     def do_GET(self):
         if self.path == "/health":
             self._send(*health_payload())
         elif self.path == "/state":
+            if not self._authorized():
+                self._send(401, {"error": "unauthorized"})
+                return
             self._send(*state_payload())
         else:
             self._send(404, {"error": "not found"})
@@ -796,7 +811,15 @@ class Handler(BaseHTTPRequestHandler):
             if length > MAX_BODY:
                 self._send(413, {"error": "body too large"})
                 return
-            action, rooms, mode = parse_command(self.rfile.read(length))
+            raw = self.rfile.read(max(length, 0))  # read first, so a refusal reaches the caller
+            if not self._authorized():
+                self._send(401, {"error": "unauthorized"})
+                return
+            # A web page can send text/plain or form bodies cross-site without a preflight, not JSON.
+            if self.headers.get_content_type() != "application/json":
+                self._send(415, {"error": "Content-Type must be application/json"})
+                return
+            action, rooms, mode = parse_command(raw)
         except (ValueError, json.JSONDecodeError):
             self._send(400, {"error": "invalid command body"})
             return
@@ -829,6 +852,8 @@ def serve():
             log.info("a per-run mode restore is pending from before the restart")
     except (OSError, ValueError) as exc:
         log.warning("mode restore file not read: %s", type(exc).__name__)
+    if not TOKEN:
+        log.warning("ROBOROCK_BRIDGE_TOKEN is not set: any LAN device can read and command the vacuum")
     if saved is None:
         log.warning("not logged in; run 'python app.py login'. /health will return 503.")
     else:

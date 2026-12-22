@@ -5,8 +5,8 @@
 	<name>SmartHQ Hub</name>
 	<model>SmartHQ Hub (parent, read-only LAN bridge client)</model>
 	<created>11/12/2026 12:00 PM</created>
-	<modified>11/21/2026 01:04 PM</modified>
-	<version>17</version>
+	<modified>12/22/2026 11:20 AM</modified>
+	<version>18</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
 	<control>lua_gen</control>
@@ -81,6 +81,13 @@
 				<default>8789</default>
 			</property>
 			<property>
+				<name>Bridge Token</name>
+				<type>STRING</type>
+				<password>true</password>
+				<readonly>false</readonly>
+				<default></default>
+			</property>
+			<property>
 				<name>Poll Interval</name>
 				<type>RANGED_INTEGER</type>
 				<minimum>30</minimum>
@@ -125,7 +132,7 @@
 				<name>Driver Version</name>
 				<type>STRING</type>
 				<readonly>true</readonly>
-				<default>0.3.8</default>
+				<default>0.3.9</default>
 			</property>
 		</properties>
 	</config>
