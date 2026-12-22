@@ -1,6 +1,8 @@
 --[[
   Whisker Litter-Robot 4 cat visit counter via LAN HTTP bridge (Control4 DriverWorks, OS 3.4.x)
-  Version: 1.0.7  (UNTESTED on real Composer/Director)
+  Version: 1.0.8  (UNTESTED on real Composer/Director)
+  1.0.8: three ok=false answers in a row (cloud down, login rejected) count as unreachable too.
+         One or two do not: the bridge says ok=false until its first cloud read after a restart.
   1.0.7: ROBOT_STATUS reports unreachable when the bridge stops answering, so a
          dead device no longer looks alive to programming.
   1.0.4: descriptions show device name and parameter values in Composer programming.
@@ -12,7 +14,7 @@
   retried without firing the event again.
 ]]
 
-local DRIVER_VERSION = "1.0.7"
+local DRIVER_VERSION = "1.0.8"
 local DEFAULT_HOST = ""
 local DEFAULT_PORT = "8793"
 local DEFAULT_POLL = 15
@@ -20,6 +22,7 @@ local MIN_POLL = 5
 local RETRY_SECONDS = 30
 local COMMAND_RECHECK_SECONDS = 3
 local HTTP_TIMEOUT_SECONDS = 10
+local NOT_OK_LIMIT = 3          -- ok=false answers in a row that count as unreachable
 
 local EVT_VISIT = 1
 local EVT_THRESHOLD = 2
@@ -44,6 +47,7 @@ local state = {
   catInBox = false,
   drawerFull = false,
   unreachable = false,
+  notOk = 0,              -- ok=false answers in a row
   busy = false,
   pollTimer = nil,
   thresholdFired = false, -- event 2 has fired; waiting for a successful reset
@@ -156,8 +160,8 @@ end
 -- ============================================================================
 -- Status and threshold
 -- ============================================================================
-local function setUnreachable(reason)
-  setProp("Status", "Bridge unreachable")
+local function setUnreachable(reason, statusText)
+  setProp("Status", statusText or "Bridge unreachable")
   setProp("Last Error", tostring(reason))
   if not state.unreachable then
     state.unreachable = true
@@ -215,6 +219,8 @@ local function applyStatus(body)
     setProp("Status", "Bridge error")
     setProp("Last Error", err)
     logmsg("bridge not ok: " .. err)
+    state.notOk = state.notOk + 1
+    if state.notOk >= NOT_OK_LIMIT then setUnreachable(err, "Bridge error") end
     return
   end
 
@@ -240,6 +246,7 @@ local function applyStatus(body)
   state.catInBox = catInBox
   state.drawerFull = drawerFull
   state.unreachable = false
+  state.notOk = 0
 
   setProp("Status", "Connected")
   setProp("Last Error", "")
@@ -347,6 +354,7 @@ end
 function OnPropertyChanged(name)
   if name == "Bridge Host" or name == "Bridge Port" or name == "Poll Interval" then
     state.unreachable = false
+  state.notOk = 0
     schedule(1)
   end
 end

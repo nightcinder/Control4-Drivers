@@ -956,4 +956,13 @@ t.test("intellifire: an Off given while no IP address is set goes out once it is
   t.eq(fake.pilot, 0, "pilot out")
 end))
 
+t.test("intellifire: the timer table does not grow while polling", with_fake(1, function()
+  local function size() local n = 0; for _ in pairs(sim.env.g_timerMap) do n = n + 1 end; return n end
+  sim.advance(60000)
+  local before = size()
+  sim.advance(3600000)
+  t.ok(size() <= before + 2, "entries after 1 h: " .. size() .. ", before: " .. before)
+  t.ok(size() < 10, "only live timers are kept: " .. size())
+end))
+
 t.finish("intellifire")

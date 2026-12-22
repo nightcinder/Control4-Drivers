@@ -164,6 +164,59 @@ async def test_healthz_503_when_director_down():
         await client.close()
 
 
+class BrokenDirector(FakeDirector):
+    """Answers, but every read fails: with an error, or with a rejected token."""
+    error: Exception | None = None
+
+    def _check(self):
+        if BrokenDirector.error is not None:
+            raise BrokenDirector.error
+
+
+def _director_errors():
+    from pyControl4.error_handling import BadToken, C4Exception
+
+    return [C4Exception("server error"), ValueError("not JSON"), BadToken("rejected")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", range(3))
+async def test_healthz_503_while_every_read_fails(kind):
+    client, bridge = await make_client(login=False)
+    bridge._director_factory = BrokenDirector
+    BrokenDirector.error = _director_errors()[kind]
+    try:
+        await bridge.login()
+        assert (await client.get("/healthz")).status == 503, "a login alone does not prove that reads work"
+        assert (await client.get("/items", headers=AUTH)).status in (502, 503)
+        r = await client.get("/healthz")
+        assert r.status == 503 and (await r.json())["ok"] is False
+        BrokenDirector.error = None
+        assert (await client.get("/items", headers=AUTH)).status == 200
+        assert (await client.get("/healthz")).status == 200
+        BrokenDirector.error = _director_errors()[kind]
+        bridge._items_cache = None
+        await client.get("/items", headers=AUTH)
+        assert (await client.get("/healthz")).status == 503, "good before, failing now"
+    finally:
+        BrokenDirector.error = None
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_healthz_stays_ok_when_one_item_fails():
+    client, bridge = await make_client()
+    try:
+        async def bad(item_id):
+            raise ValueError("no such item")
+
+        bridge.director.get_item_variables = bad
+        assert (await client.get("/items/12345/variables", headers=AUTH)).status != 200
+        assert (await client.get("/healthz")).status == 200
+    finally:
+        await client.close()
+
+
 @pytest.mark.asyncio
 async def test_items_keeps_driver_without_proxy_and_filters():
     client, _ = await make_client()

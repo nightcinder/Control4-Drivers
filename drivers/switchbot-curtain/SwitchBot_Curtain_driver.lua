@@ -1,6 +1,8 @@
 --[[
   SwitchBot Curtain (child) driver for Control4 (OS 3.4.x)
-  Version: 2.1.7
+  Version: 2.1.8
+  Changelog 2.1.8: Low Battery fires once when the battery falls below the threshold, not on every status.
+    It can fire again after the battery has been at or above the threshold.
   Changelog 2.1.7: a poll sends STOPPED (and logs it) only when the level differs from the last one sent.
     Audit 2026-12-06: 502 of 521 remote log lines a day were STOPPED re-sending the same LEVEL on every
     status poll (twice per poll for a motor pair). The first status after load, a re-register (parent
@@ -28,7 +30,7 @@
                  SB_DEVICES {LIST}, SB_CONFIGURE {DEVICE, LIST}
 ]]
 
-local DRIVER_VERSION = "2.1.7"
+local DRIVER_VERSION = "2.1.8"
 local PROXY_BINDING = 5001
 local CLOUD_BINDING = 1
 local COMMAND_DEBOUNCE_MS = 800   -- rapid button presses collapse into the last one
@@ -46,6 +48,7 @@ local state = {
   followCount = 0,
   targetLevel = nil,   -- level the last command is heading to
   proxySetup = false,  -- SET_CAN_STOP / SET_HAS_LEVEL sent to the proxy
+  lowBattery = false,  -- Low Battery has fired; cleared at or above the threshold (2.1.8)
   sentLevel = nil,     -- LEVEL of the last STOPPED sent to the proxy; nil = send the next one (2.1.7)
   holdUntil = 0,       -- os.time() until which a non-matching idle status is treated as stale
   remoteTimer = nil,   -- self-rearming flush of the remote log (2.1.5)
@@ -332,7 +335,10 @@ local function handleStatus(body)
     local bat = clamp(math.floor(body.battery + 0.5), 0, 100)
     setProp("Battery", bat)
     local threshold = tonumber(prop("Low Battery Threshold")) or 20
-    if bat < threshold then
+    if bat >= threshold then
+      state.lowBattery = false
+    elseif not state.lowBattery then
+      state.lowBattery = true
       pcall(function() C4:FireEventByID(1) end)
     end
   end
