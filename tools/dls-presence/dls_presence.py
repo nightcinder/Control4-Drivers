@@ -34,6 +34,7 @@ Env:  PROM_URL (default http://localhost:9090)  PHONE_NAME (default <phone_name>
       NOTIFY_TO (e.g. idrac@mailrise.xyz; empty = no alerts)  NOTIFY_SMTP (default localhost:8025)  NOTIFY_FROM
       LIFE360_ALERT_AFTER_MIN (default 30: alert once Life360 has failed this long; repeats every 6 h, plus a recovery notice)
       FRESH_PORT (default 8733, 0 = off; the legacy instance keeps 8731)  FRESH_BIND (default 127.0.0.1)  ARRIVAL_TOKEN (required for /arrival and /state)
+      STATUS_REQUIRE_TOKEN (1 = /status and /status.json need ARRIVAL_TOKEN, as X-Arrival-Token or ?token=; default off)
       ESPHOME_PORT (6053)  ROBOT_URL (roborock-bridge, e.g. http://<host>:8788 or .../state; empty = no robot input)
       ROBOT_POLL_SEC (15)
       ROBOT_TOKEN (roborock-bridge ROBOROCK_BRIDGE_TOKEN; empty = no Authorization header)
@@ -86,6 +87,8 @@ FRESH_BIND = os.environ.get("FRESH_BIND", "127.0.0.1")
 # Arrival endpoint: an external trigger (Tailwind garage door close, phone shortcut) tells DLS 2 to force household
 # Home for 15 min (OR9). The hold covers the phone's slow Wi-Fi association after Android Auto.
 ARRIVAL_TOKEN = os.environ.get("ARRIVAL_TOKEN", "").strip()
+# "1" also requires ARRIVAL_TOKEN on GET /status and /status.json (household state and event log).
+STATUS_REQUIRE_TOKEN = os.environ.get("STATUS_REQUIRE_TOKEN", "").strip() == "1"
 _last_arrival = None  # epoch of the last accepted /arrival, for the status view only: DLS 2 owns the forced Home
 ALARM_MAX_BYTES = 4096
 ALARM_MAX_AWAY_MS = 365 * 24 * 3600 * 1000  # a time further than this from now is a broken report
@@ -586,6 +589,9 @@ class _FreshHandler(BaseHTTPRequestHandler):
                 self._json(403, {"ok": False, "error": "forbidden"})
                 return
             self._json(200, {"ok": True, "state": _last_state, "last_arrival": _last_arrival})
+            return
+        if STATUS_REQUIRE_TOKEN and path.rstrip("/") in ("/status", "/status.json") and not self._token_ok():
+            self._json(403, {"ok": False, "error": "forbidden"})
             return
         if path == "/status.json":
             self._json(200, _status_snapshot())
