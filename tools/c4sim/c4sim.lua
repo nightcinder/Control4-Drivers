@@ -919,6 +919,7 @@ function TcpClient:OnConnect(fn) self._on_connect = fn; return self end
 function TcpClient:OnRead(fn) self._on_read = fn; return self end
 function TcpClient:OnWrite(fn) self._on_write = fn; return self end
 function TcpClient:OnDisconnect(fn) self._on_disconnect = fn; return self end
+function TcpClient:OnError(fn) self._on_error = fn; return self end
 function TcpClient:Connect(host, port)
   self.host = host
   self.port = port
@@ -952,6 +953,12 @@ function TcpClient:sim_disconnect(errCode, errMsg)
   self.connected = false
   if type(self._on_disconnect) == "function" then
     xcall("TCP OnDisconnect", self._on_disconnect, self, errCode or 0, errMsg or "disconnected")
+  end
+end
+function TcpClient:sim_error(errCode, errMsg)
+  self.connected = false
+  if type(self._on_error) == "function" then
+    xcall("TCP OnError", self._on_error, self, errCode or 0, errMsg or "error")
   end
 end
 function C4:CreateTCPClient()
