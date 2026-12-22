@@ -1,1 +1,2 @@
-python-roborock
+# Pinned: CI replaces the library with a stand-in and published image tags are not rebuilt, so check the bridge against a new version before moving the pin.
+python-roborock==7.41.0

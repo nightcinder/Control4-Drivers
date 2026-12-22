@@ -1,6 +1,6 @@
 # smarthq-bridge 0.2.3
 
-LAN HTTP JSON API for GE SmartHQ appliances (Cafe, etc.), built on `gehomesdk`.
+LAN HTTP JSON API for GE SmartHQ appliances (Cafe, etc.), built on `gehomesdk` 2026.12.0.
 
 **Status: untested against real appliances.** ERD field names marked "unconfirmed" below were not verified on hardware.
 
