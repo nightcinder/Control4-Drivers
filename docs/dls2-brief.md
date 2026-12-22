@@ -894,19 +894,24 @@ house `wake` times do not change: curves, curtains and night logic keep them.
 3. never reported, or a report older than that: the fixed schedule (`days`,
    house `wake`, `hold_until`).
 
+A report's age is judged no later than the start of the ramp to its alarm. A
+ramp that began on a fresh report runs to its end, even if the report passes
+`max_age` on the way.
+
 For 1 and 2 the light holds until the alarm plus `hold`. Sums are done in UTC,
 so they are right on DST days. The ramp and hold are expected to fall on the
 alarm's own date (keep the window later than `ramp`).
 
 **Reports** arrive at `POST /alarm` (8.6). A report older than the last one is
-dropped. An alarm from an app not in `packages` does not replace a stored alarm
-still to come; if the stored one has passed, it means no alarm. Either way the
-report counts as fresh.
+dropped. The phone reports only its earliest alarm. So an alarm from an app not
+in `packages` leaves a later stored alarm in place, and means that a stored
+alarm due before it is gone (removed or past). Either way the report counts as
+fresh.
 
 **Fired.** From 2 minutes before a stored in-window alarm it has fired: a
 cancel or a move changes nothing. The first fired alarm of a day wins, so a
 snooze or a second alarm does nothing. An alarm with no later report (phone
-offline) is kept as fired too, unless its report was already too old.
+offline) is kept as fired too, unless its report was too old at the ramp start.
 
 **A change during a wake:**
 
@@ -978,10 +983,10 @@ record, feeds `home_if_occupied`, and is never commanded.
 
 `next_alarm_ms` and `package` may be `null` (no alarm set). Checked in this
 order: token (403); size, at most 4096 bytes with a valid `Content-Length`
-(413, 400); DLS 2 running (503); the JSON (400: a missing key, a wrong type, a
+(413, 400); DLS 2 running (503); a body that stops for 10 s (408); the JSON (400: a missing key, a wrong type, a
 time more than 1 year away, `sent_at_ms` more than 5 minutes ahead). Success is
 `{"ok": true, "next_alarm": <house local time or null>}`, echoing the report.
-One event and log line per change, not per heartbeat.
+One event and log line per change, not per heartbeat or for an older report.
 
 `/status.json` shows `wake_alarm: {next_alarm, reported_at, rooms}`; each room
 with `follow` has `source` (`alarm`, `fired`, `schedule`, `none`) and the

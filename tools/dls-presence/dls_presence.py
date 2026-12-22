@@ -88,7 +88,8 @@ _last_arrival = None  # epoch of the last accepted /arrival, for the status view
 ALARM_MAX_BYTES = 4096
 ALARM_MAX_AWAY_MS = 365 * 24 * 3600 * 1000  # a time further than this from now is a broken report
 ALARM_MAX_AHEAD_MS = 5 * 60 * 1000          # phone clock skew allowed on sent_at_ms
-_last_alarm = None  # (next_alarm_ms, package) of the last accepted /alarm: a heartbeat is not logged again
+_last_alarm = None  # (next_alarm_ms, package) of the newest accepted /alarm: a heartbeat is not logged again
+_last_alarm_sent = None  # its sent_at_ms: DLS 2 drops an older report, so that is not logged as the next alarm
 _alarm_lock = threading.Lock()
 _last_state = None
 _started = time.time()
@@ -549,6 +550,8 @@ def metrics_text():
 
 
 class _FreshHandler(BaseHTTPRequestHandler):
+    timeout = 10  # seconds without data: a client that drops off mid-request must not hold its thread for ever
+
     def _token_ok(self):
         if not ARRIVAL_TOKEN:
             return False
@@ -604,7 +607,7 @@ class _FreshHandler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def _post_alarm(self):
-        global _last_alarm
+        global _last_alarm, _last_alarm_sent
         if not self._token_ok():
             self._json(403, {"ok": False, "error": "forbidden"})
             return
@@ -623,6 +626,10 @@ class _FreshHandler(BaseHTTPRequestHandler):
             return
         try:
             next_ms, package, sent_ms = parse_alarm_report(self.rfile.read(n), int(time.time() * 1000))
+        except TimeoutError:
+            self.close_connection = True
+            self._json(408, {"ok": False, "error": "body not received in time"})
+            return
         except ValueError as exc:
             self._json(400, {"ok": False, "error": str(exc)})
             return
@@ -633,7 +640,10 @@ class _FreshHandler(BaseHTTPRequestHandler):
         dls2_submit(PhoneAlarmEvent(alarm_at, package, _utc_from_ms(sent_ms)))
         local = alarm_at.astimezone(DEFAULT_LOCATION.tz).isoformat() if alarm_at is not None else None
         with _alarm_lock:
-            changed, _last_alarm = (next_ms, package) != _last_alarm, (next_ms, package)
+            newest = _last_alarm_sent is None or sent_ms >= _last_alarm_sent
+            changed = newest and (next_ms, package) != _last_alarm
+            if newest:
+                _last_alarm, _last_alarm_sent = (next_ms, package), sent_ms
         if changed:
             app = "".join(c for c in (package or "none") if c.isprintable())[:100]  # one plain line
             print(time.strftime("%F %T"), f"phone alarm: next {local or 'none'} (package {app})", flush=True)

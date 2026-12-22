@@ -73,6 +73,13 @@ def follows_alarm(room: RoomConfig) -> bool:
     return room.wake is not None and room.wake.follow == "phone_alarm"
 
 
+def _alarm_known(house: HousePersistedState, alarm: datetime, now: datetime, config: HouseConfig) -> bool:
+    """Whether the report behind the stored alarm counts at `now`. It is judged no later than the start of the ramp to
+    that alarm (the longest ramp of the rooms that follow it), so a ramp begun on a fresh report runs to its end."""
+    ramps = [room.wake.ramp for room in config.rooms.values() if room.wake is not None and follows_alarm(room)]
+    return _report_fresh(house, min(_utc(now, config), _utc(alarm, config) - max(ramps, default=FIRED_LEAD)), config)
+
+
 def _schedule_hold_end(room: RoomConfig, day: date, config: HouseConfig) -> datetime:
     assert room.wake is not None
     return _utc(datetime.combine(day, room.wake.hold_until, tzinfo=config.location.tz), config)
@@ -83,25 +90,27 @@ def wake_time(
 ) -> WakeTime | None:
     """The room's wake on the local `day` as known at `now`; None when it has none.
 
-    A room that follows the phone alarm takes, in order: the alarm that already fired that day; with a fresh report,
-    the stored alarm if it is on that day and inside the window, else no wake; with no report or a stale one, the fixed
-    schedule. A room that does not follow takes the fixed schedule.
+    A room that follows the phone alarm takes, in order: the alarm that already fired that day; the stored alarm if it
+    is on that day, inside the window and its report was fresh when its ramp started; with a fresh report, no wake; with
+    no report or a stale one, the fixed schedule. A room that does not follow takes the fixed schedule.
     """
     wake = room.wake
     if wake is None:
         return None
     if follows_alarm(room) and config.phone_alarm is not None:
         house = state.house
-        source, alarm = None, house.alarm_fired_at
-        if alarm is not None and _local_day(alarm, config) == day:
-            source = "fired"
+        fired, stored = house.alarm_fired_at, house.alarm_at
+        source, alarm = None, None
+        if fired is not None and _local_day(fired, config) == day:
+            source, alarm = "fired", fired
+        elif (
+            stored is not None and _local_day(stored, config) == day and _in_window(stored, config)
+            and _alarm_known(house, stored, now, config)
+        ):
+            source, alarm = "alarm", stored
         elif _report_fresh(house, now, config):
-            alarm = house.alarm_at
-            if alarm is None or _local_day(alarm, config) != day or not _in_window(alarm, config):
-                return None
-            source = "alarm"
-        if source is not None:
-            assert alarm is not None
+            return None
+        if source is not None and alarm is not None:
             at = _utc(alarm, config)
             return WakeTime(source, at - wake.ramp, at, at + config.phone_alarm.hold)
     if day.weekday() not in wake.days:
@@ -140,12 +149,11 @@ def wake_withdrawn(
 def _latch(house: HousePersistedState, now: datetime, config: HouseConfig) -> None:
     """The stored alarm has fired when it is inside the window and `now` is at most 2 minutes before it, or later.
     The first fired alarm of a day wins: a snooze or a second alarm that day changes nothing. A report already stale
-    when its alarm fired counts for nothing: the schedule ran that morning and a late report must not replace it."""
+    when its ramp would start counts for nothing: the schedule ran that morning, and a late report must not replace it."""
     alarm = house.alarm_at
     if alarm is None or not _in_window(alarm, config):
         return
-    fires = _utc(alarm, config) - FIRED_LEAD
-    if _utc(now, config) < fires or not _report_fresh(house, fires, config):
+    if _utc(now, config) < _utc(alarm, config) - FIRED_LEAD or not _alarm_known(house, alarm, now, config):
         return
     if house.alarm_fired_at is not None and _local_day(house.alarm_fired_at, config) >= _local_day(alarm, config):
         return
@@ -170,8 +178,11 @@ def apply_alarm_report(
         return
     _latch(house, now, config)  # before the stored alarm is replaced
     if alarm_at is not None and package not in config.phone_alarm.packages:
-        # Another app's alarm does not replace a stored one still to come; a past one counts as no alarm.
-        if house.alarm_at is not None and _utc(house.alarm_at, config) <= _utc(now, config):
+        # The phone reports its earliest alarm. Another app's alarm hides a stored one that comes after it; a stored one
+        # that should come before it, or is past, is gone.
+        if house.alarm_at is not None and (
+            _utc(house.alarm_at, config) <= _utc(now, config) or _utc(alarm_at, config) > _utc(house.alarm_at, config)
+        ):
             house.alarm_at = None
     else:
         house.alarm_at = alarm_at

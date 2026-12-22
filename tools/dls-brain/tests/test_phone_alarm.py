@@ -270,6 +270,18 @@ def test_another_apps_alarm_keeps_a_stored_future_alarm_but_is_a_report(house_co
     assert state.house.alarm_at == at(MONDAY, 6) and state.house.alarm_reported_at == at(MONDAY, 1)
 
 
+@pytest.mark.parametrize("package", [OTHER, None])
+def test_another_apps_later_alarm_means_the_stored_one_is_gone(house_config, package):
+    """The phone reports its earliest alarm: with 09:00 first in line, the 06:00 one no longer exists."""
+    rig = asleep(house_config, MONDAY)
+    rig.alarm(at(MONDAY, 6))
+    rig.run(at(MONDAY, 4))
+    rig.alarm(at(MONDAY, 9), package)
+    since = rig.t
+    rig.run(at(MONDAY, 8))
+    assert rig.level == 0 and not rig.commands(since, "wake")
+
+
 def test_another_apps_alarm_after_the_stored_one_passed_means_no_alarm(house_config):
     state = _reported(house_config, at(MONDAY, 6), at(MONDAY, 0))
     apply_alarm_report(state.house, at(MONDAY, 9), OTHER, at(MONDAY, 6, 30), at(MONDAY, 6, 30), house_config)
@@ -305,6 +317,28 @@ def test_a_fired_alarm_outlasts_its_report(house_config):
     latch_fired_alarm(state.house, at(MONDAY, 5, 58), house_config)
     wake = _wake(house_config, state, MONDAY, at(MONDAY, 6, 30))
     assert (wake.source, wake.wake_at) == ("fired", at(MONDAY, 6))
+
+
+@pytest.mark.parametrize("expires_in_ramp", [timedelta(0), timedelta(minutes=10), timedelta(minutes=29)])
+@pytest.mark.parametrize("day", [SATURDAY, MONDAY])
+def test_a_report_that_ages_out_mid_ramp_does_not_end_the_wake(house_config, day, expires_in_ramp):
+    rig = asleep(house_config, day)
+    since = rig.t
+    made = at(day, 5, 30) + expires_in_ramp - timedelta(hours=36)
+    rig.step(PhoneAlarmEvent(at(day, 6), CLOCK, made))
+    rig.run(at(day, 6))
+    assert_full_ramp(rig, at(day, 6), since)
+    rig.alarm(None)  # the phone comes back after the alarm rang
+    rig.run(at(day, 6, 59))
+    assert rig.level == 15 and rig.brain.state.house.alarm_fired_at == at(day, 6)
+
+
+def test_a_report_stale_at_the_ramp_start_leaves_the_schedule(house_config):
+    rig = asleep(house_config, MONDAY)
+    since = rig.t
+    rig.step(PhoneAlarmEvent(at(MONDAY, 6), CLOCK, at(MONDAY, 5, 29) - timedelta(hours=36)))
+    rig.run(at(MONDAY, 6, 45))
+    assert_full_ramp(rig, at(MONDAY, 6, 45), since)
 
 
 def test_an_alarm_already_stale_when_it_fired_counts_for_nothing(house_config):

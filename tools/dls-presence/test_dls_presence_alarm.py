@@ -2,7 +2,9 @@
 
 import io
 import json
+import socket
 import sys
+import threading
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -36,6 +38,7 @@ class AlarmCases(unittest.TestCase):
             patch.object(dp, "_dls2", self.runtime),
             patch.object(dp, "ARRIVAL_TOKEN", TOKEN),
             patch.object(dp, "_last_alarm", None),
+            patch.object(dp, "_last_alarm_sent", None),
             patch.object(dp, "record", self.record),
             patch.object(dp.time, "time", return_value=NOW.timestamp()),
             patch("builtins.print", self.output),
@@ -116,9 +119,9 @@ class AlarmCases(unittest.TestCase):
     def test_one_event_per_change_not_per_heartbeat(self):
         self.post(body())
         self.post(body(sent_at_ms=NOW_MS + 1000))
-        self.post(body(next_alarm_ms=None, package=None))
-        self.post(body(next_alarm_ms=None, package=None))
-        self.post(body(package="com.example.\nnap"))
+        self.post(body(next_alarm_ms=None, package=None, sent_at_ms=NOW_MS + 2000))
+        self.post(body(next_alarm_ms=None, package=None, sent_at_ms=NOW_MS + 2000))
+        self.post(body(package="com.example.\nnap", sent_at_ms=NOW_MS + 3000))
         self.assertEqual(self.runtime.submit.call_count, 5)
         self.assertEqual(
             [call.kwargs["value"] for call in self.record.call_args_list],
@@ -128,6 +131,31 @@ class AlarmCases(unittest.TestCase):
         self.assertEqual(len(lines), 3)
         self.assertFalse([line for line in lines if "\n" in line or TOKEN in line])
         self.assertNotIn(TOKEN, str(self.record.call_args_list))
+
+    def test_an_older_report_is_not_logged_as_the_next_alarm(self):
+        self.post(body(next_alarm_ms=None, package=None))
+        self.post(body(sent_at_ms=NOW_MS - 1000))
+        self.assertEqual([call.kwargs["value"] for call in self.record.call_args_list], ["none"])
+        self.post(body(next_alarm_ms=None, package=None, sent_at_ms=NOW_MS + 1000))
+        self.assertEqual(self.record.call_count, 1)
+
+    def test_a_body_that_never_arrives_does_not_hold_the_thread(self):
+        server = dp.ThreadingHTTPServer(("127.0.0.1", 0), dp._FreshHandler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        request = f"POST /alarm HTTP/1.1\r\nX-Arrival-Token: {TOKEN}\r\nContent-Length: 50\r\n\r\n{{".encode()
+        with (
+            patch.object(dp._FreshHandler, "timeout", 0.2),
+            socket.create_connection(server.server_address, timeout=5) as client,
+        ):
+            client.sendall(request)
+            answer = b""
+            while chunk := client.recv(4096):  # ends when the server closes the connection
+                answer += chunk
+        self.assertIn(b" 408 ", answer.splitlines()[0])
+        self.runtime.submit.assert_not_called()
+        self.assertGreater(dp._FreshHandler.timeout, 0)
 
 
 class VisibilityCases(unittest.TestCase):
