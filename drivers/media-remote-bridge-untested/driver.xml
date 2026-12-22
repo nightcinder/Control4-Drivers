@@ -1,12 +1,12 @@
 <devicedata>
   <copyright>Copyright (c) 2026 - Custom / Unofficial Driver - Not affiliated with Control4</copyright>
-  <version>11</version>
+  <version>12</version>
   <manufacturer>Custom</manufacturer>
   <name>Media Remote Bridge</name>
   <model>Media Remote Bridge</model>
   <creator>Custom</creator>
   <created>11/01/2026 12:00 PM</created>
-  <modified>11/18/2026 09:51 PM</modified>
+  <modified>12/22/2026 04:03 PM</modified>
   <control>lua_gen</control>
   <controlmethod>other</controlmethod>
   <driver>DriverWorks</driver>
@@ -19,7 +19,7 @@
       <property>
         <name>Driver Version</name>
         <type>STRING</type>
-        <default>0.4.4</default>
+        <default>0.4.5</default>
         <readonly>true</readonly>
       </property>
       <property>
@@ -31,9 +31,28 @@
       <property>
         <name>Server Port</name>
         <type>RANGED_INTEGER</type>
-        <minimum>1</minimum>
+        <minimum>0</minimum>
         <maximum>65535</maximum>
         <default>8765</default>
+      </property>
+      <property>
+        <name>TLS Port</name>
+        <type>RANGED_INTEGER</type>
+        <minimum>0</minimum>
+        <maximum>65535</maximum>
+        <default>8767</default>
+      </property>
+      <property>
+        <name>TLS Status</name>
+        <type>STRING</type>
+        <default></default>
+        <readonly>true</readonly>
+      </property>
+      <property>
+        <name>TLS Fingerprint</name>
+        <type>STRING</type>
+        <default></default>
+        <readonly>true</readonly>
       </property>
       <property>
         <name>Server Token</name>
@@ -76,6 +95,7 @@
     <actions>
       <action><name>Log Status</name><command>LogStatus</command></action>
       <action><name>Restart Server</name><command>RestartServer</command></action>
+      <action><name>New TLS Certificate</name><command>NewTLSCertificate</command></action>
     </actions>
   </config>
 </devicedata>

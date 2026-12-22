@@ -801,22 +801,27 @@ LUA_SANDBOX_RULES = [
     ("debug.*", re.compile(r"\bdebug\s*\.")),
     ("package.*", re.compile(r"\bpackage\s*\.")),
 ]
+# Modules the controller itself provides. "openssl" is lua-openssl, from OS 3.4.1: snap-one/docs-driverworks-api,
+# source/includes/13.5_openssl/_0-Header.md. Its x509 and pkey parts are fields of that one module.
+BUILTIN_MODULES = {"openssl"}
 REQUIRE_MODULE_RE = re.compile(r"\brequire\s*\(?\s*['\"]([^'\"\n]+)['\"]")
 GLOBAL_FUNC_RE = re.compile(r"^\s*function\s+([A-Za-z_]\w*)\s*\(", re.M)
 C4_CALL_RE = re.compile(r"\bC4\s*[:.]\s*([A-Za-z_]\w*)")
 LUA_TIMER_RE = re.compile(
-    r"\bC4\s*[:.]\s*(?:SetTimer|AddTimer|CreateServer|CreateNetworkConnection|CreateTCPClient|NetConnect)\b")
+    r"\bC4\s*[:.]\s*(?:SetTimer|AddTimer|CreateServer|CreateTLSServer|CreateNetworkConnection|CreateTCPClient|NetConnect)\b")
 DESTROY_RE = re.compile(r"\bfunction\s+OnDriverDestroyed\s*\(|\bOnDriverDestroyed\s*=\s*function\b")
 ADD_TIMER_4ARG_RE = re.compile(r"\bC4\s*[:.]\s*AddTimer\s*\([^)\n]*,\s*(['\"])[^'\"\n]+\1\s*\)")
 ON_TIMER_EXPIRED_RE = re.compile(r"\bfunction\s+OnTimerExpired\s*\(|\bOnTimerExpired\s*=\s*function\b")
 NET_CLIENT_RE = re.compile(r"\bC4\s*[:.]\s*(?:CreateNetworkConnection|NetConnect)\b")
 NET_DISCONNECT_RE = re.compile(r"\bC4\s*[:.]\s*NetDisconnect\b")
-SERVER_CREATE_RE = re.compile(r"\bC4\s*[:.]\s*CreateServer\b")
+SERVER_CREATE_RE = re.compile(r"\bC4\s*[:.]\s*Create(?:TLS)?Server\b")
 SERVER_DESTROY_RE = re.compile(r"\bC4\s*[:.]\s*DestroyServer\b")
 # DriverWorks methods a driver may call. An unknown name warns; a near-miss of a known name fails as a typo.
+# CreateTLSServer is documented from OS 3.3.0: snap-one/docs-driverworks-api,
+# source/includes/33_server_sockets/_2.5-createtlsserver.md.
 KNOWN_C4_METHODS = {
     "AddDevice", "AddTimer", "AddVariable", "Base64Decode", "Base64Encode", "Bind", "CreateNetworkConnection",
-    "CreateServer", "CreateTCPClient", "DebugLog", "DestroyServer", "ErrorLog", "FireEvent", "FireEventByID",
+    "CreateServer", "CreateTCPClient", "CreateTLSServer", "DebugLog", "DestroyServer", "ErrorLog", "FireEvent", "FireEventByID",
     "GetBoundConsumerDevices", "GetBoundProviderDevice", "GetControllerNetworkAddress", "GetDeviceDisplayName",
     "GetDeviceID", "GetDeviceVariable", "GetDeviceVariables", "GetDevices", "GetDevicesByC4iName", "GetTime",
     "JsonDecode", "JsonEncode", "KillAllTimers", "KillTimer", "NetConnect", "NetDisconnect", "ParseXml",
@@ -853,8 +858,9 @@ def check_lua_sandbox(lua_rel, lua_text, fail):
     for lineno, line in enumerate(lua_no_comments(lua_text).splitlines(), 1):
         for m in REQUIRE_MODULE_RE.finditer(line):
             module = m.group(1)
-            if not module.startswith("drivers-common-public."):
-                fail("L007", f"{lua_rel}:{lineno} requires '{module}'; only drivers-common-public modules are available")
+            if module not in BUILTIN_MODULES and not module.startswith("drivers-common-public."):
+                fail("L007", f"{lua_rel}:{lineno} requires '{module}'; only drivers-common-public modules "
+                             "and openssl are available")
 
 
 def check_duplicate_functions(lua_rel, lua_text, fail):

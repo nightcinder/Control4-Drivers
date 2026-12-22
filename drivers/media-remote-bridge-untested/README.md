@@ -1,6 +1,6 @@
 # Media Remote Bridge
 
-Control4 driver (v0.4.4). It exposes a small HTTP/JSON API on the controller that sends room-level media commands to the Upstairs or Downstairs room, and accepts now-playing reports pushed by a Shield poller (`tools/shield_nowplaying.py`).
+Control4 driver (v0.4.5). It exposes a small HTTP/JSON API on the controller, over plain HTTP and over TLS, that sends room-level media commands to the Upstairs or Downstairs room, and accepts now-playing reports pushed by a Shield poller (`tools/shield_nowplaying.py`).
 
 ## Files
 
@@ -21,6 +21,17 @@ The build makes `MediaRemoteBridge.c4z` from `driver.xml` and `driver.lua`. `dri
 1. Set `Server Port` (default 8765) and `Server Token`.
 2. Set `Upstairs Device ID` and `Downstairs Device ID` to the room device IDs.
 3. Set `Active Room` and `Lock Room` as needed. Use `Log Mode` to turn on logging.
+4. Check `TLS Status`. Give the value of `TLS Fingerprint` to each client that uses the TLS port.
+
+## TLS
+
+Needs OS 3.4.1 or later. Untested on a controller: the simulator does not prove a TLS handshake.
+
+- The driver opens a second listener on `TLS Port` (default 8767) with `C4:CreateTLSServer`. It serves the same API with the same token as `Server Port`. Port 0 switches a listener off. The two ports must differ; if they are the same, only the plain listener runs.
+- On the first start the driver makes its own self-signed P-256 certificate, valid for 20 years. The certificate and its key are saved encrypted in the controller database. The key is never shown or logged.
+- `TLS Fingerprint` is the SHA-256 of the certificate, as `openssl x509 -fingerprint -sha256` shows it. A client must accept exactly this certificate and must check it before it sends the token. The certificate has no known issuer or host name, so the usual checks fail.
+- `New TLS Certificate` (action) replaces the certificate. Every client then refuses to connect until it has the new fingerprint.
+- `TLS Status` shows the reason for a TLS failure. The plain listener keeps running. If the saved certificate cannot be read, the driver does not replace it by itself: run `New TLS Certificate`.
 
 ## API
 
@@ -48,7 +59,7 @@ Reference files are on the user's machine under `c4ref\drivers\`.
 - Lifecycle entry points: `OnDriverInit`, `OnDriverLateInit`, `OnDriverDestroyed`, `OnPropertyChanged(strProperty)`, `ExecuteCommand(strCommand, tParams)` with actions arriving as `LUA_ACTION` plus `tParams.ACTION`. Source: `daylight-lighting-scheduler\Daylight_Lighting_Scheduler_driver.lua`.
 - Property access: `Properties["Name"]`. Property writes: `C4:UpdateProperty(name, value)`, which does not fire `OnPropertyChanged`. Source: DLS Lua; `yale-assure-lock-2\Yale_AssureLock2_driver.lua` (the comment on the auto-select `StartPolling` call).
 - Logging: a `LIST` property `Log Mode` (`Off`, `Print`, `Log`, `Print and Log`) gating `print(...)` and `C4:DebugLog(...)`. Source: `yale-assure-lock-2\Yale_AssureLock2_driver.lua`, `intellifire\IntelliFire_driver.xml`.
-- Server: `C4:CreateServer(port)` returns a handle. `OnServerDataIn(nHandle, strData, strClientAddress, nClientPort)` receives raw bytes. Replies use `C4:ServerSend(nHandle, data)` followed by `C4:ServerCloseClient(nHandle)`. Also `OnServerConnectionStatusChanged(nHandle, nPort, strStatus)` and `C4:DestroyServer()`. Source: DLS Lua. DLS speaks a raw line protocol, not HTTP.
+- Server: `C4:CreateServer(port, delimiter, useUDP, identifier)` and `C4:CreateTLSServer(...)` return `true`, or `false` and an error text (published DriverWorks API docs, `33_server_sockets`). `OnServerDataIn(nHandle, strData, strClientAddress, nClientPort)` receives raw bytes. Replies use `C4:ServerSend(nHandle, data)` followed by `C4:ServerCloseClient(nHandle)`. Also `OnServerConnectionStatusChanged(nHandle, nPort, strStatus)` and `C4:DestroyServer(port)`, which closes every port when it has no argument. Source: DLS Lua and the same docs. DLS speaks a raw line protocol, not HTTP.
 - Device addressing: devices are addressed by numeric ID from configuration, with `C4:SendToDevice(idDevice, idCommand, tParams)`. Source: DLS Lua. No reference enumerates devices by name.
 - Device variables: `C4:GetDeviceVariable(idDevice, idVariable)`. Source: DLS Lua.
 - Timers: `C4:SetTimer(ms, fn, repeating)` with `:Cancel()`. Source: `yale-assure-lock-2\Yale_AssureLock2_driver.lua`, `lifx-lan\LIFX_LAN_driver.lua`.
@@ -69,7 +80,7 @@ Now-playing:
 3. The source for now-playing. `C4:GetDeviceVariable` is confirmed, but no media-room variable ID is known. The stub returns `"unknown"`.
 
 Server:
-4. `C4:DestroyServer()` with no arguments (copied from DLS; not explained there).
+4. `C4:CreateTLSServer` on a real controller, and a plain and a TLS listener side by side.
 5. The status string sent to `OnServerConnectionStatusChanged` on client disconnect.
 6. Behavior when a client sends headers but never the body. No timeout is implemented.
 7. Whether the Director delivers a full request in one `OnServerDataIn` call or several. The buffering handles both, but the split behavior is unconfirmed.
@@ -87,7 +98,7 @@ Stale sessions. A TV app can stop publishing a media session while it keeps play
 
 Setup:
 
-1. Copy `tools/shield_nowplaying.example.json` to a local `tools/shield_nowplaying.json` and set `bridge_base_url` (controller address and `Server Port`). Set `adb` to the adb path. Replace the `REPLACE_...` host with the real IP, or delete that entry. Entries whose host starts with `REPLACE` are skipped.
+1. Copy `tools/shield_nowplaying.example.json` to a local `tools/shield_nowplaying.json` and set `bridge_base_url`. For TLS use `https://`, the controller address and `TLS Port`, and set `bridge_fingerprint` to the driver's `TLS Fingerprint` (colons and case do not matter). An `https` address without a fingerprint is a config error. The poller checks the certificate before it sends the request or the token, and it never falls back to `http`. For plain HTTP use `http://` and `Server Port`; the fingerprint is then not used. Set `adb` to the adb path. Replace the `REPLACE_...` host with the real IP, or delete that entry. Entries whose host starts with `REPLACE` are skipped.
 2. Set the bridge token in an environment variable named by `token_env` (default `MEDIA_BRIDGE_TOKEN`), or point `token_file` at a file that holds only the token. The token is never written to the config or the log.
 3. Enable ADB debugging on each Shield. Test with `--once`, which reads the device and prints the parsed state without posting.
 
@@ -110,8 +121,8 @@ Run it as a scheduled task or service on a machine that can reach both the Shiel
 
 ## Operational notes
 
-- Changing `Server Port` restarts the listener through `OnPropertyChanged`. Changing `Server Token` takes effect on the next request.
-- `Log Status` and `Restart Server` are Composer actions.
+- Changing `Server Port` or `TLS Port` restarts only that listener through `OnPropertyChanged`. Changing `Server Token` takes effect on the next request.
+- `Log Status`, `Restart Server` (both listeners) and `New TLS Certificate` are Composer actions.
 - Do not use a real token in source or in this repository. Set it in Composer.
 
 ## Driver XML notes

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# version 0.7 (2026-12-09): ignore a stale media session from an app that is not in front
+# version 0.8 (2026-12-22): https to the bridge with a pinned certificate (bridge_fingerprint)
 """Push Shield now-playing state to the Media Remote Bridge driver.
 
 Every poll interval, for each configured Shield, this runs
@@ -15,6 +15,10 @@ Control4 active room; otherwise the room of the phone (UniFi AP, read from Prome
 Switches only after the desired room has been stable for stable_cycles polls, and never while the
 driver is locked. See room_auto_cycle().
 
+bridge_fingerprint (needed when bridge_base_url is https): the SHA-256 fingerprint of the driver's
+certificate, from its TLS Fingerprint property. The certificate is checked before the request and the
+token are sent; any other certificate is refused. There is no fallback to http.
+
 Standard library only. The token is read from an environment variable (or a
 file) named in the config; it is never stored in the config or logged.
 
@@ -29,10 +33,13 @@ from files named in the config and are never printed or logged.
 """
 
 import argparse
+import hashlib
+import http.client
 import json
 import os
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -86,7 +93,67 @@ def load_config(path):
     cfg.setdefault("token_file", "")
     cfg.setdefault("poll_seconds", 4)
     cfg.setdefault("heartbeat_seconds", 20)
+    if is_https(cfg["bridge_base_url"]):
+        parse_fingerprint(cfg.get("bridge_fingerprint"))  # a bad one stops the start, not every poll
     return cfg
+
+
+def is_https(url):
+    return urllib.parse.urlsplit(url).scheme == "https"
+
+
+def parse_fingerprint(text):
+    """The 64 lower-case hex digits of a SHA-256 fingerprint, given with or without colons in any case."""
+    digits = str(text or "").replace(":", "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", digits):
+        raise ValueError("bridge_base_url is https, so bridge_fingerprint must hold the driver's "
+                         "TLS Fingerprint (SHA-256, 64 hex digits)")
+    return digits
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Refuses every certificate except the pinned one, before any request bytes are sent."""
+
+    def __init__(self, host, pin, **kwargs):
+        super().__init__(host, **kwargs)
+        self.pin = pin
+
+    def connect(self):
+        super().connect()
+        cert = self.sock.getpeercert(binary_form=True)
+        if hashlib.sha256(cert or b"").hexdigest() != self.pin:
+            self.close()
+            raise ssl.SSLError("certificate changed: it does not match bridge_fingerprint")
+
+
+class PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pin):
+        super().__init__()
+        self.pin = pin
+
+    def https_open(self, req):
+        # The pin replaces the name, issuer and date checks: the driver's certificate is self-signed.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        return self.do_open(lambda host, **kw: PinnedHTTPSConnection(host, self.pin, context=context, **kw), req)
+
+
+def bridge_request(cfg, token, method, path, query):
+    """Send one request to the bridge driver and return (HTTP status, body bytes). All bridge calls use this.
+
+    Raises urllib.error.HTTPError for an error status, and URLError or OSError when the bridge is not
+    reachable or shows the wrong certificate."""
+    url = cfg["bridge_base_url"].rstrip("/") + path + ("?" + query if query else "")
+    req = urllib.request.Request(url, data=b"" if method == "POST" else None, method=method,
+                                 headers={"Authorization": "Bearer " + token})
+    if is_https(url):
+        opener = urllib.request.build_opener(PinnedHTTPSHandler(parse_fingerprint(cfg.get("bridge_fingerprint"))))
+    else:
+        opener = urllib.request.build_opener()
+    with opener.open(req, timeout=5) as resp:
+        return resp.status, resp.read()
 
 
 def load_token(cfg):
@@ -439,14 +506,10 @@ def describe(info):
     return "%s on %s%s" % (state, info["app"] or "unknown app", (": " + text) if text else "")
 
 
-def post_state(base, token, room, info):
-    url = base.rstrip("/") + "/v1/nowplaying?" + build_query(room, info)
-    req = urllib.request.Request(url, data=b"", method="POST",
-                                 headers={"Authorization": "Bearer " + token})
+def post_state(cfg, token, room, info):
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            resp.read()
-            return resp.status == 200
+        status, _ = bridge_request(cfg, token, "POST", "/v1/nowplaying", build_query(room, info))
+        return status == 200
     except urllib.error.HTTPError as e:
         log("%s: bridge returned HTTP %d" % (room, e.code))
     except (urllib.error.URLError, OSError) as e:
@@ -570,13 +633,8 @@ def auto_apply(auto, desired, get_status, set_room):
 
 
 def bridge_call(cfg, token, method, path, query=None):
-    url = cfg["bridge_base_url"].rstrip("/") + path
-    if query:
-        url += "?" + urllib.parse.urlencode(query)
-    req = urllib.request.Request(url, data=b"" if method == "POST" else None, method=method,
-                                 headers={"Authorization": "Bearer " + token})
-    with urllib.request.urlopen(req, timeout=5) as resp:
-        body = resp.read().decode("utf-8", "replace")
+    _, raw = bridge_request(cfg, token, method, path, urllib.parse.urlencode(query or {}))
+    body = raw.decode("utf-8", "replace")
     return json.loads(body) if body.strip() else {}
 
 
@@ -792,7 +850,6 @@ def room_report(slot, now, live, get_foreground):
 
 def poll_once(cfg, token, state):
     adb = cfg["adb"]
-    base = cfg["bridge_base_url"]
     heartbeat = float(cfg["heartbeat_seconds"])
     infos = {}
     for sh in cfg["shields"]:
@@ -828,7 +885,7 @@ def poll_once(cfg, token, state):
         prev = state.get(room)
         if prev is not None and prev["payload"] == payload and now - prev["sent"] < heartbeat:
             continue
-        if post_state(base, token, room, info):
+        if post_state(cfg, token, room, info):
             if prev is None or prev["payload"] != payload:
                 log("%s: %s" % (room, describe(info)))
             state[room] = {"payload": payload, "sent": now}

@@ -28,7 +28,7 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 | `smarthq-appliance` | SmartHQ Appliance (child) | 7 (0.3.5) | `smarthq-appliance.c4z` | Oven, fridge, dishwasher and more, untested |
 | `smarthq-hood-light` | SmartHQ Hood Light (child) | 9 (0.3.6) | `smarthq-hood-light.c4z` | Light proxy, untested |
 | `jellyfin` | Media Server Now Playing (Jellyfin and Plex) | 8 (0.3.3) | `jellyfin.c4z` | Untested, Plex backend unverified |
-| `media-remote-bridge-untested` | Media Remote Bridge | 11 (0.4.4) | `MediaRemoteBridge.c4z` | For the phone and watch remote app, untested |
+| `media-remote-bridge-untested` | Media Remote Bridge | 12 (0.4.5) | `MediaRemoteBridge.c4z` | For the phone and watch remote app, untested |
 | `shield-tv-bridge` | NVIDIA Shield TV | 37 (1.5.9) | `shield-tv-bridge.c4z` | Keys, app slots and now playing through `tools/shield-bridge` |
 | `unifi-controller` | UniFi PDU Controls (parent) | 27 (1.0.21) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
 | `unifi-outlet` | UniFi Outlet (child relay) | 10 (1.0.7) | `UniFi_Outlet.c4z` | One per outlet, untested |
@@ -127,7 +127,7 @@ One driver for Jellyfin or Plex, or both, each on its own poll timer. It finds t
 
 ### Media Remote Bridge
 
-Exposes a small HTTP/JSON API on the controller. The API sends room-level media commands to the Upstairs or Downstairs room, and it accepts now-playing reports pushed by a Shield poller. It is the Control4 end of the phone and watch remote app (separate repo, `nightcinder/c4-media-remote`). Untested. See its own README.
+Exposes a small HTTP/JSON API on the controller, over plain HTTP and over TLS with its own certificate. The API sends room-level media commands to the Upstairs or Downstairs room, and it accepts now-playing reports pushed by a Shield poller. It is the Control4 end of the phone and watch remote app (separate repo, `nightcinder/c4-media-remote`). Untested. See its own README.
 
 ### Shield TV Bridge
 

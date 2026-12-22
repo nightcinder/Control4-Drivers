@@ -178,6 +178,11 @@ class LuaSandboxTests(unittest.TestCase):
         self.assertEqual(self.fails("require('drivers-common-public.global.url')"), [])
         self.assertEqual(self.fails("local s = \"io.open\" -- os.execute"), [])
 
+    def test_only_the_openssl_module_itself_is_builtin(self):
+        self.assertEqual(self.fails("local o = require('openssl')"), [])
+        self.assertTrue(self.fails("require('openssl.x509')"))
+        self.assertTrue(self.fails("require('ssl')"))
+
 
 class DuplicateFunctionTests(unittest.TestCase):
     def fails(self, text):
@@ -210,6 +215,11 @@ class C4MethodTests(unittest.TestCase):
         fails, warns = self.run_check("C4:Frobnicate()")
         self.assertEqual(fails, [])
         self.assertIn("not in the known DriverWorks method list", warns[0])
+
+    def test_tls_server_is_known_and_a_typo_of_it_fails(self):
+        self.assertEqual(self.run_check('C4:CreateTLSServer(8767, "")'), ([], []))
+        fails, _ = self.run_check('C4:CreateTLSSever(8767, "")')
+        self.assertIn("did you mean C4:CreateTLSServer", fails[0])
 
     def test_known_method_passes(self):
         self.assertEqual(self.run_check('C4:UpdateProperty("X", 1)\nC4:url()'), ([], []))

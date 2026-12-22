@@ -98,6 +98,7 @@ function sim.reset(deviceId)
   sim.dvars = {}
   sim.devvars = {}
   sim.persist = {}
+  sim.persist_encrypted = {}      -- key -> true when it was saved with the encrypted flag
   sim._store = {}
   sim.prop_types = {}
   sim.xml_names = {}
@@ -108,7 +109,7 @@ function sim.reset(deviceId)
   sim._http_pending = {}          -- requests waiting for the next advance
   sim.http_timeouts = {}
   sim.net = { sent = {}, connects = {}, disconnects = {}, connections = {}, servers = {},
-    server_sent = {}, server_closed = {} }
+    server_args = {}, server_sent = {}, server_closed = {} }
   sim.tcp_clients = {}
   sim.display_names = {}
   sim.ui = {}
@@ -116,6 +117,8 @@ function sim.reset(deviceId)
   -- Drop common-library stubs so the next driver gets fresh ones and their warnings.
   for _, n in ipairs(sim._stub_loaded or {}) do package.loaded[n] = nil end
   sim._stub_loaded = {}
+  package.loaded["openssl"] = nil
+  sim.no_openssl = false          -- true: require("openssl") fails, as before OS 3.4.1
   sim.Properties = make_proxy()
   _G.Properties = sim.Properties
 end
@@ -506,12 +509,15 @@ function C4:ErrorLog(...)
   sim.logs[#sim.logs + 1] = "error: " .. join_args(...)
 end
 
-function C4:PersistGetValue(key)
+-- The real call decrypts only when the encrypted argument is true. Without it the stub gives unusable text.
+function C4:PersistGetValue(key, encrypted)
+  if sim.persist_encrypted[key] and not encrypted then return "(encrypted)" end
   return sim.persist[key]
 end
 
-function C4:PersistSetValue(key, value)
+function C4:PersistSetValue(key, value, encrypted)
   sim.persist[key] = value
+  sim.persist_encrypted[key] = encrypted and true or nil
 end
 
 -- Any other C4:Name call is a no-op that records a warning.
@@ -892,8 +898,18 @@ end
 function NetDisconnect(binding, port)
   sim.net.disconnects[#sim.net.disconnects + 1] = { binding = binding, port = port }
 end
-function CreateServer(port, protocol)
-  sim.net.servers[port] = protocol or "tcp"
+function CreateServer(port, delimiter, useUDP, identifier)
+  sim.net.servers[port] = useUDP and "udp" or "tcp"
+  sim.net.server_args[port] = { delimiter = delimiter, useUDP = useUDP, identifier = identifier }
+  return true
+end
+-- Arguments as published: snap-one/docs-driverworks-api, 33_server_sockets/_2.5-createtlsserver.md. No real TLS.
+function CreateTLSServer(port, delimiter, options, verifyMode, cipherList, certificate, privateKey, password, chain,
+    identifier)
+  sim.net.servers[port] = "tls"
+  sim.net.server_args[port] = { delimiter = delimiter, options = options, verifyMode = verifyMode,
+    cipherList = cipherList, certificate = certificate, privateKey = privateKey, password = password, chain = chain,
+    identifier = identifier }
   return true
 end
 function DestroyServer(port)
@@ -1024,6 +1040,54 @@ do
   end)
 end
 
+-- ---- lua-openssl (on the controller from OS 3.4.1): only the calls that make a self-signed certificate ----
+-- No cryptography. Each certificate carries a number, and its digest is 32 bytes of that number.
+do
+  local serial = 0
+  local function pem(kind, body)
+    return "-----BEGIN " .. kind .. "-----\n" .. body .. "\n-----END " .. kind .. "-----\n"
+  end
+  local function cert_object(n)
+    return {
+      digest = function(_, alg) return alg == "sha256" and string.rep(string.char(n % 256), 32) or nil end,
+      export = function(_, format) return format == "pem" and pem("CERTIFICATE", "sim-cert-" .. n) or nil end,
+    }
+  end
+  package.preload["openssl"] = function()
+    if sim.no_openssl then error("module 'openssl' not found", 0) end
+    return {
+      pkey = {
+        new = function(alg, curve, ...)
+          if alg ~= "ec" or curve ~= "prime256v1" or select("#", ...) > 0 then
+            return nil, "sim openssl: only a named P-256 key is supported"
+          end
+          serial = serial + 1
+          local n = serial
+          return { serial = n, export = function(_, format)
+            return format == "pem" and pem("PRIVATE KEY", "sim-key-" .. n) or nil
+          end }
+        end,
+      },
+      x509 = {
+        name = { new = function(parts) return { parts = parts } end },
+        req = {
+          new = function(name, key)
+            return { to_x509 = function(_, signer, days)
+              if signer ~= key or type(days) ~= "number" then return nil, "sim openssl: bad to_x509 arguments" end
+              return cert_object(key.serial)
+            end }
+          end,
+        },
+        read = function(text)
+          local n = tostring(text):match("sim%-cert%-(%d+)")
+          if not n then return nil, "sim openssl: not a certificate" end
+          return cert_object(tonumber(n))
+        end,
+      },
+    }
+  end
+end
+
 -- drivers-common-public/global/timer.lua installs CancelTimer as a global.
 if _G.CancelTimer == nil then
   _G.CancelTimer = function() return true end
@@ -1033,7 +1097,7 @@ end
 do
   local names = { "JsonEncode", "JsonDecode", "Base64Encode", "Base64Decode", "urlGet", "urlPost", "urlPut", "urlDo",
     "urlSetTimeout", "urlGetCookies", "CreateNetworkConnection", "NetConnect", "SendToNetwork", "NetDisconnect", "CreateServer",
-    "DestroyServer", "SendDataToUI", "UpdatePropertyList", "GetControllerNetworkAddress" }
+    "CreateTLSServer", "DestroyServer", "SendDataToUI", "UpdatePropertyList", "GetControllerNetworkAddress" }
   for _, n in ipairs(names) do
     local fn = _G[n]
     C4[n] = function(_, ...) return fn(...) end

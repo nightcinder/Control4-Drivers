@@ -76,7 +76,12 @@ Logs: `sim.sent`, `sim.props`, `sim.events`, `sim.logs`, `sim.errors`, `sim.warn
 - urlGet/urlPost/urlDo/urlSetTimeout: each request goes into `sim.http`. Answers come from `sim.queue_http`
   (Lua pattern on URL) and are delivered on `advance()`. Callback is `(context, data, code, headers, err)`.
   An unqueued request gets code 0 and a warning.
-- CreateNetworkConnection/NetConnect/SendToNetwork/NetDisconnect/CreateServer/DestroyServer: recorded in `sim.net`.
+- CreateNetworkConnection/NetConnect/SendToNetwork/NetDisconnect/CreateServer/CreateTLSServer/DestroyServer: recorded in `sim.net`.
+  `sim.net.servers[port]` is `tcp`, `udp` or `tls`, and `sim.net.server_args[port]` holds the other arguments.
+- PersistSetValue records its encrypted flag in `sim.persist_encrypted`. A value saved encrypted and read without the
+  flag comes back as unusable text.
+- `require("openssl")`: only the calls that make a self-signed certificate, with no real cryptography.
+  `sim.no_openssl = true` (in `opts.before`) makes the require fail, as on an OS before 3.4.1.
 - SendDataToUI, UpdatePropertyList (recorded), GetControllerNetworkAddress (returns `127.0.0.1`).
 - Each of these works as `C4:Name(...)` and as a global.
 - `os.time()` and `os.date()` in a driver follow the simulated clock (2026-01-01 UTC plus `advance` time); `os.date`
@@ -89,6 +94,7 @@ Logs: `sim.sent`, `sim.props`, `sim.events`, `sim.logs`, `sim.errors`, `sim.warn
 ## Known limits
 
 - Logic only: no Composer wiring, bindings, or device behaviour.
+- No TLS: `CreateTLSServer` records its arguments. It does not prove a handshake.
 - Control4's Lua runtime is Lua 5.1. Code targets 5.1 and 5.4; the tests run under 5.4, and `check_c4z.py` compiles every driver with `luac5.1` when it is installed (CI installs it).
 - Url and network argument orders follow the usual DriverWorks layout. Check the SDK before relying on exact signatures.
 - driver.xml is the sibling file unless `opts.xml` is given.

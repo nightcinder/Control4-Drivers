@@ -1,6 +1,7 @@
 {
   "adb": "C:\\Users\\<user>\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe",
-  "bridge_base_url": "http://CONTROLLER_IP:8765",
+  "bridge_base_url": "https://CONTROLLER_IP:8767",
+  "bridge_fingerprint": "TLS_FINGERPRINT_PROPERTY_OF_THE_DRIVER",
   "token_env": "MEDIA_BRIDGE_TOKEN",
   "token_file": "",
   "poll_seconds": 4,

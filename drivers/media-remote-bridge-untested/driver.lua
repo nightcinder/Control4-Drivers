@@ -1,17 +1,21 @@
--- Media Remote Bridge - Control4 driver v0.4.1
+-- Media Remote Bridge - Control4 driver v0.4.5
 -- Listener and dispatch follow Daylight_Lighting_Scheduler_driver.lua (C4:CreateServer,
 -- OnServerDataIn, C4:ServerSend, C4:ServerCloseClient). The HTTP request parsing on top of
 -- the raw TCP stream is NOT from a reference driver: DLS speaks a plain line protocol.
 -- Anything not confirmed by a reference is marked TODO(verify). See README.md.
 
-VERSION = "0.4.4"
+VERSION = "0.4.5"
 
 local LOG_PREFIX = "[MediaRemoteBridge " .. VERSION .. "] "
 local ROOM_NAMES = { "Upstairs", "Downstairs" }
 local DEFAULT_PORT = 8765
+local DEFAULT_TLS_PORT = 8767
+local TLS_PERSIST_NAME = "TLS Identity"   -- certificate PEM followed by private key PEM, stored encrypted
+local TLS_CERT_DAYS = 7300                -- 20 years; clients pin the certificate and ignore the date
 local MAX_REQUEST_BYTES = 16384
 
-local serverHandle = nil
+local listening = {}            -- "plain" / "tls" -> port of the running listener
+local tlsIdentity = nil         -- { cert, key, fingerprint }; the key is never logged or shown
 local clients = {}              -- nHandle -> request bytes received so far
 
 ---------------------------------------------------------------------------
@@ -26,6 +30,11 @@ end
 
 local function setStatus(s)
     pcall(function() C4:UpdateProperty("Status", s) end)
+end
+
+local function setTlsStatus(s)
+    pcall(function() C4:UpdateProperty("TLS Status", s) end)
+    LOG("TLS: " .. s)
 end
 
 ---------------------------------------------------------------------------
@@ -489,33 +498,151 @@ function OnServerConnectionStatusChanged(nHandle, nPort, strStatus)
     end
 end
 
-local function stopServer()
-    -- DLS calls C4:DestroyServer() with no arguments. TODO(verify) that this is correct.
-    -- Always called, even if serverHandle looks empty: CreateServer's return value is unverified,
-    -- and a restart or port change must never leave the old listener bound.
-    pcall(function() C4:DestroyServer() end)
-    serverHandle = nil
-    clients = {}
+---------------------------------------------------------------------------
+-- TLS certificate (lua-openssl, OS 3.4.1 and later)
+---------------------------------------------------------------------------
+-- Error text for a property or the log. A library error may quote its input, so PEM text is cut off.
+local function errText(err)
+    local s = tostring(err):gsub("%-%-%-%-%-BEGIN.*", "(PEM removed)")
+    return sanitizeText(s, MAX_TEXT_CHARS)
 end
 
-local function startServer()
-    stopServer()
+-- SHA-256 of the DER certificate, written as "openssl x509 -fingerprint -sha256" does.
+local function certFingerprint(cert)
+    local digest = assert(cert:digest("sha256"))
+    assert(#digest == 32, "unexpected certificate digest")
+    local hex = digest:gsub(".", function(c) return string.format("%02X:", c:byte()) end)
+    return hex:sub(1, -2)
+end
+
+-- Returns the saved identity, or nil if none was ever saved. Raises if the saved one is unusable:
+-- a new certificate breaks every client that pinned the old one, so only the action may replace it.
+local function loadTlsIdentity()
+    local saved = C4:PersistGetValue(TLS_PERSIST_NAME, true)
+    if saved == nil or saved == "" then return nil end
+    local certPem, keyPem = tostring(saved):match(
+        "^(%-%-%-%-%-BEGIN CERTIFICATE%-%-%-%-%-.-%-%-%-%-%-END CERTIFICATE%-%-%-%-%-%s*)(%-%-%-%-%-BEGIN .+)$")
+    if not certPem then error("saved certificate is damaged; run New TLS Certificate", 0) end
+    local cert = assert(require("openssl").x509.read(certPem, "pem"))
+    return { cert = certPem, key = keyPem, fingerprint = certFingerprint(cert) }
+end
+
+-- Makes and saves a self-signed P-256 certificate. Raises on any failure. The curve is given by
+-- name only: the published example adds 'explicit' curve parameters, which TLS clients may refuse.
+local function createTlsIdentity()
+    local openssl = require("openssl")
+    local key = assert(openssl.pkey.new("ec", "prime256v1"))
+    local name = assert(openssl.x509.name.new({ { CN = "Media Remote Bridge" } }))
+    local req = assert(openssl.x509.req.new(name, key))
+    local cert = assert(req:to_x509(key, TLS_CERT_DAYS))
+    local identity = {
+        cert = assert(cert:export("pem")),
+        key = assert(key:export("pem")),
+        fingerprint = certFingerprint(cert),
+    }
+    C4:PersistSetValue(TLS_PERSIST_NAME, identity.cert .. identity.key, true)
+    return identity
+end
+
+local function setTlsIdentity(identity)
+    tlsIdentity = identity
+    pcall(function() C4:UpdateProperty("TLS Fingerprint", identity and identity.fingerprint or "") end)
+end
+
+---------------------------------------------------------------------------
+-- Listeners: "plain" (Server Port) and "tls" (TLS Port). Both feed OnServerDataIn.
+---------------------------------------------------------------------------
+local function stopListener(id)
+    local port = listening[id]
+    listening[id] = nil
+    if port then pcall(function() C4:DestroyServer(port) end) end
+end
+
+-- create() calls the C4 function, which returns true, or false and an error text.
+-- Returns true, or false and the error text.
+local function startListener(id, port, create)
+    local ok, ret, err = pcall(create)
+    if ok and ret ~= false then
+        listening[id] = port
+        return true
+    end
+    return false, errText(ok and err or ret)
+end
+
+local function startPlain()
+    stopListener("plain")
     local port = tonumber(Properties["Server Port"]) or DEFAULT_PORT
     if port <= 0 then
         setStatus("Server disabled (port 0)")
         return
     end
-    -- Same call DLS uses. Success is judged by the call not raising; the return value
-    -- (the server handle) is unverified and may legitimately be nil.
-    local ok, handle = pcall(function() return C4:CreateServer(port) end)
+    -- Both properties on one port: the plain listener wins and startTls reports it.
+    if listening.tls == port then stopListener("tls") end
+    local ok, err = startListener("plain", port, function()
+        return C4:CreateServer(port, "", false, "plain")
+    end)
     if not ok then
-        LOG("could not start server on port " .. tostring(port) .. ": " .. tostring(handle))
-        setStatus("Server failed on port " .. tostring(port))
+        LOG("could not start server on port " .. tostring(port) .. ": " .. err)
+        setStatus("Server failed on port " .. tostring(port) .. ": " .. err)
         return
     end
-    serverHandle = handle
     setStatus("Listening on port " .. tostring(port))
     LOG("listening on port " .. tostring(port))
+end
+
+-- Every failure here ends in TLS Status and leaves the plain listener alone.
+local function startTls()
+    stopListener("tls")
+    local port = tonumber(Properties["TLS Port"]) or DEFAULT_TLS_PORT
+    if port <= 0 then
+        setTlsStatus("Off (port 0)")
+        return
+    end
+    if port == listening.plain then
+        setTlsStatus("Off: TLS Port is the same as Server Port")
+        return
+    end
+    if not tlsIdentity then
+        local ok, res = pcall(function() return loadTlsIdentity() or createTlsIdentity() end)
+        setTlsIdentity(ok and res or nil)
+        if not ok then
+            setTlsStatus("Failed, no certificate: " .. errText(res))
+            return
+        end
+    end
+    -- Options 0: the documented default, TLS 1.2 and later. Verify mode 1 (SSL_VERIFY_NONE): do not
+    -- ask the client for a certificate; 0 would.
+    local ok, err = startListener("tls", port, function()
+        return C4:CreateTLSServer(port, "", 0, 1, "", tlsIdentity.cert, tlsIdentity.key, "", "", "tls")
+    end)
+    if ok then
+        setTlsStatus("Listening on port " .. tostring(port))
+    else
+        setTlsStatus("Failed on port " .. tostring(port) .. ": " .. err)
+    end
+end
+
+local function newTlsCertificate()
+    local ok, res = pcall(createTlsIdentity)
+    if not ok then
+        setTlsStatus("New certificate failed, nothing changed: " .. errText(res))
+        return
+    end
+    setTlsIdentity(res)
+    startTls()
+end
+
+local function stopServer()
+    -- No argument: closes every port, so a restart can never leave an old listener bound.
+    pcall(function() C4:DestroyServer() end)
+    listening = {}
+    clients = {}
+end
+
+local function startServer()
+    stopServer()
+    startPlain()
+    startTls()
 end
 
 ---------------------------------------------------------------------------
@@ -526,7 +653,7 @@ local function logStatus()
     for _, name in ipairs(ROOM_NAMES) do
         LOG("room " .. name .. " device id " .. tostring(roomDeviceId(name) or "not set"))
     end
-    LOG("server handle " .. tostring(serverHandle))
+    LOG("plain port " .. tostring(listening.plain or "off") .. ", TLS port " .. tostring(listening.tls or "off"))
 end
 
 function OnDriverInit() end
@@ -543,7 +670,10 @@ end
 
 function OnPropertyChanged(strProperty)
     if strProperty == "Server Port" then
-        startServer()
+        startPlain()
+        if not listening.tls then startTls() end   -- it may have been off because both ports were the same
+    elseif strProperty == "TLS Port" then
+        startTls()
     elseif strProperty == "Active Room" or strProperty == "Lock Room" then
         LOG(strProperty .. " = " .. tostring(Properties[strProperty]))
     elseif strProperty == "Log Mode" then
@@ -558,6 +688,8 @@ function ExecuteCommand(strCommand, tParams)
             logStatus()
         elseif a == "RestartServer" then
             startServer()
+        elseif a == "NewTLSCertificate" then
+            newTlsCertificate()
         end
     end
 end
