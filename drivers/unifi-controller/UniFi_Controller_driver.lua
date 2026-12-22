@@ -1,4 +1,4 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.21 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.22 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
@@ -44,8 +44,12 @@
 --
 -- 1.0.21: property "Verify Certificate" (default Off, same options as before). On checks the console's
 -- certificate and host name; it needs a certificate the controller trusts on the console.
+--
+-- 1.0.22: a reported relay_state of false in outlet_table or outlet_overrides no longer falls through
+-- to the next source. Before this, false in outlet_table fell through to a true override setting, so
+-- the outlet showed ON and an On command was skipped as "already ON".
 
-local DRIVER_VERSION = "1.0.21"
+local DRIVER_VERSION = "1.0.22"
 -- The UniFi console ships with a self-signed certificate that Control4 cannot verify, so certificate
 -- checks are off for this controller unless "Verify Certificate" is On (see tlsOptions). The options go
 -- last in C4:urlGet / urlPost / urlPut (signature confirmed from the Snap One drivers-common-public
@@ -562,7 +566,14 @@ local function buildFromDevices(devices)
           seen[idx] = true
           local t = findEntry(tbl, idx)
           local o = findEntry(ovr, idx)
-          local state = (t and t.relay_state) or (o and o.relay_state) or d.relay_state
+          local state
+          if t and type(t.relay_state) == "boolean" then
+            state = t.relay_state
+          elseif o and type(o.relay_state) == "boolean" then
+            state = o.relay_state
+          else
+            state = d.relay_state
+          end
           local name = (o and o.name) or (t and t.name) or ("Outlet " .. idx)
           if nOutlets == 1 then name = devName end
           local watts = nil; if t and t.outlet_power ~= nil then watts = tonumber(t.outlet_power) end; local rec = { key = devId .. ":" .. idx, devId = devId, devName = devName, index = idx,
