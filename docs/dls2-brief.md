@@ -889,16 +889,18 @@ house `wake` times do not change: curves, curtains and night logic keep them.
 **Which time applies on a day**, first match (one function, `dls/wake.py`):
 
 1. an alarm already fired that day: its time;
-2. a report at most `max_age` old: the stored alarm if it is on that day and
-   inside `window` (both ends included), else **no wake**;
-3. never reported, or a report older than that: the fixed schedule (`days`,
+2. a stored alarm on that day and inside `window` (both ends included): that
+   alarm, if its report is at most `max_age` old at the start of its ramp;
+3. no such alarm: **no wake**, if the last report is at most `max_age` old at
+   the start of the fixed schedule's ramp;
+4. never reported, or a report too old in 2 or 3: the fixed schedule (`days`,
    house `wake`, `hold_until`).
 
-A report's age is judged no later than the start of the ramp to its alarm. A
-ramp that began on a fresh report runs to its end, even if the report passes
-`max_age` on the way.
+The age is judged at those ramp starts, not at the current time. So only a new
+report changes the wake of a day; a report cannot expire part-way through a
+morning.
 
-For 1 and 2 the light holds until the alarm plus `hold`. Sums are done in UTC,
+For an alarm (1 and 2) the light holds until the alarm plus `hold`. Sums are done in UTC,
 so they are right on DST days. The ramp and hold are expected to fall on the
 alarm's own date (keep the window later than `ramp`).
 

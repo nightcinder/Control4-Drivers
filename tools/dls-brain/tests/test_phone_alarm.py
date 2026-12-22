@@ -190,8 +190,8 @@ def test_alarm_state_round_trips_and_old_files_load():
 
 # ------------------------------------------------------------------ the one wake-time rule
 
-def _wake(config, state, day, now):
-    return wake_time(config.rooms[BED], day, now, config, state)
+def _wake(config, state, day):
+    return wake_time(config.rooms[BED], day, config, state)
 
 
 def _reported(config, alarm_at, now, package=CLOCK, state=None):
@@ -201,36 +201,45 @@ def _reported(config, alarm_at, now, package=CLOCK, state=None):
 
 
 def test_never_reported_uses_the_schedule(house_config):
-    wake = _wake(house_config, PersistedState(), MONDAY, at(MONDAY, 1))
+    wake = _wake(house_config, PersistedState(), MONDAY)
     assert (wake.source, wake.ramp_start, wake.wake_at, wake.hold_end) == (
         "schedule", at(MONDAY, 6, 15), at(MONDAY, 6, 45), at(MONDAY, 7, 45))
-    assert _wake(house_config, PersistedState(), SATURDAY, at(SATURDAY, 1)) is None
+    assert _wake(house_config, PersistedState(), SATURDAY) is None
 
 
 def test_a_fresh_alarm_sets_the_day_and_the_hold_moves_with_it(house_config):
     state = _reported(house_config, at(SATURDAY, 5, 10), at(SATURDAY, 0))
-    wake = _wake(house_config, state, SATURDAY, at(SATURDAY, 1))
+    wake = _wake(house_config, state, SATURDAY)
     assert (wake.source, wake.ramp_start, wake.wake_at, wake.hold_end) == (
         "alarm", at(SATURDAY, 4, 40), at(SATURDAY, 5, 10), at(SATURDAY, 6, 10))
-    assert _wake(house_config, state, MONDAY, at(SATURDAY, 1)) is None  # another day: no wake, not the schedule
+    state = _reported(house_config, at(MONDAY + timedelta(days=1), 6), at(MONDAY, 0))
+    assert _wake(house_config, state, MONDAY) is None  # the alarm is on another day: no wake, not the schedule
 
 
 @pytest.mark.parametrize("hour, minute, wakes", [(2, 59, False), (3, 0, True), (12, 0, True), (12, 1, False)])
 def test_the_window_ends_are_inclusive(house_config, hour, minute, wakes):
     state = _reported(house_config, at(MONDAY, hour, minute), at(MONDAY, 0))
-    assert (_wake(house_config, state, MONDAY, at(MONDAY, 1)) is not None) is wakes
+    assert (_wake(house_config, state, MONDAY) is not None) is wakes
 
 
 def test_no_alarm_set_means_no_wake(house_config):
     state = _reported(house_config, None, at(MONDAY, 0))
-    assert _wake(house_config, state, MONDAY, at(MONDAY, 1)) is None
+    assert _wake(house_config, state, MONDAY) is None
 
 
-def test_a_report_older_than_max_age_falls_back_to_the_schedule(house_config):
-    made = at(SATURDAY, 18, 45)
-    state = _reported(house_config, None, made)
-    assert _wake(house_config, state, MONDAY, made + timedelta(hours=36)) is None
-    assert _wake(house_config, state, MONDAY, made + timedelta(hours=36, seconds=1)).source == "schedule"
+def test_no_alarm_is_judged_at_the_schedules_ramp_start(house_config):
+    oldest = at(MONDAY, 6, 15) - timedelta(hours=36)
+    assert _wake(house_config, _reported(house_config, None, oldest), MONDAY) is None
+    assert _wake(house_config, _reported(house_config, None, oldest - timedelta(seconds=1)), MONDAY).source == "schedule"
+
+
+@pytest.mark.parametrize("hour", [5, 10])
+def test_an_alarm_is_judged_at_its_own_ramp_start(house_config, hour):
+    alarm = at(MONDAY, hour)
+    oldest = alarm - timedelta(hours=36, minutes=30)
+    assert _wake(house_config, _reported(house_config, alarm, oldest), MONDAY).wake_at == alarm
+    assert _wake(
+        house_config, _reported(house_config, alarm, oldest - timedelta(seconds=1)), MONDAY).source == "schedule"
 
 
 def test_a_room_without_follow_ignores_the_alarm():
@@ -238,7 +247,7 @@ def test_a_room_without_follow_ignores_the_alarm():
     del raw["rooms"][BED]["wake"]["follow"]
     config = load_config_dict(raw)
     state = _reported(config, at(MONDAY, 5), at(MONDAY, 0))
-    assert _wake(config, state, MONDAY, at(MONDAY, 1)).source == "schedule"
+    assert _wake(config, state, MONDAY).source == "schedule"
 
 
 # ------------------------------------------------------------------ report rules
@@ -296,7 +305,7 @@ def test_an_alarm_has_fired_from_two_minutes_before_it(house_config, before, fir
     state = _reported(house_config, at(MONDAY, 6), at(MONDAY, 0))
     now = at(MONDAY, 6) - before
     apply_alarm_report(state.house, None, None, now, now, house_config)  # cancel or dismiss
-    wake = _wake(house_config, state, MONDAY, now)
+    wake = _wake(house_config, state, MONDAY)
     assert (wake is not None and wake.source == "fired") is fired
 
 
@@ -307,7 +316,7 @@ def test_the_first_fired_alarm_of_a_day_stays(house_config, next_alarm):
     for minute, alarm in ((0, next_alarm), (20, next_alarm), (40, None)):
         now = at(MONDAY, 6, minute, 30)
         apply_alarm_report(state.house, alarm, CLOCK if alarm else None, now, now, house_config)
-        wake = _wake(house_config, state, MONDAY, now)
+        wake = _wake(house_config, state, MONDAY)
         assert (wake.source, wake.wake_at, wake.hold_end) == ("fired", at(MONDAY, 6), at(MONDAY, 7))
 
 
@@ -315,7 +324,7 @@ def test_a_fired_alarm_outlasts_its_report(house_config):
     """The phone stays offline: the report goes stale during the hold and the wake does not move to the schedule."""
     state = _reported(house_config, at(MONDAY, 6), at(SATURDAY + timedelta(days=1), 18, 15))  # 35h45 before
     latch_fired_alarm(state.house, at(MONDAY, 5, 58), house_config)
-    wake = _wake(house_config, state, MONDAY, at(MONDAY, 6, 30))
+    wake = _wake(house_config, state, MONDAY)
     assert (wake.source, wake.wake_at) == ("fired", at(MONDAY, 6))
 
 
@@ -333,6 +342,31 @@ def test_a_report_that_ages_out_mid_ramp_does_not_end_the_wake(house_config, day
     assert rig.level == 15 and rig.brain.state.house.alarm_fired_at == at(day, 6)
 
 
+@pytest.mark.parametrize("alarm, made", [
+    (at(MONDAY, 10), at(SATURDAY, 20)),  # still in date at 06:15, too old at the alarm's own ramp start
+    (None, at(SATURDAY, 18)),  # too old at 06:15
+])
+def test_the_schedule_runs_whole_when_the_report_is_too_old(house_config, alarm, made):
+    rig = asleep(house_config, MONDAY)
+    since = rig.t
+    rig.step(PhoneAlarmEvent(alarm, CLOCK if alarm else None, made))
+    rig.run(at(MONDAY, 6, 45))
+    assert_full_ramp(rig, at(MONDAY, 6, 45), since)
+    rig.run(at(MONDAY, 7, 44))
+    assert rig.level == 15
+    done = rig.t
+    rig.run(at(MONDAY, 10, 30))
+    assert not rig.commands(done, "wake")
+
+
+def test_a_no_alarm_report_that_ages_out_in_the_morning_starts_nothing(house_config):
+    rig = asleep(house_config, MONDAY)
+    rig.step(PhoneAlarmEvent(None, None, at(SATURDAY, 19)))  # 36 h old at 07:00
+    since = rig.t
+    rig.run(at(MONDAY, 8, 30))
+    assert rig.level == 0 and not rig.commands(since)
+
+
 def test_a_report_stale_at_the_ramp_start_leaves_the_schedule(house_config):
     rig = asleep(house_config, MONDAY)
     since = rig.t
@@ -345,7 +379,7 @@ def test_an_alarm_already_stale_when_it_fired_counts_for_nothing(house_config):
     state = _reported(house_config, at(MONDAY, 6), at(SATURDAY, 1))
     latch_fired_alarm(state.house, at(MONDAY, 6), house_config)
     assert state.house.alarm_fired_at is None
-    assert _wake(house_config, state, MONDAY, at(MONDAY, 6)).source == "schedule"
+    assert _wake(house_config, state, MONDAY).source == "schedule"
 
 
 # ------------------------------------------------------------------ DST
@@ -354,7 +388,7 @@ def test_an_alarm_already_stale_when_it_fired_counts_for_nothing(house_config):
 @pytest.mark.parametrize("hour", [3, 6])
 def test_ramp_and_hold_are_elapsed_time_across_a_dst_change(house_config, day, hour):
     state = _reported(house_config, at(day, hour), at(day - timedelta(days=1), 22))
-    wake = _wake(house_config, state, day, at(day, 0))
+    wake = _wake(house_config, state, day)
     assert wake.wake_at - wake.ramp_start == timedelta(minutes=30)
     assert wake.hold_end - wake.wake_at == timedelta(hours=1)
     assert wake.ramp_start.astimezone(HOME_TZ).date() == day
@@ -362,10 +396,10 @@ def test_ramp_and_hold_are_elapsed_time_across_a_dst_change(house_config, day, h
 
 @pytest.mark.parametrize("day", [SPRING_FORWARD, FALL_BACK])
 def test_max_age_is_elapsed_time_across_a_dst_change(house_config, day):
-    made = at(day - timedelta(days=1), 18)
-    state = _reported(house_config, None, made)
-    assert _wake(house_config, state, MONDAY, made + timedelta(hours=36)) is None
-    assert _wake(house_config, state, MONDAY, made + timedelta(hours=36, seconds=1)).source == "schedule"
+    monday = day + timedelta(days=1)
+    oldest = at(monday, 6, 15) - timedelta(hours=36)
+    assert _wake(house_config, _reported(house_config, None, oldest), monday) is None
+    assert _wake(house_config, _reported(house_config, None, oldest - timedelta(seconds=1)), monday).source == "schedule"
 
 
 @pytest.mark.parametrize("day", [SPRING_FORWARD, FALL_BACK])

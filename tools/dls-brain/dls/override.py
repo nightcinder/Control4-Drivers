@@ -231,7 +231,7 @@ def expire_assumed_overrides(
             expired = ov.end_time is not None and now >= ov.end_time
         elif ov.kind == "wake_hand" and room.wake is not None:
             day = ov.set_time.astimezone(config.location.tz).date()
-            expired = local_now >= wake_hold_end(room, day, now, config, state)
+            expired = local_now >= wake_hold_end(room, day, config, state)
         else:
             expired = (
                 (end is not None and ov.set_time <= end)

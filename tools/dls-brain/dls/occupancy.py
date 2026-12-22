@@ -203,7 +203,7 @@ class OccupancyManager:
         """Return (active, ramp start, hold end) of today's wake, all None without one (`dls.wake.wake_time`)."""
         loc = self.config.location
         local_now = now.astimezone(loc.tz) if now.tzinfo else now.replace(tzinfo=loc.tz)
-        wake = wake_time(room, local_now.date(), local_now, self.config, self.state)
+        wake = wake_time(room, local_now.date(), self.config, self.state)
         if wake is None:
             return (False, None, None)
         return (wake.ramp_start <= local_now < wake.hold_end, wake.ramp_start, wake.hold_end)

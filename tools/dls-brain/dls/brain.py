@@ -1435,8 +1435,8 @@ class Brain:
 
         wake_fade = None
         if rs.occupancy == "vacant" and room.wake is not None:
-            wake = wake_time(room, local_now.date(), now, self.config, self.state)
-            hold = wake_hold_end(room, local_now.date(), now, self.config, self.state)
+            wake = wake_time(room, local_now.date(), self.config, self.state)
+            hold = wake_hold_end(room, local_now.date(), self.config, self.state)
             if rs.wake_early_end_start is not None:
                 start = rs.wake_early_end_start
                 if now < start + WAKE_FADE:

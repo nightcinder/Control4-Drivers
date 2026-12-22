@@ -73,11 +73,11 @@ def follows_alarm(room: RoomConfig) -> bool:
     return room.wake is not None and room.wake.follow == "phone_alarm"
 
 
-def _alarm_known(house: HousePersistedState, alarm: datetime, now: datetime, config: HouseConfig) -> bool:
-    """Whether the report behind the stored alarm counts at `now`. It is judged no later than the start of the ramp to
-    that alarm (the longest ramp of the rooms that follow it), so a ramp begun on a fresh report runs to its end."""
+def _alarm_known(house: HousePersistedState, alarm: datetime, config: HouseConfig) -> bool:
+    """Whether the report behind the stored alarm counts: it is judged at the start of the ramp to that alarm (the
+    longest ramp of the rooms that follow it), not at the current time, so it cannot expire part-way through a morning."""
     ramps = [room.wake.ramp for room in config.rooms.values() if room.wake is not None and follows_alarm(room)]
-    return _report_fresh(house, min(_utc(now, config), _utc(alarm, config) - max(ramps, default=FIRED_LEAD)), config)
+    return _report_fresh(house, _utc(alarm, config) - max(ramps, default=FIRED_LEAD), config)
 
 
 def _schedule_hold_end(room: RoomConfig, day: date, config: HouseConfig) -> datetime:
@@ -85,49 +85,50 @@ def _schedule_hold_end(room: RoomConfig, day: date, config: HouseConfig) -> date
     return _utc(datetime.combine(day, room.wake.hold_until, tzinfo=config.location.tz), config)
 
 
-def wake_time(
-    room: RoomConfig, day: date, now: datetime, config: HouseConfig, state: PersistedState,
-) -> WakeTime | None:
-    """The room's wake on the local `day` as known at `now`; None when it has none.
-
-    A room that follows the phone alarm takes, in order: the alarm that already fired that day; the stored alarm if it
-    is on that day, inside the window and its report was fresh when its ramp started; with a fresh report, no wake; with
-    no report or a stale one, the fixed schedule. A room that does not follow takes the fixed schedule.
-    """
-    wake = room.wake
-    if wake is None:
-        return None
-    if follows_alarm(room) and config.phone_alarm is not None:
-        house = state.house
-        fired, stored = house.alarm_fired_at, house.alarm_at
-        source, alarm = None, None
-        if fired is not None and _local_day(fired, config) == day:
-            source, alarm = "fired", fired
-        elif (
-            stored is not None and _local_day(stored, config) == day and _in_window(stored, config)
-            and _alarm_known(house, stored, now, config)
-        ):
-            source, alarm = "alarm", stored
-        elif _report_fresh(house, now, config):
-            return None
-        if source is not None and alarm is not None:
-            at = _utc(alarm, config)
-            return WakeTime(source, at - wake.ramp, at, at + config.phone_alarm.hold)
-    if day.weekday() not in wake.days:
+def _schedule_wake(room: RoomConfig, day: date, config: HouseConfig) -> WakeTime | None:
+    assert room.wake is not None
+    if day.weekday() not in room.wake.days:
         return None
     at = _utc(
         resolve_time_expr("wake", day, config.wake_workday, config.wake_weekend, location=config.location), config,
     )
-    return WakeTime("schedule", at - wake.ramp, at, _schedule_hold_end(room, day, config))
+    return WakeTime("schedule", at - room.wake.ramp, at, _schedule_hold_end(room, day, config))
 
 
-def wake_hold_end(
-    room: RoomConfig, day: date, now: datetime, config: HouseConfig, state: PersistedState,
-) -> datetime:
+def wake_time(room: RoomConfig, day: date, config: HouseConfig, state: PersistedState) -> WakeTime | None:
+    """The room's wake on the local `day` by the reports so far; None when it has none. Only a new report changes it.
+
+    A room that follows the phone alarm takes, in order: the alarm that already fired that day; the stored alarm if it
+    is on that day and inside the window; no wake. The last two need a report that is not too old at the start of the
+    ramp it decides on: the alarm's own, or for "no wake" the schedule's. Without one it takes the fixed schedule, as
+    does a room that does not follow.
+    """
+    if room.wake is None:
+        return None
+    schedule = _schedule_wake(room, day, config)
+    if not follows_alarm(room) or config.phone_alarm is None:
+        return schedule
+    house = state.house
+    fired, stored = house.alarm_fired_at, house.alarm_at
+    if fired is not None and _local_day(fired, config) == day:
+        source, alarm = "fired", fired
+    elif stored is not None and _local_day(stored, config) == day and _in_window(stored, config):
+        if not _alarm_known(house, stored, config):
+            return schedule
+        source, alarm = "alarm", stored
+    elif schedule is not None and not _report_fresh(house, schedule.ramp_start, config):
+        return schedule
+    else:
+        return None
+    at = _utc(alarm, config)
+    return WakeTime(source, at - room.wake.ramp, at, at + config.phone_alarm.hold)
+
+
+def wake_hold_end(room: RoomConfig, day: date, config: HouseConfig, state: PersistedState) -> datetime:
     """When the wake of `day` lets go: a hand set during it ends here. A day whose alarm was withdrawn keeps the
     schedule's `hold_until`, but never ends before the early-end fade of the withdrawn wake has run."""
     assert room.wake is not None
-    wake = wake_time(room, day, now, config, state)
+    wake = wake_time(room, day, config, state)
     end = wake.hold_end if wake is not None else _schedule_hold_end(room, day, config)
     rs = state.rooms.get(room.id)
     if follows_alarm(room) and rs is not None and rs.wake_early_end_start is not None:
@@ -142,7 +143,7 @@ def wake_withdrawn(
     started yet. A room on the fixed schedule is never withdrawn."""
     if not follows_alarm(room):
         return False
-    wake = wake_time(room, _local_day(now, config), now, config, state)
+    wake = wake_time(room, _local_day(now, config), config, state)
     return wake is None or _utc(now, config) < wake.ramp_start
 
 
@@ -153,7 +154,7 @@ def _latch(house: HousePersistedState, now: datetime, config: HouseConfig) -> No
     alarm = house.alarm_at
     if alarm is None or not _in_window(alarm, config):
         return
-    if _utc(now, config) < _utc(alarm, config) - FIRED_LEAD or not _alarm_known(house, alarm, now, config):
+    if _utc(now, config) < _utc(alarm, config) - FIRED_LEAD or not _alarm_known(house, alarm, config):
         return
     if house.alarm_fired_at is not None and _local_day(house.alarm_fired_at, config) >= _local_day(alarm, config):
         return
@@ -208,7 +209,7 @@ def wake_alarm_status(now: datetime, config: HouseConfig, state: PersistedState)
             day = today + timedelta(days=offset)
             if offset == 0 and rs is not None and rs.wake_ended_day == day.isoformat():
                 continue
-            wake = wake_time(room, day, now, config, state)
+            wake = wake_time(room, day, config, state)
             if wake is not None and wake.hold_end > at and wake.ramp_start <= at + STATUS_HORIZON:
                 found = wake
                 break
