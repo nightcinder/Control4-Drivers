@@ -1,6 +1,6 @@
 <devicedata>
-  <version>14</version>
-  <modified>12/06/2026 09:24 PM</modified>
+  <version>15</version>
+  <modified>12/22/2026 02:33 PM</modified>
   <name>LIFX LAN Light</name>
   <model>LIFX LAN Light</model>
   <creator>Nick Adamany</creator>
@@ -67,7 +67,7 @@
         <name>Driver Version</name>
         <type>STRING</type>
         <readonly>true</readonly>
-        <default>1.1.3</default>
+        <default>1.1.4</default>
       </property>
       <property>
         <name>Status</name>

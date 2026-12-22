@@ -26,7 +26,7 @@ t.test("litter-robot: baseline, cat visits, settle wait, threshold reset, drawer
     end,
   })
   t.ok(ok, "litter-robot loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "1.0.7", "version bumped to 1.0.7")
+  t.eq(sim._store["Driver Version"], "1.0.8", "version bumped to 1.0.8")
 
   -- Initial poll runs at 1s.
   sim.advance(1000)
@@ -92,6 +92,32 @@ t.test("litter-robot: baseline, cat visits, settle wait, threshold reset, drawer
   sim.advance(30000)  -- failure schedules the 30 s retry
   sim.advance(0)
   t.eq(sim.dvars["ROBOT_STATUS"], "ready", "ROBOT_STATUS clears on recovery")
+end)
+
+t.test("litter-robot: ok=false from the bridge counts as unreachable after 3 polls in a row", function()
+  local GOOD = '{"ok":true,"status":"ready","visits_since_reset":0,"last_visit_ts":1,"cat_in_box":false,"drawer_full":false,"waste_drawer_pct":25.0}'
+  local BAD = '{"ok":false,"error":"login failed","status":"ready","visits_since_reset":0}'
+  local ok = sim.load_driver(LR_LUA, { xml = LR_XML, deviceId = 100, start_ms = 10000000,
+    properties = { ["Bridge Host"] = "192.0.2.60", ["Bridge Port"] = "8793", ["Poll Interval"] = "15" },
+    before = function(s) s.queue_http("/status", GOOD, 200) end })
+  t.ok(ok, "loaded: " .. tostring(sim.errors[1]))
+  sim.advance(1000)
+  local function poll(body) sim.queue_http("/status", body, 200); sim.advance(15000) end
+  poll(BAD); poll(BAD)
+  t.eq(#sim.events, 0, "two failures (a bridge restart) fire nothing")
+  t.eq(sim.dvars["ROBOT_STATUS"], "ready", "status kept")
+  poll(GOOD); poll(BAD); poll(BAD)
+  t.eq(#sim.events, 0, "a good answer starts the count again")
+  poll(BAD)
+  t.eq(sim.dvars["ROBOT_STATUS"], "unreachable", "status after three")
+  t.eq(#sim.events, 1, "one event")
+  t.eq(sim.events[1].id, "Bridge Unreachable", "event name")
+  t.eq(sim._store["Status"], "Bridge error", "Status keeps the kind of fault")
+  t.eq(sim._store["Last Error"], "login failed", "Last Error keeps the reason")
+  poll(BAD); poll(BAD)
+  t.eq(#sim.events, 1, "not repeated")
+  poll(GOOD)
+  t.eq(sim.dvars["ROBOT_STATUS"], "ready", "back")
 end)
 
 t.finish("litter-robot")

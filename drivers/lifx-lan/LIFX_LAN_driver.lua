@@ -1,6 +1,10 @@
 -- LIFX LAN Light driver for Control4 (Light V2 proxy)
 -- DRIVER_VERSION is bumped inside this file; the filename stays the same.
-DRIVER_VERSION = "1.1.3"
+DRIVER_VERSION = "1.1.4"
+--
+-- 1.1.4: a command asks the bulb for an acknowledgement, and the new level or colour is reported to
+-- the light proxy when it comes, not when the packet is sent. A bulb that does not answer keeps its
+-- last real level, and after 3 unanswered polls it is reported offline to Navigator.
 --
 -- Director variables (1.1.3) on this driver's own item, so readers that poll driver items
 -- (c4-bridge -> Loki) see lamp changes; the light proxy item is not polled. They are written only
@@ -22,7 +26,7 @@ local MSG = {
   GetService = 2, StateService = 3,
   GetLabel = 23, StateLabel = 25,
   GetVersion = 32, StateVersion = 33,
-  Get = 101, SetColor = 102, LightState = 107,
+  Acknowledgement = 45, Get = 101, SetColor = 102, LightState = 107,
   SetLightPower = 117, StatePower = 118,
 }
 
@@ -64,6 +68,7 @@ local OFFLINE_AFTER_POLLS = 3   -- unanswered polls in a row before Online goes 
 local varsAdded = false
 local varValues = {}            -- last value written per variable (dedup)
 local unanswered = 0            -- polls sent since the bulb last answered
+local offline = false           -- last connection state sent to the proxy
 
 local function dbg(...)
   if Properties and Properties["Debug Mode"] == "On" then print("[LIFX]", ...) end
@@ -92,10 +97,28 @@ local function setVar(name, value)
   return ok
 end
 
+local function sendOnline()
+  C4:SendToProxy(PROXY, "ONLINE_CHANGED", { STATE = offline and "false" or "true" })
+end
+
 -- Any reply from this bulb proves it is reachable.
 local function markAnswered()
   unanswered = 0
   setVar("Online", "1")
+  if offline then
+    offline = false
+    setStatus("Online")
+    sendOnline()
+  end
+end
+
+local function markOffline()
+  setVar("Online", "0")
+  if not offline then
+    offline = true
+    setStatus("Offline - the bulb does not answer")
+    sendOnline()
+  end
 end
 
 -- ---------------------------------------------------------------- byte helpers (no bit ops: works on Lua 5.1)
@@ -241,8 +264,11 @@ local function sendGet()
   end
 end
 
--- Replies to our own sets arrive late and out of order and bounced the UI back to old values: no replies for sets,
--- ignore state for a few seconds after a command, then resync once with a Get.
+-- State replies to our own sets arrive late and out of order and bounced the UI back to old values: no state
+-- replies for sets, ignore state for a few seconds after a command, then resync once with a Get.
+-- Sets ask for an acknowledgement instead. It carries no state, only the sequence number of the set, and only the
+-- newest one counts.
+local ackSeq = nil
 local function markCmd()
   lastCmd = os.time()
   cmdGen = cmdGen + 1
@@ -253,12 +279,17 @@ end
 local function sendColor(hue, sat, bri, kelvin, ms)
   local payload = "\0" .. u16(hue) .. u16(sat) .. u16(bri) .. u16(kelvin) .. u32(ms or 0)
   markCmd()
-  send(buildPacket(MSG.SetColor, payload, { mac = bulbMac(), res = false }))
+  local pkt = buildPacket(MSG.SetColor, payload, { mac = bulbMac(), res = false, ack = true })
+  ackSeq = seq
+  send(pkt)
 end
 
 local function sendPower(on, ms)
   markCmd()
-  send(buildPacket(MSG.SetLightPower, u16(on and 65535 or 0) .. u32(ms or 0), { mac = bulbMac(), res = false }))
+  local pkt = buildPacket(MSG.SetLightPower, u16(on and 65535 or 0) .. u32(ms or 0),
+    { mac = bulbMac(), res = false, ack = true })
+  ackSeq = seq
+  send(pkt)
 end
 
 -- ---------------------------------------------------------------- proxy feedback
@@ -344,7 +375,6 @@ local function setLevel(pct, ms)
       sendColor(S.hue, S.sat, S.bri, S.kelvin, ms)
     end
   end
-  notifyState()
 end
 
 local function setColorFromProxy(p)
@@ -377,7 +407,6 @@ local function setColorFromProxy(p)
     if S.sat < 3300 then S.sat = 0 end
   end
   sendColor(S.hue, S.sat, S.bri, S.kelvin, ms)
-  notifyState()
 end
 
 function ReceivedFromProxy(idBinding, strCommand, tParams)
@@ -392,7 +421,6 @@ function ReceivedFromProxy(idBinding, strCommand, tParams)
   elseif strCommand == "OFF" then
     S.power = false
     sendPower(false, pickNumber(tParams, "RATE", "LIGHT_BRIGHTNESS_TARGET_RATE") or 0)
-    notifyState()
   elseif strCommand == "TOGGLE" then
     if S.power then ReceivedFromProxy(idBinding, "OFF", {}) else ReceivedFromProxy(idBinding, "ON", {}) end
   elseif strCommand == "SET_BRIGHTNESS_TARGET" or strCommand == "RAMP_TO_LEVEL" or strCommand == "SET_LEVEL" then
@@ -402,7 +430,7 @@ function ReceivedFromProxy(idBinding, strCommand, tParams)
   elseif strCommand == "SET_COLOR_TARGET" then
     setColorFromProxy(tParams)
   elseif strCommand == "GET_CONNECTED_STATE" then
-    C4:SendToProxy(PROXY, "ONLINE_CHANGED", { STATE = "true" })
+    sendOnline()
   elseif strCommand == "SET_BRIGHTNESS_STOP" or strCommand == "SET_COLOR_STOP" then
     sendGet()
   else
@@ -448,6 +476,14 @@ function ReceivedFromNetwork(idBinding, nPort, strData)
       if raw:byte(i) == 0 then n = i - 1; break end
     end
     found[mac] = raw:sub(1, n)
+  elseif msgType == MSG.Acknowledgement then
+    if bulbMac() == mac then
+      markAnswered()
+      if strData:byte(24) == ackSeq then
+        ackSeq = nil
+        notifyState()
+      end
+    end
   elseif msgType == MSG.LightState then
     local mine = bulbMac()
     if idBinding == NET_BULB or mine == nil or mine == mac then
@@ -553,7 +589,7 @@ local function startPolling()
   pollTimer = C4:SetTimer(secs * 1000, function()
     if bulbMac() or unicast() then
       unanswered = unanswered + 1
-      if unanswered > OFFLINE_AFTER_POLLS then setVar("Online", "0") end
+      if unanswered > OFFLINE_AFTER_POLLS then markOffline() end
       sendGet()
       if not modelPid then sendVersion() end
     end

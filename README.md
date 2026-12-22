@@ -14,26 +14,26 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 | Folder | Driver | Version | Package (`c4z/`) | Notes |
 |---|---|---|---|---|
 | `daylight-lighting-scheduler` | Daylight Lighting Scheduler | 88 (1.17.15) | `daylight_lighting_scheduler.c4z` | Sun-based light and curtain scheduling |
-| `lifx-lan` | LIFX LAN Light | 14 (1.1.3) | `lifx_lan.c4z` | Local UDP, no cloud |
+| `lifx-lan` | LIFX LAN Light | 15 (1.1.4) | `lifx_lan.c4z` | Local UDP, no cloud |
 | `haiku-senseme-fan` | Haiku Fan (parent) | 407 | `Haiku_SenseME_Fan.c4z` | Fan only |
 | `haiku-senseme-light` | Haiku Fan Light (child) | 407 (406) | `Haiku_SenseME_Light.c4z` | Optional, one per fan with a light kit |
-| `intellifire` | IntelliFire Fireplace | 222 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
+| `intellifire` | IntelliFire Fireplace | 223 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
 | `moen-smart-shower` | Moen Smart Shower, standalone (cloud) | 210 | `Moen_Smart_Shower_Standalone_driver_v200.c4z` | Depends on Moen's cloud service |
-| `moenshower` | Moen Smart Shower, web view (local bridge) | 315 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
+| `moenshower` | Moen Smart Shower, web view (local bridge) | 317 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
 | `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 122 | `Yale_AssureLock2.c4z` | |
 | `switchbot-cloud` | SwitchBot Cloud (parent) | 10 (2.1.4) | `switchbot-cloud.c4z` | Token, API, polling, optional child auto-create |
-| `switchbot-curtain` | SwitchBot Curtain (child) | 22 (2.1.7) | `switchbot-curtain.c4z` | One per window |
-| `roborock` | Roborock Vacuum | 25 (0.7.4) | `roborock.c4z` | Uses `tools/roborock-bridge`, untested |
-| `smarthq-bridge` | SmartHQ Hub (parent) | 18 (0.3.9) | `smarthq-bridge.c4z` | Uses `tools/smarthq-bridge`, untested |
-| `smarthq-appliance` | SmartHQ Appliance (child) | 6 (0.3.4) | `smarthq-appliance.c4z` | Oven, fridge, dishwasher and more, untested |
-| `smarthq-hood-light` | SmartHQ Hood Light (child) | 8 (0.3.5) | `smarthq-hood-light.c4z` | Light proxy, untested |
-| `jellyfin` | Media Server Now Playing (Jellyfin and Plex) | 7 (0.3.2) | `jellyfin.c4z` | Untested, Plex backend unverified |
+| `switchbot-curtain` | SwitchBot Curtain (child) | 23 (2.1.8) | `switchbot-curtain.c4z` | One per window |
+| `roborock` | Roborock Vacuum | 27 (0.7.5) | `roborock.c4z` | Uses `tools/roborock-bridge`, untested |
+| `smarthq-bridge` | SmartHQ Hub (parent) | 20 (0.3.10) | `smarthq-bridge.c4z` | Uses `tools/smarthq-bridge`, untested |
+| `smarthq-appliance` | SmartHQ Appliance (child) | 7 (0.3.5) | `smarthq-appliance.c4z` | Oven, fridge, dishwasher and more, untested |
+| `smarthq-hood-light` | SmartHQ Hood Light (child) | 9 (0.3.6) | `smarthq-hood-light.c4z` | Light proxy, untested |
+| `jellyfin` | Media Server Now Playing (Jellyfin and Plex) | 8 (0.3.3) | `jellyfin.c4z` | Untested, Plex backend unverified |
 | `media-remote-bridge-untested` | Media Remote Bridge | 11 (0.4.4) | `MediaRemoteBridge.c4z` | For the phone and watch remote app, untested |
 | `shield-tv-bridge` | NVIDIA Shield TV | 37 (1.5.9) | `shield-tv-bridge.c4z` | Keys, app slots and now playing through `tools/shield-bridge` |
 | `unifi-controller` | UniFi PDU Controls (parent) | 27 (1.0.21) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
 | `unifi-outlet` | UniFi Outlet (child relay) | 10 (1.0.7) | `UniFi_Outlet.c4z` | One per outlet, untested |
 | `room-light-helper` | Room Light Helper | 15 (1.4.1) | `room-light-helper.c4z` | One per room, lux-based light control |
-| `litter-robot` | Litter-Robot 4 (LAN bridge) | 10 (1.0.7) | `litter-robot.c4z` | Cat visit counter, untested; uses `tools/litter-bridge` |
+| `litter-robot` | Litter-Robot 4 (LAN bridge) | 11 (1.0.8) | `litter-robot.c4z` | Cat visit counter, untested; uses `tools/litter-bridge` |
 
 ### Daylight Lighting Scheduler
 
@@ -52,7 +52,7 @@ Drives Lutron lights (brightness only) and LIFX lights (brightness and color tem
 
 Local LIFX control over the LAN protocol (UDP 56700), with no cloud login. Discovery, on/off, brightness, HSV color and Kelvin color temperature go through the Light V2 proxy. The driver detects each bulb's model from the LIFX product registry. White-only bulbs (Mini Day & Dusk) hide the color tab and get the right temperature range. Near-white color targets are treated as color temperature, which stops bulbs turning pink when a scheduler sends white.
 
-Since 1.1.3 the driver publishes bulb state as Director variables on its own item. Each variable is written only when the value changes, and only from the bulb's own replies, never from a command. The variables are `Power` (1 or 0), `Level` (0-100, 0 when off), `ColorTemp` (Kelvin), `ColorMode` (white or color) and `Online` (1, or 0 after 3 unanswered polls). Untested on a real Director.
+Since 1.1.3 the driver publishes bulb state as Director variables on its own item. Each variable is written only when the value changes, and only from the bulb's own replies, never from a command. The variables are `Power` (1 or 0), `Level` (0-100, 0 when off), `ColorTemp` (Kelvin), `ColorMode` (white or color) and `Online` (1, or 0 after 3 unanswered polls). Since 1.1.4 the light in Navigator shows a new level or colour when the bulb acknowledges the command, and goes offline after 3 unanswered polls. Untested on a real Director.
 
 ### Haiku Fan and Haiku Fan Light
 
@@ -163,7 +163,7 @@ One instance per room. The helper turns one room light on and later off, based o
 
 Counts cat visits on a Whisker Litter-Robot 4. The driver polls a LAN HTTP bridge (the litter-bridge service) on port 8793. The bridge counts visits and reports status and drawer state. The bridge is in `tools/litter-bridge`.
 
-The driver fires `Cat Visit Detected` when the visit count rises. It fires `Visit Threshold Reached` once when the count reaches `Visits Before Clean`, the box reports ready or a full drawer, and `Settle Minutes` have passed since the last visit. It then resets the count through the bridge. A failed reset is retried without firing the event again. The driver also fires `Drawer Full` and `Bridge Unreachable`. Untested on a real Director.
+The driver fires `Cat Visit Detected` when the visit count rises. It fires `Visit Threshold Reached` once when the count reaches `Visits Before Clean`, the box reports ready or a full drawer, and `Settle Minutes` have passed since the last visit. It then resets the count through the bridge. A failed reset is retried without firing the event again. The driver also fires `Drawer Full` and `Bridge Unreachable`. The second one also fires after 3 answers in a row in which the bridge reports a cloud failure. Untested on a real Director.
 
 ## Tools
 

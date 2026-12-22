@@ -1,4 +1,4 @@
-# Media Server Now Playing (Jellyfin / Plex) 0.3.2
+# Media Server Now Playing (Jellyfin / Plex) 0.3.3
 
 **UNTESTED.** Not yet run on a real Composer or Director. The Plex backend is entirely unverified against a real Plex server.
 
@@ -22,7 +22,7 @@ Each backend has its own enable flag, URL and key, and either or both can be on.
 5. Run **Test Connection**. **Status** shows a line per enabled backend, for example `Jellyfin: OK | Plex: HTTP 401`, or `Not configured` when no backend is enabled.
    - **Server Name** is filled in by a successful Jellyfin test.
    - **Active Source** shows `Jellyfin`, `Plex` or `None`, and follows the session that drives the now-playing variables.
-6. **Driver Version** is read-only and shows `0.3.2`.
+6. **Driver Version** is read-only and shows `0.3.3`.
 
 The API key and Plex token are plain text properties. Composer cannot mask them. They are never written to the log.
 
@@ -50,6 +50,8 @@ Play/Pause, Play, Pause, Stop, Next, Previous, Seek To Percent (0 to 100). Actio
 ## Events
 
 1 Play State Changed, 2 Playback Started, 3 Playback Stopped, 4 Now Playing Item Changed.
+
+The first good answer of each server fires no events, so nothing fires for what already plays when the driver starts. One or two failed polls change nothing. Three in a row count as stopped (0.3.3).
 
 ## Icons
 

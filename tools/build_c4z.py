@@ -240,6 +240,13 @@ def build(folder, dry_run=False):
         print(f"skip {name}: needs drivers-common-public. Set C4_COMMON_PUBLIC (see this script's header).")
         return False
 
+    # A wrong or incomplete library folder would give a package that cannot load. Stop before the version bump.
+    missing = [rel for rel in COMMON_FILES if needs_common and not os.path.isfile(os.path.join(COMMON, *rel.split("/")))]
+    if missing:
+        print(f"FAIL {name} [common] C4_COMMON_PUBLIC={COMMON} has no {', '.join(missing)}")
+        print(f"REFUSED {name}: library files missing; nothing written, no c4z built")
+        return False
+
     # Check the planned source in memory before writing any changes.
     try:
         bump, why = plan_bump(path)
@@ -298,11 +305,7 @@ def build(folder, dry_run=False):
                 z.write(full, rel)
         if needs_common:
             for rel in COMMON_FILES:
-                src = os.path.join(COMMON, *rel.split("/"))
-                if not os.path.exists(src):
-                    print(f"warning {name}: {src} not found")
-                    continue
-                z.write(src, "drivers-common-public/" + rel)
+                z.write(os.path.join(COMMON, *rel.split("/")), "drivers-common-public/" + rel)
     print(f"built {out}")
     return True
 

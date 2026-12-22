@@ -242,7 +242,7 @@ clears g_pendingReq and requeues the interrupted request when this happens.
 
 -- ===================== Version ============================
 -- Keep in sync with <version> in driver.xml; shown in the read-only "Driver Version" property
-DRIVER_VERSION = "222"
+DRIVER_VERSION = "223"
 PAGE_FILE  = 'fireplace5.html'   -- renamed every page release (Navigator caches controller:// pages)
 PAGE_BUILD = '5'                 -- must match the page's PAGE_BUILD and web_view_url in driver.xml
 
@@ -324,15 +324,26 @@ g_uiOnline     = false   -- v200: online state reported to the web page (see Web
 -- 4th argument of C4:AddTimer; it calls the global OnTimerExpired(idTimer). None of
 -- this driver's timers (poll, cooldown, request timeout, reconcile, flame debounce)
 -- ever fired, so the first /poll left g_pollCooling true forever.
+-- v223: an entry is removed when its timer ends or is killed. Before, the table grew by
+-- thousands of entries a day. A timer that repeats keeps its entry.
 g_timerMap = {}
+g_timerRepeats = {}
 function AddTimerCb(interval, units, repeating, handlerName)
 	local id = C4:AddTimer(interval, units, repeating)
 	g_timerMap[id] = handlerName
+	g_timerRepeats[id] = repeating or nil
 	return id
+end
+
+function KillTimerCb(id)
+	g_timerMap[id] = nil
+	g_timerRepeats[id] = nil
+	C4:KillTimer(id)
 end
 
 function OnTimerExpired(idTimer)
 	local h = g_timerMap[idTimer]
+	if (not g_timerRepeats[idTimer]) then g_timerMap[idTimer] = nil end
 	if (h ~= nil and type(_G[h]) == "function") then
 		_G[h](idTimer)
 	end
@@ -484,7 +495,7 @@ function OnConnectionStatusChanged(idBinding, nPort, strStatus)
 		-- per-request reconnect cycle, not a real outage. See the grace-
 		-- timer notes in the else branch below for why this matters.
 		if (g_offlineNotifyTimerId ~= nil) then
-			pcall(function() C4:KillTimer(g_offlineNotifyTimerId) end)
+			pcall(function() KillTimerCb(g_offlineNotifyTimerId) end)
 			g_offlineNotifyTimerId = nil
 		end
 		DrainQueue()
@@ -693,7 +704,7 @@ end
 
 function CancelRequestTimer()
 	if (g_reqTimerId ~= nil) then
-		pcall(function() C4:KillTimer(g_reqTimerId) end)
+		pcall(function() KillTimerCb(g_reqTimerId) end)
 		g_reqTimerId = nil
 	end
 end
@@ -714,7 +725,7 @@ end
 -- v204: minimum spacing between the start of two /poll requests.
 function StartPollCooldown()
 	if (g_pollCoolTimerId ~= nil) then
-		pcall(function() C4:KillTimer(g_pollCoolTimerId) end)
+		pcall(function() KillTimerCb(g_pollCoolTimerId) end)
 	end
 	g_pollCooling = true
 	g_pollCoolTimerId = AddTimerCb(POLL_MIN_INTERVAL_MS, "MILLISECONDS", false, "OnPollCooldownTimer")
@@ -798,7 +809,7 @@ end
 
 function StopPolling()
 	if (g_pollTimerId ~= nil) then
-		pcall(function() C4:KillTimer(g_pollTimerId) end)
+		pcall(function() KillTimerCb(g_pollTimerId) end)
 		g_pollTimerId = nil
 	end
 end
@@ -873,7 +884,7 @@ g_reconcileTimerId = nil
 
 function ScheduleReconcilePoll()
 	if (g_reconcileTimerId ~= nil) then
-		pcall(function() C4:KillTimer(g_reconcileTimerId) end)
+		pcall(function() KillTimerCb(g_reconcileTimerId) end)
 	end
 	g_reconcileAttempts = 0
 	g_reconcileTimerId = AddTimerCb(1500, "MILLISECONDS", false, "OnReconcilePollTimer")
@@ -900,7 +911,7 @@ end
 -- Called by every path that turns the fireplace off so nothing fires afterward.
 function CancelPendingFlame()
 	if (g_flameDebounceId ~= nil) then
-		pcall(function() C4:KillTimer(g_flameDebounceId) end)
+		pcall(function() KillTimerCb(g_flameDebounceId) end)
 	end
 	g_flameDebounceId = nil
 	g_pendingFlame = nil
@@ -1167,7 +1178,7 @@ g_onQueued       = false   -- an On is waiting in the queue and its /post has no
 g_polled         = nil     -- state from the last successful /poll
 
 function KillTimerId(id)
-	if (id ~= nil) then pcall(function() C4:KillTimer(id) end) end
+	if (id ~= nil) then pcall(function() KillTimerCb(id) end) end
 end
 
 function CancelOnRetry()
@@ -1621,7 +1632,7 @@ for n = 1, 5 do
 		-- v203: debounce. Taps within 700 ms collapse into one flame_height send, the last one.
 		g_pendingFlame = h
 		if (g_flameDebounceId ~= nil) then
-			pcall(function() C4:KillTimer(g_flameDebounceId) end)
+			pcall(function() KillTimerCb(g_flameDebounceId) end)
 		end
 		g_flameDebounceId = AddTimerCb(700, "MILLISECONDS", false, "OnFlameDebounceTimer")
 	end

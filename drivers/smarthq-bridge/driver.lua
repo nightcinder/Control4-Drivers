@@ -1,7 +1,9 @@
 --[[
   SmartHQ Bridge (parent) for Control4 DriverWorks, OS 3.4.x
-  Version: 0.3.9  (UNTESTED in Composer/Director; see docs/smarthq.md)
+  Version: 0.3.10  (UNTESTED in Composer/Director; see docs/smarthq.md)
 
+  0.3.10: a child bound after loading is asked to register at once (OnBindingChanged), an unbound child is
+    dropped, and each good poll asks bound children that have not registered.
   0.3.9: property "Bridge Token", sent as a Bearer token when set (bridge 0.2.3); blank sends nothing.
 
   0.3.6: creates missing child devices at runtime (C4:AddDevice) after each good /inventory
@@ -25,7 +27,7 @@
                 SH_CONFIGURE {APPLIANCE_ID, APPLIANCE_TYPE}  (sent once to a child this driver created)
 ]]
 
-local DRIVER_VERSION = "0.3.9"
+local DRIVER_VERSION = "0.3.10"
 local DEFAULT_HOST = ""
 local DEFAULT_PORT = "8789"
 local DEFAULT_POLL_SECONDS = 60
@@ -418,6 +420,14 @@ local function boundChildren()
   return bound
 end
 
+-- Asks every bound child that has not registered (bound late, or its message was lost) to do so.
+local function reconcileChildren()
+  for id in pairs(boundChildren() or {}) do
+    local cid = tonumber(id)
+    if cid and not state.children[cid] then sendToChild(cid, "SH_HELLO", {}) end
+  end
+end
+
 local function childKnownFor(appId)
   local t = pendingCreates[appId]
   if t and os.time() - t < PENDING_CREATE_SECONDS then return true end
@@ -520,6 +530,7 @@ local function poll()
       local n = applyInventory(list)
       local okCreate, errCreate = pcall(autoCreateChildren, list, manual)
       if not okCreate then logMsg("auto-create error: " .. tostring(errCreate)) end
+      reconcileChildren()
       setReachable(true, "Connected, polled " .. stamp() .. ", " .. tostring(n) .. " appliances")
     else
       local why = "HTTP " .. tostring(code)
@@ -661,6 +672,17 @@ function ExecuteCommand(strCommand, tParams)
     onRegister(tParams)
   elseif strCommand == "SH_HOOD_CMD" then
     onHoodCommand(tParams)
+  end
+end
+
+function OnBindingChanged(idBinding, strClass, bIsBound, otherDeviceId, otherBindingId)
+  if idBinding ~= BRIDGE_BINDING then return end
+  local cid = tonumber(otherDeviceId)
+  if not cid or cid <= 0 then return end
+  if bIsBound then
+    sendToChild(cid, "SH_HELLO", {})
+  else
+    state.children[cid] = nil
   end
 end
 

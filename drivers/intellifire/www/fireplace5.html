@@ -259,7 +259,7 @@
   function settle(ms, fn) { clearTimeout(later); later = setTimeout(function () { fn(); preview(""); }, ms); }
   function preview(cmd) {
     if (!P) {
-      P = { t: "ifire", seq: 0, build: PAGE_BUILD, version: "222", online: true, power: 0, pilot: 0, level: 3,
+      P = { t: "ifire", seq: 0, build: PAGE_BUILD, version: "223", online: true, power: 0, pilot: 0, level: 3,
             igniting: 0, timer: 0, timerSet: 0, timerPending: 0 };
     }
     if (cmd === "UI_POWER_ON") { P.power = 1; P.pilot = 1; P.igniting = 1; settle(5000, function () { P.igniting = 0; }); }

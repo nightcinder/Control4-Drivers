@@ -82,6 +82,41 @@ class BuildHookTests(unittest.TestCase):
         with open(self.c4z, "rb") as fh:
             self.assertEqual(fh.read(), prior)
 
+    def _build_moenshower(self, library):
+        env = dict(os.environ, C4_COMMON_PUBLIC=library, C4SIM_SKIP="1")
+        return subprocess.run([sys.executable, os.path.join(self.tmp, "tools", "build_c4z.py"), "moenshower"],
+                              cwd=self.tmp, capture_output=True, text=True, env=env)
+
+    def test_missing_common_library_refused_before_any_write(self):
+        # The existing package differs from the source, so a build would bump the version.
+        folder = Path(self.tmp, "drivers", "moenshower")
+        package = Path(self.tmp, "c4z", "moenshower.c4z")
+        shutil.copy(os.path.join(REPO, "c4z", "moenshower.c4z"), package)
+        lua = next(folder.glob("*.lua"))
+        lua.write_bytes(lua.read_bytes() + b"\n-- changed\n")
+        before = {p: p.read_bytes() for p in (package, lua, folder / "driver.xml")}
+        library = Path(self.tmp, "library")
+        for state in ("absent", "incomplete"):
+            if state == "incomplete":
+                (library / "global").mkdir(parents=True)
+                (library / "global" / "lib.lua").write_text("return true\n")
+            r = self._build_moenshower(str(library))
+            self.assertEqual(r.returncode, 1, f"{state}: {r.stdout}{r.stderr}")
+            self.assertIn("module/websocket.lua", r.stdout)
+            self.assertEqual({p: p.read_bytes() for p in before}, before, f"{state}: nothing written")
+
+    def test_complete_common_library_is_packed(self):
+        names = ["global/handlers.lua", "global/lib.lua", "global/timer.lua", "global/url.lua",
+                 "module/json.lua", "module/metrics.lua", "module/websocket.lua"]
+        library = Path(self.tmp, "library")
+        for name in names:
+            (library / name).parent.mkdir(parents=True, exist_ok=True)
+            (library / name).write_text("return true\n")
+        r = self._build_moenshower(str(library))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with zipfile.ZipFile(os.path.join(self.tmp, "c4z", "moenshower.c4z")) as z:
+            self.assertEqual([n for n in names if "drivers-common-public/" + n not in z.namelist()], [])
+
     def test_dry_run_simulates_planned_version_repair(self):
         driver = "haiku-senseme-fan"
         root = Path(self.tmp)

@@ -516,4 +516,18 @@ t.test("SwitchBot Curtain: a command still sends its target at once; the confirm
   t.eq(#sim.errors, 0, "no Lua errors")
 end)
 
+t.test("SwitchBot Curtain: Low Battery fires once until the battery is at the limit again", function()
+  load_curtain({ Device = "Den West [SB-DEN-WEST]", ["Low Battery Threshold"] = "20" })
+  local function status(bat)
+    sim.exec("SB_STATUS", { DEVICE_ID = "SB-DEN-WEST", POSITION = "25", MOVING = "false", BATTERY = tostring(bat) })
+  end
+  for _ = 1, 288 do status(15) end
+  t.eq(#sim.events, 1, "one event for a day at 15%")
+  status(90)
+  t.eq(#sim.events, 1, "charged")
+  status(19)
+  status(18)
+  t.eq(#sim.events, 2, "fires again after a charge")
+end)
+
 t.finish("switchbot")

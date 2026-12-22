@@ -22,7 +22,7 @@ The driver talks to the Roborock LAN HTTP bridge in `tools/roborock-bridge` (run
 | Laundry Room ID | 0-9999 | 0 | Room id for the laundry events (21 in this home); 0 turns them off |
 | Low Battery Threshold | 1-100 % | 20 | Battery Low fires at or below this value |
 | Log Mode | Off, Print, Log, Print and Log | Off | Print goes to the console, Log goes to the error log |
-| Status | read-only | | Connected, Bridge unreachable, or the last command for a few seconds |
+| Status | read-only | | Connected, Bridge unreachable, No current vacuum data (0.7.5: the last good read is more than 180 s old), Waiting for vacuum data (bridge just started), or the last command for a few seconds |
 | State | read-only | | Bridge state string |
 | Activity | read-only | | 0.7.0: one word for the state: cleaning, paused, returning, docked, idle, error, offline or other (see State names) |
 | Battery | read-only | | Battery percent |
@@ -82,7 +82,7 @@ Room ids in this home: Study 16, Living room 17, Kitchen 18, Hall 19, Lounge 20,
 | 2 | Cleaning Finished | A job has ended and the robot rests on the dock (charging, charging_complete) |
 | 3 | Error Raised | Bridge reports a new error (not `none`) |
 | 4 | Battery Low | Battery is at or below the threshold; fires once until the battery rises above it |
-| 5 | Bridge Unreachable | Bridge request fails or returns a 5xx code; fires once per outage |
+| 5 | Bridge Unreachable | Bridge request fails or returns a 5xx code; fires once per outage. Old vacuum data from a bridge that answers does not fire it |
 | 6 | Laundry Room Entered | While cleaning, the bridge's current room becomes the Laundry Room ID. If current_room is null: cleaning starts on a run targeting only that ID |
 | 7 | Laundry Room Left | While cleaning, the current room changes away from the Laundry Room ID, or the job ends |
 | 8 | Laundry Room Clean Started | The bridge accepts a clean job that includes the Laundry Room ID |

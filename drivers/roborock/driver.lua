@@ -1,6 +1,9 @@
 --[[
   Roborock Vacuum via LAN HTTP bridge (Control4 DriverWorks, OS 3.4.x)
-  Version: 0.7.4  (logic tested in c4sim; the 0.7.0 features are UNTESTED on the vacuum; see docs/roborock.md)
+  Version: 0.7.5  (logic tested in c4sim; the 0.7.0 features are UNTESTED on the vacuum; see docs/roborock.md)
+  v0.7.5 vacuum data older than 180 s is not shown as current: Status "No current vacuum data", Activity
+  offline, IS_CLEANING and IS_DOCKED 0, and Dock is sent instead of skipped. No event fires for it. The empty
+  answers right after a bridge restart change nothing (they fired Error Cleared and Error Raised).
   v0.7.4 Bridge Token property: sent as a Bearer token when set (bridge 0.2.7); blank sends nothing
   v0.7.3 UI_STATE is written only when its content changes; seq no longer makes every poll a new event
   v0.7.1 command descriptions show device name and parameter values in Composer programming
@@ -34,7 +37,7 @@
   The state fields are read with simple key patterns (the bridge sends flat scalar fields).
 ]]
 
-local DRIVER_VERSION = "0.7.4"
+local DRIVER_VERSION = "0.7.5"
 local PROXY_BINDING = 5001          -- uibutton proxy (tile, icon and web view)
 local UI_BUILD = "4"                -- must match PAGE_BUILD in www/vacuum2.html
 local DEFAULT_HOST = ""
@@ -45,6 +48,7 @@ local FAST_POLL = 5             -- v0.6.2: while cleaning or returning
 local RETRY_SECONDS = 30
 local COMMAND_RECHECK_SECONDS = 3
 local HTTP_TIMEOUT_SECONDS = 15
+local MAX_DATA_AGE = 180        -- v0.7.5: seconds; dls-presence uses the same limit
 local PENDING_JOB_SECONDS = 180 -- v0.7.0: a command's job must be seen running within this time
 local MIN_REFERENCE_AREA = 1    -- v0.7.0: m2; smaller jobs are not kept as a progress reference
 
@@ -528,6 +532,20 @@ local function setUnreachable(reason)
   end
 end
 
+-- v0.7.5: the bridge answers, but it has had no good read of the vacuum for too long. The bridge is
+-- reachable, so Bridge Unreachable does not fire (docs/roborock.md).
+local function setNoData(reason)
+  state.online = false
+  publishUi()
+  updateIcon()
+  setProp("Status", "No current vacuum data")
+  setProp("Last Error", reason)
+  setProp("Activity", "offline")
+  setVar(VAR_ACTIVITY, "offline")
+  setVar(VAR_IS_CLEANING, "0")
+  setVar(VAR_IS_DOCKED, "0")
+end
+
 local isLaundryOnlyRun -- defined below; forward-declared so applyState can call it
 
 local function applyState(body)
@@ -805,8 +823,23 @@ function poll()
     state.busy = false
     if ok and data and data ~= "" then
       state.unreachable = false
-      applyState(data)
-      setProp("Status", "Connected")
+      local age = numField(data, "last_success_age_s")
+      if age and age <= MAX_DATA_AGE then
+        state.noAgeSince = nil
+        applyState(data)
+        setProp("Status", "Connected")
+      elseif age then
+        setNoData("last good read of the vacuum was " .. string.format("%.0f", age) .. " s ago ("
+          .. (strField(data, "last_error") or "no error text") .. ")")
+      else
+        -- No age: the bridge has not read the vacuum since it started.
+        state.noAgeSince = state.noAgeSince or os.time()
+        if os.time() - state.noAgeSince > MAX_DATA_AGE then
+          setNoData("the bridge has no data from the vacuum (" .. (strField(data, "last_error") or "no error text") .. ")")
+        else
+          setProp("Status", "Waiting for vacuum data")
+        end
+      end
       schedule(pollSeconds())
     else
       local reason = err

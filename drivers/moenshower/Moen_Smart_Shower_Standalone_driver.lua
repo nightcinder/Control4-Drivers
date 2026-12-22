@@ -1,6 +1,9 @@
 --[[==============================================================================
 	Moen Smart Shower / U by Moen Digital Shower Valve - Control4 Driver
 	STANDALONE VERSION - no external Python bridge required.
+	v317: Local Bridge: a refused command is followed by a state read; the Shower Key works from off;
+	      a start no longer fires Started, Stopped, Started; "Shower Ready" fires. Moen Cloud: a failed
+	      Pusher authorisation is tried again.
 	v315: a failed connect to the bridge is retried also when the controller reports it as an error.
 	v311: Cloud Status is derived from the real auth state; auth retries back off (15 s doubling, cap 15 min, 30 min after a rejected login); first failure of a streak is always logged.
 	v308: UI_STATE is written only when its content changes (seq no longer makes every poll a new event).
@@ -190,7 +193,7 @@ WebSocket = require ('drivers-common-public.module.websocket')
 
 -- ===================== Constants ============================
 -- Keep in sync with <version> in driver.xml; shown in the read-only "Driver Version" property
-DRIVER_VERSION = "315"
+DRIVER_VERSION = "317"
 API_BASE_URL       = 'https://www.moen-iot.com'
 API_AUTHENTICATE   = '/v2/authenticate'
 API_CREDENTIALS    = '/v3/credentials'
@@ -216,7 +219,11 @@ AUTH_RETRY_SECONDS = 15          -- first retry delay; doubles on each failure i
 AUTH_RETRY_MAX_SECONDS = 900     -- cap for transient failures (15 min)
 AUTH_REJECTED_MAX_SECONDS = 1800 -- cap after Moen rejected the login (401/403/404, 30 min)
 WS_RECONNECT_SECONDS = 5
+WS_RECONNECT_MAX_SECONDS = 60    -- cap while Pusher authorisation keeps failing
 PENDING_SEND_TIMEOUT_SECONDS = 10
+BRIDGE_START_SECONDS = 10        -- how long a start may take before "off" from the bridge is believed
+BRIDGE_READY_F = 1               -- Local Bridge: "ready" starts this close to the target
+BRIDGE_READY_HOLD_F = 2          -- and ends when the water is further away than this
 
 -- ===================== Globals / Config ============================
 g_email          = ''
@@ -248,6 +255,14 @@ g_wsSubscribed   = false
 g_socketId       = nil
 g_channelName    = nil
 g_pendingSends   = {}
+g_pusherAuthFails = 0      -- failed Pusher authorisations since the last subscription
+
+g_bridgeMode     = nil     -- mode from the last bridge state line (never a guess)
+g_bridgeStarting = false   -- a start was sent and the bridge has not reported water on yet
+g_bridgeCmdOpen  = false   -- a command (not get_state) was sent since the last error reply; state lines do not clear it
+g_bridgeKeepError = false  -- keep the error text through the state line that follows it
+g_bridgeLastPreset = nil   -- last preset the bridge reported as active
+g_readyFired     = false   -- Local Bridge: "Shower Ready" is done for this run
 
 g_online        = false
 g_unitConnected = nil      -- cloud-reported unit connectivity; nil when the payload has no flag
@@ -702,7 +717,8 @@ function OnWSOffline (ws)
 	g_socketId = nil
 	g_ws = nil
 	C4:UpdateProperty ('Pusher Status', 'Disconnected')
-	SetTimer ('MoenWSReconnectTimer', WS_RECONNECT_SECONDS * ONE_SECOND, EnsureWebSocket)
+	local delay = math.min (WS_RECONNECT_SECONDS * 2 ^ math.max (g_pusherAuthFails - 1, 0), WS_RECONNECT_MAX_SECONDS)
+	SetTimer ('MoenWSReconnectTimer', delay * ONE_SECOND, EnsureWebSocket)
 end
 
 function OnWSMessage (ws, data)
@@ -724,6 +740,7 @@ function OnWSMessage (ws, data)
 
 	elseif (event == 'pusher_internal:subscription_succeeded') then
 		g_wsSubscribed = true
+		g_pusherAuthFails = 0
 		LOG ('Pusher channel subscribed: ' .. tostring (g_channelName))
 		C4:UpdateProperty ('Pusher Status', 'Connected / subscribed')
 		FlushPendingSends ()
@@ -752,6 +769,12 @@ end
 function OnPusherAuthResponse (strError, code, headers, data, context, url)
 	if (strError or code ~= 200 or type (data) ~= 'table' or not data.auth) then
 		LOG ('pusher-auth failed: ' .. tostring (strError or code))
+		-- v317: nothing asks again while the socket stays up, so close it. OnWSOffline
+		-- opens a new one, which authorises again.
+		if (g_ws ~= nil and not g_wsSubscribed) then
+			g_pusherAuthFails = g_pusherAuthFails + 1
+			g_ws:Close ()
+		end
 		return
 	end
 	if (g_ws == nil) then return end
@@ -951,8 +974,8 @@ end
 -- down or shower not connected) shows the plain shower icon (Default).
 -- Running with no temperature reported shows the Running icon.
 -- icon_description is what List Navigator shows instead of the picture.
--- Local Bridge reports no 'ready' mode, so ready is inferred there: the
--- current temperature is within 1 F of the target.
+-- Local Bridge reports no 'ready' mode; BridgeRunMode works it out from the
+-- current and target temperature.
 -- Temperatures are Fahrenheit throughout (bridge current_f / target_f).
 TILE_TEMP_MIN, TILE_TEMP_MAX = 40, 125
 function TileIcon (mode)
@@ -966,9 +989,7 @@ function TileIcon (mode)
 	end
 	t = math.floor (t + 0.5)
 	local shown = math.max (TILE_TEMP_MIN, math.min (TILE_TEMP_MAX, t))
-	local target = tonumber (g_device.target_temperature)
-	local atTarget = (IsBridge () and target ~= nil and math.abs (t - target) < 1)
-	if (mode == 'ready' or mode == 'paused-by-preset' or atTarget) then
+	if (mode == 'ready' or mode == 'paused-by-preset') then
 		return 'R' .. shown, 'Ready ' .. t .. ' F'
 	end
 	return 'W' .. shown, 'Warming ' .. t .. ' F'
@@ -995,10 +1016,11 @@ function SyncProxiesFromState ()
 	if (g_lastMode ~= nil and g_lastMode ~= mode) then
 		local wasRunning = (g_lastMode ~= 'off' and g_lastMode ~= 'paused-by-preset' and g_lastMode ~= 'unknown')
 		if (isRunning and not wasRunning) then C4:FireEvent ('Shower Started') end
-		if (mode == 'ready') then C4:FireEvent ('Shower Ready') end
+		if (mode == 'ready' and not (IsBridge () and g_readyFired)) then C4:FireEvent ('Shower Ready') end
 		if (mode == 'off' and g_lastMode ~= 'unknown') then C4:FireEvent ('Shower Stopped') end
 	end
 	g_lastMode = mode
+	if (mode == 'ready') then g_readyFired = true elseif (mode == 'off') then g_readyFired = false end
 
 	C4:SetVariable ('SHOWER_RUNNING', isRunning and '1' or '0')
 	C4:SetVariable ('SHOWER_MODE', mode)
@@ -1293,6 +1315,10 @@ end
 function Bridge_Stop ()
 	g_bridgeWanted = false
 	CancelTimer ('MoenBridgeReconnect')
+	Bridge_StartDone ()
+	g_bridgeMode = nil
+	g_bridgeCmdOpen = false
+	g_bridgeKeepError = false
 	Bridge_CloseSocket ()
 	g_bridgeBackoff = BRIDGE_RECONNECT_FIRST
 end
@@ -1327,8 +1353,43 @@ function Bridge_OnLine (line)
 	if (msg.event == 'state') then
 		Bridge_OnState (msg)
 	elseif (msg.event == 'error') then
+		LOG ('Bridge error: ' .. tostring (msg.msg))
 		Bridge_SetStatus ('Bridge error: ' .. tostring (msg.msg))
+		-- v317: the command was refused, so the optimistic state is wrong. Ask for the real
+		-- one, once per command. The command itself is not repeated.
+		if (g_bridgeCmdOpen) then
+			g_bridgeCmdOpen = false
+			g_bridgeKeepError = true
+			g_keyOptimistic = nil
+			Bridge_StartDone ()
+			Bridge_Send ({ cmd = 'get_state' })
+		end
 	end
+end
+
+-- 'ready' while the water is at the target, else 'adjusting'. Once ready, a small dip
+-- does not switch back.
+function BridgeRunMode (current, target)
+	current, target = tonumber (current), tonumber (target)
+	if (current == nil or target == nil) then return 'adjusting' end
+	local band = (g_bridgeMode == 'ready') and BRIDGE_READY_HOLD_F or BRIDGE_READY_F
+	return (math.abs (current - target) <= band) and 'ready' or 'adjusting'
+end
+
+-- The bridge writes temperature and outlets before the water, and sends a state line with
+-- on = false for each. Until water on, an error or the timeout, those lines are not a stop.
+function Bridge_StartPending ()
+	if (IsRunning ()) then return end
+	g_bridgeStarting = true
+	SetTimer ('MoenBridgeStart', BRIDGE_START_SECONDS * ONE_SECOND, function ()
+		g_bridgeStarting = false
+		Bridge_Send ({ cmd = 'get_state' })
+	end)
+end
+
+function Bridge_StartDone ()
+	g_bridgeStarting = false
+	CancelTimer ('MoenBridgeStart')
 end
 
 -- Maps the bridge state line onto g_device, so SyncProxiesFromState, the
@@ -1336,10 +1397,20 @@ end
 function Bridge_OnState (msg)
 	g_device = g_device or {}
 	g_device.shower_connected = (msg.shower_connected == true)
-	g_device.mode = (msg.on == true) and 'adjusting' or 'off'
+	if (msg.on == true) then
+		Bridge_StartDone ()
+		g_bridgeMode = BridgeRunMode (msg.current_f, msg.target_f)
+		g_device.mode = g_bridgeMode
+	elseif (not g_bridgeStarting) then
+		-- Without its link to the shower the bridge does not know that the water is off
+		-- (after a bridge restart it says off), so the last reported mode stays.
+		if (g_device.shower_connected or g_bridgeMode == nil) then g_bridgeMode = 'off' end
+		g_device.mode = g_bridgeMode
+	end
 	g_device.current_temperature = msg.current_f
 	g_device.target_temperature = msg.target_f
 	g_device.active_preset = msg.active_preset
+	if ((tonumber (msg.active_preset) or 0) > 0) then g_bridgeLastPreset = tonumber (msg.active_preset) end
 	g_tempMin = tonumber (msg.min_f) or g_tempMin
 	g_tempMax = tonumber (msg.max_f) or g_tempMax
 
@@ -1362,7 +1433,8 @@ function Bridge_OnState (msg)
 		})
 	end
 
-	if (g_bridgeStatus ~= 'Connected') then Bridge_SetStatus ('Connected') end
+	if (g_bridgeStatus ~= 'Connected' and not g_bridgeKeepError) then Bridge_SetStatus ('Connected') end
+	g_bridgeKeepError = false
 	NotifyOnline (OnlineNow ())
 	SyncProxiesFromState ()
 end
@@ -1392,6 +1464,7 @@ function Bridge_Send (tCmd)
 		return false
 	end
 	LOG ('Bridge write OK for ' .. tostring (tCmd.cmd) .. ' (' .. tostring (#s + 1) .. ' bytes)')
+	if (tCmd.cmd ~= 'get_state') then g_bridgeCmdOpen = true end
 	return true
 end
 
@@ -1399,6 +1472,7 @@ end
 -- state line from the bridge.
 function Bridge_Power (wantOn)
 	if (Bridge_Send ({ cmd = (wantOn and 'on' or 'off') })) then
+		if (wantOn) then Bridge_StartPending () else Bridge_StartDone () end
 		g_device = g_device or {}
 		g_device.mode = wantOn and 'adjusting' or 'off'
 		SyncProxiesFromState ()
@@ -1419,6 +1493,7 @@ end
 
 function Bridge_Preset (position)
 	if (Bridge_Send ({ cmd = 'preset', n = position })) then
+		Bridge_StartPending ()
 		g_device = g_device or {}
 		g_device.mode = 'adjusting'
 		SyncProxiesFromState ()
@@ -1662,7 +1737,9 @@ function KeyTap (binding)
 		elseif (view.on) then
 			KeyStop ('Shower key tap while running')
 		else
-			local last = tonumber (g_device.active_preset) or tonumber (Properties ['Preset Key 1 Preset']) or 1
+			-- The bridge reports preset 0 while the water is off.
+			local last = tonumber (g_device.active_preset) or 0
+			if (last == 0) then last = (IsBridge () and g_bridgeLastPreset) or tonumber (Properties ['Preset Key 1 Preset']) or 1 end
 			KeyStartPreset (last)
 		end
 	else

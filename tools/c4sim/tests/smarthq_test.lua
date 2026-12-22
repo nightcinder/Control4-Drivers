@@ -33,7 +33,7 @@ t.test("smarthq bridge: poll inventory, register children, hood cmd, unreachable
     },
   })
   t.ok(ok, "bridge loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "0.3.9", "bridge version 0.3.9")
+  t.eq(sim._store["Driver Version"], "0.3.10", "bridge version 0.3.10")
 
   -- Register one appliance child and one hood light child.
   sim.exec("SH_REGISTER", { CHILD_ID = "201", APPLIANCE_ID = "app-oven", KIND = "oven" })
@@ -84,6 +84,64 @@ t.test("smarthq bridge: poll inventory, register children, hood cmd, unreachable
   t.ok(reach ~= nil and reach.params.REACHABLE == "false", "children notified bridge unreachable")
 end)
 
+-- ---------- ROBO-HQ-LR-1: a child bound after loading registers ----------
+local function count(cmd, id)
+  local n = 0
+  for _, s in ipairs(sim.sent) do if s.cmd == cmd and (id == nil or s.id == id) then n = n + 1 end end
+  return n
+end
+
+t.test("smarthq hub: greets a child on bind, drops it on unbind", function()
+  sim.load_driver(BRIDGE_LUA, { xml = BRIDGE_XML, deviceId = 100, properties = { Host = "192.0.2.20", Port = "8789", ["Auto Create Children"] = "Off" } })
+  sim.sent = {}
+  sim.call("OnBindingChanged", 9, "OTHER", true, 201, 1)
+  t.eq(count("SH_HELLO"), 0, "another connection is ignored")
+  sim.call("OnBindingChanged", 1, "SMARTHQ_BRIDGE", true, 201, 1)
+  t.eq(count("SH_HELLO", 201), 1, "greeted on bind")
+  sim.exec("SH_REGISTER", { CHILD_ID = "201", APPLIANCE_ID = "app-oven", KIND = "oven" })
+  sim.call("OnBindingChanged", 1, "SMARTHQ_BRIDGE", false, 201, 1)
+  sim.sent = {}
+  sim.queue_http("/inventory", SAMPLE_INVENTORY, 200)
+  sim.exec("REFRESH_NOW", {})
+  sim.advance(0)
+  t.eq(count("SH_STATUS", 201), 0, "no status after unbind")
+  t.eq(#sim.errors, 0, "no Lua errors: " .. tostring(sim.errors[1]))
+end)
+
+t.test("smarthq hub: a good poll greets a bound child that never registered", function()
+  local real = sim.C4.GetBoundConsumerDevices
+  sim.C4.GetBoundConsumerDevices = function() return { [201] = "Oven", [202] = "Hood" } end
+  sim.load_driver(BRIDGE_LUA, { xml = BRIDGE_XML, deviceId = 100, properties = { Host = "192.0.2.20", Port = "8789", ["Auto Create Children"] = "Off" } })
+  sim.exec("SH_REGISTER", { CHILD_ID = "202", APPLIANCE_ID = "app-hood", KIND = "hood" })
+  sim.sent = {}
+  sim.queue_http("/inventory", SAMPLE_INVENTORY, 200)
+  sim.exec("REFRESH_NOW", {})
+  sim.advance(0)
+  sim.C4.GetBoundConsumerDevices = real
+  t.eq(count("SH_HELLO", 201), 1, "asked to register")
+  t.eq(count("SH_HELLO", 202), 0, "a registered child is not asked")
+end)
+
+for _, c in ipairs({
+  { "appliance", APP_LUA, APP_XML, { ["Appliance Type"] = "Oven", ["Appliance ID"] = "app-oven" } },
+  { "hood light", HOOD_LUA, HOOD_XML, { ["Appliance ID"] = "app-hood" } },
+}) do
+  t.test("smarthq " .. c[1] .. ": registers when it is bound after loading", function()
+    sim.load_driver(c[2], { xml = c[3], deviceId = 201, properties = c[4] })
+    sim.advance(1000)
+    t.eq(count("SH_REGISTER"), 0, "not bound yet")
+    sim.bind(201, 1, 100)
+    sim.call("OnBindingChanged", 5001, "LIGHT_V2", true, 14, 1)
+    t.eq(count("SH_REGISTER"), 0, "another connection is ignored")
+    sim.call("OnBindingChanged", 1, "SMARTHQ_BRIDGE", true, 100, 1)
+    t.eq(count("SH_REGISTER", 100), 1, "registered with the hub")
+    t.eq(sim._store["Status"], "Waiting for SmartHQ Bridge", "Status")
+    sim.call("OnBindingChanged", 1, "SMARTHQ_BRIDGE", false, 100, 1)
+    t.eq(sim._store["Status"], "Not connected: bind SmartHQ Bridge in Connections", "Status after unbind")
+    t.eq(#sim.errors, 0, "no Lua errors: " .. tostring(sim.errors[1]))
+  end)
+end
+
 t.test("smarthq appliance: oven events, door-left-open, and dryer cycle done", function()
   local ok = sim.load_driver(APP_LUA, {
     xml = APP_XML,
@@ -96,7 +154,7 @@ t.test("smarthq appliance: oven events, door-left-open, and dryer cycle done", f
     before = function(s) s.bind(201, 1, 100) end,
   })
   t.ok(ok, "appliance loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "0.3.4", "appliance version 0.3.4")
+  t.eq(sim._store["Driver Version"], "0.3.5", "appliance version 0.3.5")
 
   sim.exec("SH_HELLO", {})
   local reg = sim.last_sent("SH_REGISTER")
@@ -216,7 +274,7 @@ t.test("hood vars: AddVariable once per name with right type and default", funct
   local ok = loadHood()
   sp.restore()
   t.ok(ok, "loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "0.3.5", "hood version 0.3.5")
+  t.eq(sim._store["Driver Version"], "0.3.6", "hood version 0.3.6")
   local want = { LightState = { "unknown", "STRING" }, LightLevel = { "0", "NUMBER" }, FanSpeed = { "unknown", "STRING" },
                  Online = { "0", "BOOL" }, BridgeReachable = { "0", "BOOL" } }
   for n, w in pairs(want) do
