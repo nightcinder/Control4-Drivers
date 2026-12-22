@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from dls.config import HouseConfig, LightConfig, ProfileConfig, RoomConfig
 from dls.curve import (
@@ -60,13 +60,8 @@ def wake_desired_level(
     assert room.wake is not None
     loc = config.location
     local_now = now.astimezone(loc.tz) if now.tzinfo else now.replace(tzinfo=loc.tz)
-    wake_dt = resolve_time_expr(
-        "wake",
-        wake_start.astimezone(loc.tz).date(),
-        config.wake_workday,
-        config.wake_weekend,
-        location=loc,
-    )
+    # `wake_start` comes from `dls.wake.wake_time`, fixed schedule or phone alarm: the wake time is one ramp later.
+    wake_dt = wake_start.astimezone(UTC) + room.wake.ramp
     if local_now >= wake_dt:
         return room.wake.level
     ramp_sec = room.wake.ramp.total_seconds()

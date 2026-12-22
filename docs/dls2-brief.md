@@ -389,7 +389,9 @@ brain.
 | Robot presence per room: in the room or not, since when | robot light | yes | Kept until the Roborock bridge is re-read at start (below) |
 | Robot dark latch, and robot-gone time, per room | robot light | yes | Kept |
 | Arrival end time per room | arrival lighting | yes | Honoured until it passes |
-| Wake early-end per room: fade start time and level, when Away cut a wake short | 5-minute fade | yes | Fade continues from the clock |
+| Wake early-end per room: fade start time and level, when Away or a withdrawn alarm cut a wake short | 5-minute fade | yes | Fade continues from the clock |
+| Phone alarm (house): last accepted alarm time or none, when that report was made, whether any report ever came, and the alarm that already fired | wake time (8.3) | yes | Kept, so the phone may be offline all night |
+| Per room with `follow`: whether this wake drove the light, and the hand-off holds its ramp start cleared | withdrawn wake (8.3) | yes | Kept, so a cancel after a restart still ends the light |
 | House Home/Away, its debounce timers, and the presence latch (8.2) with the time it was set | assumed rooms, arrival | yes | Existing rules. The latch is cleared on start if a 04:00 has passed since it was set |
 | Degraded flag and start time per room | sensors lost (8.4) | yes | Kept. The 180 s countdown to degraded is not saved; it starts again at the first re-read that finds every sensor unknown |
 | Lux sample buffer per room: value and time of each sample | 5-minute median | yes | Samples older than 5 minutes are dropped. Until 3 samples exist the factor may not cause a decrease (4.2) |
@@ -878,6 +880,52 @@ early, that override still ends at `hold_until` and fades off as a vacancy
 transition. After a restart the brain continues from the level the clock says,
 by the reconcile rule.
 
+#### Wake that follows the phone alarm
+
+A `wake:` block with `follow: phone_alarm` takes its wake time from the phone's
+next alarm. The ramp starts one `ramp` before it, on any day of the week. The
+house `wake` times do not change: curves, curtains and night logic keep them.
+
+**Which time applies on a day**, first match (one function, `dls/wake.py`):
+
+1. an alarm already fired that day: its time;
+2. a report at most `max_age` old: the stored alarm if it is on that day and
+   inside `window` (both ends included), else **no wake**;
+3. never reported, or a report older than that: the fixed schedule (`days`,
+   house `wake`, `hold_until`).
+
+For 1 and 2 the light holds until the alarm plus `hold`. Sums are done in UTC,
+so they are right on DST days. The ramp and hold are expected to fall on the
+alarm's own date (keep the window later than `ramp`).
+
+**Reports** arrive at `POST /alarm` (8.6). A report older than the last one is
+dropped. An alarm from an app not in `packages` does not replace a stored alarm
+still to come; if the stored one has passed, it means no alarm. Either way the
+report counts as fresh.
+
+**Fired.** From 2 minutes before a stored in-window alarm it has fired: a
+cancel or a move changes nothing. The first fired alarm of a day wins, so a
+snooze or a second alarm does nothing. An alarm with no later report (phone
+offline) is kept as fired too, unless its report was already too old.
+
+**A change during a wake:**
+
+- Alarm removed, or moved so that the new ramp has not started: the wake light
+  ends with the 5 minute early-end fade. The day is not ended; a later ramp
+  still runs. A bedtime hand-off hold that the ramp start cleared comes back
+  after the fade, so the curve does not light the room again.
+- Moved, with the new ramp already started: the wake goes on. The level never
+  steps down because of the move.
+- Set so late that the ramp should have started: the light comes up at the
+  level for this moment.
+
+The other rules above hold as before: effectively Home, an occupied room, and
+Away ends the day.
+
+A ramp start that clears a hand-off hold also drops the light's last command,
+so a keypad off at bedtime does not block the ramp. This is done only for rooms
+with `follow`; without it that command still blocks every wake step.
+
 ### 8.4 Sensors lost
 
 A sensor is unknown when it is disconnected or reports no value. If every
@@ -919,6 +967,26 @@ record, feeds `home_if_occupied`, and is never commanded.
   them from their sources (the Roborock bridge, UniFi and Life360, the ESPHome
   sensors) or has them re-sent. It never assumes the robot has left because
   the brain restarted.
+
+### 8.6 The phone alarm report
+
+`POST /alarm` on the presence service, with the same token as `/arrival`:
+
+```json
+{"next_alarm_ms": 1797850800000, "package": "com.google.android.deskclock", "sent_at_ms": 1797822000000}
+```
+
+`next_alarm_ms` and `package` may be `null` (no alarm set). Checked in this
+order: token (403); size, at most 4096 bytes with a valid `Content-Length`
+(413, 400); DLS 2 running (503); the JSON (400: a missing key, a wrong type, a
+time more than 1 year away, `sent_at_ms` more than 5 minutes ahead). Success is
+`{"ok": true, "next_alarm": <house local time or null>}`, echoing the report.
+One event and log line per change, not per heartbeat.
+
+`/status.json` shows `wake_alarm: {next_alarm, reported_at, rooms}`; each room
+with `follow` has `source` (`alarm`, `fired`, `schedule`, `none`) and the
+`wake_at` and `ramp_start` of the current wake or the next within 48 hours.
+`/metrics` has `dls_wake_alarm_report_age_seconds` once a report has come.
 
 ## 9. The link between brain and actuator
 
@@ -1228,6 +1296,7 @@ token, people, Life360) stay in the environment as today.
 shadow: false                    # true: watch and compute every room, send nothing (section 13, step 5)
 wake: { workday: "06:45", weekend: "08:00" }
 home_if_occupied: [living_room]
+phone_alarm: { window: ["03:00", "12:00"], hold: 1h, max_age: 36h, packages: [com.google.android.deskclock] }
 # outdoor_lux: { sensor: <station>, dark: <lux>, bright: <lux> }   # optional, Ecowitt (4.2)
 
 profiles:
@@ -1288,7 +1357,7 @@ rooms:
     source: assumed
     hours: "sunset-60..22:30"
     lights: [{ id: 337, max: 30 }]
-    wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45" }
+    wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45", follow: phone_alarm }
     end_fade_raise: stay               # bedroom: a raise stays until turned off by hand
     dls_key: Upstairs
   guest_bedroom:
@@ -1315,6 +1384,11 @@ sensor_night: { from: "23:00", to: "07:00", stuck: 10m }
 on_evidence: { agree_window: 5s, night_gate: 60s }
 ```
 
+- `phone_alarm` (optional, house level): all four keys are required and others
+  are refused; the window start must be before its end, `hold` and `max_age`
+  above 0, `packages` not empty. A room's `wake` may say `follow: phone_alarm`
+  (8.3); `days` and `hold_until` stay required as the fallback schedule. Any
+  other `follow` value, or `follow` without the house block, refuses the room.
 - Levels are percent. Values in `curve` and `daylight` are starting points to
   tune by eye. The Living Room evening values (45, then 20 by 23:30, 5 by
   midnight) are the owner's answer of 2026-12-02.

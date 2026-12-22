@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 
 from dls.config import HouseConfig, RoomConfig
-from dls.curve import resolve_time_expr, sun_elevation
+from dls.curve import sun_elevation
 from dls.model import desired
 from dls.override import (
     clear_room_overrides,
@@ -26,6 +26,7 @@ from dls.override import (
 )
 from dls.presence_core import Edge, PresenceCore, RoomSpec, SensorSpec
 from dls.state import PersistedState
+from dls.wake import wake_time, wake_withdrawn
 
 LOGGER = logging.getLogger("dls.presence")
 
@@ -199,21 +200,13 @@ class OccupancyManager:
     def wake_window(
         self, room: RoomConfig, now: datetime
     ) -> tuple[bool, datetime | None, datetime | None]:
-        """Return (active, wake_start, hold_until_dt) for room if it has a wake block."""
-        if room.wake is None:
-            return (False, None, None)
+        """Return (active, ramp start, hold end) of today's wake, all None without one (`dls.wake.wake_time`)."""
         loc = self.config.location
         local_now = now.astimezone(loc.tz) if now.tzinfo else now.replace(tzinfo=loc.tz)
-        d = local_now.date()
-        if local_now.weekday() not in room.wake.days:
+        wake = wake_time(room, local_now.date(), local_now, self.config, self.state)
+        if wake is None:
             return (False, None, None)
-        wake_dt = resolve_time_expr(
-            "wake", d, self.config.wake_workday, self.config.wake_weekend, location=loc
-        )
-        wake_start = wake_dt - room.wake.ramp
-        hold_until = datetime.combine(d, room.wake.hold_until, tzinfo=loc.tz)
-        active = wake_start <= local_now < hold_until
-        return (active, wake_start, hold_until)
+        return (wake.ramp_start <= local_now < wake.hold_end, wake.ramp_start, wake.hold_end)
 
     def update_house_presence(
         self,
@@ -552,9 +545,6 @@ class OccupancyManager:
         old_occ = rs.occupancy
         events: list[OccupancyTransition] = []
 
-        # Expire overrides when hours end or hold expires
-        expire_assumed_overrides(room, now, self.config, self.state)
-
         if in_hrs and eff_home:
             target_occ = "people"
         elif wake_active and eff_home:
@@ -564,8 +554,8 @@ class OccupancyManager:
 
         # Detect wake cut short by Away (spec 5 & 7 & 8.3)
         if old_occ == "wake" and target_occ == "vacant":
-            if wake_active and not eff_home:
-                # Away cut wake short: start 5-minute wake early-end fade
+            if (wake_active and not eff_home) or (eff_home and wake_withdrawn(room, now, self.config, self.state)):
+                # Away cut wake short, or the phone alarm was removed or moved: start 5-minute wake early-end fade
                 curr = max((current_levels.get(lt.id, 0) for lt in room.lights), default=0)
                 if curr > 0:
                     rs.wake_early_end_start = now
@@ -583,6 +573,10 @@ class OccupancyManager:
             reason = "wake_start"
         else:
             reason = "state_change"
+
+        # Expire overrides when hours end or hold expires (after an early end is recorded: a withdrawn wake's hand
+        # hold lasts at least as long as its fade)
+        expire_assumed_overrides(room, now, self.config, self.state)
 
         if target_occ != old_occ:
             rs.occupancy = target_occ

@@ -11,8 +11,8 @@ import time
 import traceback
 
 from dls.brain import (
-    Brain, OutdoorEstimateEvent, PhoneEvent, RobotEvent, SensorEvent, SensorLinkEvent, SensorLostEvent,
-    SensorUnknownEvent,
+    Brain, OutdoorEstimateEvent, PhoneAlarmEvent, PhoneEvent, RobotEvent, SensorEvent, SensorLinkEvent,
+    SensorLostEvent, SensorUnknownEvent,
 )
 from dls.config import load_config
 
@@ -71,6 +71,7 @@ class Runtime:
         self._feedback_lines = 0
         self._shadow_state = None
         self._guard_refused = False
+        self._wake_alarm = None
 
     @classmethod
     def from_env(cls, notify):
@@ -147,6 +148,19 @@ class Runtime:
             "link": getattr(self.link, "state", "down"),
         }
 
+    def wake_alarm_status(self):
+        """The brain thread's last wake alarm snapshot (immutable, safe from any thread); None before the first step."""
+        return self._wake_alarm
+
+    def _publish_wake_alarm(self, brain, now):
+        build = getattr(brain, "wake_alarm_status", None)
+        if build is None:
+            return
+        try:
+            self._wake_alarm = build(now)  # one reference swap
+        except Exception:
+            LOG.exception("DLS2 wake alarm status failed")  # a status view never stops the lights
+
     def _enqueue(self, item):
         if self._loop is not None:
             self._loop.call_soon_threadsafe(self._queue.put_nowait, item)
@@ -181,6 +195,11 @@ class Runtime:
                         )
             elif isinstance(event, PhoneEvent):
                 self._latest[("phone", event.phone_id)] = event
+            elif isinstance(event, PhoneAlarmEvent):
+                # Kept for a rebuilt brain: the phone was told it arrived, and may not report again for hours.
+                last = self._latest.get(("alarm",))
+                if last is None or event.reported_at >= last.reported_at:
+                    self._latest[("alarm",)] = event
             elif isinstance(event, RobotEvent):
                 self._latest[("robot", event.room_id)] = event
             elif isinstance(event, OutdoorEstimateEvent):
@@ -348,6 +367,7 @@ class Runtime:
                     if brain.snapshot_requested:
                         self.link.request_snap()
                     logger.step(brain, now)
+                    self._publish_wake_alarm(brain, now)
                     self._publish(brain)
                 pending = await self._sleep_until_step(brain)
         finally:
