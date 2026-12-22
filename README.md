@@ -33,7 +33,7 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 | `unifi-controller` | UniFi PDU Controls (parent) | 27 (1.0.21) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
 | `unifi-outlet` | UniFi Outlet (child relay) | 10 (1.0.7) | `UniFi_Outlet.c4z` | One per outlet, untested |
 | `room-light-helper` | Room Light Helper | 15 (1.4.1) | `room-light-helper.c4z` | One per room, lux-based light control |
-| `litter-robot` | Litter-Robot 4 (LAN bridge) | 10 (1.0.7) | `litter-robot.c4z` | Cat visit counter, untested; uses `tools/litter-bridge` |
+| `litter-robot` | Litter-Robot 4 (LAN bridge) | 11 (1.0.8) | `litter-robot.c4z` | Cat visit counter, untested; uses `tools/litter-bridge` |
 
 ### Daylight Lighting Scheduler
 
@@ -163,7 +163,7 @@ One instance per room. The helper turns one room light on and later off, based o
 
 Counts cat visits on a Whisker Litter-Robot 4. The driver polls a LAN HTTP bridge (the litter-bridge service) on port 8793. The bridge counts visits and reports status and drawer state. The bridge is in `tools/litter-bridge`.
 
-The driver fires `Cat Visit Detected` when the visit count rises. It fires `Visit Threshold Reached` once when the count reaches `Visits Before Clean`, the box reports ready or a full drawer, and `Settle Minutes` have passed since the last visit. It then resets the count through the bridge. A failed reset is retried without firing the event again. The driver also fires `Drawer Full` and `Bridge Unreachable`. Untested on a real Director.
+The driver fires `Cat Visit Detected` when the visit count rises. It fires `Visit Threshold Reached` once when the count reaches `Visits Before Clean`, the box reports ready or a full drawer, and `Settle Minutes` have passed since the last visit. It then resets the count through the bridge. A failed reset is retried without firing the event again. The driver also fires `Drawer Full` and `Bridge Unreachable`. The second one also fires after 3 answers in a row in which the bridge reports a cloud failure. Untested on a real Director.
 
 ## Tools
 
