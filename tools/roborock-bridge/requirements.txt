@@ -1,1 +1,1 @@
-python-roborock==7.22.0
+python-roborock

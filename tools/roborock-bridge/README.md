@@ -1,6 +1,6 @@
 # roborock-bridge (0.2.7)
 
-Small LAN HTTP bridge around python-roborock (pinned 7.22.0). Polls the vacuum every 60 s, and every 5 s while it is cleaning, returning or busy at the dock.
+Small LAN HTTP bridge around python-roborock. Polls the vacuum every 60 s, and every 5 s while it is cleaning, returning or busy at the dock.
 
 0.2.7 adds an optional shared token and requires `Content-Type: application/json` on `/command`. See "Access" below. 0.2.5 adds MQTT session renewal and map refresh error details. See "Bridge 0.2.5 notes" below.
 

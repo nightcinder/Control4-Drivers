@@ -1,6 +1,6 @@
 # smarthq-bridge 0.2.3
 
-LAN HTTP JSON API for GE SmartHQ appliances (Cafe, etc.), built on `gehomesdk` 2026.8.0.
+LAN HTTP JSON API for GE SmartHQ appliances (Cafe, etc.), built on `gehomesdk`.
 
 **Status: untested against real appliances.** ERD field names marked "unconfirmed" below were not verified on hardware.
 
@@ -53,7 +53,7 @@ The write always needs `Content-Type: application/json` (415 otherwise).
 
 ## ERD fields used
 
-Confirmed to exist as names in `gehomesdk` 2026.8.0 `erd_codes.py`:
+Confirmed to exist as names in `gehomesdk` 2026.12.0 `erd_codes.py`:
 - Oven: `UPPER_OVEN_` / `LOWER_OVEN_` `CURRENT_STATE`, `DISPLAY_TEMPERATURE`, `COOK_MODE`, `COOK_TIME_REMAINING`, `KITCHEN_TIMER`
 - Oven preheat: `preheating` is derived from `CURRENT_STATE` being one of `BAKE_PREHEAT`, `CONV_BAKE_PREHEAT`, `CONV_MULTI_BAKE_PREHEAT`, `CONV_ROAST_BAKE_PREHEAT` (confirmed enum names; the mapping to real appliance behaviour is not verified)
 - Dishwasher: `DISHWASHER_CYCLE_STATE`, `DISHWASHER_TIME_REMAINING`, `DISHWASHER_DOOR_STATUS`
