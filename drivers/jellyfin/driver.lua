@@ -1,6 +1,8 @@
 --[[
   Media Server Now Playing: Jellyfin and Plex together (Control4 DriverWorks, OS 3.x)
-  Version: 0.3.2  (UNTESTED on real Composer/Director)
+  Version: 0.3.3  (UNTESTED on real Composer/Director)
+  0.3.3: one or two failed polls keep the last session, so they no longer fire Stopped and Started; three in a
+    row count as stopped. The first good answer of each server fires no events, whenever it comes.
   0.3.1: descriptions show device name and parameter values in Composer programming.
 
   Each enabled backend is polled on its own timer, with its own URL, key, status and last result.
@@ -12,11 +14,12 @@
   They are never written to the log. Plex artwork URLs contain the token, so the Artwork URL variable carries it too.
 ]]
 
-local DRIVER_VERSION = "0.3.2"
+local DRIVER_VERSION = "0.3.3"
 local TICKS_PER_SECOND = 10000000
 local WATCHDOG_SECONDS = 20
 local DEFAULT_POLL_SECONDS = 4
 local RETRY_NOT_CONFIGURED_SECONDS = 30
+local FAILED_POLLS_LIMIT = 3    -- failed polls in a row before the last session is dropped
 local ACTIVE_WITHIN_SECONDS = 960
 local PLEX_CLIENT_ID = "control4-media-server-driver"
 
@@ -45,6 +48,8 @@ for _, k in ipairs(BKEYS) do
   bs[k] = {
     status = "", inflight = false, inflightSince = 0, authMode = "Authorization",
     best = nil, pollTimer = nil, commandId = 0, lastOk = 0,
+    fails = 0,         -- failed polls in a row
+    answered = false,  -- has given a good answer since the driver loaded
   }
 end
 
@@ -52,7 +57,7 @@ end
 local state = {
   activeKey = "", active = nil,
   playState = "", itemId = "", runSec = 0,
-  primed = false, watchdogTimer = nil,
+  watchdogTimer = nil,
 }
 local lastVars = {}
 local lastProps = {}
@@ -519,10 +524,9 @@ local function fireEvent(id)
 end
 
 -- Publishes the chosen session of backend k (or nil for nothing playing).
--- Events fire only on changes of the active view, and never on the first state after load.
-local function applySession(k, s)
-  local fire = state.primed
-  state.primed = true
+-- Events fire only on changes of the active view. quiet = true (the first good answer of a server) fires none.
+local function applySession(k, s, quiet)
+  local fire = not quiet
   local prevState, prevItem = state.playState, state.itemId
 
   if s == nil then
@@ -581,7 +585,7 @@ end
 
 -- Chooses the active view from the per-backend results.
 -- Playing beats paused. Among several candidates the current active backend wins (sticky).
-reselect = function()
+reselect = function(quiet)
   local playing, paused = {}, {}
   for _, k in ipairs(BKEYS) do
     local s = enabled(k) and bs[k].best or nil
@@ -602,9 +606,9 @@ reselect = function()
     pick = choose(paused)
   end
   if pick then
-    applySession(pick, bs[pick].best)
+    applySession(pick, bs[pick].best, quiet)
   else
-    applySession(nil, nil)
+    applySession(nil, nil, quiet)
   end
   refreshStatus()
 end
@@ -641,13 +645,20 @@ local function armWatchdog()
   end)
 end
 
+-- A failed poll does not mean that playback stopped. The last session is dropped after several in a row.
+local function pollFailed(k)
+  local st = bs[k]
+  st.fails = st.fails + 1
+  if st.fails >= FAILED_POLLS_LIMIT then st.best = nil end
+end
+
 watchdogTick = function()
   local changed = false
   for _, k in ipairs(BKEYS) do
     local st = bs[k]
     if st.inflight and os.time() - st.inflightSince >= WATCHDOG_SECONDS then
       st.inflight = false
-      st.best = nil
+      pollFailed(k)
       changed = true
       setBackendStatus(k, "no reply within " .. WATCHDOG_SECONDS .. "s")
       debugLog(k .. ": watchdog reset a stuck request")
@@ -660,24 +671,28 @@ end
 
 local function onPoll(k, data, code, err)
   local st = bs[k]
+  local first = false
   st.inflight = false
   if code >= 200 and code < 300 then
     local decoded, decodeErr = jsonDecode(data or "")
     if type(decoded) ~= "table" then
-      st.best = nil
+      pollFailed(k)
       setBackendStatus(k, "unexpected reply")
       debugLog(k .. " decode error: " .. tostring(decodeErr))
     else
       st.lastOk = os.time()
+      st.fails = 0
+      first = not st.answered
+      st.answered = true
       st.best = pickSession(BACKENDS[k].parse(decoded, { base = baseOf(k), key = keyOf(k) }))
       setBackendStatus(k, "OK")
     end
   else
-    st.best = nil
+    pollFailed(k)
     setBackendStatus(k, errorText(code))
     debugLog(k .. " poll failed: HTTP " .. tostring(code) .. " " .. tostring(err or ""))
   end
-  reselect()
+  reselect(first)
   schedulePoll(k, pollSeconds())
 end
 
@@ -821,6 +836,7 @@ local function restartBackend(k)
   bs[k].authMode = "Authorization"
   bs[k].best = nil
   bs[k].inflight = false
+  bs[k].fails = 0
   if not enabled(k) then bs[k].status = "" end
   reselect()
   schedulePoll(k, 1)

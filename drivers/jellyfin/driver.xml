@@ -5,8 +5,8 @@
 	<name>Media Server (Jellyfin and Plex)</name>
 	<model>Media Server (Jellyfin and Plex)</model>
 	<created>11/12/2026 7:00 AM</created>
-	<modified>11/21/2026 01:03 PM</modified>
-	<version>7</version>
+	<modified>12/22/2026 02:36 PM</modified>
+	<version>8</version>
 	<control>lua_gen</control>
 	<controlmethod>other</controlmethod>
 	<driver>DriverWorks</driver>
@@ -199,7 +199,7 @@
 				<name>Driver Version</name>
 				<type>STRING</type>
 				<readonly>true</readonly>
-				<default>0.3.2</default>
+				<default>0.3.3</default>
 			</property>
 		</properties>
 	</config>
