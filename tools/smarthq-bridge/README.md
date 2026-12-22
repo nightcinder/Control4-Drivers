@@ -29,7 +29,7 @@ Build the image first if needed: `docker build -t smarthq-bridge:0.2.3 smarthq-b
 
 Token support starts at 0.2.3. An older image ignores `SMARTHQ_BRIDGE_TOKEN`, so the API stays open although a token is configured.
 
-1. Copy the new app.py to `smarthq-bridge/` and rebuild: `docker build -t smarthq-bridge:0.2.3 smarthq-bridge`.
+1. Copy the new app.py and requirements.txt to `smarthq-bridge/` and rebuild: `docker build -t smarthq-bridge:0.2.3 smarthq-bridge`.
 2. Set the image line of the smarthq-bridge service to `smarthq-bridge:0.2.3`. Keep the `SMARTHQ_BRIDGE_TOKEN` environment line from compose.smarthq.yml. Recreate the container. The data volume and login file are unchanged.
 3. Check `curl -s http://liesa:8789/health`: `"version"` must be `"0.2.3"`.
 4. Once the token is set (see "Access"), confirm that a request without it is refused. This must print 401:

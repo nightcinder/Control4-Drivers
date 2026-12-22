@@ -30,7 +30,7 @@ Enter the account email, then the code from the email. The file /data/roborock.j
 ## Update a running bridge
 Token support starts at 0.2.7. An older image ignores `ROBOROCK_BRIDGE_TOKEN`, so the API stays open although a token is configured.
 
-1. Copy the new app.py to the build folder and rebuild: `docker build -t roborock-bridge:0.2.7 <folder>`.
+1. Copy the new app.py and requirements.txt to the build folder and rebuild: `docker build -t roborock-bridge:0.2.7 <folder>`.
 2. Set the image line of the roborock-bridge service to `roborock-bridge:0.2.7`. Keep the `ROBOROCK_BRIDGE_TOKEN` environment line from compose.roborock.yml. Recreate the container. The data volume and login file are unchanged.
 3. Check `curl -s http://liesa:8788/health`: `"version"` must be `"0.2.7"`.
 4. Once the token is set (see "Access"), confirm that a request without it is refused. This must print 401:
