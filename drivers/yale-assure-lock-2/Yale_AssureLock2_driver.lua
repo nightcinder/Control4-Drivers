@@ -128,7 +128,7 @@
 ================================================================================]]
 
 -- ===================== Constants ============================
-DRIVER_VERSION   = "121"
+DRIVER_VERSION   = "122"
 
 API_BASE         = "https://api-production.august.com"
 
@@ -251,6 +251,16 @@ STATUS_INFLIGHT_MAX_MS = 45000
 MAX_UNREACHABLE_READS = 5
 
 --[[
+	CLOUD ERRORS (v122). 401, 403, 5xx or no answer to a read of the lock used to
+	leave the lock "locked" and Online for as long as the fault lasted. Now this
+	many failed reads in a row report the connection as down, and each one also
+	counts toward MAX_UNREACHABLE_READS, after which the lock shows unknown. One
+	failure alone changes nothing. A cloud error never requests a wakeup: the
+	lock's radio is not what failed.
+]]
+CLOUD_FAILURES_OFFLINE = 2
+
+--[[
 	WAKEUP. A Wi-Fi lock sleeps its radio to save battery, and while it is
 	asleep the cloud has no fresh state and returns a literal
 
@@ -278,6 +288,10 @@ BATTERY_CRITICAL_PCT = 15
 -- Token is refreshed on this cadence by re-calling GET /users/houses/mine,
 -- which returns a fresh JWT in the response headers (yalexs does the same).
 TOKEN_REFRESH_MS = 12 * 60 * 60 * 1000   -- 12 hours
+
+-- The status poll carries no battery level, so the detail record is read on this
+-- cadence (v122). It comes from the cloud and does not wake the lock.
+BATTERY_REFRESH_MS = 6 * 60 * 60 * 1000  -- 6 hours
 
 -- ===================== Runtime state ============================
 g_brand        = "Yale Access"
@@ -320,8 +334,10 @@ g_forceReassert = false
 g_pollTimer    = nil
 g_transitionalReads = 0
 g_unreachableReads  = 0
+g_cloudFailures     = 0     -- failed reads of the lock in a row (v122)
 g_statusInFlight    = false
 g_statusInFlightAt  = 0
+g_batteryTimer = nil
 g_tokenTimer   = nil
 g_settleTimer  = nil
 
@@ -359,8 +375,8 @@ end
 	  Online                 BOOL    1 = the cloud reaches the lock, 0 = not
 
 	LockStatus holds the last known bolt state through short unreachable spells
-	(see UNREACHABLE IS NOT A LOCK STATE); Online says when the lock is not
-	reachable. Values are never reset on driver init, so a restart does not
+	(see UNREACHABLE IS NOT A LOCK STATE) and cloud errors (see CLOUD ERRORS);
+	Online says when the lock is not reachable. Values are never reset on driver init, so a restart does not
 	produce false transitions.
 ]]
 YALE_VARS = {
@@ -657,7 +673,9 @@ function ApiRequest(method, path, tBody, fDone, tOpt)
 				UpdateAuthState("Token rejected (" .. tostring(code) .. ") - re-run action 1")
 			end
 
-			NotifyOnline(sErr == nil and code ~= 0)
+			-- v122: Online is not set here. An answer to any request, even an error or an
+			-- account call, used to count as "online". Only reads of the lock decide it:
+			-- see ApplyStatusJson and NoteLockReadFailed.
 
 			if (fDone ~= nil) then
 				local okCb, cbErr = pcall(fDone, bOk, code, rHeaders, tJson, rBody, sErr)
@@ -962,6 +980,10 @@ function StartPolling()
 		return C4:SetTimer(g_pollInt * 1000, function(timer, skips) RefreshStatus() end, true)
 	end)
 	if (ok) then g_pollTimer = t else LOG("Poll timer failed: " .. tostring(t)) end
+	local okB, tB = pcall(function()
+		return C4:SetTimer(BATTERY_REFRESH_MS, function(timer, skips) RefreshDetail(true) end, true)
+	end)
+	if (okB) then g_batteryTimer = tB else LOG("Battery timer failed: " .. tostring(tB)) end
 	RefreshDetail()
 end
 
@@ -969,6 +991,10 @@ function StopPolling()
 	if (g_pollTimer ~= nil) then
 		pcall(function() g_pollTimer:Cancel() end)
 		g_pollTimer = nil
+	end
+	if (g_batteryTimer ~= nil) then
+		pcall(function() g_batteryTimer:Cancel() end)
+		g_batteryTimer = nil
 	end
 end
 
@@ -992,6 +1018,7 @@ function RefreshStatus()
 			return
 		end
 		LOG("Previous status read never completed - clearing the in-flight guard")
+		NoteLockReadFailed(0, "no answer")
 	end
 	g_statusInFlight   = true
 	g_statusInFlightAt = NowMs()
@@ -1003,6 +1030,7 @@ function RefreshStatus()
 	ApiRequest("GET", "/locks/" .. g_lockId .. "/status", nil, function(bOk, code, headers, tJson, raw, sErr)
 		g_statusInFlight = false
 		if (not bOk or type(tJson) ~= "table") then
+			NoteLockReadFailed(code, sErr)
 			if (bOk) then LOG("Status read returned unparseable body: " .. tostring(raw)) end
 			return
 		end
@@ -1013,11 +1041,35 @@ function RefreshStatus()
 	end)
 end
 
+-- A read of the lock got no usable answer. Only 401, 403, 5xx and silence count (v122).
+function NoteLockReadFailed(nCode, sErr)
+	if (sErr == nil and nCode ~= 0 and nCode ~= 401 and nCode ~= 403 and nCode < 500) then return end
+	g_cloudFailures    = g_cloudFailures + 1
+	g_unreachableReads = g_unreachableReads + 1
+	LOG("Reading the lock failed (HTTP " .. tostring(nCode) .. " " .. tostring(sErr or "") .. "), " ..
+	    tostring(g_cloudFailures) .. " in a row")
+	if (g_cloudFailures >= CLOUD_FAILURES_OFFLINE) then NotifyOnline(false) end
+	if (g_unreachableReads < MAX_UNREACHABLE_READS) then return end
+	-- At the limit, say so even if g_lockStatus is already "unknown": after a restart the
+	-- LockStatus variable and the proxy may still hold the state from before it.
+	if (g_lockStatus ~= "unknown" or g_unreachableReads == MAX_UNREACHABLE_READS) then
+		g_lockStatus = "unknown"
+		CancelLastActionRequest()
+		NotifyLockStatus("unknown", nil, nil)
+		SetVar("LockStatus", "unknown")
+	end
+end
+
 -- Full detail: GET /locks/{id} -> battery, LockStatus{status,doorState}, name, firmware
-function RefreshDetail()
+-- bBatteryOnly (v122): the periodic battery read. The lock state in the answer, or a failure,
+-- is left to the status poll, so this read can neither wake the lock nor count twice.
+function RefreshDetail(bBatteryOnly)
 	if (g_lockId == "" or not HaveToken()) then return end
 	ApiRequest("GET", "/locks/" .. g_lockId, nil, function(bOk, code, headers, tJson, raw, sErr)
-		if (not bOk or type(tJson) ~= "table") then return end
+		if (not bOk or type(tJson) ~= "table") then
+			if (not bBatteryOnly) then NoteLockReadFailed(code, sErr) end
+			return
+		end
 
 		if (tJson.LockName ~= nil) then
 			pcall(function() C4:UpdateProperty("Lock Name", tostring(tJson.LockName)) end)
@@ -1033,7 +1085,7 @@ function RefreshDetail()
 		if (type(tJson.battery) == "number") then
 			ApplyBattery(tJson.battery)
 		end
-		if (type(tJson.LockStatus) == "table") then
+		if (type(tJson.LockStatus) == "table" and not bBatteryOnly) then
 			ApplyStatusJson(tJson.LockStatus, nil, nil)
 		end
 	end)
@@ -1078,6 +1130,7 @@ function MapDoorState(s)
 end
 
 function ApplyStatusJson(t, sDescription, sSource)
+	g_cloudFailures = 0   -- the cloud answered for this lock
 	local rawLock = t.status
 	local rawDoor = t.doorState
 

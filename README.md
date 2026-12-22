@@ -15,12 +15,12 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 |---|---|---|---|---|
 | `daylight-lighting-scheduler` | Daylight Lighting Scheduler | 88 (1.17.15) | `daylight_lighting_scheduler.c4z` | Sun-based light and curtain scheduling |
 | `lifx-lan` | LIFX LAN Light | 14 (1.1.3) | `lifx_lan.c4z` | Local UDP, no cloud |
-| `haiku-senseme-fan` | Haiku Fan (parent) | 406 | `Haiku_SenseME_Fan.c4z` | Fan only |
+| `haiku-senseme-fan` | Haiku Fan (parent) | 407 | `Haiku_SenseME_Fan.c4z` | Fan only |
 | `haiku-senseme-light` | Haiku Fan Light (child) | 407 (406) | `Haiku_SenseME_Light.c4z` | Optional, one per fan with a light kit |
-| `intellifire` | IntelliFire Fireplace | 220 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
+| `intellifire` | IntelliFire Fireplace | 222 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
 | `moen-smart-shower` | Moen Smart Shower, standalone (cloud) | 210 | `Moen_Smart_Shower_Standalone_driver_v200.c4z` | Depends on Moen's cloud service |
-| `moenshower` | Moen Smart Shower, web view (local bridge) | 314 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
-| `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 121 | `Yale_AssureLock2.c4z` | |
+| `moenshower` | Moen Smart Shower, web view (local bridge) | 315 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
+| `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 122 | `Yale_AssureLock2.c4z` | |
 | `switchbot-cloud` | SwitchBot Cloud (parent) | 10 (2.1.4) | `switchbot-cloud.c4z` | Token, API, polling, optional child auto-create |
 | `switchbot-curtain` | SwitchBot Curtain (child) | 22 (2.1.7) | `switchbot-curtain.c4z` | One per window |
 | `roborock` | Roborock Vacuum | 24 (0.7.3) | `roborock.c4z` | Uses `tools/roborock-bridge`, untested |
@@ -30,7 +30,7 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 | `jellyfin` | Media Server Now Playing (Jellyfin and Plex) | 7 (0.3.2) | `jellyfin.c4z` | Untested, Plex backend unverified |
 | `media-remote-bridge-untested` | Media Remote Bridge | 11 (0.4.4) | `MediaRemoteBridge.c4z` | For the phone and watch remote app, untested |
 | `shield-tv-bridge` | NVIDIA Shield TV | 35 (1.5.7) | `shield-tv-bridge.c4z` | Keys, app slots and now playing through `tools/shield-bridge` |
-| `unifi-controller` | UniFi PDU Controls (parent) | 24 (1.0.19) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
+| `unifi-controller` | UniFi PDU Controls (parent) | 25 (1.0.20) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
 | `unifi-outlet` | UniFi Outlet (child relay) | 10 (1.0.7) | `UniFi_Outlet.c4z` | One per outlet, untested |
 | `room-light-helper` | Room Light Helper | 15 (1.4.1) | `room-light-helper.c4z` | One per room, lux-based light control |
 | `litter-robot` | Litter-Robot 4 (LAN bridge) | 10 (1.0.7) | `litter-robot.c4z` | Cat visit counter, untested; uses `tools/litter-bridge` |
@@ -70,6 +70,8 @@ Controls IntelliFire Wi-Fi fireplace modules (IFT-WFM) over the local HTTP/JSON 
 
 - The Navigator tile is a web view button. Its icon follows the flame height, pilot state or on state. It replaces the earlier thermostat and light proxy approaches
 - The page shows Lighting until the fireplace confirms the flame, lets a flame level be picked before lighting, and has an off timer (30 min to 3 hr). The timer command (`time_remaining`) comes from `intellifire4py` and is untested on hardware
+- Since 221 an Off that the fireplace did not take is sent again until a poll shows the fire is off, a newer power command arrives, or 3 minutes have passed. After that the page, the variables and the events follow the polls at once, so "Fireplace Turned On" can follow a "Fireplace Turned Off" that did not work. A lost On is repeated only within 10 seconds, and only when the fireplace certainly did not take it. Untested on hardware
+- Since 222 a poll can no longer end an Off before it was sent, and an Off that includes the pilot counts as done only when the pilot is out too. If the pilot is still lit after 3 more tries, the driver stops and shows Pilot. Untested on hardware
 - Requests go through `C4:url()` instead of a raw socket. The module handles only one connection and answers `/poll` slowly (about 5 s)
 - Known open risk: the `/post` command-signing scheme (`SHA256(challenge + api_key + payload)`) comes from community reverse-engineering (`intellifire4py` and related integrations), not vendor documentation
 - The commits for releases 205 to 211 mark their changes as untested. Later releases are not confirmed in Composer
@@ -85,6 +87,8 @@ Controls IntelliFire Wi-Fi fireplace modules (IFT-WFM) over the local HTTP/JSON 
 Driver for the Yale Assure Lock 2 with the Wi-Fi smart module.
 
 Since version 120 the driver publishes state as Director variables on its own item, each written only when the value changes: `LockStatus` (locked, unlocked, jammed, unknown), `DoorStatus` (open, closed, disabled, unknown), `BatteryLevel` (percent), `BatteryStatus` (normal, warning, critical), `LastActionDescription` (who or what moved the bolt, from the Yale activity feed, for example "Unlocked by keypad PIN (name)") and `Online` (1 or 0). On each real lock change the driver reads the activity feed once, with up to two retries. Untested on a real Director.
+
+Since version 122, two failed reads of the lock in a row (HTTP 401, 403, 5xx or no answer) set `Online` to 0, and five unanswered or failed reads in a row show the lock as unknown. The battery is read every 6 hours from the cloud record, without waking the lock.
 
 ### SwitchBot Cloud (parent) and SwitchBot Curtain (child)
 

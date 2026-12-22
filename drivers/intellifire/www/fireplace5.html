@@ -86,7 +86,7 @@
 <script>
 (function () {
   "use strict";
-  var PAGE_BUILD = "4";              // must match PAGE_BUILD in the driver Lua
+  var PAGE_BUILD = "5";              // must match PAGE_BUILD in the driver Lua
   var S = null, lastSeq = null, gotState = false, pending = {};
   var hasC4 = typeof window.C4 !== "undefined" && window.C4 && typeof window.C4.sendCommand === "function";
   var $ = function (id) { return document.getElementById(id); };
@@ -187,7 +187,7 @@
     else if (mode === "pilot") { st.className = "status pilot"; big.textContent = "Pilot"; sub.textContent = "pilot lit, main flame off"; }
     else { st.className = "status"; big.textContent = "Off"; sub.textContent = "fireplace is off"; }
 
-    // Three equal segments: the active one is highlighted and does nothing when tapped.
+    // Three equal segments: the active one is highlighted. Only Off is sent again when tapped.
     var segs = $("modes").querySelectorAll("button");
     for (var i = 0; i < segs.length; i++) {
       var m = segs[i].getAttribute("data-m");
@@ -228,9 +228,9 @@
     var b = e.target.closest ? e.target.closest("button") : null;
     if (!b || b.disabled || !S) return;
     var target = b.getAttribute("data-m");
-    if (target === currentMode() || (target === "on" && currentMode() === "lighting")) return;          // tapping the active segment does nothing
-    if (target === "off") send("UI_POWER_OFF");
-    else if (target === "on") send("UI_POWER_ON");
+    if (target === "off") { send("UI_POWER_OFF"); return; }   // also while Off is shown: the fireplace may have missed it
+    if (target === currentMode() || (target === "on" && currentMode() === "lighting")) return;          // tapping the active Pilot or On does nothing
+    if (target === "on") send("UI_POWER_ON");
     else if (target === "pilot") send("UI_SET_PILOT");
   });
   $("levels").addEventListener("click", function (e) {
@@ -259,7 +259,7 @@
   function settle(ms, fn) { clearTimeout(later); later = setTimeout(function () { fn(); preview(""); }, ms); }
   function preview(cmd) {
     if (!P) {
-      P = { t: "ifire", seq: 0, build: PAGE_BUILD, version: "220", online: true, power: 0, pilot: 0, level: 3,
+      P = { t: "ifire", seq: 0, build: PAGE_BUILD, version: "222", online: true, power: 0, pilot: 0, level: 3,
             igniting: 0, timer: 0, timerSet: 0, timerPending: 0 };
     }
     if (cmd === "UI_POWER_ON") { P.power = 1; P.pilot = 1; P.igniting = 1; settle(5000, function () { P.igniting = 0; }); }

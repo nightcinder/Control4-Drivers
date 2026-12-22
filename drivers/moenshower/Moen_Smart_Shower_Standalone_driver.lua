@@ -1,6 +1,7 @@
 --[[==============================================================================
 	Moen Smart Shower / U by Moen Digital Shower Valve - Control4 Driver
 	STANDALONE VERSION - no external Python bridge required.
+	v315: a failed connect to the bridge is retried also when the controller reports it as an error.
 	v311: Cloud Status is derived from the real auth state; auth retries back off (15 s doubling, cap 15 min, 30 min after a rejected login); first failure of a streak is always logged.
 	v308: UI_STATE is written only when its content changes (seq no longer makes every poll a new event).
 	v307: descriptions show device name and parameter values in Composer programming.
@@ -189,7 +190,7 @@ WebSocket = require ('drivers-common-public.module.websocket')
 
 -- ===================== Constants ============================
 -- Keep in sync with <version> in driver.xml; shown in the read-only "Driver Version" property
-DRIVER_VERSION = "314"
+DRIVER_VERSION = "315"
 API_BASE_URL       = 'https://www.moen-iot.com'
 API_AUTHENTICATE   = '/v2/authenticate'
 API_CREDENTIALS    = '/v3/credentials'
@@ -1265,10 +1266,23 @@ function Bridge_Connect ()
 			NotifyOnline (false)
 			if (g_bridgeWanted) then Bridge_ScheduleReconnect () end
 		end)
+		-- v315: a failed connect may be reported here instead of, or as well as, in
+		-- OnDisconnect. Whichever comes first clears g_bridgeClient, so the other is ignored
+		-- as stale and only one retry is scheduled.
+		:OnError (function (c, errCode, errMsg)
+			if (c ~= g_bridgeClient) then
+				LOG ('Bridge: ignored error from a stale client')
+				return
+			end
+			LOG ('Bridge: connection error (' .. tostring (errCode) .. ') ' .. tostring (errMsg))
+			Bridge_CloseSocket ()
+			NotifyOnline (false)
+			if (g_bridgeWanted) then Bridge_ScheduleReconnect () end
+		end)
 
 	Bridge_SetStatus ('Connecting to ' .. g_bridgeHost .. ':' .. tostring (g_bridgePort))
 	local ok, err = pcall (function () client:Connect (g_bridgeHost, g_bridgePort) end)
-	if (not ok) then
+	if (not ok and client == g_bridgeClient) then
 		LOG ('Bridge: Connect call failed: ' .. tostring (err))
 		g_bridgeClient = nil
 		g_bridgeOpen = false

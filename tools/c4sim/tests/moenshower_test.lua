@@ -220,4 +220,71 @@ t.test("moenshower: identical state polls write UI_STATE once; a changed state w
   t.ok(string.find(changed, '"running":true', 1, true) ~= nil, "new content published: " .. changed)
 end)
 
+-- ---------- v315: a failed connect to the bridge is retried ----------
+local REPORTS = {
+  { "an error", function(c) c:sim_error(111, "Connection refused") end },
+  { "a disconnect", function(c) c:sim_disconnect(111, "Connection refused") end },
+  { "an error, then a disconnect", function(c) c:sim_error(111, "refused") c:sim_disconnect(111, "refused") end },
+  { "a disconnect, then an error", function(c) c:sim_disconnect(111, "refused") c:sim_error(111, "refused") end },
+}
+local function load_bridge()
+  local ok = sim.load_driver(MS_LUA, {
+    xml = MS_XML,
+    deviceId = 100,
+    properties = { Transport = "Local Bridge", ["Bridge Host"] = "192.0.2.71", ["Bridge Port"] = "8765" },
+    before = install_common_shims,
+  })
+  t.ok(ok, "moenshower loaded: " .. tostring(sim.errors[1]))
+end
+local function last() return sim.tcp_clients[#sim.tcp_clients] end
+
+for _, r in ipairs(REPORTS) do
+  t.test("moenshower: failed connect reported as " .. r[1] .. " is retried with one timer", function()
+    load_bridge()
+    for _, wait in ipairs({ 5, 10, 20, 40, 60, 60 }) do
+      local n = #sim.tcp_clients
+      r[2](last())
+      t.eq(sim._store["Bridge Status"], "Disconnected; retrying in " .. wait .. "s", "status")
+      sim.advance(wait * 1000 - 1)
+      t.eq(#sim.tcp_clients, n, "no early or second try before " .. wait .. " s")
+      sim.advance(1)
+      t.eq(#sim.tcp_clients, n + 1, "one new try after " .. wait .. " s")
+    end
+    -- The bridge is back: connected, first wait again, and the shower state is asked for.
+    local c = last()
+    c:sim_connect()
+    c:sim_read(STATE_OFF)
+    t.eq(sim._store["Bridge Status"], "Connected", "connected")
+    local n = #sim.tcp_clients
+    sim.advance(600000)
+    t.eq(#sim.tcp_clients, n, "no leftover retry while connected")
+    for _, w in ipairs(c.writes) do
+      t.ok(string.find(w.data, "get_state", 1, true) ~= nil, "a reconnect sends only get_state: " .. w.data)
+    end
+    -- A live link that breaks the same way is retried too.
+    r[2](c)
+    t.ok(string.find(sim.dvars["UI_STATE"] or "", '"online":false', 1, true) ~= nil, "page shows offline")
+    sim.advance(5000)
+    t.eq(#sim.tcp_clients, n + 1, "reconnects after 5 s")
+    t.eq(#sim.errors, 0, "no errors: " .. tostring(sim.errors[1]))
+  end)
+end
+
+t.test("moenshower: a late error from an old client does nothing; stopping the driver stops retries", function()
+  load_bridge()
+  local old = last()
+  old:sim_error(111, "refused")
+  sim.advance(5000)
+  local cur = last()
+  cur:sim_connect()
+  local n = #sim.tcp_clients
+  old:sim_error(111, "refused")
+  sim.advance(60000)
+  t.eq(#sim.tcp_clients, n, "the live link is left alone")
+  cur:sim_error(104, "reset")
+  sim.call("OnDriverDestroyed")
+  sim.advance(120000)
+  t.eq(#sim.tcp_clients, n, "no retry after the driver is gone")
+end)
+
 t.finish("moenshower")

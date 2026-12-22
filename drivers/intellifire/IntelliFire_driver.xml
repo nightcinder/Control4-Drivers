@@ -5,8 +5,8 @@
 	<name>IntelliFire_driver</name>
 	<model>IntelliFire Fireplace</model>
 	<created>08/15/2026 12:00 PM</created>
-	<modified>12/21/2026 04:54 PM</modified>
-	<version>220</version>
+	<modified>12/22/2026 08:20 AM</modified>
+	<version>222</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
 	<control>lua_gen</control>
@@ -18,9 +18,16 @@
 	</search_types>
 
 	<!--
+		v222 - a poll under way can no longer end an Off before it was sent, and an Off that includes
+		       the pilot also waits for the pilot to go out (3 more tries, then Pilot is shown). A poll
+		       older than an On no longer settles that On. Simulator only, not tested on hardware.
+		v221 - an Off the fireplace did not take is sent again until a /poll shows it off, a newer power
+		command arrives, or 3 minutes have passed; then the page and variables show the polled state at once.
+		An On the fireplace did not take is repeated only within 10 s. Off can be tapped again while Off is
+		shown. Page is www/fireplace5.html (page build 5). UNTESTED on hardware.
 		v220 - web page: shows Lighting until a /poll confirms the flame, lets a flame level be picked
 		while off or on pilot (used by the next On, nothing is sent), and adds an off timer (30 min to
-		3 hr, or none). Page is www/fireplace4.html (page build 4). The timer command is UNTESTED on hardware.
+		3 hr, or none). Page build 4. The timer command is UNTESTED on hardware.
 		v218 - `online` goes false only after 180 s without a successful /poll, measured on the
 		controller clock, not after a count of failed polls; the threshold no longer changes with
 		poll spacing. A poller that stops producing results still reports offline (timer tick).
@@ -41,7 +48,7 @@
 		v200 - uibutton + web view rebuild (UNTESTED on hardware and in Composer)
 		=========================================================================
 		The v120 relay proxy (relaysingle_gasfireplace_c4) is replaced by a
-		uibutton proxy on binding 5001. The tile opens www/fireplace4.html in
+		uibutton proxy on binding 5001. The tile opens www/fireplace5.html in
 		Navigator: a status header, an Off / Pilot / On mode selector and a 5-step
 		flame level selector. The tile icon changes with the fireplace state:
 		Off (fp_off), Pilot (fp_pilot), Flame1..Flame5 (flame1..flame5).
@@ -113,7 +120,7 @@
 	</connections>
 
 	<capabilities>
-		<web_view_url proxybindingid="5001">controller://driver/IntelliFire_driver/fireplace4.html</web_view_url>
+		<web_view_url proxybindingid="5001">controller://driver/IntelliFire_driver/fireplace5.html</web_view_url>
 		<mobile_web_view_enabled>true</mobile_web_view_enabled>
 		<navigator_display_option proxybindingid="5001">
 			<display_icons>
@@ -240,7 +247,7 @@
 				<name>Driver Version</name>
 				<type>STRING</type>
 				<readonly>true</readonly>
-				<default>220</default>
+				<default>222</default>
 			</property>
 			<property>
 				<name>Web Page Status</name>
