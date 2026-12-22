@@ -12,7 +12,8 @@ What it does:
   /arrival  - POST with the arrival token (Tailwind garage close, phone shortcut). DLS 2 forces household Home for
               15 min (OR9); arrival lighting follows by its own rules.
   /alarm    - POST with the arrival token: the phone's next alarm, {"next_alarm_ms": int|null, "package": str|null,
-              "sent_at_ms": int}. A wake with `follow: phone_alarm` follows it.
+              "sent_at_ms": int}. A wake with `follow: phone_alarm` follows it. With ALARM_TOKEN set it takes that token
+              instead. ALARM_TLS_PORT adds a TLS port that serves POST /alarm and nothing else.
   robot     - tools/roborock-bridge status (GET ROBOT_URL, JSON with state and current_room.name) -> DLS 2 robot rooms.
   sensors   - the ESPHome native API client for the DLS 2 sensor adapter (`dls2rt/adapter.py`). It only reads: it
               writes no number and presses no button on a sensor (OR12).
@@ -35,6 +36,11 @@ Env:  PROM_URL (default http://localhost:9090)  PHONE_NAME (default <phone_name>
       LIFE360_ALERT_AFTER_MIN (default 30: alert once Life360 has failed this long; repeats every 6 h, plus a recovery notice)
       FRESH_PORT (default 8733, 0 = off; the legacy instance keeps 8731)  FRESH_BIND (default 127.0.0.1)  ARRIVAL_TOKEN (required for /arrival and /state)
       STATUS_REQUIRE_TOKEN (1 = /status and /status.json need ARRIVAL_TOKEN, as X-Arrival-Token or ?token=; default off)
+      ALARM_TOKEN (optional: when set, /alarm takes only this token, on both ports; keep it different from ARRIVAL_TOKEN,
+                   which /arrival, /state and STATUS_REQUIRE_TOKEN still use)
+      ALARM_TLS_PORT (0 = off, the default; binds to FRESH_BIND)  ALARM_TLS_CERT / ALARM_TLS_KEY (PEM files, key without
+                   passphrase; a missing or bad one logs a line and leaves TLS off)
+      ALARM_PLAIN (default 1; 0 = the plain port answers /alarm with 403)
       ESPHOME_PORT (6053)  ROBOT_URL (roborock-bridge, e.g. http://<host>:8788 or .../state; empty = no robot input)
       ROBOT_POLL_SEC (15)
       ROBOT_TOKEN (roborock-bridge ROBOROCK_BRIDGE_TOKEN; empty = no Authorization header)
@@ -44,7 +50,7 @@ Env:  PROM_URL (default http://localhost:9090)  PHONE_NAME (default <phone_name>
   GET /metrics -> Prometheus gauges: dls_presence_up, dls_presence_home, dls_wake_alarm_report_age_seconds and the
                   DLS 2 sensor view (dls2_sensor_down{sensor}, dls2_sensor_alert{name}).
 """
-import csv, hmac, json, math, os, smtplib, sys, threading, time, urllib.parse, urllib.request
+import csv, hashlib, hmac, json, math, os, re, smtplib, ssl, sys, threading, time, urllib.parse, urllib.request
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
@@ -96,6 +102,12 @@ ALARM_MAX_AHEAD_MS = 5 * 60 * 1000          # phone clock skew allowed on sent_a
 _last_alarm = None  # (next_alarm_ms, package) of the newest accepted /alarm: a heartbeat is not logged again
 _last_alarm_sent = None  # its sent_at_ms: DLS 2 drops an older report, so that is not logged as the next alarm
 _alarm_lock = threading.Lock()
+ALARM_TOKEN = os.environ.get("ALARM_TOKEN", "").strip()
+ALARM_PLAIN = os.environ.get("ALARM_PLAIN", "").strip() != "0"
+ALARM_TLS_PORT = os.environ.get("ALARM_TLS_PORT", "").strip()  # parsed in start_alarm_tls: a typo must not stop us
+ALARM_TLS_CERT = os.environ.get("ALARM_TLS_CERT", "").strip()
+ALARM_TLS_KEY = os.environ.get("ALARM_TLS_KEY", "").strip()
+_alarm_tls = None  # {"port", "fingerprint"} while the TLS listener runs, for the status view
 _last_state = None
 _started = time.time()
 _last_ok = {"unifi": None, "life360": None}  # time of last successful poll per source
@@ -487,6 +499,7 @@ def _status_snapshot():
         "state": _last_state,
         "last_arrival": _last_arrival,
         "wake_alarm": _wake_alarm_json(_wake_alarm_status()),
+        "alarm_tls": _alarm_tls,
         "sources": srcs,
         "events": _tail_events(25),
         "generated": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now)),
@@ -524,11 +537,14 @@ def _status_html(snap):
         f'<td>{_esc(e.get("source"))}</td><td>{_esc(e.get("value"))}</td></tr>'
         for e in snap["events"]
     ) or '<tr><td colspan="5" class="muted">no events recorded (EVENT_LOG unset)</td></tr>'
+    tls = snap["alarm_tls"]
+    tls_line = (f'port {tls["port"]}, certificate SHA-256 <code>{_esc(tls["fingerprint"])}</code>' if tls else "off")
     return f"""<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="15">
 <title>DLS presence</title><style>{_STATUS_CSS}</style></head><body>
 <h1>Daylight Lighting Scheduler — presence</h1>
 <div class="big {cls}">{_esc(state)}</div>{forced}
 <div class="muted">generated {_esc(snap["generated"])} · refreshes every 15s</div>
+<div class="muted">wake light TLS: {tls_line}</div>
 <h2>Sources</h2><table><tr><th>source</th><th>state</th><th>last ok</th><th>poll</th></tr>{src_rows}</table>
 <h2>Recent events</h2><table><tr><th>time</th><th>kind</th><th>person</th><th>source</th><th>value</th></tr>{ev_rows}</table>
 </body></html>"""
@@ -556,15 +572,17 @@ def metrics_text():
 
 class _FreshHandler(BaseHTTPRequestHandler):
     timeout = 10  # seconds without data: a client that drops off mid-request must not hold its thread for ever
+    tls = False
 
-    def _token_ok(self):
-        if not ARRIVAL_TOKEN:
+    def _token_ok(self, want=None):
+        want = ARRIVAL_TOKEN if want is None else want
+        if not want:
             return False
         got = self.headers.get("X-Arrival-Token", "")
         if not got:
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             got = (q.get("token") or [""])[0]
-        return hmac.compare_digest(got.encode(), ARRIVAL_TOKEN.encode())
+        return hmac.compare_digest(got.encode(), want.encode())
 
     def _json(self, code, obj):
         body = json.dumps(obj).encode()
@@ -616,7 +634,10 @@ class _FreshHandler(BaseHTTPRequestHandler):
 
     def _post_alarm(self):
         global _last_alarm, _last_alarm_sent
-        if not self._token_ok():
+        if not (ALARM_PLAIN or self.tls):
+            self._json(403, {"ok": False, "error": "plain /alarm is off: use the TLS port"})
+            return
+        if not self._token_ok(ALARM_TOKEN or ARRIVAL_TOKEN):
             self._json(403, {"ok": False, "error": "forbidden"})
             return
         try:
@@ -696,6 +717,61 @@ def start_freshness():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     print(f"freshness endpoint: http://{FRESH_BIND}:{FRESH_PORT}/health  arrival: POST /arrival  alarm: POST /alarm",
           flush=True)
+
+
+class _AlarmTlsHandler(_FreshHandler):
+    """The TLS port: POST /alarm and nothing else. The handshake runs here, in the connection's own thread."""
+
+    tls = True
+
+    def handle(self):
+        with suppress(OSError):  # silent, plain HTTP, old TLS or a refused pin: drop it without a traceback
+            self.connection.do_handshake()  # bounded by `timeout`
+            super().handle()
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if self.command == "POST" and self.path.split("?")[0] == "/alarm":
+            return True
+        self.send_error(404)
+        return False
+
+
+def _cert_fingerprint(path):
+    """SHA-256 of the first certificate in a PEM file, shown as `openssl x509 -fingerprint -sha256` shows it."""
+    with open(path, encoding="latin-1") as fh:
+        pem = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", fh.read(), re.DOTALL)[0]
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).digest().hex(":").upper()
+
+
+def start_alarm_tls():
+    """Start the TLS listener if ALARM_TLS_PORT is set. Never raises: TLS must not stop the lighting controller."""
+    global _alarm_tls
+    step = "ALARM_TLS_PORT"
+    try:
+        port = int(ALARM_TLS_PORT or 0)
+        if port <= 0:
+            return None
+        step = "certificate or key"
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(ALARM_TLS_CERT, ALARM_TLS_KEY, password="")  # an encrypted key fails, it does not prompt
+        fingerprint = _cert_fingerprint(ALARM_TLS_CERT)
+        step = "listener"
+        srv = ThreadingHTTPServer((FRESH_BIND, port), _AlarmTlsHandler)
+        # No handshake in accept(): one silent client would block every later one.
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    except Exception as exc:  # noqa: BLE001 - nothing here may stop the controller
+        # strerror only: it names the fault and never carries file content or a setting's value
+        reason = getattr(exc, "strerror", None) or "not usable"
+        print(f"alarm TLS off: {step}: {type(exc).__name__}: {reason}", flush=True)
+        return None
+    _alarm_tls = {"port": srv.server_port, "fingerprint": fingerprint}
+    print(f"alarm TLS endpoint: https://{FRESH_BIND}:{srv.server_port}/alarm  certificate SHA-256 {fingerprint}",
+          flush=True)
+    return srv
 
 
 def robot_state_url(url):
@@ -1124,6 +1200,7 @@ def main():
 
     signal.signal(signal.SIGTERM, terminate)
     start_freshness()
+    start_alarm_tls()
     print(f"dls_presence v{VERSION} starting", flush=True)
     start_sensors()
     household_loop()
