@@ -72,7 +72,7 @@ local function body(o)
     p[#p + 1] = '"mop_route": "standard"'
     p[#p + 1] = '"cleaning_modes": ["vacuum", "vac_and_mop", "mop"]'
   end
-  p[#p + 1] = '"last_success_age_s": 1.2'
+  p[#p + 1] = '"last_success_age_s": ' .. (o.age or 1.2)
   p[#p + 1] = '"current_room": ' .. (o.room and ('{"id": ' .. o.room .. ', "name": "' .. (o.room_name or "X") .. '"}') or "null")
   p[#p + 1] = '"room_progress_pct": null'
   p[#p + 1] = '"run_progress_pct": ' .. n(o.pct)
@@ -487,6 +487,52 @@ t.test("bridge unreachable and back", function()
   t.eq(fired(EV.DOCKED), 0, "no Docked from an outage")
 end)
 
+-- 0.7.5 (ROBO-HQ-LR-2, ROBO-HQ-LR-7): the bridge answers, but its last good read of the vacuum is old.
+t.test("old vacuum data is not shown as current", function()
+  start()
+  step({ state = "segment_cleaning", in_cleaning = 1 })
+  t.eq(V("IS_CLEANING"), "1", "cleaning")
+  step({ state = "segment_cleaning", in_cleaning = 1, age = 180 })
+  t.eq(P("Status"), "Connected", "180 s is still current")
+  sim.events = {}
+  step({ state = "segment_cleaning", in_cleaning = 1, age = 7200 })
+  t.eq(P("Status"), "No current vacuum data", "Status")
+  t.ok(string.find(P("Last Error") or "", "7200", 1, true) ~= nil, "Last Error gives the age: " .. tostring(P("Last Error")))
+  t.eq(V("VACUUM_ACTIVITY"), "offline", "activity")
+  t.eq(P("Activity"), "offline", "Activity property")
+  t.eq(V("IS_CLEANING"), "0", "not known to clean")
+  t.ok(string.find(V("UI_STATE") or "", '"online":false', 1, true) ~= nil, "page shows offline")
+  t.eq(#sim.events, 0, "no events: the bridge itself is reachable")
+  step({ state = "segment_cleaning", in_cleaning = 1 })
+  t.eq(P("Status"), "Connected", "back")
+  t.eq(V("IS_CLEANING"), "1", "cleaning again")
+  t.eq(#sim.events, 0, "the same job goes on")
+end)
+
+t.test("Dock is sent when the docked state is old", function()
+  start()
+  step({ state = "charging" })
+  t.eq(cmd("DOCK"), nil, "skipped while the state is current")
+  step({ state = "charging", age = 7200 })
+  t.eq(V("IS_DOCKED"), "0", "not known to be docked")
+  t.ok(cmd("DOCK") ~= nil, "sent")
+end)
+
+t.test("a bridge restart (no data yet) changes nothing and fires nothing; for longer than 180 s it is no data", function()
+  start()
+  step({ state = "charging", error = "main_brush_jammed", error_code = 5 })
+  sim.events = {}
+  for _ = 1, 3 do step({ age = "null" }) end
+  t.eq(P("Status"), "Waiting for vacuum data", "Status")
+  t.eq(V("IS_DOCKED"), "1", "last state kept")
+  t.eq(#sim.events, 0, "no Error Cleared")
+  for _ = 1, 40 do step({ age = "null" }) end
+  t.eq(P("Status"), "No current vacuum data", "after 180 s")
+  t.eq(V("VACUUM_ACTIVITY"), "offline", "activity")
+  step({ state = "charging", error = "main_brush_jammed", error_code = 5 })
+  t.eq(#sim.events, 0, "the same error is not raised again")
+end)
+
 -- ---------------------------------------------------------------------------
 -- 0.6.3 behaviour kept in 0.7.0
 -- ---------------------------------------------------------------------------
@@ -800,9 +846,7 @@ t.test("the bridge's first answer (all null) and a non-JSON body do not break th
     .. '"run_progress_source": null, "mode_restore_pending": false, "bridge_version": "0.2.3"}', 200)
   sim.advance(2000)
   t.eq(#sim.errors, 0, "no Lua errors: " .. tostring(sim.errors[1]))
-  t.eq(P("Status"), "Connected", "Status")
-  t.eq(V("VACUUM_ACTIVITY"), "other", "no state yet")
-  t.eq(V("VACUUM_ERROR_TEXT"), "None", "no error")
+  t.eq(P("Status"), "Waiting for vacuum data", "Status")
   t.eq(#sim.events, 0, "no events")
   sim.queue_http("/state$", "<html>oops</html>", 200)
   sim.advance(6000)
