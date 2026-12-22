@@ -1,7 +1,7 @@
 services:
   smarthq-bridge:
     build: ./smarthq-bridge
-    image: smarthq-bridge:0.2.0
+    image: smarthq-bridge:0.2.3
     container_name: smarthq-bridge
     profiles: ["smarthq"]
     restart: unless-stopped

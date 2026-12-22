@@ -23,7 +23,18 @@ This writes `smarthq-bridge/data/smarthq.json` (mode 600) containing the usernam
 docker compose -f docker-compose.yml -f smarthq-bridge/compose.smarthq.yml --profile smarthq up -d smarthq-bridge
 ```
 
-Build the image first if needed: `docker build -t smarthq-bridge:0.2.0 smarthq-bridge`.
+Build the image first if needed: `docker build -t smarthq-bridge:0.2.3 smarthq-bridge`.
+
+## Updating a running bridge
+
+Token support starts at 0.2.3. An older image ignores `SMARTHQ_BRIDGE_TOKEN`, so the API stays open although a token is configured.
+
+1. Copy the new app.py to `smarthq-bridge/` and rebuild: `docker build -t smarthq-bridge:0.2.3 smarthq-bridge`.
+2. Set the image line of the smarthq-bridge service to `smarthq-bridge:0.2.3`. Keep the `SMARTHQ_BRIDGE_TOKEN` environment line from compose.smarthq.yml. Recreate the container. The data volume and login file are unchanged.
+3. Check `curl -s http://liesa:8789/health`: `"version"` must be `"0.2.3"`.
+4. Once the token is set (see "Access"), confirm that a request without it is refused. This must print 401:
+
+        curl -s -o /dev/null -w '%{http_code}\n' http://liesa:8789/inventory
 
 ## API (port 8789, LAN only)
 
@@ -36,7 +47,7 @@ Build the image first if needed: `docker build -t smarthq-bridge:0.2.0 smarthq-b
 
 ## Access
 
-Set `SMARTHQ_BRIDGE_TOKEN` (for example `openssl rand -hex 24`) to require `Authorization: Bearer <token>` on every route but `/health`. Empty (default) means no check, and the bridge logs a warning at start. Put the same value in the SmartHQ Hub driver's Bridge Token property (0.3.9) **before** you set it on the bridge. Traffic is plain HTTP.
+Set `SMARTHQ_BRIDGE_TOKEN` (for example `openssl rand -hex 24`) to require `Authorization: Bearer <token>` on every route but `/health`. Empty (default) means no check, and the bridge logs a warning at start. Put the same value in the SmartHQ Hub driver's Bridge Token property (0.3.9) **before** you set it on the bridge. Traffic is plain HTTP. After you set or change the token, recreate the container and repeat the 401 check in "Updating a running bridge".
 
 The write always needs `Content-Type: application/json` (415 otherwise).
 

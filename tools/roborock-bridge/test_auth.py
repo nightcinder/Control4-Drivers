@@ -5,10 +5,12 @@ Run: python -m unittest discover -s tools/roborock-bridge -p "test_*.py"
 from __future__ import annotations
 
 import http.client
+import re
 import secrets
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import patch
 
 import test_app  # noqa: F401  (installs the python-roborock stand-in)
@@ -75,6 +77,16 @@ class HttpAuthTests(unittest.TestCase):
             self.assertEqual(self.request("POST", "/command", headers, COMMAND), 415, kind)
         for kind in ("application/json; charset=utf-8", "Application/JSON"):
             self.assertEqual(self.request("POST", "/command", {"Content-Type": kind}, COMMAND), 409, kind)
+
+
+class DeployFileTests(unittest.TestCase):
+    def test_deploy_files_name_the_version_that_checks_the_token(self):
+        # An older image ignores the token, so a configured token would only look like protection.
+        here = Path(__file__).parent
+        for file, pattern in (("compose.roborock.yml", r"image: roborock-bridge:(\S+)"),
+                              ("README.md", r"docker (?:build|run)[^\n`]*?roborock-bridge:([0-9.]+)")):
+            tags = re.findall(pattern, (here / file).read_text(encoding="utf-8"))
+            self.assertEqual(set(tags), {app.VERSION}, file)
 
 
 if __name__ == "__main__":

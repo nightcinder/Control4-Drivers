@@ -5,10 +5,12 @@ Run: python -m unittest discover -s tools/smarthq-bridge -p "test_*.py"
 from __future__ import annotations
 
 import http.client
+import re
 import secrets
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import patch
 
 import test_app  # noqa: F401  (installs the aiohttp and gehomesdk stand-ins)
@@ -72,6 +74,16 @@ class HttpAuthTests(unittest.TestCase):
             self.assertEqual(self.request("POST", WRITE, headers, LIGHT), 415, kind)
         self.assertEqual(self.request("POST", WRITE, {"Content-Type": "application/json; charset=utf-8"},
                                       LIGHT), 503)
+
+
+class DeployFileTests(unittest.TestCase):
+    def test_deploy_files_name_the_version_that_checks_the_token(self):
+        # An older image ignores the token, so a configured token would only look like protection.
+        here = Path(__file__).parent
+        for file, pattern in (("compose.smarthq.yml", r"image: smarthq-bridge:(\S+)"),
+                              ("README.md", r"docker (?:build|run)[^\n`]*?smarthq-bridge:([0-9.]+)")):
+            tags = re.findall(pattern, (here / file).read_text(encoding="utf-8"))
+            self.assertEqual(set(tags), {app.VERSION}, file)
 
 
 if __name__ == "__main__":

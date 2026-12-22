@@ -157,6 +157,24 @@ t.test("shield: Require HTTPS never sends the token to an http URL", function()
   t.eq(auth(last("/v1/status")), "Bearer shield-test", "https is sent")
 end)
 
+-- The cover-art thumbnail is fetched without the token, from a path the status reply names.
+local function shield_art(url)
+  load(SHIELD, { ["Bridge URL"] = url, ["Bridge Token"] = "shield-test" })
+  sim.queue_http("/v1/status", '{"awake":true,"app":"com.plexapp.android","art":"/art/abc"}', 200)
+  sim.advance(4000)
+  return last("/art/abc?w=")
+end
+
+t.test("shield: the cover-art request gets the same certificate checks on an https Bridge URL", function()
+  local req = shield_art("https://bridge.test")
+  t.ok(verified(req), "/art/ verifies the certificate")
+  t.eq(auth(req), nil, "no token on /art/")
+end)
+
+t.test("shield: the cover-art request to an http Bridge URL has no TLS options", function()
+  t.eq(next(shield_art("http://bridge.test:8790").options or {}), nil, "no TLS options")
+end)
+
 local function unifi(extra)
   local props = { Host = "unifi.test", Username = "u", Password = "p" }
   for k, v in pairs(extra or {}) do props[k] = v end
