@@ -2,16 +2,20 @@
 
 from datetime import UTC, timedelta
 
+import judge_night_harness as H
 import pytest
-
 from dls.brain import (
-    AutomationEvent, Brain, CurtainAutomationEvent, CurtainReportEvent, CurtainSentEvent,
-    PhoneAlarmEvent, PhoneEvent, SnapEvent,
+    AutomationEvent,
+    Brain,
+    CurtainAutomationEvent,
+    CurtainReportEvent,
+    CurtainSentEvent,
+    PhoneAlarmEvent,
+    PhoneEvent,
+    SnapEvent,
 )
 from dls.config import load_config
 from dls.curtains import CurtainCommand
-import judge_night_harness as H
-
 
 BEDROOM = "upstairs"
 BED_SENSOR = "bedroom_epp"
