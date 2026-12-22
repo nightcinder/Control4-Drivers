@@ -46,6 +46,11 @@ name, the command and the outcome (0.1.7), so a light that changes by itself can
      and its own fast read follows. Items that are not polled are unchanged. stop() refuses new
      fast reads and cancels the ones still running.
      The poll stays as the safety net for changes with no websocket event.
+0.1.12: /healthz tells when reads fail. It said ok while the Director answered every read with
+     an error or a rejected token, because only network errors and a failed login cleared the
+     flag, and a login set it. Now a successful Director call sets it, and any failed read of the
+     item list or a token rejected right after a new login clears it too. An error on one item
+     does not: that can be a wrong id.
 aiohttp access logging is off because /ws accepts ?token= in the query string.
 """
 from __future__ import annotations
@@ -64,7 +69,7 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-VERSION = "0.1.11"
+VERSION = "0.1.12"
 log = logging.getLogger("c4-bridge")
 
 # The Director address used when C4_HOST is unset or blank (the compose passes ${C4_HOST:-}).
@@ -258,7 +263,6 @@ class Bridge:
             self.director = self._director_factory(self.host, token, self._session)
             self._token_gen += 1
             self.token_time = time.monotonic()
-            self.director_ok = True
             self._items_cache = None
             self._cat_cache.clear()
             log.info("director token refreshed (valid %ss)", tok.get("validSeconds"))
@@ -676,10 +680,13 @@ class Bridge:
             raise DirectorDown("not logged in")
         seen_gen = self._token_gen
         try:
-            return await fn(self.director)
+            result = await fn(self.director)
+            self.director_ok = True
+            return result
         except Exception as exc:
             if _is_auth_error(exc):
                 if not relogin:
+                    self.director_ok = False
                     raise
                 log.info("director rejected token, refreshing")
                 try:
@@ -689,7 +696,14 @@ class Bridge:
                     raise DirectorDown("re-login failed") from login_exc
                 if token is not None:
                     await self._connect_websocket(token)
-                return await fn(self.director)
+                try:
+                    result = await fn(self.director)
+                except Exception as retry_exc:
+                    if _is_auth_error(retry_exc):
+                        self.director_ok = False
+                    raise
+                self.director_ok = True
+                return result
             if isinstance(exc, (aiohttp.ClientError, asyncio.TimeoutError, OSError)):
                 self.director_ok = False
                 raise DirectorDown(type(exc).__name__) from exc
@@ -699,15 +713,18 @@ class Bridge:
         now = time.monotonic()
         if self._items_cache and now - self._items_cache[0] < ITEMS_TTL_S:
             return self._items_cache[1]
-        raw = await self._call(lambda d: d.get_all_item_info(), relogin=relogin)
-        items = [normalize_item(r) for r in raw]
+        try:
+            raw = await self._call(lambda d: d.get_all_item_info(), relogin=relogin)
+            items = [normalize_item(r) for r in raw]
+        except Exception:
+            self.director_ok = False
+            raise
         self._poll_ids = [int(r["id"]) for r in raw if _is_driver(r)]
         self._poll_id_set = set(self._poll_ids)
         self._parent_of = {
             it["id"]: int(it["parent"]) for it in items if str(it.get("parent") or "").isdigit()
         }
         self._items_cache = (now, items)
-        self.director_ok = True
         return items
 
     async def _category_ids(self, category: str) -> set[int]:
