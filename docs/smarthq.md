@@ -1,6 +1,6 @@
 # SmartHQ Bridge (Control4 driver)
 
-Parent driver 0.3.8 (XML `<version>` 17). UNTESTED on real Composer or Director. Reads GE SmartHQ appliance state through the LAN HTTP bridge; the only write is the vent hood light.
+Parent driver 0.3.9 (XML `<version>` 18). UNTESTED on real Composer or Director. Reads GE SmartHQ appliance state through the LAN HTTP bridge; the only write is the vent hood light.
 
 Reads appliance state from the LAN HTTP bridge running on liesa.
 
@@ -16,6 +16,7 @@ Reads appliance state from the LAN HTTP bridge running on liesa.
 | Property | Type | Notes |
 |---|---|---|
 | Host, Port | string, 1-65535 | Defaults to the bridge above |
+| Bridge Token | string (masked) | 0.3.9: must equal `SMARTHQ_BRIDGE_TOKEN` on bridge 0.2.3. Blank sends no header |
 | Oven Appliance ID | string | Paste from Discovered Appliances |
 | Dishwasher Appliance ID | string | Paste from Discovered Appliances |
 | Discovered Appliances | read-only | Filled by the Discover Appliances action: `id \| type \| name \| online` |

@@ -1,6 +1,7 @@
 --[[
   Roborock Vacuum via LAN HTTP bridge (Control4 DriverWorks, OS 3.4.x)
-  Version: 0.7.3  (logic tested in c4sim; the 0.7.0 features are UNTESTED on the vacuum; see docs/roborock.md)
+  Version: 0.7.4  (logic tested in c4sim; the 0.7.0 features are UNTESTED on the vacuum; see docs/roborock.md)
+  v0.7.4 Bridge Token property: sent as a Bearer token when set (bridge 0.2.7); blank sends nothing
   v0.7.3 UI_STATE is written only when its content changes; seq no longer makes every poll a new event
   v0.7.1 command descriptions show device name and parameter values in Composer programming
   v0.7.0 per-run cleaning mode (Vacuum Only / Vacuum and Mop / Mop Only; needs bridge 0.2.3), Run Progress
@@ -33,7 +34,7 @@
   The state fields are read with simple key patterns (the bridge sends flat scalar fields).
 ]]
 
-local DRIVER_VERSION = "0.7.3"
+local DRIVER_VERSION = "0.7.4"
 local PROXY_BINDING = 5001          -- uibutton proxy (tile, icon and web view)
 local UI_BUILD = "4"                -- must match PAGE_BUILD in www/vacuum2.html
 local DEFAULT_HOST = ""
@@ -437,6 +438,8 @@ local function httpRequest(method, path, body, cb)
   end
   local url = base .. path
   local headers = { ["Accept"] = "application/json" }
+  local token = prop("Bridge Token")
+  if token ~= "" then headers["Authorization"] = "Bearer " .. token end
 
   local function onReply(_, data, code, _, err)
     code = tonumber(code) or 0
@@ -810,6 +813,7 @@ function poll()
       if reason == nil or reason == "" then reason = "HTTP " .. tostring(code) end
       logmsg("poll failed: " .. tostring(reason))
       setUnreachable(reason)
+      if code == 401 then setProp("Status", "Bridge refused the token (check Bridge Token)") end
       schedule(RETRY_SECONDS)
     end
   end)
@@ -912,7 +916,9 @@ local function sendCommand(action, rooms, mode)
     elseif code >= 400 and code < 500 then
       -- v0.7.0: the bridge answered and refused the command. It is reachable, so no Bridge Unreachable.
       local why = "HTTP " .. tostring(code)
-      if code == 422 then
+      if code == 401 then
+        why = "the bridge refused the token (check Bridge Token)"
+      elseif code == 422 then
         why = "this vacuum does not have that mode"
       elseif code == 409 then
         why = "vacuum not ready"
@@ -1123,7 +1129,7 @@ function OnDriverDestroyed()
 end
 
 function OnPropertyChanged(name)
-  if name == "Bridge Host" or name == "Bridge Port" or name == "Poll Interval" then
+  if name == "Bridge Host" or name == "Bridge Port" or name == "Bridge Token" or name == "Poll Interval" then
     state.unreachable = false
     schedule(1)
   elseif name == "Low Battery Threshold" then

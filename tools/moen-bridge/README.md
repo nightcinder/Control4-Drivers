@@ -21,7 +21,15 @@ sudo systemctl enable --now moen-bridge
 journalctl -u moen-bridge -f
 ```
 
+## Who may connect
+
+The protocol has no password, so `allowed_clients` in the config is the only check.
+List every client IP address: the Control4 controller, and `127.0.0.1` for tests on the host.
+An empty or missing list refuses every client, and the bridge logs a warning at start.
+
 ## Test (port 8765)
+
+Add `127.0.0.1` to `allowed_clients` first.
 
 ```bash
 printf '{"cmd":"get_state"}\n' | nc -q 1 127.0.0.1 8765
@@ -33,7 +41,7 @@ The bridge sends a `state` line on connect and after every change.
 
 ## Offline test
 
-On any machine with Python 3:
+On any machine with Python 3 (`/tmp/test.json` needs `"allowed_clients": ["127.0.0.1"]`):
 
 ```bash
 python moen_bridge.py --mock --config /tmp/test.json --port 8799

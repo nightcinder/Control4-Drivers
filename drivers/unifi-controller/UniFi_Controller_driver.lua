@@ -1,4 +1,4 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.20 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.21 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
@@ -41,12 +41,15 @@
 -- 1.0.20: an On sent soon after an Off is no longer skipped as "already ON" while the PDU still reports its
 -- old relay state. A command is skipped only when the console's setting (outlet_overrides) agrees too.
 
-local DRIVER_VERSION = "1.0.20"
--- The UniFi console uses a self-signed certificate that Control4 cannot verify, so certificate checks are
--- turned off for this controller only. Passed as the 6th argument (options) of C4:urlGet / urlPost / urlPut
--- (signature confirmed from the Snap One drivers-common-public url.lua). The key names are curl-style and
--- UNVERIFIED on OS 3.4; if verification still fails, check these keys first.
-local TLS_OPTIONS = { ssl_verifypeer = 0, ssl_verifyhost = 0 }
+--
+-- 1.0.21: property "Verify Certificate" (default Off, same options as before). On checks the console's
+-- certificate and host name; it needs a certificate the controller trusts on the console.
+
+local DRIVER_VERSION = "1.0.21"
+-- The UniFi console ships with a self-signed certificate that Control4 cannot verify, so certificate
+-- checks are off for this controller unless "Verify Certificate" is On (see tlsOptions). The options go
+-- last in C4:urlGet / urlPost / urlPut (signature confirmed from the Snap One drivers-common-public
+-- url.lua). The key names are UNVERIFIED on OS 3.4; if calls fail on a certificate, check them first.
 local PAGE_FILE = "outlets4.html"   -- renamed every page release (Navigator caches controller:// pages)
 local PAGE_BUILD = "4"              -- must match the page's PAGE_BUILD and web_view_url in driver.xml
 local UI_BINDING = 5001
@@ -79,6 +82,15 @@ local g_varValues = {}      -- variable name -> last value written (dedup)
 local g_uiSig = nil         -- UI_STATE content without seq, as last written
 
 local function prop(name) return (Properties and Properties[name]) or "" end
+
+-- A new table each time: the cookie jar try adds its own key. On sends both spellings, because which
+-- one OS 3.4 reads is not verified (ssl_verify_* is from Snap One's generic_http sample driver).
+local function tlsOptions()
+  if prop("Verify Certificate") == "On" then
+    return { ssl_verify_peer = true, ssl_verify_host = true, ssl_verifypeer = 1, ssl_verifyhost = 2 }
+  end
+  return { ssl_verifypeer = 0, ssl_verifyhost = 0 }
+end
 
 local function logv(msg, debugOnly)
   local mode = prop("Log Mode")
@@ -424,12 +436,8 @@ local function login(cb)
     g_cookies, g_csrf = {}, nil
     local body = jsonEncode({ username = prop("Username"), password = prop("Password"), remember = false })
     local headers = { Accept = "application/json", ["Content-Type"] = "application/json" }
-    local options = TLS_OPTIONS
-    if useJar then
-      options = {}
-      for k, v in pairs(TLS_OPTIONS) do options[k] = v end
-      options.cookies_enable = true
-    end
+    local options = tlsOptions()
+    if useJar then options.cookies_enable = true end
     setStatus("Logging in (" .. c.mode .. ")...")
     logv("login attempt " .. c.mode .. (useJar and " (cookie jar)" or "") .. " " .. baseUrl() .. c.login, false)
     local ok, err = pcall(function()
@@ -493,12 +501,12 @@ local function apiCall(method, path, body, cb, isRetry)
   end
   local ok, e = pcall(function()
     if method == "GET" then
-      C4:urlGet(url, headers, false, handler, TLS_OPTIONS)
+      C4:urlGet(url, headers, false, handler, tlsOptions())
     elseif method == "POST" then
-      C4:urlPost(url, body or "", headers, false, handler, TLS_OPTIONS)
+      C4:urlPost(url, body or "", headers, false, handler, tlsOptions())
     else
       -- PUT. C4:urlPut exists with the same signature as urlPost (confirmed from drivers-common-public url.lua).
-      C4:urlPut(url, body or "", headers, false, handler, TLS_OPTIONS)
+      C4:urlPut(url, body or "", headers, false, handler, tlsOptions())
     end
   end)
   if not ok then cb(0, nil, mask(tostring(e))) end
@@ -875,7 +883,8 @@ end
 
 function OnPropertyChanged(strProperty)
   if strProperty == "Host" or strProperty == "Port" or strProperty == "Username" or
-     strProperty == "Password" or strProperty == "Site" or strProperty == "Controller Type" then
+     strProperty == "Password" or strProperty == "Site" or strProperty == "Controller Type" or
+     strProperty == "Verify Certificate" then
     g_loggedIn = false
     g_cookies, g_csrf = {}, nil
     schedulePoll(2)

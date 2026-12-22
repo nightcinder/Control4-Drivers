@@ -61,6 +61,7 @@ jobs:
           python -m unittest discover -s tools/roborock-bridge -p "test_*.py"
           python -m unittest discover -s tools/smarthq-bridge -p "test_*.py"
           python -m unittest discover -s tools/litter-bridge -p "test_*.py"
+          python tools/moen-bridge/test_mock_client.py
           python tools/shield-bridge/test_bridge.py
           python drivers/media-remote-bridge-untested/tools/shield_nowplaying.py --selftest
           python drivers/media-remote-bridge-untested/tools/test_shield_nowplaying.py

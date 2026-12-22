@@ -97,6 +97,7 @@ def write_config(path: str, extra: dict[str, Any] | None = None) -> None:
     cfg: dict[str, Any] = {
         "pairing_file": "/nonexistent/unused-in-mock.json",
         "bind": "127.0.0.1",
+        "allowed_clients": ["127.0.0.1"],
         "min_f": 80,
         "max_f": 120,
         "write_heater_active_on_start": False,
@@ -201,21 +202,31 @@ async def run_main_suite(port: int, cfg_path: str) -> None:
 
 async def run_allowed_clients_check(port: int, tmpdir: str) -> None:
     print("allowed_clients")
-    cfg_path = os.path.join(tmpdir, "allowed.json")
-    write_config(cfg_path, {"allowed_clients": ["203.0.113.9"]})
-    log_path = os.path.join(tmpdir, "allowed.log")
-    proc = start_bridge(cfg_path, port, log_path)
-    try:
-        c = await connect(port)
+    # An empty or missing list must refuse everyone: the bridge controls a shower.
+    for label, extra in (("not in allowed_clients", {"allowed_clients": ["203.0.113.9"]}),
+                         ("with an empty allowed_clients", {"allowed_clients": []}),
+                         ("with a null allowed_clients", {"allowed_clients": None})):
+        cfg_path = os.path.join(tmpdir, "allowed.json")
+        write_config(cfg_path, extra)
+        log_path = os.path.join(tmpdir, "allowed.log")
+        proc = start_bridge(cfg_path, port, log_path)
         try:
-            data = await asyncio.wait_for(c.r.readline(), 5)
-        except ConnectionResetError:
-            data = b""
-        check(data == b"", "client not in allowed_clients is disconnected")
-        c.w.close()
-    finally:
-        proc.terminate()
-        proc.wait(5)
+            c = await connect(port)
+            try:
+                await c.send({"cmd": "preset", "n": 1})
+                data = await asyncio.wait_for(c.r.readline(), 5)
+            except ConnectionError:
+                data = b""
+            check(data == b"", f"client {label} is disconnected")
+            c.w.close()
+        finally:
+            proc.terminate()
+            proc.wait(5)
+        with open(log_path, encoding="utf-8") as fh:
+            text = fh.read()
+        check("WATER ON" not in text, f"client {label} cannot start water")
+        if not extra["allowed_clients"]:
+            check("every client is refused" in text, f"startup warns {label}")
 
 
 def run_unit_checks(tmpdir: str) -> None:

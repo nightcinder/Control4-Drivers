@@ -33,6 +33,7 @@ Env:  PROM_URL (default http://localhost:9090)  EA1_HOST  EA1_PORT (8730)  DLS_T
       ROOMS_FILE (default /etc/dls-presence.rooms.json; missing = no OCC lines, v1.3.0 behaviour)
       OCC_REPEAT_SEC (60)  STUCK_ON_MIN (240)  SRC_UNKNOWN_SEC (180)  ESPHOME_PORT (6053)
       ROBOT_URL (roborock-bridge, e.g. http://liesa:8788 or .../state; empty = no robot source)  ROBOT_POLL_SEC (15)
+      ROBOT_TOKEN (roborock-bridge ROBOROCK_BRIDGE_TOKEN; empty = no Authorization header)
   GET /health  -> JSON per source: seconds since last successful poll, poll interval, stale flag.
                   HTTP 200 when all sources are fresh, 503 if any is stale (older than 3x its poll interval).
   GET /metrics -> v1.6.0 Prometheus gauges: dls_presence_lux{room,sensor,entity} (ESPHome sensors with unit lx),
@@ -77,6 +78,7 @@ SRC_UNKNOWN_SEC = float(os.environ.get("SRC_UNKNOWN_SEC", "180"))
 RESTORE_HOLD_SEC = 60.0  # v1.6.7: sustained motion needed to restore a night-rule trip; rooms.json "restoreHoldSec"
 ESPHOME_PORT = int(os.environ.get("ESPHOME_PORT", "6053"))
 ROBOT_URL = os.environ.get("ROBOT_URL", "").strip()
+ROBOT_TOKEN = os.environ.get("ROBOT_TOKEN", "").strip()
 ROBOT_POLL = float(os.environ.get("ROBOT_POLL_SEC", "15"))
 TICK_SEC = 0.5
 ROBOT_STALE = 180.0
@@ -906,7 +908,10 @@ class RobotWatcher:
         self.sleep = sleep
 
     def _default_fetch(self):
-        with urllib.request.urlopen(self.url, timeout=10) as r:
+        req = urllib.request.Request(self.url)
+        if ROBOT_TOKEN:  # roborock-bridge ROBOROCK_BRIDGE_TOKEN; not forwarded on a redirect
+            req.add_unredirected_header("Authorization", "Bearer " + ROBOT_TOKEN)
+        with urllib.request.urlopen(req, timeout=10) as r:
             return json.load(r)
 
     def start(self):

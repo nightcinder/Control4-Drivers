@@ -1,13 +1,16 @@
 -- Shield TV Bridge - Control4 DriverWorks driver (Lua 5.1)
--- Version 1.5.7
+-- Version 1.5.9
 -- Controls an NVIDIA Shield TV through an HTTP/JSON bridge on a Linux host.
 -- Presents one media_service primary proxy (5001: keys, power, HDMI output, Navigator
 -- Now Playing), an avswitch proxy (5002) with 25 mini app slots (3051-3075), and a uibutton
 -- proxy (5003, "Shield Remote") that opens the phone remote web page www/remote5.html.
 -- The App N Package properties are fallbacks, used only when no mini app is bound to the slot.
 -- v1.5.7: Play State / Media Type / Service are written only when their value changes.
+-- v1.5.8: an https Bridge URL gets certificate checks. "Require HTTPS" (default Off) stops the token
+-- from being sent to an http URL.
+-- v1.5.9: the cover-art request on an https Bridge URL gets the same certificate checks.
 
-local DRIVER_VERSION = "1.5.7"
+local DRIVER_VERSION = "1.5.9"
 
 local PROXY_NOWPLAYING = 5001   -- media_service (primary): remote keys, power, AV output, Navigator Now Playing
 local PROXY_SWITCH = 5002       -- avswitch: app slots
@@ -275,11 +278,30 @@ local function shieldName()
   return trim(prop("Shield Name"))
 end
 
+local function isHttps(url)
+  return url:sub(1, 8):lower() == "https://"
+end
+
+-- Base URL for requests that carry the token, or nil and the reason.
+local function bridgeBase()
+  local base = trim(prop("Bridge URL")):gsub("/+$", "")
+  if base == "" then return nil, "Bridge URL is not set" end
+  if prop("Require HTTPS") == "On" and not isHttps(base) then
+    return nil, "Require HTTPS is On and Bridge URL is not https"
+  end
+  return base
+end
+
+-- https: check the certificate and the host name. Passed explicitly, not left to the default.
+local function tlsOptions(url)
+  if isHttps(url) then return { ssl_verify_peer = true, ssl_verify_host = true } end
+  return {}
+end
+
 -- Builds base + path + ?query&shield=<name>.
 local function bridgeUrl(path, query)
-  local base = trim(prop("Bridge URL"))
-  if base == "" then return nil end
-  base = base:gsub("/+$", "")
+  local base, why = bridgeBase()
+  if not base then return nil, why end
   local q = "shield=" .. urlEncode(shieldName())
   if query and query ~= "" then
     q = query .. "&" .. q
@@ -295,10 +317,10 @@ local function authHeaders()
 end
 
 local function httpGet(path, query, onDone)
-  local url = bridgeUrl(path, query)
+  local url, why = bridgeUrl(path, query)
   if not url then
-    logMsg(LOG_WARN, "Bridge URL is not set")
-    pcall(onDone or function() end, nil, 0, "Bridge URL is not set")
+    logMsg(LOG_WARN, why)
+    pcall(onDone or function() end, nil, 0, why)
     return
   end
   pcall(function() C4:urlSetTimeout(10) end)
@@ -306,16 +328,16 @@ local function httpGet(path, query, onDone)
     C4:urlGet(url, authHeaders(), false, function(ticketId, strData, responseCode, tHeaders, strError)
       local okCb, cbErr = pcall(onDone or function() end, strData, responseCode, strError)
       if not okCb then logMsg(LOG_ERROR, "GET %s callback error: %s", path, tostring(cbErr)) end
-    end)
+    end, tlsOptions(url))
   end)
   if not ok then logMsg(LOG_ERROR, "GET %s failed: %s", path, tostring(err)) end
 end
 
 local function httpPost(path, query, onDone)
-  local url = bridgeUrl(path, query)
+  local url, why = bridgeUrl(path, query)
   if not url then
-    logMsg(LOG_WARN, "Bridge URL is not set")
-    pcall(onDone or function() end, nil, 0, "Bridge URL is not set")
+    logMsg(LOG_WARN, why)
+    pcall(onDone or function() end, nil, 0, why)
     return
   end
   pcall(function() C4:urlSetTimeout(10) end)
@@ -324,7 +346,7 @@ local function httpPost(path, query, onDone)
       local okCb, cbErr = pcall(onDone or function() end, strData, responseCode, strError)
       if not okCb then logMsg(LOG_ERROR, "POST %s callback error: %s", path, tostring(cbErr)) end
       logMsg(LOG_TRACE, "POST %s -> %s", path, tostring(responseCode))
-    end)
+    end, tlsOptions(url))
   end)
   if not ok then logMsg(LOG_ERROR, "POST %s failed: %s", path, tostring(err)) end
 end
@@ -332,8 +354,8 @@ end
 -- Fills the Shield Name drop-down from the bridge (GET /v1/shields). Bridges older than
 -- 0.4.0 answer 404, in which case the list from driver.xml stays as it is.
 local function refreshShieldList()
-  local base = trim(prop("Bridge URL")):gsub("/+$", "")
-  if base == "" then return end
+  local base = bridgeBase()
+  if not base then return end
   pcall(function() C4:urlSetTimeout(10) end)
   local ok, err = pcall(function()
     C4:urlGet(base .. "/v1/shields", authHeaders(), false, function(ticketId, strData, responseCode, tHeaders, strError)
@@ -353,7 +375,7 @@ local function refreshShieldList()
         C4:UpdatePropertyList("Shield Name", table.concat(names, ","), pick)
         logMsg(LOG_INFO, "Shield list from bridge: %s (selected %s)", table.concat(names, ", "), pick)
       end)
-    end)
+    end, tlsOptions(base))
   end)
   if not ok then logMsg(LOG_ERROR, "Shield list request failed: %s", tostring(err)) end
 end
@@ -1118,7 +1140,7 @@ fetchInlineArt = function(path)
         publishRemoteState(false)
       end)
       if not okCb then logMsg(LOG_ERROR, "Inline art callback error: %s", tostring(cbErr)) end
-    end)
+    end, tlsOptions(base))
   end)
 end
 
@@ -1488,8 +1510,10 @@ function OnPropertyChanged(strProperty)
     if strProperty == "Log Level" or strProperty == "Log Mode" then
       applyLogSettings()
     elseif strProperty == "Poll Seconds" or strProperty == "Bridge URL"
-        or strProperty == "Bridge Token" or strProperty == "Shield Name" then
-      if strProperty == "Bridge URL" or strProperty == "Bridge Token" then refreshShieldList() end
+        or strProperty == "Bridge Token" or strProperty == "Require HTTPS" or strProperty == "Shield Name" then
+      if strProperty == "Bridge URL" or strProperty == "Bridge Token" or strProperty == "Require HTTPS" then
+        refreshShieldList()
+      end
       startPolling()
     end
   end)

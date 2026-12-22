@@ -1,6 +1,8 @@
 --[[
   SmartHQ Bridge (parent) for Control4 DriverWorks, OS 3.4.x
-  Version: 0.3.8  (UNTESTED in Composer/Director; see docs/smarthq.md)
+  Version: 0.3.9  (UNTESTED in Composer/Director; see docs/smarthq.md)
+
+  0.3.9: property "Bridge Token", sent as a Bearer token when set (bridge 0.2.3); blank sends nothing.
 
   0.3.6: creates missing child devices at runtime (C4:AddDevice) after each good /inventory
     poll, binds them to this driver, and sends them SH_CONFIGURE. Property "Auto Create Children"
@@ -23,7 +25,7 @@
                 SH_CONFIGURE {APPLIANCE_ID, APPLIANCE_TYPE}  (sent once to a child this driver created)
 ]]
 
-local DRIVER_VERSION = "0.3.8"
+local DRIVER_VERSION = "0.3.9"
 local DEFAULT_HOST = ""
 local DEFAULT_PORT = "8789"
 local DEFAULT_POLL_SECONDS = 60
@@ -123,6 +125,12 @@ local function baseUrl()
   return "http://" .. host .. ":" .. port
 end
 
+local function withToken(headers)
+  local token = prop("Bridge Token")
+  if token ~= "" then headers["Authorization"] = "Bearer " .. token end
+  return headers
+end
+
 -- handler(data, code, err). code 0 means no response.
 local function httpGet(path, handler)
   local base = baseUrl()
@@ -135,7 +143,7 @@ local function httpGet(path, handler)
     handler(data, tonumber(code) or 0, err)
   end
   local ok, perr = pcall(function()
-    C4:urlGet(url, {}, false, onReply, {})
+    C4:urlGet(url, withToken({}), false, onReply, {})
   end)
   if not ok then
     handler(nil, 0, tostring(perr))
@@ -516,6 +524,7 @@ local function poll()
     else
       local why = "HTTP " .. tostring(code)
       if code == 0 then why = "no response: " .. tostring(err or "") end
+      if code == 401 then why = "Bridge refused the token, check Bridge Token" end
       if code == 503 then
         local h = jsonDecode(data or "")
         if type(h) == "table" and h.last_error then
@@ -581,7 +590,7 @@ local function hoodCommand(replyCid, applianceId, level)
   local body = '{"action":"light","level":"' .. level .. '"}'
   local ok, perr = pcall(function()
     C4:urlPost(base .. "/appliances/" .. applianceId .. "/command", body,
-      { ["Content-Type"] = "application/json" }, false,
+      withToken({ ["Content-Type"] = "application/json" }), false,
       function(_, data, code, _, err)
         local n = tonumber(code) or 0
         if n ~= 200 then
@@ -672,7 +681,7 @@ function OnDriverDestroyed()
 end
 
 function OnPropertyChanged(name)
-  if name == "Host" or name == "Port" then
+  if name == "Host" or name == "Port" or name == "Bridge Token" then
     state.inflight = false
     schedulePoll(1)
   elseif name == "Poll Interval" then

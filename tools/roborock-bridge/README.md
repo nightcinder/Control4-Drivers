@@ -1,8 +1,8 @@
-# roborock-bridge (0.2.5)
+# roborock-bridge (0.2.7)
 
-Small LAN HTTP bridge around python-roborock (pinned 7.22.0). Polls the vacuum every 60 s, and every 5 s while it is cleaning, returning or busy at the dock.
+Small LAN HTTP bridge around python-roborock (pinned 7.41.0). Polls the vacuum every 60 s, and every 5 s while it is cleaning, returning or busy at the dock.
 
-0.2.5 adds MQTT session renewal and map refresh error details. See "Bridge 0.2.5 notes" below.
+0.2.7 adds an optional shared token and requires `Content-Type: application/json` on `/command`. See "Access" below. 0.2.5 adds MQTT session renewal and map refresh error details. See "Bridge 0.2.5 notes" below.
 
 ## Files
 - app.py: `login` mode and `serve` mode
@@ -12,7 +12,7 @@ Small LAN HTTP bridge around python-roborock (pinned 7.22.0). Polls the vacuum e
 - data/: volume for roborock.json (mode 600). Holds login tokens. Never commit it.
 
 ## Build
-    docker build -t roborock-bridge:0.2.5 $HOME/automation-pollers/roborock-bridge
+    docker build -t roborock-bridge:0.2.7 $HOME/automation-pollers/roborock-bridge
 
 The build path is the one used for 0.1.0 (from the stack notes). Confirm it on liesa before building.
 
@@ -21,11 +21,21 @@ The container user is uid 10001, so give it ownership of data/ first:
 
     sudo chown 10001:10001 $HOME/automation-pollers/roborock-bridge/data
     cd $HOME/automation-pollers
-    docker run --rm -it -v $HOME/automation-pollers/roborock-bridge/data:/data roborock-bridge:0.2.5 python app.py login
+    docker run --rm -it -v $HOME/automation-pollers/roborock-bridge/data:/data roborock-bridge:0.2.7 python app.py login
 
 The login file from 0.1.0 is still valid; this step is only needed if the data/ folder is missing.
 
 Enter the account email, then the code from the email. The file /data/roborock.json is written with mode 600.
+
+## Update a running bridge
+Token support starts at 0.2.7. An older image ignores `ROBOROCK_BRIDGE_TOKEN`, so the API stays open although a token is configured.
+
+1. Copy the new app.py and requirements.txt to the build folder and rebuild: `docker build -t roborock-bridge:0.2.7 <folder>`.
+2. Set the image line of the roborock-bridge service to `roborock-bridge:0.2.7`. Keep the `ROBOROCK_BRIDGE_TOKEN` environment line from compose.roborock.yml. Recreate the container. The data volume and login file are unchanged.
+3. Check `curl -s http://liesa:8788/health`: `"version"` must be `"0.2.7"`.
+4. Once the token is set (see "Access"), confirm that a request without it is refused. This must print 401:
+
+        curl -s -o /dev/null -w '%{http_code}\n' http://liesa:8788/state
 
 ## Enable the service
 1. Paste the contents of roborock-bridge/compose.roborock.yml under `services:` in docker-compose.yml.
@@ -40,7 +50,13 @@ Enter the account email, then the code from the email. The file /data/roborock.j
   - 0.2.3: `error_code` (number), `in_cleaning`, `clean_time_s`, `clean_area_m2`, `clean_percent`, `cleaning_mode` (vacuum, vac_and_mop, mop, custom, smart_mode or null), `water_mode`, `fan_speed`, `mop_route`, `cleaning_modes` (the modes this vacuum has), `run_progress_pct` (the vacuum's own `clean_percent`, null on models without it), `run_progress_source` ("device" or null), `mode_restore_pending`, `bridge_version`.
 - POST /command: `{"action":"start|stop|pause|dock|clean_rooms|set_mode","rooms":[ids],"mode":"vacuum|vac_and_mop|mop"}`. `rooms` is required for clean_rooms. `mode` is optional on start and clean_rooms (for that job only) and required on set_mode (lasting). Answers: 202 accepted, 400 bad body, 409 vacuum not ready, 422 the vacuum does not have that mode, 502 the vacuum refused or did not answer.
 
-There is no authentication. The port is published on the LAN, so anyone on the LAN can command the vacuum. Keep it off the internet.
+## Access
+
+Set `ROBOROCK_BRIDGE_TOKEN` (for example `openssl rand -hex 24`) to require `Authorization: Bearer <token>` on `/state` and `/command`. `/health` stays open for the healthchecks. Empty (default) means no check: anyone on the LAN can command the vacuum, and the bridge logs a warning at start. Keep the port off the internet. After you set or change the token, recreate the container and repeat the 401 check in "Update a running bridge".
+
+Give the token to every caller **before** you set it on the bridge: the Control4 driver (Bridge Token, driver 0.7.4), `dls_presence.py` (`ROBOT_TOKEN`) and any other reader of `/state`. Traffic is plain HTTP, so the token keeps out web pages and LAN devices, not someone who can capture the traffic.
+
+`/command` always needs `Content-Type: application/json` (415 otherwise), so a web page cannot send it cross-site without a preflight, which the bridge does not answer.
 
 ## Open items
 - 0.2.3 on the real vacuum: `set_clean_motor_mode` accepted, the mode put back after the job, `clean_percent` reported or null, `clean_area` unit (the library says mm2), state names during a whole run.
@@ -65,7 +81,7 @@ There is no authentication. The port is published on the LAN, so anyone on the L
 - After each command the status is polled again 2, 8 and 20 s later, so /state follows the robot without waiting up to 60 s.
 - A command that times out (30 s) is now cancelled instead of running on after the caller was told it failed.
 - /health carries `version`.
-- Deploy by hand on liesa: copy app.py to the build folder, `docker build -t roborock-bridge:0.2.3 <folder>`, change the image line of the roborock-bridge service to `roborock-bridge:0.2.3`, recreate the service, then `curl -s http://liesa:8788/state` and look for `"bridge_version": "0.2.3"`. The data volume and login file are unchanged.
+- To deploy, follow "Update a running bridge" above. Do not deploy a 0.2.3 image: it has no token support.
 
 ## Bridge 0.2.0 notes (v0.5.0 driver)
 
