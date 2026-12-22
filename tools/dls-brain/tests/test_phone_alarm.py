@@ -243,6 +243,20 @@ def test_a_room_without_follow_ignores_the_alarm():
 
 # ------------------------------------------------------------------ report rules
 
+@pytest.mark.parametrize("stale_alarm_hour", [4, 6], ids=["hold over", "hold open"])
+def test_a_late_report_does_not_replace_the_schedule_with_a_stale_alarm(house_config, stale_alarm_hour):
+    """Phone silent since Saturday 01:00: Monday runs the schedule. The phone comes back in mid-ramp with the real
+    06:45 alarm: the ramp goes on, and the old alarm is not taken for one that fired."""
+    rig = asleep(house_config, MONDAY)
+    since = rig.t
+    rig.step(PhoneAlarmEvent(at(MONDAY, stale_alarm_hour), CLOCK, at(SATURDAY, 1)))
+    rig.run(at(MONDAY, 6, 16))
+    rig.alarm(at(MONDAY, 6, 45))
+    assert rig.brain.state.house.alarm_fired_at is None
+    rig.run(at(MONDAY, 6, 45))
+    assert_full_ramp(rig, at(MONDAY, 6, 45), since)
+
+
 def test_an_older_report_is_dropped(house_config):
     state = _reported(house_config, at(MONDAY, 6), at(MONDAY, 1))
     apply_alarm_report(state.house, None, None, at(MONDAY, 0, 59), at(MONDAY, 1, 1), house_config)

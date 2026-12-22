@@ -139,9 +139,13 @@ def wake_withdrawn(
 
 def _latch(house: HousePersistedState, now: datetime, config: HouseConfig) -> None:
     """The stored alarm has fired when it is inside the window and `now` is at most 2 minutes before it, or later.
-    The first fired alarm of a day wins: a snooze or a second alarm that day changes nothing."""
+    The first fired alarm of a day wins: a snooze or a second alarm that day changes nothing. A report already stale
+    when its alarm fired counts for nothing: the schedule ran that morning and a late report must not replace it."""
     alarm = house.alarm_at
-    if alarm is None or not _in_window(alarm, config) or _utc(now, config) < _utc(alarm, config) - FIRED_LEAD:
+    if alarm is None or not _in_window(alarm, config):
+        return
+    fires = _utc(alarm, config) - FIRED_LEAD
+    if _utc(now, config) < fires or not _report_fresh(house, fires, config):
         return
     if house.alarm_fired_at is not None and _local_day(house.alarm_fired_at, config) >= _local_day(alarm, config):
         return
@@ -150,10 +154,8 @@ def _latch(house: HousePersistedState, now: datetime, config: HouseConfig) -> No
 
 def latch_fired_alarm(house: HousePersistedState, now: datetime, config: HouseConfig) -> None:
     """Keep an alarm that fired with no later report (the phone is offline), so that its report going stale during
-    the hold does not move the wake back to the schedule. A report already stale when it fired counts for nothing."""
-    if config.phone_alarm is None or house.alarm_at is None:
-        return
-    if _report_fresh(house, _utc(house.alarm_at, config) - FIRED_LEAD, config):
+    the hold does not move the wake back to the schedule."""
+    if config.phone_alarm is not None:
         _latch(house, now, config)
 
 
