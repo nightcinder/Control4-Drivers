@@ -287,4 +287,179 @@ t.test("moenshower: a late error from an old client does nothing; stopping the d
   t.eq(#sim.tcp_clients, n, "no retry after the driver is gone")
 end)
 
+-- ---------- v316: the audit findings MOEN-2, 4, 5, 6 and 7 ----------
+local PRESETS = '"presets":[{"n":1,"title":"His","temp_f":104,"outlets":[1]},{"n":2,"title":"Hers","temp_f":106,"outlets":[1,2]}]'
+-- A state line as tools/moen-bridge sends it: active_preset is 0 while the water is off.
+local function line(on, cur, target, active, connected)
+  return string.format('{"event":"state","shower_connected":%s,"on":%s,"current_f":%d,"target_f":%d,"active_preset":%d,'
+    .. '"min_f":60,"max_f":115,"outlets":[%s,false],%s}\n', tostring(connected ~= false), tostring(on), cur, target,
+    active or 0, tostring(on), PRESETS)
+end
+local function names()
+  local out = {}
+  for _, e in ipairs(sim.events) do out[#out + 1] = tostring(e.id) end
+  return table.concat(out, ",")
+end
+local function connect_with(state)
+  load_bridge()
+  local c = last()
+  c:sim_connect()
+  c:sim_read(state)
+  for i = #sim.events, 1, -1 do sim.events[i] = nil end
+  return c
+end
+local function sent(c, from, text)
+  local n = 0
+  for i = from + 1, #c.writes do if string.find(c.writes[i].data, text, 1, true) then n = n + 1 end end
+  return n
+end
+
+t.test("moenshower MOEN-2: a refused command asks the bridge for the state and shows it", function()
+  local c = connect_with(line(true, 98, 104, 1))
+  c:sim_read(line(true, 98, 104, 1, false))
+  local n = #c.writes
+  sim.call("ExecuteCommand", "Shower Off", {})
+  t.eq(sim.dvars["SHOWER_RUNNING"], "0", "guess after Off")
+  c:sim_read('{"event":"error","msg":"shower not connected"}\n')
+  t.eq(sent(c, n, "get_state"), 1, "one get_state after the error")
+  c:sim_read(line(true, 98, 104, 1, false))
+  t.eq(sim.dvars["SHOWER_RUNNING"], "1", "the water still runs")
+  t.eq(sim.dvars["SHOWER_MODE"], "adjusting", "mode")
+  t.eq(sim._store["Bridge Status"], "Bridge error: shower not connected", "the reason stays readable")
+  c:sim_read('{"event":"error","msg":"internal error"}\n')
+  t.eq(sent(c, n, "get_state"), 1, "an error with no command open is not answered, so no loop")
+  t.eq(sent(c, n, '"off"'), 1, "the Off is not repeated")
+end)
+
+t.test("moenshower MOEN-2: a refused start goes back to off", function()
+  local c = connect_with(line(false, 70, 100))
+  sim.call("ExecuteCommand", "Shower On", {})
+  t.eq(sim.dvars["SHOWER_RUNNING"], "1", "guess after On")
+  c:sim_read('{"event":"error","msg":"no preset 9"}\n')
+  c:sim_read(line(false, 70, 100))
+  t.eq(sim.dvars["SHOWER_RUNNING"], "0", "off again")
+end)
+
+t.test("moenshower MOEN-4: Shower Key starts Preset Key 1, later the last-used preset", function()
+  local c = connect_with(line(false, 70, 100))
+  local function tap()
+    sim.call("ReceivedFromProxy", 905, "DO_PUSH", {})
+    sim.advance(100)
+    sim.call("ReceivedFromProxy", 905, "DO_RELEASE", {})
+  end
+  local n = #c.writes
+  tap()
+  t.eq(sent(c, n, '"preset"'), 1, "a preset is started")
+  t.ok(string.find(c.writes[#c.writes].data, '"n":1', 1, true) ~= nil, "preset 1: " .. c.writes[#c.writes].data)
+  c:sim_read(line(true, 90, 106, 2))
+  c:sim_read(line(false, 90, 106))
+  sim.advance(20000)
+  tap()
+  t.ok(string.find(c.writes[#c.writes].data, '"n":2', 1, true) ~= nil, "preset 2: " .. c.writes[#c.writes].data)
+end)
+
+t.test("moenshower MOEN-5: a preset start fires Started once", function()
+  local c = connect_with(line(false, 70, 100))
+  sim.call("ReceivedFromProxy", 901, "DO_PUSH", {})
+  sim.advance(100)
+  sim.call("ReceivedFromProxy", 901, "DO_RELEASE", {})
+  c:sim_read(line(false, 70, 104))
+  c:sim_read(line(false, 70, 104))
+  c:sim_read(line(true, 70, 104, 1))
+  t.eq(names(), "Shower Started", "events")
+  c:sim_read(line(false, 70, 104))
+  t.eq(names(), "Shower Started,Shower Stopped", "a real stop still counts")
+end)
+
+t.test("moenshower MOEN-5: a start that never happens is corrected after the wait", function()
+  local c = connect_with(line(false, 70, 100))
+  sim.call("ExecuteCommand", "Shower On", {})
+  c:sim_read(line(false, 70, 100))
+  t.eq(sim.dvars["SHOWER_RUNNING"], "1", "held while pending")
+  local n = #c.writes
+  sim.advance(10000)
+  t.eq(sent(c, n, "get_state"), 1, "asks for the real state")
+  c:sim_read(line(false, 70, 100))
+  t.eq(sim.dvars["SHOWER_RUNNING"], "0", "corrected")
+end)
+
+t.test("moenshower MOEN-5: Off during a pending start is not held", function()
+  local c = connect_with(line(false, 70, 100))
+  sim.call("ExecuteCommand", "Shower On", {})
+  sim.call("ExecuteCommand", "Shower Off", {})
+  c:sim_read(line(false, 70, 100))
+  t.eq(sim.dvars["SHOWER_RUNNING"], "0", "off")
+end)
+
+t.test("moenshower MOEN-5: a bridge restart during a shower fires nothing", function()
+  local c = connect_with(line(true, 90, 104, 1))
+  c:sim_read(line(false, 0, 0, 0, false))
+  c:sim_read(line(true, 91, 104, 1))
+  t.eq(names(), "", "events")
+  c:sim_read(line(false, 0, 0, 0, false))
+  c:sim_read(line(false, 91, 104))
+  t.eq(names(), "Shower Stopped", "a stop seen after the restart counts")
+end)
+
+t.test("moenshower MOEN-6: Shower Ready fires once per run over Local Bridge", function()
+  local c = connect_with(line(false, 70, 104))
+  c:sim_read(line(true, 90, 104, 1))
+  t.eq(sim.dvars["SHOWER_MODE"], "adjusting", "warming")
+  c:sim_read(line(true, 103, 104, 1))
+  t.eq(sim.dvars["SHOWER_MODE"], "ready", "within 1 F")
+  c:sim_read(line(true, 102, 104, 1))
+  t.eq(sim.dvars["SHOWER_MODE"], "ready", "a small dip does not flicker")
+  c:sim_read(line(true, 98, 104, 1))
+  t.eq(sim.dvars["SHOWER_MODE"], "adjusting", "a large dip shows")
+  c:sim_read(line(true, 104, 104, 1))
+  t.eq(names(), "Shower Started,Shower Ready", "one Ready")
+  c:sim_read(line(false, 104, 104))
+  c:sim_read(line(true, 104, 104, 1))
+  t.eq(names(), "Shower Started,Shower Ready,Shower Stopped,Shower Started,Shower Ready", "the next run fires again")
+end)
+
+t.test("moenshower MOEN-7: a failed Pusher authorisation closes the socket and tries again", function()
+  local ok = sim.load_driver(MS_LUA, {
+    xml = MS_XML,
+    properties = { Transport = "Moen Cloud", ["Moen Account Email"] = "unit@example.test" },
+    before = install_common_shims,
+  })
+  t.ok(ok, "loaded: " .. tostring(sim.errors[1]))
+  local env = sim.env or _G
+  local opened, closed, auths = 0, 0, 0
+  local realNew = env.WebSocket.new
+  env.WebSocket.new = function(self, url)
+    opened = opened + 1
+    local ws = realNew(self, url)
+    ws.Close = function(w) closed = closed + 1; w.on_off(w) end
+    return ws
+  end
+  env.urlPost = function(url) if string.find(url, "pusher-auth", 1, true) then auths = auths + 1 end end
+  env.g_pusherKey, env.g_pusherCluster, env.g_channelName, env.g_token = "k", "c", "private-x", "t"
+  local function established()
+    env.OnWSMessage(env.g_ws, '{"event":"pusher:connection_established","data":"{\\"socket_id\\":\\"1.2\\"}"}')
+  end
+  env.EnsureWebSocket()
+  for i, wait in ipairs({ 5, 10, 20, 40, 60, 60 }) do
+    established()
+    t.eq(auths, i, "authorisation asked")
+    env.OnPusherAuthResponse(nil, 500, {}, "", nil, "")
+    t.eq(closed, i, "socket closed")
+    sim.advance(wait * 1000 - 1)
+    t.eq(opened, i, "not before " .. wait .. " s")
+    sim.advance(1)
+    t.eq(opened, i + 1, "opened again after " .. wait .. " s")
+  end
+  established()
+  env.OnPusherAuthResponse(nil, 200, {}, { auth = "a" }, nil, "")
+  env.OnWSMessage(env.g_ws, '{"event":"pusher_internal:subscription_succeeded"}')
+  env.Action_ShowerOff()
+  t.ok(string.find(env.g_ws.sent[#env.g_ws.sent] or "", "shower_off", 1, true) ~= nil, "Off is sent")
+  env.OnPusherAuthResponse("late", 0, {}, nil, nil, "")
+  t.eq(closed, 6, "a late error does not close a subscribed socket")
+  env.g_ws:Close()
+  sim.advance(5000)
+  t.eq(opened, 8, "first wait again after a good subscription")
+end)
+
 t.finish("moenshower")
