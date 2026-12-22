@@ -22,7 +22,7 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 | `moenshower` | Moen Smart Shower, web view (local bridge) | 316 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
 | `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 122 | `Yale_AssureLock2.c4z` | |
 | `switchbot-cloud` | SwitchBot Cloud (parent) | 10 (2.1.4) | `switchbot-cloud.c4z` | Token, API, polling, optional child auto-create |
-| `switchbot-curtain` | SwitchBot Curtain (child) | 22 (2.1.7) | `switchbot-curtain.c4z` | One per window |
+| `switchbot-curtain` | SwitchBot Curtain (child) | 23 (2.1.8) | `switchbot-curtain.c4z` | One per window |
 | `roborock` | Roborock Vacuum | 25 (0.7.4) | `roborock.c4z` | Uses `tools/roborock-bridge`, untested |
 | `smarthq-bridge` | SmartHQ Hub (parent) | 18 (0.3.9) | `smarthq-bridge.c4z` | Uses `tools/smarthq-bridge`, untested |
 | `smarthq-appliance` | SmartHQ Appliance (child) | 6 (0.3.4) | `smarthq-appliance.c4z` | Oven, fridge, dishwasher and more, untested |
