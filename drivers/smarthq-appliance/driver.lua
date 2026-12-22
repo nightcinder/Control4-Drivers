@@ -1,6 +1,7 @@
 --[[
   SmartHQ Appliance (child) for Control4 DriverWorks, OS 3.4.x
-  Version: 0.3.4  (UNTESTED in Composer/Director; see docs/smarthq.md)
+  Version: 0.3.5  (UNTESTED in Composer/Director; see docs/smarthq.md)
+  0.3.5: registers when it is bound to the parent after loading.
 
   One instance = one appliance: oven, beverage center, dishwasher, refrigerator, washer or dryer.
   It has no network code. Bind its "SmartHQ Bridge" connection to the SmartHQ Bridge (parent) driver.
@@ -17,7 +18,7 @@
   (0 turns it off). Updates come from the parent poll, so the timing is only as fine as Poll Interval.
 ]]
 
-local DRIVER_VERSION = "0.3.4"
+local DRIVER_VERSION = "0.3.5"
 local BRIDGE_BINDING = 1
 
 local EVENT_OVEN_PREHEATED = 1
@@ -190,6 +191,15 @@ function ExecuteCommand(strCommand, tParams)
     register()
   elseif strCommand == "SH_CONFIGURE" then
     applyConfig(tParams)
+  end
+end
+
+function OnBindingChanged(idBinding, strClass, bIsBound, otherDeviceId, otherBindingId)
+  if idBinding ~= BRIDGE_BINDING then return end
+  if bIsBound then
+    register()
+  else
+    setStatus("Not connected: bind SmartHQ Bridge in Connections")
   end
 end
 

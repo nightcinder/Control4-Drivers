@@ -1,6 +1,6 @@
 # SmartHQ Bridge (Control4 driver)
 
-Parent driver 0.3.9 (XML `<version>` 18). UNTESTED on real Composer or Director. Reads GE SmartHQ appliance state through the LAN HTTP bridge; the only write is the vent hood light.
+Parent driver 0.3.10 (XML `<version>` 20). UNTESTED on real Composer or Director. Reads GE SmartHQ appliance state through the LAN HTTP bridge; the only write is the vent hood light.
 
 Reads appliance state from the LAN HTTP bridge running on liesa.
 
