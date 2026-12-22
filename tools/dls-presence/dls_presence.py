@@ -34,6 +34,7 @@ Env:  PROM_URL (default http://localhost:9090)  PHONE_NAME (default <phone_name>
       FRESH_PORT (default 8733, 0 = off; the legacy instance keeps 8731)  FRESH_BIND (default 127.0.0.1)  ARRIVAL_TOKEN (required for /arrival and /state)
       ESPHOME_PORT (6053)  ROBOT_URL (roborock-bridge, e.g. http://<host>:8788 or .../state; empty = no robot input)
       ROBOT_POLL_SEC (15)
+      ROBOT_TOKEN (roborock-bridge ROBOROCK_BRIDGE_TOKEN; empty = no Authorization header)
       DLS2_* (config, state file, sensor hosts, actuator link, Loki): see dls2rt/runtime.py
   GET /health  -> JSON per source: seconds since last successful poll, poll interval, stale flag.
                   HTTP 200 when all sources are fresh, 503 if any is stale (older than 3x its poll interval).
@@ -69,6 +70,7 @@ L360_ALERT_AFTER = float(os.environ.get("LIFE360_ALERT_AFTER_MIN", "30")) * 60
 
 ESPHOME_PORT = int(os.environ.get("ESPHOME_PORT", "6053"))
 ROBOT_URL = os.environ.get("ROBOT_URL", "").strip()
+ROBOT_TOKEN = os.environ.get("ROBOT_TOKEN", "").strip()
 ROBOT_POLL = float(os.environ.get("ROBOT_POLL_SEC", "15"))
 ROBOT_STALE = 180.0
 
@@ -640,7 +642,10 @@ class RobotWatcher:
         self.on_poll = on_poll
 
     def _default_fetch(self):
-        with urllib.request.urlopen(self.url, timeout=10) as r:
+        req = urllib.request.Request(self.url)
+        if ROBOT_TOKEN:  # roborock-bridge ROBOROCK_BRIDGE_TOKEN; not forwarded on a redirect
+            req.add_unredirected_header("Authorization", "Bearer " + ROBOT_TOKEN)
+        with urllib.request.urlopen(req, timeout=10) as r:
             return json.load(r)
 
     def start(self):

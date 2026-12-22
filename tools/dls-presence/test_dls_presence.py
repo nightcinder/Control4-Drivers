@@ -174,5 +174,31 @@ class StatusViewTest(unittest.TestCase):
         self.assertEqual(json.loads(body)["state"], "AWAY")
 
 
+class RobotTokenCase(unittest.TestCase):
+    """ROBOT_TOKEN goes to roborock-bridge as a Bearer token; empty sends no header."""
+
+    def fetch_with(self, token):
+        import io
+        from unittest import mock
+        seen = []
+
+        def fake_urlopen(req, timeout=None):
+            seen.append(req)
+            return io.BytesIO(b"{}")
+
+        with mock.patch.object(dp, "ROBOT_TOKEN", token), \
+             mock.patch.object(dp.urllib.request, "urlopen", fake_urlopen):
+            dp.RobotWatcher("http://example/state", 15.0, None)._default_fetch()
+        return seen[0]
+
+    def test_token_sent_only_when_set(self):
+        import secrets
+        value = secrets.token_hex(16)
+        req = self.fetch_with(value)
+        self.assertEqual(req.full_url, "http://example/state")
+        self.assertEqual(req.get_header("Authorization"), "Bearer " + value)
+        self.assertIsNone(self.fetch_with("").get_header("Authorization"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
