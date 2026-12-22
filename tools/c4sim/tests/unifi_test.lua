@@ -461,7 +461,7 @@ t.test("unifi controller: OnBindingChanged sends UO_REFRESH on bind and drops ch
     },
   })
   t.ok(ok, "controller loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "1.0.19", "controller version 1.0.19")
+  t.eq(sim._store["Driver Version"], "1.0.20", "controller version 1.0.20")
 
   -- Unrelated binding change is ignored.
   sim.sent = {}
@@ -553,6 +553,86 @@ t.test("unifi controller: poll reconciles GetBoundConsumerDevices after parent r
   end)
   C4.GetBoundConsumerDevices = origBound
   t.ok(okLoad, tostring(err))
+end)
+
+-- ---------- 1.0.20: quick changes while the PDU still reports its old relay state ----------
+-- Fake console: a PUT changes outlet_overrides at once; outlet_table follows lag_ms later.
+local function with_console(start_on, lag_ms, fn)
+  local con = { override = start_on, relay = start_on, puts = 0 }
+  local get, put, post = C4.urlGet, C4.urlPut, C4.urlPost
+  C4.urlPost = function(self, url, ...)
+    sim.queue_http("/api/auth/login", '{"unique_id":"u1"}', 200, { ["Set-Cookie"] = "TOKEN=tok123; Path=/" })
+    return post(self, url, ...)
+  end
+  C4.urlGet = function(self, url, ...)
+    if string.find(url, "/stat/device", 1, true) then
+      sim.queue_http("/stat/device", string.format('{"data":[{"_id":"dev1","model":"USPPDUP","name":"Rack PDU",' ..
+        '"outlet_table":[{"index":1,"name":"Modem","relay_state":%s},{"index":2,"name":"AP","relay_state":true}],' ..
+        '"outlet_overrides":[{"index":1,"name":"Modem","relay_state":%s},{"index":2,"name":"AP","relay_state":true}]}]}',
+        tostring(con.relay), tostring(con.override)), 200)
+    else
+      sim.queue_http("/rest/user", '{"data":[]}', 200)
+    end
+    return get(self, url, ...)
+  end
+  C4.urlPut = function(self, url, body, ...)
+    local want = nil
+    for _, e in ipairs(sim.C4:JsonDecode(body).outlet_overrides) do
+      if e.index == 1 then want = e.relay_state else t.eq(e.relay_state, true, "outlet 2 untouched") end
+    end
+    con.puts = con.puts + 1
+    con.override = want
+    C4:SetTimer(lag_ms, function() con.relay = want end)
+    sim.queue_http("/rest/device/dev1", '{"meta":{"rc":"ok"}}', 200)
+    return put(self, url, body, ...)
+  end
+  local ok, err = pcall(function()
+    t.ok(sim.load_driver(CTRL_LUA, { xml = CTRL_XML, deviceId = 100, properties = {
+      Host = "198.51.100.10", Port = "443", ["Controller Type"] = "Auto", Username = "admin",
+      Password = "secret", Site = "default", ["Poll Interval Seconds"] = "30" } }), "loaded")
+    sim.exec("UO_REGISTER", { CHILD_ID = "501", KEY = "dev1:1" })
+    sim.advance(10000)
+    fn(con)
+  end)
+  C4.urlGet, C4.urlPut, C4.urlPost = get, put, post
+  if not ok then error(err, 0) end
+end
+
+local QUICK = {
+  { "Off, On",              true,  { "OFF", "ON" },              true },
+  { "On, Off",              false, { "ON", "OFF" },              false },
+  { "Off, On, Off",         true,  { "OFF", "ON", "OFF" },       false },
+  { "On, Off, On",          false, { "ON", "OFF", "ON" },        true },
+  { "Toggle, Toggle (on)",  true,  { "TOGGLE", "TOGGLE" },       true },
+  { "Toggle, Toggle (off)", false, { "TOGGLE", "TOGGLE" },       false },
+}
+for _, q in ipairs(QUICK) do
+  t.test("unifi controller: quick " .. q[1] .. " ends as asked at every reporting delay", function()
+    for _, lag in ipairs({ 0, 1000, 5000, 10000, 30000 }) do
+      for _, gap in ipairs({ 0, 1000, 3000, 10000 }) do
+        with_console(q[2], lag, function(con)
+          for _, a in ipairs(q[3]) do
+            sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = a })
+            sim.advance(gap)
+          end
+          sim.advance(120000)
+          local where = " (delay " .. lag .. " ms, gap " .. gap .. " ms)"
+          t.eq(con.relay, q[4], "outlet" .. where)
+          t.eq(sim.last_sent("UO_STATUS").params.STATE, q[4] and "ON" or "OFF", "child" .. where)
+        end)
+      end
+    end
+  end)
+end
+
+t.test("unifi controller: a command for the state the outlet already has still sends nothing", function()
+  for _, on in ipairs({ true, false }) do
+    with_console(on, 0, function(con)
+      sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = on and "ON" or "OFF" })
+      sim.advance(5000)
+      t.eq(con.puts, 0, "no PUT")
+    end)
+  end
 end)
 
 t.finish("unifi")

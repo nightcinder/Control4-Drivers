@@ -1,4 +1,4 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.19 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.20 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
@@ -37,8 +37,11 @@
 -- 1.0.19: handle OnBindingChanged on connection 1 (ask newly bound children to register via UO_REFRESH,
 -- drop unbound children from g_children) and reconcile C4:GetBoundConsumerDevices on each successful poll
 -- so a parent reload or dropped UO_REGISTER recovers automatically.
+--
+-- 1.0.20: an On sent soon after an Off is no longer skipped as "already ON" while the PDU still reports its
+-- old relay state. A command is skipped only when the console's setting (outlet_overrides) agrees too.
 
-local DRIVER_VERSION = "1.0.19"
+local DRIVER_VERSION = "1.0.20"
 -- The UniFi console uses a self-signed certificate that Control4 cannot verify, so certificate checks are
 -- turned off for this controller only. Passed as the 6th argument (options) of C4:urlGet / urlPost / urlPut
 -- (signature confirmed from the Snap One drivers-common-public url.lua). The key names are curl-style and
@@ -733,10 +736,15 @@ local function doWrite(job, cb)
     local o = g_outletByKey[job.key]
     if not o then cb(false, "outlet not found: " .. tostring(job.key)); return end
     local want = job.on
-    if want == nil then want = not o.on end          -- TOGGLE resolved against fresh state
-    if want == o.on then cb(true, "already " .. (o.on and "ON" or "OFF")); return end
     local raw = g_raw[o.devId]
     if not raw then cb(false, "device missing"); return end
+    -- outlet_table (o.on) can lag a change by seconds; the setting holds the last command. Trust that
+    -- first for TOGGLE, and skip a write only when both agree.
+    local cur = findEntry(raw.overrides, o.index)
+    local setting = cur and cur.relay_state
+    if type(setting) ~= "boolean" then setting = o.on end
+    if want == nil then want = not setting end
+    if want == o.on and want == setting then cb(true, "already " .. (o.on and "ON" or "OFF")); return end
     local arr = copyTable(raw.overrides)
     local e = findEntry(arr, o.index)
     if not e then
