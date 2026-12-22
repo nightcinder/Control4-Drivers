@@ -63,8 +63,10 @@ t.test("haiku fan: bind, query on online, chunked SLIP RX updates fan + light", 
 
   -- Register a child light first via HK_REGISTER
   sim.exec("HK_REGISTER", { CHILD_ID = "200" })
-  local hello = sim.last_sent("HK_HELLO")
-  t.ok(hello ~= nil and hello.id == 200, "HK_HELLO sent to registered child")
+  -- The child answers HK_HELLO with HK_REGISTER, so answering HK_REGISTER with HK_HELLO never ends.
+  t.eq(sim.last_sent("HK_HELLO"), nil, "HK_REGISTER is not answered with HK_HELLO")
+  local first = sim.last_sent("HK_LIGHT")
+  t.ok(first ~= nil and first.id == 200, "HK_LIGHT sent to registered child")
 
   sim.net.sent = {}
   sim.sent = {}
@@ -174,6 +176,119 @@ t.test("haiku light child: auto-register, state updates, and proxy commands", fu
   sim.exec("LUA_ACTION", { ACTION = "ACTION_REFRESH" })
   local poll = sim.last_sent("HK_POLL")
   t.ok(poll ~= nil and poll.id == 100, "Refresh action sends HK_POLL to parent")
+end)
+
+-- ---------- Real fan and light drivers talking to each other ----------
+-- Each driver runs in its own simulator instance; C4:SendToDevice arrives in the other driver's
+-- ExecuteCommand 50 ms later.
+local IP = { [100] = "192.0.2.10", [101] = "192.0.2.11" }
+local LIGHT_OF = { [100] = 200, [101] = 201 }
+local FAN_OF = { [200] = 100, [201] = 101 }
+local LEVEL = { [100] = 75, [101] = 30 }
+
+local function house()
+  local h = { now = 0, dev = {}, mail = {}, count = {} }
+
+  function h.load(id)
+    package.loaded["c4sim"] = nil
+    local s = require("c4sim")
+    package.loaded["c4sim"] = sim
+    _G.C4, _G.Properties = sim.C4, sim.Properties
+    h.dev[id] = s
+    function s.C4:SendToDevice(to, cmd, params)
+      local copy = {}
+      for k, v in pairs(params or {}) do copy[k] = tostring(v) end
+      h.count[cmd] = (h.count[cmd] or 0) + 1
+      h.mail[#h.mail + 1] = { at = h.now + 50, to = tonumber(to), cmd = cmd, params = copy }
+    end
+    local isFan = IP[id] ~= nil
+    if isFan then
+      function s.C4:GetBoundConsumerDevices(_, binding)
+        return binding == 5002 and { [LIGHT_OF[id]] = "Light" } or {}
+      end
+    end
+    local ok = s.load_driver(isFan and FAN_LUA or LGT_LUA, {
+      xml = isFan and FAN_XML or LGT_XML, deviceId = id,
+      properties = isFan and { ["Fan IP Address"] = IP[id], ["Poll Interval (seconds)"] = "60", ["Log Mode"] = "Off" } or {},
+      before = function(x) if not isFan then x.bind(id, 1, FAN_OF[id]) end end,
+    })
+    t.ok(ok, id .. " loaded: " .. tostring(s.errors[1]))
+    if isFan then
+      s.call("OnNetworkBindingChanged", 6001, true)
+      s.call("OnConnectionStatusChanged", 6001, 31415, "ONLINE")
+    end
+  end
+
+  -- The real fan's answer: light on at its own level.
+  function h.report(id)
+    local env = h.dev[id].env
+    local caps = env.PBVarintField(env.PF_CAP_HAS_LIGHT, 1)
+    local bytes = env.PBBytesField(env.PF_NAME, "Fan " .. id) .. env.PBBytesField(env.PF_CAPABILITIES, caps) ..
+      env.PBVarintField(env.PF_LIGHT_MODE, 1) .. env.PBVarintField(env.PF_LIGHT_BRIGHTNESS_PERCENT, LEVEL[id])
+    local qr = env.PBBytesField(env.R2F_QUERY_RESULT, env.PBBytesField(env.QRF_PROPERTIES, bytes))
+    h.dev[id].net_receive(6001, env.SlipEncode(env.PBBytesField(env.RF_ROOT2, qr)))
+  end
+
+  function h.run(ms)
+    for _ = 1, ms / 50 do
+      h.now = h.now + 50
+      for _, s in pairs(h.dev) do s.advance(50) end
+      local due, rest = {}, {}
+      for _, m in ipairs(h.mail) do
+        if m.at <= h.now then due[#due + 1] = m else rest[#rest + 1] = m end
+      end
+      h.mail = rest
+      for _, m in ipairs(due) do if h.dev[m.to] then h.dev[m.to].exec(m.cmd, m.params) end end
+    end
+  end
+
+  function h.bind(id)      -- both ends of the Light Kit Link report the binding
+    h.dev[id].call("OnBindingChanged", 5002, "HAIKU_LIGHT", true, LIGHT_OF[id], 1)
+    h.dev[LIGHT_OF[id]].call("OnBindingChanged", 1, "HAIKU_LIGHT", true, id, 5002)
+  end
+
+  function h.check(what)
+    for id, light in pairs(LIGHT_OF) do
+      local s = h.dev[light]
+      t.eq(s.dvars.LightState, "on", what .. ": light " .. light .. " state")
+      t.eq(s.dvars.LightLevel, tostring(LEVEL[id]), what .. ": light " .. light .. " has its own fan's level")
+      t.eq(s.dvars.Online, "1", what .. ": light " .. light .. " online")
+      t.eq(s._store["Fan"], "Fan " .. id, what .. ": light " .. light .. " fan name")
+      t.eq(#s.errors, 0, "no light errors")
+    end
+  end
+  return h
+end
+
+t.test("haiku: two fans with lights settle down, and stay settled after a reload of either driver", function()
+  local h = house()
+  for _, id in ipairs({ 100, 101, 200, 201 }) do h.load(id) end
+  h.report(100)
+  h.report(101)
+  h.run(60000)
+  t.ok((h.count.HK_REGISTER or 0) <= 2, "one register per light in a minute, got " .. tostring(h.count.HK_REGISTER))
+  t.eq(#h.mail, 0, "no message still going round")
+  h.check("start")
+
+  h.count = {}
+  h.bind(100)
+  h.bind(101)
+  h.run(30000)
+  t.ok((h.count.HK_REGISTER or 0) <= 4, "binding: a few registers, got " .. tostring(h.count.HK_REGISTER))
+  h.check("bind")
+
+  h.count = {}
+  h.load(200)
+  h.run(30000)
+  t.ok((h.count.HK_REGISTER or 0) == 1, "light reload: one register, got " .. tostring(h.count.HK_REGISTER))
+  h.check("light reload")
+
+  h.count = {}
+  h.load(101)
+  h.report(101)
+  h.run(30000)
+  t.ok((h.count.HK_REGISTER or 0) <= 1, "fan reload: no loop, got " .. tostring(h.count.HK_REGISTER))
+  h.check("fan reload")
 end)
 
 t.finish("haiku-senseme")

@@ -15,7 +15,7 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 |---|---|---|---|---|
 | `daylight-lighting-scheduler` | Daylight Lighting Scheduler | 88 (1.17.15) | `daylight_lighting_scheduler.c4z` | Sun-based light and curtain scheduling |
 | `lifx-lan` | LIFX LAN Light | 14 (1.1.3) | `lifx_lan.c4z` | Local UDP, no cloud |
-| `haiku-senseme-fan` | Haiku Fan (parent) | 406 | `Haiku_SenseME_Fan.c4z` | Fan only |
+| `haiku-senseme-fan` | Haiku Fan (parent) | 407 | `Haiku_SenseME_Fan.c4z` | Fan only |
 | `haiku-senseme-light` | Haiku Fan Light (child) | 407 (406) | `Haiku_SenseME_Light.c4z` | Optional, one per fan with a light kit |
 | `intellifire` | IntelliFire Fireplace | 221 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
 | `moen-smart-shower` | Moen Smart Shower, standalone (cloud) | 210 | `Moen_Smart_Shower_Standalone_driver_v200.c4z` | Depends on Moen's cloud service |

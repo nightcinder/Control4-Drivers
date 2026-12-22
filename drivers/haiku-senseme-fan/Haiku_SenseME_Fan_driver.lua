@@ -1,5 +1,7 @@
 --[[==============================================================================
 	Big Ass Fans - Haiku / i6 (BAF i6 protocol) - Control4 Driver
+	v407 - HK_REGISTER is no longer answered with HK_HELLO; the fan and light drivers
+	messaged each other without end.
 	v406 - publishes fan state as Director variables on this driver's own item (see
 	"Director variables" below). v402 - command descriptions show device name and
 	parameter values in Composer programming.
@@ -101,7 +103,7 @@ PF_IP_ADDRESS                = 120 -- string
 
 -- Root2 / Commit / Query / QueryResult field numbers
 -- Keep in sync with <version> in driver.xml; shown in the read-only "Driver Version" property
-DRIVER_VERSION    = "406"
+DRIVER_VERSION    = "407"
 
 RF_ROOT2          = 2
 R2F_COMMIT        = 2
@@ -815,7 +817,7 @@ function ExecuteCommand(strCommand, tParams)
 		local cid = tonumber(tParams.CHILD_ID)
 		if (cid) then
 			g_children[cid] = true
-			SendToChild(cid, "HK_HELLO", {})
+			-- No HK_HELLO here: the child answers it with HK_REGISTER, which never ends (v407).
 			NotifyLight(cid)
 			RequestFullStatus()
 		end
