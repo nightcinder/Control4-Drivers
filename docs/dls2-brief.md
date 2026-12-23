@@ -1221,7 +1221,7 @@ for the visit (section 6).
 
 | Light | Then |
 |---|---|
-| has a saved override that holds the light off (not a scene override), the light is on at the saved last command's target, and the override is newer than that command, or there is no saved command | Someone turned it on while the brain was away: the override is dropped, and the light's row below applies. |
+| has a saved off override (not a scene override) and the light reads on | The off-override rule below applies. |
 | has any other saved override | Nothing. The override stands as saved, whatever the light reports. |
 | reports `-` | Nothing until a real level arrives; then this table applies. |
 | no saved command for this light, in any room type (after a restart; for a first start see above) | Leave it alone and create no override; until it is adopted the brain sends it nothing. The brain adopts it at the room's next vacancy (sensor room: it fades off with the room) or at the next hours end (assumed room: it fades with the hours end). |
@@ -1232,10 +1232,24 @@ for the visit (section 6).
 | differs, `assumed` room not occupied, saved target 0, light now on, outside the room's hours | A hand turned it on outside hours: record a hand-on-outside-hours override and leave it. |
 | differs, `assumed` room not occupied, any other case | An ordinary hand override that ends at the room's next hours end. |
 
-The off-override rows above also apply when a light that was unreadable or
-offline reports a level again. A scene override stays because it may never have
-been sent (Automation Off). Shadow mode drops nothing this way: its commands
-are never sent.
+**An off override and a light read on.** After an observation gap (restart,
+reconnect, Automation off and on, or a light that was unreadable or offline), a
+light that reads on against a non-scene off override ends in the same override
+state as a live hand at that level. So a held-off light that comes back on when
+its power returns stays on.
+
+- The rule covers every stored copy of the off override: the override itself,
+  the vacancy snapshot inside its grace, and the holds a wake ramp set aside.
+  No copy is left that can bring the off override back.
+- The one exception to "on means a hand": a command of ours that is newer than
+  the override, is above 0, and put the light where it reads (its target, or
+  between start and target while its fade runs). Then the override stays.
+- A hold that ran out while the brain was down is no hold at that moment.
+- A scene override stays, also the Off scene followed by a tap on during the
+  gap: the scene may never have been sent (Automation Off).
+- A sensor room that a restart judges `vacant` follows the night spec 4.3
+  instead: the holds are cleared, the light fades off, nothing is recorded.
+- Shadow mode changes nothing this way: its commands are never sent.
 
 A brain that restarts at 06:25 in the middle of the wake ramp finds light 337
 at the 5 it last commanded and continues to 6, 7, 8. Version 2 compared with
