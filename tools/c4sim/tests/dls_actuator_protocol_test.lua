@@ -845,4 +845,207 @@ t.test("R2-LOKI rejected POST is retried and a daily beacon is emitted the next 
   t.eq(stream.values[1][2]:match("^dls%-actuator daily version (%S+) xml v"), driverVersion)
 end)
 
+local function sentLights(first)
+  local calls = {}
+  for i = first or 1, #sim.sent do
+    local call = sim.sent[i]
+    calls[#calls + 1] = string.format("%s %s %s %s t%d", call.id, call.cmd, tostring(call.params.LEVEL),
+      tostring(call.params.TIME), call.t)
+  end
+  return table.concat(calls, ", ")
+end
+
+local function setGap(value)
+  sim.Properties["Command Gap (ms)"] = value
+  sim.call("OnPropertyChanged", "Command Gap (ms)")
+end
+
+t.test("GAP0 sends every light in the same callback, in arrival order, without a gap timer", function()
+  start({ ["Automation"] = "On", ["Command Gap (ms)"] = 0 })
+  connect()
+  feed("WATCH 101,102,103\n")
+  local delays = {}
+  fault("SetTimer", function(original, self, delay, callback, repeating)
+    delays[#delays + 1] = delay
+    return original(self, delay, callback, repeating)
+  end, function()
+    t.eq(feed("SET 1 103 10 3000 P\nSET 2 101 20 3100 P\nSET 3 102 30 3200 P\n"), "OK 1\nOK 2\nOK 3\n")
+  end)
+  t.eq(sentLights(), "103 RAMP_TO_LEVEL 10 3000 t0, 101 RAMP_TO_LEVEL 20 3100 t0, 102 RAMP_TO_LEVEL 30 3200 t0")
+  t.eq(table.concat(delays, ","), "30000") -- only the brain liveness timeout
+  t.eq(sim.Properties["Status"], "listening | Connected | watched 3 | queued 0")
+end)
+
+t.test("GAP0 is the XML minimum and the default stays 100", function()
+  local property = driverXml:match("<name>Command Gap %(ms%)</name>(.-)</property>")
+  t.eq(property:match("<minimum>%s*(.-)%s*</minimum>"), "0")
+  t.eq(property:match("<default>%s*(.-)%s*</default>"), "100")
+end)
+
+t.test("GAP0 boundary: a gap of 1 or 80 still holds the second light", function()
+  for _, gap in ipairs({ 1, 80 }) do
+    start({ ["Automation"] = "On", ["Command Gap (ms)"] = gap })
+    connect()
+    feed("WATCH 101,102\n")
+    t.eq(feed("SET 1 101 20 3000\nSET 2 102 30 3000\n"), "OK 1\n")
+    t.eq(#sim.sent, 1)
+    sim.advance(gap - 1)
+    t.eq(#sim.sent, 1)
+    sim.advance(1)
+    t.eq(wire(1), "OK 2\n")
+    t.eq(sim.sent[2].t, gap)
+  end
+end)
+
+t.test("GAP0 set while commands wait drains the queue once, even after a very long old gap", function()
+  start({ ["Automation"] = "On", ["Command Gap (ms)"] = 2147483647 })
+  connect()
+  feed("WATCH 101,102,103\n")
+  t.eq(feed("SET 1 101 10 3000\nSET 2 102 20 3100\nSET 3 103 30 3200\n"), "OK 1\n")
+  sim.advance(20)
+  setGap(0)
+  t.eq(wire(1), "OK 2\nOK 3\n")
+  t.eq(sentLights(2), "102 RAMP_TO_LEVEL 20 3100 t20, 103 RAMP_TO_LEVEL 30 3200 t20")
+  t.eq(sim.Properties["Status"], "listening | Connected | watched 3 | queued 0")
+  setGap(0)
+  sim.advance(20000)
+  t.eq(wire(1), "")
+  t.eq(#sim.sent, 3)
+  -- Going back to a positive gap does not bring the old deadline back.
+  setGap(100)
+  t.eq(feed("SET 4 101 40 3000\nSET 5 102 50 3000\n"), "OK 4\n")
+  sim.advance(100)
+  t.eq(wire(1), "OK 5\n")
+end)
+
+t.test("GAP0 ignores the cooldown left by an earlier session and gap", function()
+  start({ ["Automation"] = "On", ["Command Gap (ms)"] = 80 })
+  connect()
+  feed("WATCH 101,102\n")
+  t.eq(feed("SET 1 101 10 3000\nSET 2 102 20 3000\n"), "OK 1\n")
+  disconnect(1)
+  setGap(0)
+  connect(2)
+  t.eq(feed("SET 3 102 30 3000\n", 2), "OK 3\n")
+  t.eq(sentLights(2), "102 RAMP_TO_LEVEL 30 3000 t0")
+  sim.advance(1000)
+  t.eq(#sim.sent, 2)
+end)
+
+t.test("GAP0 one failing device send gets BUSY and the rest of the batch still goes out", function()
+  start({ ["Automation"] = "On", ["Command Gap (ms)"] = 0 })
+  connect()
+  feed("WATCH 101,102,103\n")
+  fault("SendToDevice", function(original, self, id, command, params)
+    if id == 102 then error("fixture device send failure") end
+    return original(self, id, command, params)
+  end, function()
+    t.eq(feed("SET 1 101 10 3000\nSET 2 102 20 3000\nSET 3 103 30 3000\n"), "OK 1\nERR 2 BUSY\nOK 3\n")
+  end)
+  t.eq(sentLights(), "101 RAMP_TO_LEVEL 10 3000 t0, 103 RAMP_TO_LEVEL 30 3000 t0")
+  t.ok(sim.Properties["Last Error"]:find("fixture device send failure", 1, true))
+end)
+
+t.test("GAP0 Automation Off during a batch refuses the rest of it", function()
+  start({ ["Automation"] = "On", ["Command Gap (ms)"] = 0 })
+  connect()
+  feed("WATCH 101,102,103\n")
+  fault("SendToDevice", function(original, self, id, command, params)
+    original(self, id, command, params)
+    sim.exec("Automation Off")
+  end, function()
+    t.eq(feed("SET 1 101 10 3000\nSET 2 102 20 3000\nSET 3 103 30 3000 P\n"),
+      "A off\nOK 1\nERR 2 OFF\nERR 3 OFF\n")
+  end)
+  t.eq(feed("CCT 4 102 3000 0\n"), "ERR 4 OFF\n")
+  t.eq(#sim.sent, 1)
+end)
+
+t.test("GAP0 Automation Off while the old queue drains refuses what has not been sent", function()
+  start({ ["Automation"] = "On", ["Command Gap (ms)"] = 80 })
+  connect()
+  feed("WATCH 101,102,103\n")
+  t.eq(feed("SET 1 101 10 3000\nSET 2 102 20 3000\nSET 3 103 30 3000\n"), "OK 1\n")
+  fault("SendToDevice", function(original, self, id, command, params)
+    original(self, id, command, params)
+    sim.exec("Automation Off")
+  end, function() setGap(0) end)
+  t.eq(wire(1), "A off\nERR 3 OFF\nOK 2\n")
+  sim.advance(1000)
+  t.eq(#sim.sent, 2)
+end)
+
+local function logLines()
+  sim.queue_http("loki", "", 204)
+  sim.advance(15000)
+  local lines = {}
+  for _, post in ipairs(sim.http) do
+    for _, entry in ipairs(C4:JsonDecode(post.body).streams[1].values) do
+      if entry[2]:find("dls-actuator send ", 1, true) then lines[#lines + 1] = entry[2] end
+    end
+  end
+  return table.concat(lines, "; ")
+end
+
+t.test("TIMING logs id, kind, start and duration for each light send, failed ones too", function()
+  start({ ["Automation"] = "On", ["Command Gap (ms)"] = 0, ["Curtain Automation"] = "On",
+    ["Remote Log URL"] = "https://example.invalid/loki" })
+  connect()
+  feed("WATCH 101,102\nCWATCH 104\n")
+  sim.advance(500)
+  fault("SendToDevice", function(original, self, id, command, params)
+    sim.now_ms = sim.now_ms + 7 -- a send that blocks for 7 ms
+    if id == 101 then error("fixture device send failure") end
+    return original(self, id, command, params)
+  end, function()
+    t.eq(feed("SET 1 102 20 3000\nCCT 2 102 3000 0\nSET 3 101 30 3000\nCUR 4 104 OPEN\n"),
+      "OK 1\nOK 2\nERR 3 BUSY\nOK 4\n")
+  end)
+  t.eq(sim.sent[#sim.sent].cmd, "OPEN") -- the curtain went out, without a timing line
+  t.eq(logLines(), "dls-actuator send id=102 kind=SET start_ms=500 duration_ms=7; "
+    .. "dls-actuator send id=102 kind=CCT start_ms=507 duration_ms=7; "
+    .. "dls-actuator send id=101 kind=SET start_ms=514 duration_ms=7")
+end)
+
+t.test("TIMING a clock or log failure never fails a send or stops the queue", function()
+  local url = "https://example.invalid/loki"
+  local faults = {
+    -- Gap 0 needs no clock at all, so a dead clock only loses the timing line.
+    { gap = 0, break_it = function() C4.GetTime = function() error("fixture clock failure") end end },
+    { gap = 0, break_it = function() C4.GetTime = function() return "not a clock" end end },
+    -- The log itself fails (remoteLog stamps each line with os.time).
+    { gap = 0, break_it = function() sim.env.os.time = function() error("fixture log failure") end end },
+  }
+  for _, case in ipairs(faults) do
+    start({ ["Automation"] = "On", ["Command Gap (ms)"] = case.gap, ["Remote Log URL"] = url })
+    connect()
+    feed("WATCH 101,102\n")
+    local getTime = C4.GetTime
+    case.break_it()
+    local ok, reply = pcall(feed, "SET 1 101 20 3000\nSET 2 102 30 3000\n")
+    C4.GetTime = getTime
+    t.ok(ok, tostring(reply))
+    t.eq(reply, "OK 1\nOK 2\n")
+    t.eq(#sim.sent, 2)
+  end
+
+  -- A positive gap still needs the clock for the gap. Break only the read that follows the send.
+  start({ ["Automation"] = "On", ["Command Gap (ms)"] = 80, ["Remote Log URL"] = url })
+  connect()
+  feed("WATCH 101,102\n")
+  local getTime = C4.GetTime
+  fault("SendToDevice", function(original, self, id, command, params)
+    original(self, id, command, params)
+    C4.GetTime = function()
+      C4.GetTime = getTime
+      error("fixture clock failure")
+    end
+  end, function()
+    t.eq(feed("SET 1 101 20 3000\nSET 2 102 30 3000\n"), "OK 1\n")
+    sim.advance(80)
+    t.eq(wire(1), "OK 2\n")
+  end)
+  t.eq(#sim.sent, 2)
+end)
+
 t.finish("dls-actuator-protocol")

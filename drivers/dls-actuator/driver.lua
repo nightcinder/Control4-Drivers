@@ -1,5 +1,5 @@
--- DLS Actuator. Version: 0.4.1
-local DRIVER_VERSION = "0.4.1"
+-- DLS Actuator. Version: 0.4.2
+local DRIVER_VERSION = "0.4.2"
 local BOOT_ID = os.time()
 local MAX_LINE, MAX_PENDING, MAX_INTEGER = 200, 4, 9007199254740991
 local AUTH_TIMEOUT, BRAIN_TIMEOUT, SERVER_RETRY = 5000, 30000, 30000
@@ -481,7 +481,7 @@ local function sendDevice(command)
 end
 
 local function commandGap()
-  return integer(Properties["Command Gap (ms)"], 1, 2147483647) or 100
+  return integer(Properties["Command Gap (ms)"], 0, 2147483647) or 100
 end
 
 local function clockMs()
@@ -527,11 +527,26 @@ local function rejectCurtains(reason)
   for _, command in ipairs(dropped) do reply(brain, "ERR " .. command.seq .. " " .. reason) end
 end
 
+-- The timing line must never affect a send, so both its clock reads and the log itself are guarded.
+local function readClock()
+  local ok, now = pcall(clockMs)
+  if ok then return now end
+end
+
+local function logSendTime(command, started)
+  pcall(function()
+    remoteLog(string.format("dls-actuator send id=%s kind=%s start_ms=%.0f duration_ms=%.0f",
+      unsignedText(command.id), command.kind, started, clockMs() - started))
+  end)
+end
+
 local pumpQueue
 local function dispatch()
   while brain and #queue > 0 and not sendTimer do
-    local now = clockMs()
-    if nextSendAt and now < nextSendAt then
+    -- A gap of 0 sends the whole queue in this callback: no wait, no timer, no clock.
+    local gap = commandGap()
+    local now = gap > 0 and clockMs()
+    if now and nextSendAt and now < nextSendAt then
       local timer
       timer = C4:SetTimer(math.ceil(nextSendAt - now), function()
         if sendTimer ~= timer or not running then return end
@@ -546,16 +561,17 @@ local function dispatch()
     local command = queue[1]
     local handle = brain
     local reason = commandRejection(command.id, command.kind, command.value)
-    if not reason then
+    if not reason and gap > 0 then
       -- Preserve the gap across session changes and failed timer creation.
-      local gap = commandGap()
       nextSendAt, cooldownGap = clockMs() + gap, gap
     end
     table.remove(queue, 1)
     if reason then
       reply(handle, "ERR " .. command.seq .. " " .. reason)
     else
+      local started = command.kind ~= "CUR" and readClock()
       local ok, result = pcall(sendDevice, command)
+      if started then logSendTime(command, started) end
       if ok and result ~= false then
         reply(handle, "OK " .. command.seq)
       else
@@ -823,14 +839,18 @@ function OnPropertyChanged(name)
       for handle in pairs(clients) do closeClient(handle) end
     elseif name == "Command Gap (ms)" and nextSendAt then
       -- SPEC-QUESTION 9: take a longer gap from this point, retaining any old cooldown on decreases.
+      -- A change to 0 ends the current wait, drops its deadline and sends the queue now.
       local gap = commandGap()
-      local now = clockMs()
-      if now < nextSendAt and gap > cooldownGap then
+      if gap == 0 then
+        nextSendAt, cooldownGap = nil, nil
+      else
+        local now = clockMs()
+        if now >= nextSendAt or gap <= cooldownGap then return end
         nextSendAt, cooldownGap = now + gap, gap
-        cancel(sendTimer)
-        sendTimer = nil
-        pumpQueue()
       end
+      cancel(sendTimer)
+      sendTimer = nil
+      pumpQueue()
     elseif name == "Automation" then
       updateAutomation()
     elseif name == "Curtain Automation" then
