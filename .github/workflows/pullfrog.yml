@@ -1,4 +1,4 @@
-# Pullfrog reviews every PR. Its app dispatches this workflow on the default branch.
+# Pullfrog reviews PRs from collaborators. Its app dispatches this workflow on the default branch.
 # This repo is public, so it runs on GitHub's runners, never on a self-hosted one. The log is public.
 name: Pullfrog
 run-name: ${{ inputs.name || github.workflow }}
