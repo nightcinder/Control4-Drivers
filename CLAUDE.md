@@ -28,14 +28,14 @@ Checks you can run on their own:
 - Say plainly what is untested (not imported in Composer, no hardware test, simulator only). Commit messages say "untested" when it applies.
 
 ## Git
-- Only tested code with its rebuilt `.c4z` goes to `main` (`git push origin HEAD:main`) or merges by PR. Never force-push or rewrite `main`.
+- Only tested code with its rebuilt `.c4z` goes to `main`, and only by PR from a `todo/...` branch, merged on green. Never push to `main` directly, force-push it or rewrite it.
 - Unfinished or untested code goes to a branch (`wip/<topic>`). Keep `main` clean.
 - Commit only files you changed on purpose.
 
 ## Do not
-- Never write into the Composer driver folder. Importing a `.c4z` into Composer is a manual step: hand over the built package and stop.
-- Never push commands or changes to a live controller without asking the maintainer first. Reads are fine.
+- Never write into the Composer driver folder. Install a requested driver through openComposer; if it is not reachable, hand over the built package.
+- Never push commands or changes to a live controller without asking the maintainer first, except a driver install they asked for, or a write that is part of work the maintainer requested and that your brief assigns. Reads are fine.
 - Do not add third-party ESPHome Control4 drivers here, and do not build, commit, recreate or review copies of them. They live outside this repo.
 - Only free or self-built drivers. Never decrypt or modify encrypted vendor drivers.
-- Do not touch live hardware or external services from driver work.
+- Do not touch live hardware or external services from driver work, beyond the installs and writes allowed above.
 - Keep summaries short.
