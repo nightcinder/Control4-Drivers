@@ -1,4 +1,4 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.21 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.23 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
@@ -44,8 +44,14 @@
 --
 -- 1.0.21: property "Verify Certificate" (default Off, same options as before). On checks the console's
 -- certificate and host name; it needs a certificate the controller trusts on the console.
+--
+-- 1.0.23 (1.0.22 was withdrawn before release): a reported relay_state of false in outlet_table or
+-- outlet_overrides no longer falls through to the next source. Before this, false in outlet_table fell
+-- through to a true override setting, so the outlet showed ON and an On command was skipped as "already ON".
+-- TOGGLE now inverts the state shown. It inverts the setting (outlet_overrides) instead only within 60 s of
+-- this driver's own successful write to that outlet, while outlet_table may still be lagging.
 
-local DRIVER_VERSION = "1.0.21"
+local DRIVER_VERSION = "1.0.23"
 -- The UniFi console ships with a self-signed certificate that Control4 cannot verify, so certificate
 -- checks are off for this controller unless "Verify Certificate" is On (see tlsOptions). The options go
 -- last in C4:urlGet / urlPost / urlPut (signature confirmed from the Snap One drivers-common-public
@@ -55,6 +61,7 @@ local PAGE_BUILD = "4"              -- must match the page's PAGE_BUILD and web_
 local UI_BINDING = 5001
 local CONTROLLER_BINDING = 1        -- child-facing connection on this driver
 local MAX_UI_OUTLETS = 32
+local WRITE_LAG_SECONDS = 60        -- how long outlet_table may lag a write (assumed, not measured)
 
 local g_mode = nil          -- "unifi_os" or "legacy" after a good login
 local g_prefix = ""         -- "/proxy/network" on UniFi OS, "" on legacy
@@ -69,6 +76,7 @@ local g_raw = {}            -- devId -> { id, name, overrides = array used as th
 local g_children = {}       -- child device id -> outlet key
 local g_writeQueue = {}
 local g_writeBusy = false
+local g_writtenAt = {}      -- outlet key -> os.time() of this driver's last successful write to it
 local g_loginWatch = nil
 local g_loginSeq = 0        -- which login owns g_loginWatch; a timer only fails its own login
 local g_timer = nil          -- keeps a reference so Lua does not garbage-collect the timer
@@ -562,7 +570,14 @@ local function buildFromDevices(devices)
           seen[idx] = true
           local t = findEntry(tbl, idx)
           local o = findEntry(ovr, idx)
-          local state = (t and t.relay_state) or (o and o.relay_state) or d.relay_state
+          local state
+          if t and type(t.relay_state) == "boolean" then
+            state = t.relay_state
+          elseif o and type(o.relay_state) == "boolean" then
+            state = o.relay_state
+          else
+            state = d.relay_state
+          end
           local name = (o and o.name) or (t and t.name) or ("Outlet " .. idx)
           if nOutlets == 1 then name = devName end
           local watts = nil; if t and t.outlet_power ~= nil then watts = tonumber(t.outlet_power) end; local rec = { key = devId .. ":" .. idx, devId = devId, devName = devName, index = idx,
@@ -746,12 +761,17 @@ local function doWrite(job, cb)
     local want = job.on
     local raw = g_raw[o.devId]
     if not raw then cb(false, "device missing"); return end
-    -- outlet_table (o.on) can lag a change by seconds; the setting holds the last command. Trust that
-    -- first for TOGGLE, and skip a write only when both agree.
+    -- outlet_table (o.on) can lag a change by seconds; the setting holds the last command. Skip a write
+    -- only when both agree.
     local cur = findEntry(raw.overrides, o.index)
     local setting = cur and cur.relay_state
     if type(setting) ~= "boolean" then setting = o.on end
-    if want == nil then want = not setting end
+    -- TOGGLE inverts what the tile shows. Just after our own write the shown state may be the old one, so
+    -- invert the setting then.
+    if want == nil then
+      local at = g_writtenAt[o.key]
+      if at and os.time() - at <= WRITE_LAG_SECONDS then want = not setting else want = not o.on end
+    end
     if want == o.on and want == setting then cb(true, "already " .. (o.on and "ON" or "OFF")); return end
     local arr = copyTable(raw.overrides)
     local e = findEntry(arr, o.index)
@@ -763,7 +783,12 @@ local function doWrite(job, cb)
     e.relay_state = want
     local body = jsonEncode({ outlet_overrides = arr })
     apiCall("PUT", "/api/s/" .. prop("Site") .. "/rest/device/" .. raw.id, body, function(code)
-      if code == 200 then cb(true, "set " .. (want and "ON" or "OFF")) else cb(false, "PUT HTTP " .. tostring(code)) end
+      if code == 200 then
+        g_writtenAt[o.key] = os.time()
+        cb(true, "set " .. (want and "ON" or "OFF"))
+      else
+        cb(false, "PUT HTTP " .. tostring(code))
+      end
     end)
   end)
 end
