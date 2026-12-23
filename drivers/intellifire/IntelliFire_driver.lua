@@ -1370,15 +1370,18 @@ end
 
 -- Called whenever g_state changes (poll, optimistic command update, offline).
 -- Publishes UI_STATE and the tile icon, and the Composer variables/events.
--- bInitial is true for the first real poll: it sets the baseline silently.
+-- bInitial is true for the first real poll: it sets the baseline silently, because g_prevPower may
+-- come from the placeholder state. v224: not once an event has fired (a command before that poll).
+-- g_prevPower is then what the last event said, and a "Turned On" must get its "Turned Off".
 function NotifyRelayState(bInitial)
 	local bOn = (g_state.power == 1)
+	local nPower = bOn and 1 or 0
 	-- Events fire on transitions only, never on the first state after load.
-	if (g_prevPower ~= nil and not bInitial) then
-		if (bOn and g_prevPower ~= 1) then C4:FireEventByID(EVT_FIRE_ON) end
-		if ((not bOn) and g_prevPower ~= 0) then C4:FireEventByID(EVT_FIRE_OFF) end
+	if (g_prevPower ~= nil and nPower ~= g_prevPower and (g_eventFired or not bInitial)) then
+		g_eventFired = true
+		C4:FireEventByID(bOn and EVT_FIRE_ON or EVT_FIRE_OFF)
 	end
-	g_prevPower = bOn and 1 or 0
+	g_prevPower = nPower
 	-- v204: keep the thermostat card in step with power. Sent only when power changes.
 	if (g_sentHvacOn ~= bOn) then
 		g_sentHvacOn = bOn
@@ -1503,6 +1506,7 @@ g_uiSig     = nil       -- UI_STATE content without seq, as last written
 g_uiOnline  = false
 g_lastIcon  = nil
 g_prevPower = nil
+g_eventFired = false    -- v224: a power event has fired since the driver started
 
 -- Flame level 1-5 = height + 1 (height is 0-4 from the poll).
 function FlameLevel()

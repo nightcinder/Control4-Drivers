@@ -973,6 +973,12 @@ local function shown_on(what)
   t.eq(sim.dvars["PILOT_ON"], "1", what .. ": PILOT_ON")
   t.ok(has('"power":1') and has('"pilot":1'), what .. ": page says On: " .. ui())
 end
+-- The power events since the driver loaded, in order.
+local function power_events()
+  local names = {}
+  for _, e in ipairs(sim.events) do names[#names + 1] = e.id == 1 and "On" or "Off" end
+  return table.concat(names, " ")
+end
 local GIVE_UPS = {
   { "the link lost while the fire lights", function()
     fake.light_ms = 60000
@@ -1002,6 +1008,8 @@ for _, case in ipairs(GIVE_UPS) do
       t.eq(sim.dvars["FIREPLACE_ON"], "0", "Off shows at once")
       sim.advance(181000)
       shown_on("given up")
+      local events = power_events()
+      t.eq(events:sub(-6), "Off On", "events up to the give-up")
 
       fake.power, fake.pilot = back[2], back[2]
       sim.advance(30000)              -- requests asked before the link returned are over
@@ -1017,9 +1025,48 @@ for _, case in ipairs(GIVE_UPS) do
       t.ok(has('"power":' .. back[2]), "page too: " .. ui())
       sim.advance(120000)
       t.eq(sim.dvars["FIREPLACE_ON"], tostring(back[2]), "and it stays")
+      t.eq(power_events(), events .. (back[2] == 0 and " Off" or ""), "Turned Off follows only if the fire is out")
       t.eq(#sent("power", 0) + #sent("power", 1), 0, "no extra power command")
     end))
   end
 end
+
+-- The first poll after a load sets the baseline without an event, but only while no event has
+-- fired: a "Turned On" from before that poll still gets its "Turned Off".
+t.test("intellifire: Off alone given up with no poll since a driver restart: On, then Off once a poll shows it", with_fake(0, function()
+  lose_all()
+  load_if()
+  sim.exec("UI_POWER_OFF", {})
+  sim.advance(181000)
+  t.eq(power_events(), "On", "given up")
+  fake.lose = nil
+  sim.advance(60000)
+  t.eq(sim.dvars["FIREPLACE_ON"], "0", "the poll shows the fire out")
+  t.eq(power_events(), "On Off", "Turned Off follows")
+end))
+
+t.test("intellifire: Off, then an On that never lights, with no poll since a driver restart: Turned Off follows Turned On", with_fake(0, function()
+  lose_all()
+  load_if()
+  sim.exec("UI_POWER_OFF", {})
+  sim.exec("UI_POWER_ON", {})
+  t.eq(power_events(), "On", "the On is announced")
+  sim.advance(60000)
+  fake.lose = nil
+  sim.advance(600000)
+  t.eq(#sent("power", 1), 0, "the On never reached it")
+  t.eq(sim.dvars["FIREPLACE_ON"], "0", "the polls show the fire out")
+  t.eq(power_events(), "On Off", "Turned Off follows")
+end))
+
+t.test("intellifire: a fire already on at a driver restart fires no event, also after a Pilot tap", with_fake(1, function()
+  lose_all()
+  load_if()
+  sim.exec("UI_PILOT_ON", {})
+  fake.lose = nil
+  sim.advance(60000)
+  t.eq(sim.dvars["FIREPLACE_ON"], "1", "the poll shows the fire on")
+  t.eq(power_events(), "", "the first poll is the baseline")
+end))
 
 t.finish("intellifire")

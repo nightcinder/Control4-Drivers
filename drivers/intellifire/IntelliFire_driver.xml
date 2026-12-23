@@ -5,7 +5,7 @@
 	<name>IntelliFire_driver</name>
 	<model>IntelliFire Fireplace</model>
 	<created>08/15/2026 12:00 PM</created>
-	<modified>12/22/2026 08:47 PM</modified>
+	<modified>12/22/2026 09:14 PM</modified>
 	<version>224</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
@@ -20,7 +20,9 @@
 	<!--
 		v224 - giving up on an Off after 3 minutes shows Off only if a poll proved the flame out; otherwise
 		       it shows On until the next good poll. Before, a lost link or a driver restart could leave Off
-		       shown with the fire burning. Commands are unchanged. Simulator only, not tested on hardware.
+		       shown with the fire burning. A Fireplace Turned On that fires before the first poll after a
+		       start is now followed by Fireplace Turned Off when a poll shows the fire out.
+		       Commands are unchanged. Simulator only, not tested on hardware.
 		v223 - the driver's timer table no longer grows while it runs. No change in behaviour.
 		v222 - a poll under way can no longer end an Off before it was sent, and an Off that includes
 		       the pilot also waits for the pilot to go out (3 more tries, then Pilot is shown). A poll
