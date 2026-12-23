@@ -158,6 +158,7 @@ def handle_light_report(
         # An offline light is back (spec 7.5): its report is not a hand. The brain puts it back in line.
         confirm_report(report, volatile)
         cancel_pending(lid, volatile)
+        drop_contradicted_off_hold(report, config, state)
         volatile.pending_reconcile.discard(lid)
         volatile.returned_lights.add(lid)
         return
@@ -234,7 +235,8 @@ def returned_from_hold(
     state: PersistedState, volatile: VolatileState,
 ) -> bool:
     """True when a hand moved the light back to our last target: a hold newer than that command has it
-    elsewhere, so this is not our echo (spec 6, 9.2). A repeated report is not a move."""
+    elsewhere and it was reported elsewhere since that command, so this is not our echo, late or not
+    (spec 6, 9.2). A repeated report is not a move."""
     ov = state.overrides.get(report.light_id)
     if ov is None or ov.set_time <= last.sent_time or matches_target(report, ov.level):
         return False
@@ -242,7 +244,20 @@ def returned_from_hold(
     pending = volatile.pending_lifx_second.get(report.light_id)
     if pending is not None and pending.target == level:
         return True
-    return previous is not None and not matches_target(previous, level)
+    return previous is not None and previous.reported_at >= last.sent_time and not matches_target(previous, level)
+
+
+def drop_contradicted_off_hold(report: LightReport, config: HouseConfig, state: PersistedState) -> None:
+    """Drop a hand-off hold that the level read after a gap contradicts (spec 9.3): the light is on at our last
+    target and the hold is newer than that command, or no command is saved. A scene hold stays: it may never have
+    been sent. Shadow's commands are virtual, so they are no evidence (Decision [99])."""
+    lid = report.light_id
+    ov = state.overrides.get(lid)
+    if config.shadow or ov is None or not ov.is_off or ov.kind == "scene" or matches_target(report, 0):
+        return
+    last = state.last_level_cmds.get(lid)
+    if last is None or (ov.set_time > last.sent_time and matches_target(report, last.target)):
+        del state.overrides[lid]
 
 
 def confirm_report(report: LightReport, volatile: VolatileState) -> None:
@@ -392,6 +407,7 @@ def reconcile_light(
     level = reported_target(report)
     if level is None:
         return False
+    drop_contradicted_off_hold(report, config, state)
     if lid in state.overrides:
         volatile.pending_reconcile.discard(lid)
         return False

@@ -449,9 +449,10 @@ or an earlier target (9.2).
 
 - **Set outside the hours** (`assumed` rooms). A scene or hand override set
   after one day's hours end, or before the next hours start, ends when the next
-  hours start. An Off pressed after bed time therefore does not keep the lamps
-  off the next evening. Hand-on outside hours and end-fade raises keep their
-  own rules below.
+  hours start. A `hand` override that holds a light on still ends after `hold`,
+  if that comes first. An Off pressed after bed time therefore does not keep
+  the lamps off the next evening. Hand-on-outside-hours overrides and end-fade
+  raises keep their own rules below.
 
 - **The night window** runs from the profile's `night_glide_from` until `wake`
   the next morning (23:30 to 06:45 on a workday). It governs three things:
@@ -531,6 +532,8 @@ or an earlier target (9.2).
 the brain saves its hand levels and fades off over 60 s. Someone seen during
 that fade or within 120 s after it is an ordinary walk-in: 3 s to the current
 target. Only the saved hand levels come back as they were, with the same fade.
+A hand on a light after the room emptied is newer than its saved level and
+stays.
 
 **Known false positives**, accepted: a LIFX bulb that loses power and returns
 at full brightness reads as a hand; so do voice commands and "All Lights Off".
@@ -1152,8 +1155,10 @@ new glide baseline (section 6).
 
 - **Lutron** sends exactly one report per change, carrying the final level.
   A report equal to the last command's target is ours, unless a hand override
-  newer than that command has the light elsewhere and the report shows the
-  light moving back (tap off, then tap on at the same level): that is a hand.
+  newer than that command has the light elsewhere, the light was reported
+  elsewhere since that command, and the report shows it moving back (tap off,
+  then tap on at the same level): that is a hand. A late report of our own
+  command is therefore still ours.
   A light held off that reports off again (the periodic `SNAP`) is not a new
   hand. Any other report is a
   hand, at once, on that single report. (Version 2 waited for a second report,
@@ -1164,14 +1169,15 @@ new glide baseline (section 6).
   and its target (with the 1-point tolerance), is ours and is ignored; it is
   never a hand. Outside that range it is a hand, as above.
 - **LIFX** reports its own target. A target equal to the last command's target
-  is ours, whatever the level is doing mid-ramp. A different target is
-  adopted as a hand after a second report shows the same target, or after 2 s
-  with no report that contradicts it, whichever comes first. A report with a
-  third value restarts the wait with that value, except that a report whose
-  target equals the brain's last command's target ends the wait: the light is
-  ours and no hand is adopted. LIFX reports ramp progress
-  every second, so this costs one or two seconds. **CHECK 3** confirms on
-  hardware how a change made in the LIFX app appears.
+  is ours, whatever the level is doing mid-ramp, except for the move back from
+  a newer hand override described for Lutron above. That move, like a different
+  target, is adopted as a hand after a second report shows the same target, or
+  after 2 s with no report that contradicts it, whichever comes first. A report
+  with a third value restarts the wait with that value, except that a report
+  whose target equals the brain's last command's target (and is not that move
+  back) ends the wait: the light is ours and no hand is adopted. LIFX reports
+  ramp progress every second, so this costs one or two seconds. **CHECK 3**
+  confirms on hardware how a change made in the LIFX app appears.
 - A report with level `-` is neither ours nor a hand (9.1).
 - **Scenes and report order.** Reports for a room that arrive within 5 s
   after its `S` line belong to the scene (the Lutron keypad moves its own
@@ -1215,7 +1221,8 @@ for the visit (section 6).
 
 | Light | Then |
 |---|---|
-| has a saved override | Nothing. The override stands as saved, whatever the light reports. |
+| has a saved override that holds the light off (not a scene override), the light is on at the saved last command's target, and the override is newer than that command, or there is no saved command | Someone turned it on while the brain was away: the override is dropped, and the light's row below applies. |
+| has any other saved override | Nothing. The override stands as saved, whatever the light reports. |
 | reports `-` | Nothing until a real level arrives; then this table applies. |
 | no saved command for this light, in any room type (after a restart; for a first start see above) | Leave it alone and create no override; until it is adopted the brain sends it nothing. The brain adopts it at the room's next vacancy (sensor room: it fades off with the room) or at the next hours end (assumed room: it fades with the hours end). |
 | reports the saved last command's target (Lutron: level; LIFX: target, variable 1110) | The light is where the brain left it. Carry on: the next drift, wake or hours step moves it toward the current target by the normal rules. |
@@ -1224,6 +1231,11 @@ for the visit (section 6).
 | differs, sensor room `vacant` | Wait until the room's sensors have been re-read after the restart. If the room is still `vacant`, fade to target (normally off) as a vacancy transition. If it is occupied, the row above applies. |
 | differs, `assumed` room not occupied, saved target 0, light now on, outside the room's hours | A hand turned it on outside hours: record a hand-on-outside-hours override and leave it. |
 | differs, `assumed` room not occupied, any other case | An ordinary hand override that ends at the room's next hours end. |
+
+The off-override rows above also apply when a light that was unreadable or
+offline reports a level again. A scene override stays because it may never have
+been sent (Automation Off). Shadow mode drops nothing this way: its commands
+are never sent.
 
 A brain that restarts at 06:25 in the middle of the wake ramp finds light 337
 at the 5 it last commanded and continues to 6, 7, 8. Version 2 compared with

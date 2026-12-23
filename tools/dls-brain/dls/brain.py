@@ -1042,7 +1042,8 @@ class Brain:
                 # level set by hand shortly before the room emptied comes back as it was.
                 if oev.old_state == "vacant" and snapshot_valid(rs.snapshot, now):
                     assert rs.snapshot is not None
-                    self.state.overrides.update(rs.snapshot.overrides)
+                    for lid, saved in rs.snapshot.overrides.items():
+                        self.state.overrides.setdefault(lid, saved)  # a hand since the room emptied is newer
                 rs.snapshot = None
                 walk_in_factor, _, _ = self.daylight.factor(room.id, now, walk_in=True)
                 for lt in room.lights:
