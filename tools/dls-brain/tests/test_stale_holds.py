@@ -1,0 +1,783 @@
+"""A stale hand hold must not keep a light off: an Off pressed outside an assumed room's hours, and a tap off then
+tap on back to the level DLS last sent."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import replace
+from datetime import datetime, timedelta
+
+import pytest
+
+from dls.brain import (
+    AutomationEvent, Brain, LightReportEvent, LinkDownEvent, PhoneAlarmEvent, PhoneEvent, SceneEvent, SensorEvent,
+    SnapEvent,
+)
+from dls.curve import HOME_TZ, resolve_time_expr
+from dls.override import snapshot_valid
+from dls.state import LightReport, OverrideRecord, PersistedState
+from tests.conftest import sensor_baseline
+
+LAMPS = (480, 478, 476)
+LIVING = (331, 333, 335)
+TV = 331
+TICK = timedelta(seconds=30)
+
+
+class House:
+    """The real brain and an actuator that applies every SET at once and sends a SNAP every 60 s."""
+
+    def __init__(self, config, t0: datetime) -> None:
+        self.brain = Brain(config)
+        self.now = self.snapped = t0
+        self.levels = {lid: 0 for lid in config.watched_light_ids}
+        self.step(
+            SnapEvent(self._reports()), PhoneEvent("p", True),
+            *sensor_baseline("bar_epp"), *sensor_baseline("bedroom_epp"), *sensor_baseline("laundry_ep1"),
+        )
+
+    def _report(self, lid: int, lifx: bool = False) -> LightReport:
+        level = self.levels[lid]
+        return LightReport(lid, level, level if lifx else None, None, None, lifx, self.now)
+
+    def _reports(self) -> list[LightReport]:
+        return [self._report(lid) for lid in self.levels]
+
+    def step(self, *events):
+        sets = [c for c in self.brain.step(self.now, list(events)) if c.kind == "SET"]
+        for c in sets:
+            self.levels[c.light_id] = c.value
+        if sets:
+            self.brain.step(self.now, [LightReportEvent(self._report(c.light_id)) for c in sets])
+        return sets
+
+    def run(self, until: datetime) -> None:
+        while self.now < until:
+            self.now = min(until, self.now + TICK)
+            snap = self.now - self.snapped >= timedelta(seconds=60)
+            if snap:
+                self.snapped = self.now
+            self.step(*([SnapEvent(self._reports(), reconcile=False)] if snap else []))
+
+    def wait(self, **kwargs) -> None:
+        self.run(self.now + timedelta(**kwargs))
+
+    def hand(self, lid: int, level: int, *, lifx: bool = False) -> None:
+        """A keypad or dimmer moves one load."""
+        self.wait(seconds=10)
+        self.levels[lid] = level
+        self.step(LightReportEvent(self._report(lid, lifx)))
+
+    def scene(self, name: str) -> None:
+        """The keypad moves its own loads, then the S line arrives."""
+        self.step(SceneEvent("Downstairs", name))
+        self.wait(seconds=10)
+
+
+def _at(day: int, hour: int, minute: int = 0) -> datetime:
+    return datetime(2026, 12, day, hour, minute, tzinfo=HOME_TZ)
+
+
+def _lamps(house: House) -> dict[int, int]:
+    return {lid: house.levels[lid] for lid in LAMPS}
+
+
+def _normal_evening(config) -> dict[int, int]:
+    house = House(config, _at(2, 15))
+    house.run(_at(3, 18))
+    levels = _lamps(house)
+    assert all(levels.values()), levels
+    return levels
+
+
+# -- an Off pressed outside the hours ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("press", [_at(2, 23, 45), _at(3, 0, 30), _at(3, 8)], ids=["23:45", "00:30", "08:00"])
+def test_off_pressed_outside_hours_does_not_keep_the_lamps_off_the_next_evening(house_config, press):
+    normal = _normal_evening(house_config)
+    house = House(house_config, _at(2, 15))
+    house.run(press)
+    house.scene("Off")
+    house.run(_at(3, 15))  # still before the next hours start (sunset-60): the press holds, nothing comes on
+    assert house.levels[480] == house.levels[476] == 0, _lamps(house)
+    house.run(_at(3, 18))
+    assert _lamps(house) == normal
+    assert not set(LAMPS) & house.brain.state.overrides.keys()
+
+
+@pytest.mark.parametrize("press", [_at(2, 16), _at(2, 22)], ids=["16:00", "22:00"])
+def test_off_pressed_inside_hours_holds_to_hours_end_as_before(house_config, press):
+    normal = _normal_evening(house_config)
+    house = House(house_config, _at(2, 15))
+    house.run(press)
+    house.scene("Off")
+    house.run(_at(2, 23, 29))
+    assert house.levels[480] == house.levels[476] == 0, _lamps(house)
+    assert house.brain.state.overrides[480].kind == "scene"
+    house.run(_at(2, 23, 31))
+    assert not set(LAMPS) & house.brain.state.overrides.keys()
+    house.run(_at(3, 18))
+    assert _lamps(house) == normal
+
+
+def test_a_scene_level_set_outside_hours_stays_until_the_next_hours_start(house_config):
+    normal = _normal_evening(house_config)
+    house = House(house_config, _at(2, 15))
+    house.run(_at(3, 0, 30))
+    house.scene("Max")
+    house.run(_at(3, 15))
+    assert _lamps(house) == {lid: 100 for lid in LAMPS}
+    house.run(_at(3, 18))
+    assert _lamps(house) == normal
+
+
+def test_a_hand_on_outside_hours_still_lasts(house_config):
+    house = House(house_config, _at(2, 15))
+    house.run(_at(3, 8))
+    house.hand(480, 70)
+    house.run(_at(3, 18))
+    assert house.levels[480] == 70
+    assert house.brain.state.overrides[480].kind == "hand_outside_hours"
+
+
+def test_a_hand_on_then_off_outside_hours_leaves_no_hold(house_config):
+    """The off returns to the 0 DLS last sent at hours end: it must still end the hand-on hold."""
+    normal = _normal_evening(house_config)
+    house = House(house_config, _at(2, 15))
+    house.run(_at(3, 8))
+    house.hand(480, 70)
+    house.wait(minutes=2)
+    house.hand(480, 0)
+    assert 480 not in house.brain.state.overrides
+    house.run(_at(3, 18))
+    assert _lamps(house) == normal
+
+
+@pytest.mark.parametrize("off_at", [_at(2, 23, 40), _at(3, 0, 30)], ids=["in_end_fade", "after_max"])
+def test_a_snap_at_hours_start_does_not_renew_an_off_hold(house_config, off_at):
+    """The 60 s SNAP repeats the off level. It is not a new hand, also when it is the first step of the hours."""
+    normal = _normal_evening(house_config)
+    house = House(house_config, _at(2, 15))
+    house.run(off_at)
+    if off_at.date() != _at(2, 15).date():
+        house.scene("Max")
+    house.hand(480, 0)
+    start = resolve_time_expr(
+        house_config.rooms["downstairs_lamps"].hours[0], _at(3, 15).date(),
+        house_config.wake_workday, house_config.wake_weekend, location=house_config.location,
+    )
+    house.run(start - timedelta(seconds=1))
+    assert house.brain.state.overrides[480].is_off
+    house.now = start
+    house.step(SnapEvent(house._reports(), reconcile=False))
+    house.run(_at(3, 18))
+    assert _lamps(house) == normal
+
+
+# -- tap off, then tap on ------------------------------------------------------------------------------------
+
+
+def _living(config) -> tuple[House, int]:
+    house = House(config, _at(2, 18))
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
+    house.wait(minutes=10)
+    level = house.levels[TV]
+    assert level > 0 and house.brain.state.last_level_cmds[TV].target == level
+    return house, level
+
+
+def _leave_and_return(house: House, seconds: int) -> dict[int, int]:
+    house.wait(seconds=10)
+    house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
+    house.wait(seconds=seconds)
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
+    return {lid: house.levels[lid] for lid in LIVING}
+
+
+@pytest.mark.parametrize("delta", [0, 1, 10], ids=["same", "within_1", "brighter"])
+def test_tap_off_then_on_replaces_the_off_hold(house_config, delta):
+    house, level = _living(house_config)
+    house.hand(TV, 0)
+    assert house.brain.state.overrides[TV].is_off
+    house.wait(minutes=2)
+    house.hand(TV, level + delta)
+    ov = house.brain.state.overrides[TV]
+    assert (ov.level, ov.is_off) == (level + delta, False)
+    back = _leave_and_return(house, 100)
+    assert back[TV] == level + delta and all(back.values()), back
+
+
+def test_tap_off_then_on_then_return_after_the_grace_is_normal(house_config):
+    house, level = _living(house_config)
+    house.hand(TV, 0)
+    house.hand(TV, level)
+    back = _leave_and_return(house, 240)
+    assert all(back.values()), back
+    assert TV not in house.brain.state.overrides
+
+
+def test_a_dimmed_light_set_back_to_the_dls_level_takes_that_level(house_config):
+    house, level = _living(house_config)
+    house.hand(TV, level + 20)
+    house.hand(TV, level)
+    assert house.brain.state.overrides[TV].level == level
+
+
+def test_lifx_tap_on_at_the_dls_level_replaces_the_off_hold(house_config):
+    house, level = _living(house_config)
+    house.hand(TV, 0, lifx=True)
+    house.wait(seconds=3)
+    assert house.brain.state.overrides[TV].is_off
+    house.hand(TV, level, lifx=True)
+    house.wait(seconds=3)
+    assert house.brain.state.overrides[TV].level == level
+
+
+def test_a_repeated_report_does_not_turn_a_scene_hold_into_a_hand_hold(house_config):
+    """Automation Off: the Off scene is held but not sent, so the lamp still shows DLS's last level."""
+    house = House(house_config, _at(2, 15))
+    house.run(_at(2, 18))
+    before = _lamps(house)
+    house.step(AutomationEvent(False))
+    house.scene("Off")
+    house.wait(minutes=3)
+    assert _lamps(house) == before
+    assert {lid: house.brain.state.overrides[lid].kind for lid in (480, 476)} == {480: "scene", 476: "scene"}
+    assert house.brain.state.overrides[480].is_off
+
+
+# -- our own late report is not a hand -----------------------------------------------------------------------
+
+LOUNGE = 478
+
+
+@pytest.mark.parametrize("lifx", [False, True], ids=["lutron", "lifx"])
+def test_our_late_report_after_a_scene_window_does_not_become_a_hand(house_config, lifx):
+    """S Off lands after a command to the Lounge Lamp but before its report: the window holds the lamp at its old
+    level, then our own report arrives late."""
+    house = House(house_config, _at(2, 15))
+    while True:
+        house.now += timedelta(seconds=1)
+        sets = [c for c in house.brain.step(house.now, []) if c.kind == "SET" and c.light_id == LOUNGE]
+        if sets:
+            break
+        assert house.now < _at(2, 17)
+    target = sets[0].value
+    assert target != house.levels[LOUNGE]
+    house.now += timedelta(seconds=1)
+    house.brain.step(house.now, [SceneEvent("Downstairs", "Off")])
+    house.now += timedelta(seconds=6)
+    house.brain.step(house.now, [])
+    hold = house.brain.state.overrides[LOUNGE]
+    assert (hold.kind, hold.level) == ("scene", house.levels[LOUNGE])
+
+    house.levels[LOUNGE] = target
+    for _ in range(2):  # the report, and for LIFX its second report
+        house.now += timedelta(seconds=3)
+        house.brain.step(house.now, [LightReportEvent(house._report(LOUNGE, lifx))])
+    assert house.brain.state.overrides[LOUNGE] == hold
+
+
+# -- tap off, then tap on while DLS cannot see it ------------------------------------------------------------
+
+
+def _reconnect(house: House, how: str, *, unreadable: bool = False) -> None:
+    """A link drop or a brain restart, then the reconcile SNAP. `unreadable`: the SNAP cannot read the TV light,
+    and its level follows 10 s later."""
+    house.wait(seconds=10)
+    if how == "restart":
+        saved = PersistedState.from_dict(house.brain.state.to_dict())
+        house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+        first = [PhoneEvent("p", True), *sensor_baseline("bar_epp", occupied=True),
+                 *sensor_baseline("bedroom_epp"), *sensor_baseline("laundry_ep1")]
+    else:
+        house.step(LinkDownEvent())
+        first = [AutomationEvent(True)]
+    reports = house._reports()
+    if unreadable:
+        reports = [replace(r, level=None) if r.light_id == TV else r for r in reports]
+    house.step(*first, SnapEvent(reports))
+    if unreadable:
+        house.wait(seconds=10)
+        house.step(LightReportEvent(house._report(TV)))
+    house.wait(seconds=40)
+
+
+@pytest.mark.parametrize("unreadable", [False, True], ids=["read", "unreadable_then_read"])
+@pytest.mark.parametrize("how", ["link_drop", "restart"])
+def test_tap_on_during_a_gap_ends_the_off_hold(house_config, how, unreadable):
+    house, level = _living(house_config)
+    house.hand(TV, 0)
+    house.wait(minutes=2)
+    house.levels[TV] = level  # the tap on: nobody hears the report
+    _reconnect(house, how, unreadable=unreadable)
+    assert _hold(house, TV) == ("hand", level)
+    back = _leave_and_return(house, 100)
+    assert all(back.values()), back
+
+
+def test_tap_on_during_a_gap_ends_an_off_hold_restored_without_a_command(house_config):
+    """An off hold that came back with a return inside the grace has no saved command next to it."""
+    house, level = _living(house_config)
+    house.hand(TV, 0)
+    _leave_and_return(house, 100)
+    assert house.brain.state.overrides[TV].is_off and TV not in house.brain.state.last_level_cmds
+    house.levels[TV] = level
+    _reconnect(house, "link_drop")
+    assert _hold(house, TV) == ("hand", level)
+    back = _leave_and_return(house, 100)
+    assert all(back.values()), back
+
+
+@pytest.mark.parametrize("how", ["link_drop", "restart"])
+def test_an_off_hold_survives_a_gap_while_the_light_stays_off(house_config, how):
+    house, _ = _living(house_config)
+    house.hand(TV, 0)
+    hold = house.brain.state.overrides[TV]
+    house.wait(minutes=2)
+    _reconnect(house, how)
+    assert house.brain.state.overrides[TV] == hold and house.levels[TV] == 0
+
+
+@pytest.mark.parametrize("how", ["link_drop", "restart"])
+def test_an_unsent_scene_hold_survives_a_gap(house_config, how):
+    """Automation Off: the Off scene is held but not sent, so the lamps still show DLS's last level."""
+    house = House(house_config, _at(2, 15))
+    house.run(_at(2, 18))
+    before = _lamps(house)
+    house.step(AutomationEvent(False))
+    house.scene("Off")
+    house.wait(minutes=1)
+    holds = {lid: house.brain.state.overrides[lid] for lid in (480, 476)}
+    _reconnect(house, how)
+    assert {lid: house.brain.state.overrides[lid] for lid in (480, 476)} == holds
+    assert _lamps(house) == before
+
+
+def test_shadow_does_not_read_its_unsent_command_as_a_hand(house_config):
+    """Decision [99]: shadow's last command is virtual, so a lit light says nothing about a hold."""
+    house = House(replace(house_config, shadow=True), _at(2, 18))
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
+    house.wait(minutes=10)
+    target = house.brain.state.last_level_cmds[TV].target
+    assert target > 0
+    hold = OverrideRecord(level=0, is_off=True, kind="hand", set_time=house.now)
+    house.brain.state.overrides[TV] = hold
+    house.levels[TV] = target
+    house.step(LinkDownEvent())
+    house.step(SnapEvent(house._reports()))
+    house.wait(seconds=40)
+    assert not house.brain.volatile.pending_reconcile
+    assert house.brain.state.overrides[TV] == hold
+
+
+def test_tap_on_while_the_room_reads_vacant_is_not_overwritten_by_the_saved_off_hold(house_config):
+    """The walk-in inside the grace brings the saved hand levels back, but not over a newer hand."""
+    house, level = _living(house_config)
+    house.hand(TV, 0)
+    house.wait(seconds=10)
+    house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
+    house.wait(seconds=60)
+    house.hand(TV, level)
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
+    ov = house.brain.state.overrides[TV]
+    assert (ov.level, ov.is_off) == (level, False)
+    house.wait(minutes=2)
+    back = _leave_and_return(house, 100)
+    assert all(back.values()), back
+
+
+# -- after a gap, a light read on ends like a live tap --------------------------------------------------------
+
+LAMP = 480
+BED = 337
+MINUTE = timedelta(minutes=1)
+GAPS = ("link_drop", "restart", "automation")
+READS = ("read", "unreadable_then_read")
+
+
+def _hold(house: House, lid: int) -> tuple[str, int] | None:
+    ov = house.brain.state.overrides.get(lid)
+    return None if ov is None else (ov.kind, ov.level)
+
+
+def _off_copies(house: House, lid: int) -> list[str]:
+    """Every stored copy of an off hold that could come back."""
+    rs = house.brain.state.rooms[house.brain.config.lights_by_id[lid].room_id]
+    stores = {
+        "overrides": house.brain.state.overrides, "wake_cleared": rs.wake_cleared_holds,
+        "snapshot": rs.snapshot.overrides if snapshot_valid(rs.snapshot, house.now) else {},
+    }
+    return [name for name, store in stores.items() if lid in store and store[lid].is_off]
+
+
+class Case:
+    """A house, the light under test, its room sensor and whether someone is in front of it."""
+
+    def __init__(self, house: House, lid: int, sensor: str | None, *, present: bool) -> None:
+        self.house, self.lid, self.sensor, self.present = house, lid, sensor, present
+        last = house.brain.state.last_level_cmds.get(lid)
+        self.level = last.target if last is not None else house.levels[lid]
+
+    def presence(self, present: bool) -> SensorEvent:
+        self.present = present
+        return SensorEvent(self.sensor, occupancy=present, pir=present)
+
+    def baselines(self) -> list:
+        return [
+            event for sid in ("bar_epp", "bedroom_epp", "laundry_ep1")
+            for event in sensor_baseline(sid, occupied=sid == self.sensor and self.present)
+        ]
+
+
+def _occupied(config, *, off_delay: timedelta = timedelta(0)) -> Case:
+    if off_delay:
+        living = replace(config.profiles["living"], off_delay=off_delay)
+        config = replace(config, profiles={**config.profiles, "living": living})
+    house = House(config, _at(2, 18))
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
+    house.wait(minutes=10)
+    case = Case(house, TV, "bar_epp", present=True)
+    house.hand(TV, 0)
+    house.wait(minutes=2)
+    return case
+
+
+def _clearing(config) -> Case:
+    case = _occupied(config, off_delay=timedelta(minutes=30))
+    case.house.step(case.presence(False))
+    case.house.wait(seconds=30)
+    assert case.house.brain.state.rooms["living_room"].occupancy == "clearing"
+    return case
+
+
+def _vacant(config) -> Case:
+    case = _occupied(config)
+    case.house.step(case.presence(False))
+    case.house.wait(seconds=10)
+    assert case.house.brain.state.rooms["living_room"].occupancy == "vacant"
+    assert TV not in case.house.brain.state.overrides
+    return case
+
+
+def _lamp_off_in_end_fade(config) -> Case:
+    house = House(config, _at(2, 22))
+    house.run(_at(2, 23, 40))
+    case = Case(house, LAMP, None, present=False)
+    house.hand(LAMP, 0)
+    assert _hold(house, LAMP) == ("end_fade_off", 0)
+    house.wait(minutes=2)
+    return case
+
+
+def _after_end_fade(config) -> Case:
+    case = _lamp_off_in_end_fade(config)
+    case.house.run(_at(3, 0, 30))
+    assert _hold(case.house, LAMP) == ("end_fade_off", 0)
+    return case
+
+
+def _wake_ramp(config) -> Case:
+    """Bedtime off, then ten minutes into the next morning's ramp: the off hold is set aside."""
+    house = House(config, _at(2, 22))
+    house.step(SensorEvent("bedroom_epp", occupancy=True, pir=True))
+    house.wait(minutes=5)
+    assert house.levels[BED] > 0
+    house.hand(BED, 0)
+    house.step(PhoneAlarmEvent(_at(3, 6, 45), "com.google.android.deskclock", house.now))
+    house.run(_at(3, 6, 25))
+    rs = house.brain.state.rooms["upstairs"]
+    assert house.levels[BED] > 0 and BED in rs.wake_cleared_holds and BED not in house.brain.state.overrides
+    return Case(house, BED, "bedroom_epp", present=True)
+
+
+def _wake_fading(config) -> Case:
+    """The alarm is removed: the wake light is on its way out and the off hold is still set aside."""
+    case = _wake_ramp(config)
+    case.house.step(PhoneAlarmEvent(None, None, case.house.now))
+    case.house.wait(seconds=30)
+    assert BED in case.house.brain.state.rooms["upstairs"].wake_cleared_holds and case.house.levels[BED] > 0
+    case.level = case.house.brain.state.last_level_cmds[BED].target
+    return case
+
+
+def _wake_withdrawn(config) -> Case:
+    case = _wake_fading(config)
+    case.house.wait(minutes=6)
+    assert _hold(case.house, BED) == ("hand", 0) and case.house.levels[BED] == 0
+    return case
+
+
+SETUPS = {
+    "occupied": _occupied, "clearing": _clearing, "vacant": _vacant, "end_fade": _lamp_off_in_end_fade,
+    "after_end_fade": _after_end_fade, "wake_ramp": _wake_ramp, "wake_fading": _wake_fading,
+    "wake_withdrawn": _wake_withdrawn,
+}
+
+
+@pytest.fixture(scope="module")
+def setups(house_config):
+    built: dict[str, Case] = {}
+
+    def make(name: str) -> Case:
+        if name not in built:
+            # The fixture outlives the per-test monkeypatches, so build as a test would.
+            built[name] = SETUPS[name](house_config)
+        return deepcopy(built[name])
+
+    return make
+
+
+def _gap(
+    case: Case, how: str, read: str, level: int | None, *, live: bool = False, walk_in: str | None = None,
+) -> None:
+    """Turn the light to `level` around a gap. `live` is the twin: the same gap, then the brain hears the tap at the
+    moment the other run first reads the light. `walk_in` is `before`, `with` or `after` that moment."""
+    house, lid = case.house, case.lid
+    house.wait(seconds=10)
+    if how == "restart":
+        saved = PersistedState.from_dict(house.brain.state.to_dict())
+        house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+    else:
+        house.step(LinkDownEvent() if how == "link_drop" else AutomationEvent(False))
+    if level is not None and not live:
+        house.levels[lid] = level  # nobody hears it
+    arrive = [case.presence(True)] if walk_in == "before" and read == "read" else []
+    if arrive and how != "restart":
+        house.step(*arrive)  # someone walks in while the gap is open
+        arrive = []
+    first = arrive + ([PhoneEvent("p", True), *case.baselines()] if how == "restart" else [AutomationEvent(True)])
+    reports = house._reports()
+    if read == "unreadable_then_read":
+        reports = [replace(r, level=None) if r.light_id == lid else r for r in reports]
+    with_read = [case.presence(True)] if walk_in == "with" else []
+    house.step(*first, SnapEvent(reports), *(with_read if read == "read" and not live else []))
+    if read == "unreadable_then_read":
+        if walk_in == "before":
+            house.wait(seconds=5)
+            house.step(case.presence(True))
+        house.wait(seconds=10)
+    if live and level is not None:
+        house.levels[lid] = level
+    heard = read == "unreadable_then_read" or (live and level is not None)
+    tail = with_read if read == "unreadable_then_read" or live else []
+    if heard or tail:
+        house.step(*([LightReportEvent(house._report(lid))] if heard else []), *tail)
+    if walk_in == "after":
+        house.wait(seconds=20)
+        house.step(case.presence(True))
+
+
+def _later(case: Case) -> list:
+    """The hold and the light now, after 15 minutes, and (sensor rooms) after leave and return."""
+    house, lid = case.house, case.lid
+    seen = [(_hold(house, lid), house.levels[lid])]
+    house.wait(minutes=15)
+    seen.append((_hold(house, lid), house.levels[lid]))
+    if case.sensor is None:
+        return seen
+    if case.present:
+        house.step(case.presence(False))
+        house.wait(seconds=100)
+    house.step(case.presence(True))
+    house.wait(seconds=30)
+    seen.append((_hold(house, lid), house.levels[lid]))
+    house.step(case.presence(False))
+    house.wait(seconds=100)
+    house.step(case.presence(True))
+    seen.append((_hold(house, lid), house.levels[lid]))
+    return seen
+
+
+STATES = [(name, None) for name in SETUPS] + [("vacant", walk) for walk in ("before", "with", "after")]
+
+
+@pytest.mark.parametrize("other", [False, True], ids=["last_target", "other_level"])
+@pytest.mark.parametrize("read", READS)
+@pytest.mark.parametrize("how", GAPS)
+@pytest.mark.parametrize("state, walk_in", STATES, ids=[f"{n}-walk_in_{w}" if w else n for n, w in STATES])
+def test_a_light_read_on_after_a_gap_ends_like_a_live_tap(setups, state, walk_in, how, read, other):
+    gap, twin = setups(state), setups(state)
+    level = gap.level + (10 if other else 0)
+    assert level > 0
+    _gap(gap, how, read, level, walk_in=walk_in)
+    # Night spec 4.3 wins after a restart into a room judged vacant: the holds are cleared and the lights fade.
+    # The bedroom has one light: unreadable at the restart, the room counts as dark and so is judged vacant.
+    judged_vacant = how == "restart" and (
+        state == "vacant" and (walk_in in (None, "after") or (walk_in == "with" and read == "unreadable_then_read"))
+        or state == "wake_withdrawn" and read == "unreadable_then_read"
+    )
+    # During our own wake steps a read of the step's level is ours: the set-aside off hold stays for a withdrawn wake.
+    our_step = state in ("wake_ramp", "wake_fading") and not other
+    lid = gap.lid
+    assert _off_copies(gap.house, lid) == (["wake_cleared"] if our_step else [])
+    if judged_vacant:
+        assert _hold(gap.house, lid) is None
+        if walk_in is None:
+            gap.house.wait(seconds=70)
+            assert gap.house.levels[lid] == 0
+        # A normal room again: it empties, and the next walk-in lights it.
+        gap.house.step(gap.presence(False))
+        gap.house.wait(minutes=5)
+        gap.house.step(gap.presence(True))
+        gap.house.wait(seconds=30)
+        assert _hold(gap.house, lid) is None and gap.house.levels[lid] > 0
+        return
+    _gap(twin, how, read, level, live=True, walk_in=walk_in)
+    seen = _later(gap)
+    assert seen == _later(twin)
+    if not our_step:
+        assert seen[0] == seen[1] and seen[0][0][1] == level == seen[0][1], seen
+        # Inside an open wake session a return comes up at the wake level, not from the snapshot (spec 7.3).
+        assert all(on == level for _, on in (seen[:2] if state == "wake_ramp" else seen)), seen
+
+
+@pytest.mark.parametrize("read", READS)
+@pytest.mark.parametrize("how", GAPS)
+@pytest.mark.parametrize("state", list(SETUPS))
+def test_a_light_still_off_after_a_gap_keeps_its_off_hold(setups, state, how, read):
+    gap = setups(state)
+    if state.startswith("wake_") and state != "wake_withdrawn":
+        pytest.skip("the wake light is on")
+    before = _off_copies(gap.house, gap.lid)
+    assert before
+    _gap(gap, how, read, None)
+    if how == "restart" and state == "vacant":
+        assert _off_copies(gap.house, gap.lid) == ["snapshot"]
+    elif how == "restart" and state == "wake_withdrawn":
+        assert not _off_copies(gap.house, gap.lid)  # every bedroom light is off: 4.3 clears the room's holds
+    else:
+        assert _off_copies(gap.house, gap.lid) == before
+    assert gap.house.levels[gap.lid] == 0
+
+
+@pytest.mark.parametrize("how", GAPS)
+def test_a_tap_after_the_grace_brings_nothing_back(setups, how):
+    """The snapshot has expired: it is no hold, so there is nothing to contradict and nothing to record."""
+    case = setups("vacant")
+    case.house.wait(minutes=4)
+    _gap(case, how, "read", case.level)
+    assert _hold(case.house, TV) is None and not _off_copies(case.house, TV)
+
+
+def test_a_held_off_light_that_comes_back_on_from_offline_stays_on(setups):
+    """Power regained looks like a tap. No link drop, no restart."""
+    case = setups("vacant")
+    case.house.step(LightReportEvent(replace(case.house._report(TV), level=None)))
+    case.house.wait(seconds=20)
+    case.house.levels[TV] = 100
+    case.house.step(LightReportEvent(case.house._report(TV)))
+    case.house.wait(minutes=15)
+    assert _hold(case.house, TV) == ("hand", 100) and case.house.levels[TV] == 100
+
+
+@pytest.mark.parametrize("read", READS)
+@pytest.mark.parametrize("how", GAPS)
+def test_off_scene_then_a_tap_on_during_a_gap_keeps_the_scene_hold(house_config, how, read):
+    house = House(house_config, _at(2, 15))
+    house.run(_at(2, 18))
+    case = Case(house, LAMP, None, present=False)
+    house.levels.update({480: 0, 476: 0})  # the keypad moves its own loads
+    house.step(*[LightReportEvent(house._report(lid)) for lid in (480, 476)])
+    house.scene("Off")
+    hold = house.brain.state.overrides[LAMP]
+    assert (hold.kind, hold.level) == ("scene", 0)
+    _gap(case, how, read, case.level or 40)
+    assert house.brain.state.overrides[LAMP] == hold
+
+
+@pytest.mark.parametrize("store", ["snapshot", "wake_cleared"])
+def test_shadow_leaves_every_stored_off_hold(house_config, store):
+    """Decision [99]."""
+    house = House(replace(house_config, shadow=True), _at(2, 18))
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
+    house.wait(minutes=10)
+    house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
+    house.wait(seconds=10)
+    rs = house.brain.state.rooms["living_room"]
+    copies = rs.snapshot.overrides if store == "snapshot" else rs.wake_cleared_holds
+    copies[TV] = hold = OverrideRecord(level=0, is_off=True, kind="hand", set_time=house.now)
+    house.levels[TV] = 60
+    house.step(LinkDownEvent())
+    house.step(SnapEvent(house._reports()))
+    house.wait(seconds=40)
+    assert copies[TV] == hold and TV not in house.brain.state.overrides
+
+
+def test_an_off_hold_that_ran_out_during_a_gap_is_not_turned_into_a_raise(setups):
+    """The link is down from the end fade until the next evening's hours: the end-fade off has run out."""
+    case = setups("end_fade")
+    house = case.house
+    house.step(LinkDownEvent())
+    house.run(_at(3, 18))
+    house.levels[LAMP] = 80
+    house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    house.wait(minutes=1)
+    assert _hold(house, LAMP) is None
+
+
+@pytest.mark.parametrize("how", ["link_drop", "automation"])
+def test_a_tap_behind_a_gap_that_outlasts_a_withdrawn_wake_is_a_hand(setups, how):
+    """The set-aside off hold comes back while the brain cannot act. Our last wake step is newer than it, but the
+    light is not where that step put it, so the step does not explain the light."""
+    case = setups("wake_fading")
+    house = case.house
+    house.step(LinkDownEvent() if how == "link_drop" else AutomationEvent(False))
+    house.wait(minutes=6)
+    assert _hold(house, BED) == ("hand", 0)
+    house.levels[BED] = level = case.level + 10
+    house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    house.wait(seconds=40)
+    assert _hold(house, BED) == ("hand", level) and house.levels[BED] == level and not _off_copies(house, BED)
+
+
+@pytest.mark.parametrize("off_at, back, want", [
+    (_at(2, 22), _at(2, 23, 35), "end_fade_raise"), (_at(2, 23, 40), _at(3, 18), "hand"),
+], ids=["ran_out_before_the_end_fade", "ran_out_the_next_evening"])
+def test_a_tap_after_a_hold_ran_out_while_the_brain_was_down_lands_as_it_would_now(
+    house_config, off_at, back, want,
+):
+    """No step ran, so the run-out off hold is still saved at the first read."""
+    house = House(house_config, _at(2, 21))
+    house.run(off_at)
+    house.hand(LAMP, 0)
+    house.now = back
+    saved = PersistedState.from_dict(house.brain.state.to_dict())
+    house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+    house.levels[LAMP] = 80
+    house.step(
+        PhoneEvent("p", True), *sensor_baseline("bar_epp"), *sensor_baseline("bedroom_epp"),
+        *sensor_baseline("laundry_ep1"), SnapEvent(house._reports()),
+    )
+    assert _hold(house, LAMP) == (want, 80)
+
+
+@pytest.mark.parametrize("read", ["link_drop", "automation", "unreadable"])
+@pytest.mark.parametrize("withdrawn_at", [(6, 25), (6, 40)], ids=["within_tolerance", "mid_fade"])
+def test_our_own_fade_to_off_read_after_a_gap_is_not_a_hand(setups, withdrawn_at, read):
+    """The last step of the wake's early-end fade is in flight: the light still reads lit, and that is our command,
+    so the off hold set aside at the ramp start comes back."""
+    case = setups("wake_ramp")
+    house = case.house
+    house.run(_at(3, *withdrawn_at))
+    house.step(PhoneAlarmEvent(None, None, house.now))
+    while house.brain.state.last_level_cmds[BED].target != 0:
+        house.wait(seconds=5)
+    last = house.brain.state.last_level_cmds[BED]
+    assert last.start_level > 0 and last.fade_end > house.now + timedelta(seconds=10)
+    house.now += timedelta(seconds=10)
+    house.levels[BED] = int(last.start_level)  # still on its way down
+    if read == "unreadable":
+        house.step(LightReportEvent(replace(house._report(BED), level=None)))
+        house.now += timedelta(seconds=2)
+        house.step(LightReportEvent(house._report(BED)))
+    else:
+        house.step(LinkDownEvent() if read == "link_drop" else AutomationEvent(False))
+        house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    assert _hold(house, BED) is None
+    assert _off_copies(house, BED) == ["wake_cleared"]
+    house.levels[BED] = 0
+    house.step(LightReportEvent(house._report(BED)))
+    house.wait(minutes=6)
+    assert _hold(house, BED) == ("hand", 0) and house.levels[BED] == 0

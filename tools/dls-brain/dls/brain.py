@@ -313,6 +313,7 @@ class Brain:
             self.state.rooms.setdefault(rid, RoomPersistedState())
 
         self.volatile = VolatileState()
+        self._restarted = restarted_at is not None
         for lid, cmd in self.state.last_level_cmds.items():
             self.volatile.drift_ticks[lid] = cmd.sent_time
         for lid, ccmd in self.state.last_colour_cmds.items():
@@ -341,7 +342,8 @@ class Brain:
         every hold. A change of any of them is written at once, not at the next once-a-minute save."""
         rooms = tuple(
             (rid, rs.occupancy, rs.since, rs.clearing_delay, rs.fallback_since, rs.wake_session_day,
-             rs.wake_ended_day, rs.wake_early_end_start, rs.wake_drove, tuple(rs.wake_cleared_holds))
+             rs.wake_ended_day, rs.wake_early_end_start, rs.wake_drove, tuple(rs.wake_cleared_holds),
+             tuple(rs.snapshot.overrides) if rs.snapshot is not None else ())
             for rid, rs in sorted(self.state.rooms.items())
         )
         holds = tuple(sorted((lid, ov.kind, ov.set_time, ov.level) for lid, ov in self.state.overrides.items()))
@@ -832,6 +834,12 @@ class Brain:
                 and self.state.rooms[rid].occupancy != "clearing"
             ):
                 self._unlit_at_start.add(rid)  # lights on and nothing holds the room: vacancy fade (4.3)
+            rs = self.state.rooms[rid]
+            if self._restarted and rs.occupancy == "vacant":
+                for lt in room.lights:
+                    report = self.volatile.latest_reports.get(lt.id)
+                    if lt.id in self.volatile.pending_reconcile or report is None or report.level is None:
+                        self.volatile.restart_vacant[lt.id] = (rs.since,)
 
     def _return_lights(self, now: datetime, commands: list[Command]) -> None:
         """A light that was offline reports a level again: it falls back into line at once (spec 7.5). It gets the
@@ -1042,7 +1050,8 @@ class Brain:
                 # level set by hand shortly before the room emptied comes back as it was.
                 if oev.old_state == "vacant" and snapshot_valid(rs.snapshot, now):
                     assert rs.snapshot is not None
-                    self.state.overrides.update(rs.snapshot.overrides)
+                    for lid, saved in rs.snapshot.overrides.items():
+                        self.state.overrides.setdefault(lid, saved)  # a hand since the room emptied is newer
                 rs.snapshot = None
                 walk_in_factor, _, _ = self.daylight.factor(room.id, now, walk_in=True)
                 for lt in room.lights:

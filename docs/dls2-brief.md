@@ -447,6 +447,13 @@ or an earlier target (9.2).
 | `sensor` | when the room becomes `vacant` | when the room becomes `vacant` (owner decision 2: no return at dusk) |
 | `assumed` | a hand: after `hold` (default 4 h) or at the end of the room's hours, whichever is first. A scene: at the end of the room's hours. A raise during the end fade: by the room's `end_fade_raise` (below) | at the end of the room's hours |
 
+- **Set outside the hours** (`assumed` rooms). A scene or hand override set
+  after one day's hours end, or before the next hours start, ends when the next
+  hours start. A `hand` override that holds a light on still ends after `hold`,
+  if that comes first. An Off pressed after bed time therefore does not keep
+  the lamps off the next evening. Hand-on-outside-hours overrides and end-fade
+  raises keep their own rules below.
+
 - **The night window** runs from the profile's `night_glide_from` until `wake`
   the next morning (23:30 to 06:45 on a workday). It governs three things:
   the night off delay (8.1), `off_delay_held` (below) and the night glide.
@@ -525,6 +532,8 @@ or an earlier target (9.2).
 the brain saves its hand levels and fades off over 60 s. Someone seen during
 that fade or within 120 s after it is an ordinary walk-in: 3 s to the current
 target. Only the saved hand levels come back as they were, with the same fade.
+A hand on a light after the room emptied is newer than its saved level and
+stays.
 
 **Known false positives**, accepted: a LIFX bulb that loses power and returns
 at full brightness reads as a hand; so do voice commands and "All Lights Off".
@@ -1145,23 +1154,31 @@ level, is still a hand. It replaces the override with a new set time and a
 new glide baseline (section 6).
 
 - **Lutron** sends exactly one report per change, carrying the final level.
-  A report equal to the last command's target is ours. Any other report is a
+  A report equal to the last command's target is ours, unless a hand override
+  newer than that command has the light elsewhere, the light was reported
+  elsewhere since that command, and the report shows it moving back (tap off,
+  then tap on at the same level): that is a hand. A late report of our own
+  command is therefore still ours.
+  A light held off that reports off again (the periodic `SNAP`) is not a new
+  hand. Any other report is a
   hand, at once, on that single report. (Version 2 waited for a second report,
   which on Lutron could take up to 60 s.) **A periodic `SNAP` during our own
   fade** reads the load's present level mid-ramp, which is neither the old
   nor the new target. A periodic-SNAP value for a light whose last command's
   fade is still running, and which lies between that command's start level
   and its target (with the 1-point tolerance), is ours and is ignored; it is
-  never a hand. Outside that range it is a hand, as above.
+  never a hand. Outside that range it is a hand, as above. The reconcile SNAP
+  of 9.3 reads the same way: an in-fade value is never a hand there.
 - **LIFX** reports its own target. A target equal to the last command's target
-  is ours, whatever the level is doing mid-ramp. A different target is
-  adopted as a hand after a second report shows the same target, or after 2 s
-  with no report that contradicts it, whichever comes first. A report with a
-  third value restarts the wait with that value, except that a report whose
-  target equals the brain's last command's target ends the wait: the light is
-  ours and no hand is adopted. LIFX reports ramp progress
-  every second, so this costs one or two seconds. **CHECK 3** confirms on
-  hardware how a change made in the LIFX app appears.
+  is ours, whatever the level is doing mid-ramp, except for the move back from
+  a newer hand override described for Lutron above. That move, like a different
+  target, is adopted as a hand after a second report shows the same target, or
+  after 2 s with no report that contradicts it, whichever comes first. A report
+  with a third value restarts the wait with that value, except that a report
+  whose target equals the brain's last command's target (and is not that move
+  back) ends the wait: the light is ours and no hand is adopted. LIFX reports
+  ramp progress every second, so this costs one or two seconds. **CHECK 3**
+  confirms on hardware how a change made in the LIFX app appears.
 - A report with level `-` is neither ours nor a hand (9.1).
 - **Scenes and report order.** Reports for a room that arrive within 5 s
   after its `S` line belong to the scene (the Lutron keypad moves its own
@@ -1205,7 +1222,8 @@ for the visit (section 6).
 
 | Light | Then |
 |---|---|
-| has a saved override | Nothing. The override stands as saved, whatever the light reports. |
+| has a saved off override (not a scene override) and the light reads on | The off-override rule below applies. |
+| has any other saved override | Nothing. The override stands as saved, whatever the light reports. |
 | reports `-` | Nothing until a real level arrives; then this table applies. |
 | no saved command for this light, in any room type (after a restart; for a first start see above) | Leave it alone and create no override; until it is adopted the brain sends it nothing. The brain adopts it at the room's next vacancy (sensor room: it fades off with the room) or at the next hours end (assumed room: it fades with the hours end). |
 | reports the saved last command's target (Lutron: level; LIFX: target, variable 1110) | The light is where the brain left it. Carry on: the next drift, wake or hours step moves it toward the current target by the normal rules. |
@@ -1214,6 +1232,26 @@ for the visit (section 6).
 | differs, sensor room `vacant` | Wait until the room's sensors have been re-read after the restart. If the room is still `vacant`, fade to target (normally off) as a vacancy transition. If it is occupied, the row above applies. |
 | differs, `assumed` room not occupied, saved target 0, light now on, outside the room's hours | A hand turned it on outside hours: record a hand-on-outside-hours override and leave it. |
 | differs, `assumed` room not occupied, any other case | An ordinary hand override that ends at the room's next hours end. |
+
+**An off override and a light read on.** After an observation gap (restart,
+reconnect, Automation off and on, or a light that was unreadable or offline), a
+light that reads on against a non-scene off override ends in the same override
+state as a live hand at that level. So a held-off light that comes back on when
+its power returns stays on.
+
+- The rule covers every stored copy of the off override: the override itself,
+  the vacancy snapshot inside its grace, and the holds a wake ramp set aside.
+  No copy is left that can bring the off override back.
+- The one exception to "on means a hand": a command of ours that is newer than
+  the override put the light where it reads (its target within tolerance, or
+  between start and target while its fade runs, a fade to off included). Then
+  the override stays.
+- A hold that ran out while the brain was down is no hold at that moment.
+- A scene override stays, also the Off scene followed by a tap on during the
+  gap: the scene may never have been sent (Automation Off).
+- A sensor room that a restart judges `vacant` follows the night spec 4.3
+  instead: the holds are cleared, the light fades off, nothing is recorded.
+- Shadow mode changes nothing this way: its commands are never sent.
 
 A brain that restarts at 06:25 in the middle of the wake ramp finds light 337
 at the 5 it last commanded and continues to 6, 7, 8. Version 2 compared with

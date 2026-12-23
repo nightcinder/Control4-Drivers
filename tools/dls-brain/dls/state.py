@@ -474,6 +474,8 @@ class VolatileState:
     kelvin_ranges: dict[int, tuple[int, int]] = field(default_factory=dict)
     pending_reconcile: set[int] = field(default_factory=set)
     unadopted_lights: set[int] = field(default_factory=set)
+    # Lights not yet read in a room a restart judged vacant, with that vacancy's start (night spec 4.3).
+    restart_vacant: dict[int, tuple[datetime | None]] = field(default_factory=dict)
     returned_lights: set[int] = field(default_factory=set)   # offline lights that just reported a level (7.5)
     startup_off_lights: set[int] = field(default_factory=set)
     not_responding: set[int] = field(default_factory=set)
