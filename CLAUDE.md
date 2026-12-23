@@ -34,8 +34,8 @@ Checks you can run on their own:
 
 ## Do not
 - Never write into the Composer driver folder. Install a requested driver through openComposer; if it is not reachable, hand over the built package.
-- Never push commands or changes to a live controller without asking the maintainer first, except a driver install they asked for or a write your brief assigns. Reads are fine.
+- Never push commands or changes to a live controller without asking the maintainer first, except a driver install they asked for, or a write that is part of work the maintainer requested and that your brief assigns. Reads are fine.
 - Do not add third-party ESPHome Control4 drivers here, and do not build, commit, recreate or review copies of them. They live outside this repo.
 - Only free or self-built drivers. Never decrypt or modify encrypted vendor drivers.
-- Do not touch live hardware or external services from driver work.
+- Do not touch live hardware or external services from driver work, beyond the installs and writes allowed above.
 - Keep summaries short.
