@@ -406,6 +406,10 @@ local FAULTS = {
   { "500", '', 500 },
   { "503", '<html>busy</html>', 503 },
   { "no answer", nil, 0, "Timeout was reached", 28 },
+  { "404", '{"message":"Not found"}', 404 },
+  { "429", '{"message":"Too many requests"}', 429 },
+  { "200 unreadable body", '<html>bad gateway</html>', 200 },
+  { "200 empty body", '', 200 },
 }
 -- One status read answered with a fault, or with raw as the lock status.
 local function poll_fault(f)
@@ -596,6 +600,40 @@ t.test("yale battery: a failed battery read together with one failed poll is not
   sim.advance(60000)
   t.eq(sim.dvars.Online, "1", "still online")
   t.eq(sim.dvars.BatteryLevel, "35", "last battery kept")
+end)
+
+t.test("yale battery: 404, 429 and 200 unreadable battery reads still do not count", function()
+  for _, case in ipairs({
+    { "404", '{"message":"Not found"}', 404 },
+    { "429", '{"message":"Too many requests"}', 429 },
+    { "200 unreadable body", '<html>bad gateway</html>', 200 },
+  }) do
+    loadYale(ACT_LOCKED)
+    sim.advance(0)
+    sim._http_queue = {}
+    sim.http, sim.sent = {}, {}
+    run_minutes(359, "kAugLockState_Locked")
+    sim.queue_http("/locks/LOCK100$", case[2], case[3])
+    sim.queue_http("/locks/LOCK100/status", case[2], case[3])
+    sim.advance(60000)
+    t.eq(sim.dvars.Online, "1", case[1] .. ": battery read + one failed poll still online")
+    t.eq(sim.dvars.LockStatus, "locked", case[1] .. ": lock state kept")
+    t.eq(sim.dvars.BatteryLevel, "35", case[1] .. ": last battery kept")
+    t.eq(requests("intent=wakeup"), 0, case[1] .. ": no wakeup")
+  end
+end)
+
+t.test("yale cloud error: one stray 404, 429 or 200 unreadable body between good reads keeps Online", function()
+  loadYale(ACT_LOCKED)
+  sim.advance(0)
+  sim.sent = {}
+  for _, f in ipairs({ FAULTS[6], FAULTS[7], FAULTS[8], FAULTS[9] }) do
+    poll_fault(f)
+    poll_ok("kAugLockState_Locked")
+  end
+  t.eq(sim.dvars.Online, "1", "never offline")
+  t.eq(sim.count_sent("ONLINE_CHANGED"), 0, "no flicker")
+  t.eq(sim.dvars.LockStatus, "locked", "still locked")
 end)
 
 t.finish("yale-assure-lock-2")

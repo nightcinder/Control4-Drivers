@@ -128,7 +128,7 @@
 ================================================================================]]
 
 -- ===================== Constants ============================
-DRIVER_VERSION   = "122"
+DRIVER_VERSION   = "123"
 
 API_BASE         = "https://api-production.august.com"
 
@@ -251,12 +251,15 @@ STATUS_INFLIGHT_MAX_MS = 45000
 MAX_UNREACHABLE_READS = 5
 
 --[[
-	CLOUD ERRORS (v122). 401, 403, 5xx or no answer to a read of the lock used to
-	leave the lock "locked" and Online for as long as the fault lasted. Now this
-	many failed reads in a row report the connection as down, and each one also
-	counts toward MAX_UNREACHABLE_READS, after which the lock shows unknown. One
-	failure alone changes nothing. A cloud error never requests a wakeup: the
-	lock's radio is not what failed.
+	CLOUD ERRORS (v122, v123). Failed reads of the lock used to leave the lock
+	"locked" and Online for as long as the fault lasted. Now any failed read of
+	the lock (HTTP error such as 401, 403, 404, 429 or 5xx, transport error, no
+	answer, or a 2xx reply whose body cannot be parsed as a JSON table) counts.
+	This many failed reads in a row report the connection as down, and each one
+	also counts toward MAX_UNREACHABLE_READS, after which the lock shows
+	unknown. One failure alone changes nothing. A cloud error never requests a
+	wakeup: the lock's radio is not what failed. Account calls and the
+	battery-only detail read still do not count.
 ]]
 CLOUD_FAILURES_OFFLINE = 2
 
@@ -1041,9 +1044,10 @@ function RefreshStatus()
 	end)
 end
 
--- A read of the lock got no usable answer. Only 401, 403, 5xx and silence count (v122).
+-- A read of the lock got no usable answer (HTTP error, transport error, silence,
+-- or a 2xx reply whose body is not a JSON table). Only lock reads call this;
+-- account calls and the battery-only read do not (v122, v123).
 function NoteLockReadFailed(nCode, sErr)
-	if (sErr == nil and nCode ~= 0 and nCode ~= 401 and nCode ~= 403 and nCode < 500) then return end
 	g_cloudFailures    = g_cloudFailures + 1
 	g_unreachableReads = g_unreachableReads + 1
 	LOG("Reading the lock failed (HTTP " .. tostring(nCode) .. " " .. tostring(sErr or "") .. "), " ..
