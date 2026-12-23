@@ -59,7 +59,8 @@ name, the command and the outcome (0.1.7), so a light that changes by itself can
 0.1.13: optional SHA-256 pin of the Director certificate. C4_DIRECTOR_CERT_SHA256 pins the
      self-signed certificate for REST calls and pyControl4's websocket (which reuses the same
      session connector). Unset or blank keeps today's unverified behavior and logs one warning;
-     a malformed value refuses to start.
+     a malformed value refuses to start. With a pin, socket.io's auto-reconnect is off (it
+     reconnected without the pin): the watchdog reconnects a dropped websocket.
 aiohttp access logging is off because /ws accepts ?token= in the query string.
 """
 from __future__ import annotations
@@ -89,6 +90,9 @@ TOKEN_REFRESH_S = 20 * 3600
 # Websocket watchdog: check every WS_CHECK_S; reconnect only after WS_DOWN_CHECKS checks in
 # a row see it down (gives socket.io's own auto-reconnect a chance first). Retry delay
 # doubles per failed reconnect up to WS_RETRY_MAX_S.
+# With a Director pin that auto-reconnect is off (it could not pass the CA check of a
+# self-signed certificate anyway), so only this watchdog reconnects: 60-120 s after a drop
+# if the Director is up.
 WS_CHECK_S = 60.0
 WS_DOWN_CHECKS = 2
 WS_RETRY_MAX_S = 600.0
@@ -161,7 +165,8 @@ class Bridge:
 
             account_factory = account_factory or C4Account
             director_factory = director_factory or C4Director
-            websocket_factory = websocket_factory or C4Websocket
+            websocket_factory = websocket_factory or (
+                _without_auto_reconnect(C4Websocket) if director_cert_sha256.strip() else C4Websocket)
         self._username = username
         self._password = password
         self.host = host
@@ -793,6 +798,28 @@ def _cert_fingerprint(value: str) -> aiohttp.Fingerprint | None:
         return aiohttp.Fingerprint(bytes.fromhex(value.replace(":", "")))
     except ValueError:
         raise RuntimeError("C4_DIRECTOR_CERT_SHA256 must be 64 hex digits (colons allowed)") from None
+
+
+def _without_auto_reconnect(websocket_class: type) -> type:
+    """pyControl4's websocket with socket.io's auto-reconnect off, for a pinned Director.
+
+    On a drop engineio closes the pinned HTTP session. socket.io's own reconnect then opens a
+    default session, with no pin, and sends it the Director token. _ws_watchdog reconnects
+    through sio_connect instead, which uses the pinned connector. sio_connect makes a new
+    client and connects it in one call, so the setting goes on when the client is assigned.
+    """
+    class PinnedWebsocket(websocket_class):
+        @property
+        def _sio(self) -> Any:
+            return self._client
+
+        @_sio.setter
+        def _sio(self, client: Any) -> None:
+            if client is not None:
+                client.reconnection = False
+            self._client = client
+
+    return PinnedWebsocket
 
 
 def _loki_push_url(url: str) -> str:

@@ -4,6 +4,7 @@ A local TLS server with a throwaway self-signed certificate stands in for the Di
 from the environment and runs its real login with the real pyControl4 Director and websocket classes; only
 the cloud account is faked. The test records every HTTP request that reaches the server. Needs openssl.
 """
+import asyncio
 import logging
 import os
 import secrets
@@ -11,7 +12,9 @@ import ssl
 import subprocess
 import sys
 
+import aiohttp
 import pytest
+import socketio_v4
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
@@ -51,16 +54,8 @@ def cert(tmp_path_factory):
     return crt, key, out.strip().split("=", 1)[1]
 
 
-async def login_against_fake_director(cert, monkeypatch, pin):
-    """Run the bridge's real login; return the (path, auth) pairs the server received."""
-    seen = []
-
-    async def handler(request):
-        seen.append((request.path, request.headers.get("Authorization") or request.headers.get("JWT")))
-        if request.path == "/api/v1/items":
-            return web.json_response([])
-        return web.Response(status=400)  # the socket.io upgrade: seeing it arrive is enough
-
+async def fake_director(cert, monkeypatch, pin, handler):
+    """Start the TLS server and build the bridge for it from the environment."""
     app = web.Application()
     app.router.add_route("*", "/{tail:.*}", handler)
     context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
@@ -78,6 +73,20 @@ async def login_against_fake_director(cert, monkeypatch, pin):
         monkeypatch.setenv(PIN_ENV, pin)
     bridge = c4.create_app(c4.cfg_from_env(), autostart=False)[c4.BRIDGE]
     bridge._account_factory = Account
+    return server, bridge
+
+
+async def login_against_fake_director(cert, monkeypatch, pin):
+    """Run the bridge's real login; return the (path, auth) pairs the server received."""
+    seen = []
+
+    async def handler(request):
+        seen.append((request.path, request.headers.get("Authorization") or request.headers.get("JWT")))
+        if request.path == "/api/v1/items":
+            return web.json_response([])
+        return web.Response(status=400)  # the socket.io upgrade: seeing it arrive is enough
+
+    server, bridge = await fake_director(cert, monkeypatch, pin, handler)
     try:
         await bridge.login()
         try:
@@ -109,6 +118,59 @@ async def test_matching_pin_lets_rest_and_websocket_through(cert, monkeypatch, c
 async def test_wrong_pin_sends_no_request_so_no_token(cert, monkeypatch):
     wrong = ":".join(["AB"] * 32)
     assert await login_against_fake_director(cert, monkeypatch, wrong) == []
+
+
+async def until(condition):
+    for _ in range(500):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("timed out")
+
+
+@pytest.mark.asyncio
+async def test_pin_holds_when_the_websocket_drops_and_reconnects(cert, monkeypatch):
+    sockets = []  # server side of every websocket the bridge opened
+
+    async def handler(request):
+        if request.path == "/api/v1/items":
+            return web.json_response([])
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_str('0{"sid":"s","upgrades":[],"pingInterval":25000,"pingTimeout":5000}')  # engine.io OPEN
+        sockets.append(ws)
+        async for _ in ws:
+            pass
+        return ws
+
+    connector_ssl = []  # the TLS check of every connection the process tries to open
+    connect = aiohttp.TCPConnector.connect
+
+    async def recording_connect(self, req, traces, timeout):
+        connector_ssl.append(self._ssl)
+        return await connect(self, req, traces, timeout)
+
+    monkeypatch.setattr(aiohttp.TCPConnector, "connect", recording_connect)
+    server, bridge = await fake_director(cert, monkeypatch, cert[2], handler)
+    bridge._ws_check_s = 0.1
+    try:
+        await bridge.start()
+        await until(bridge.websocket_up)
+        for drop in (1, 2):  # twice: every reconnect makes a new socket.io client
+            sio = bridge.websocket._sio
+            # socket.io's own retry, if it is on, must run before the watchdog does
+            sio.reconnection_delay = sio.reconnection_delay_max = 0.01
+            sio.randomization_factor = 0
+            await sockets[-1].close()
+            await until(lambda: len(sockets) > drop and bridge.websocket_up())
+            assert bridge.ws_reconnects == drop
+    finally:
+        await bridge.stop()
+        # a socket.io retry loop swallows task cancellation, so a regression here would hang the run
+        for client in list(socketio_v4.client.reconnecting_clients):
+            client._reconnect_abort.set()
+        await server.close()
+    assert [s for s in connector_ssl if not isinstance(s, aiohttp.Fingerprint)] == []
 
 
 @pytest.mark.asyncio
