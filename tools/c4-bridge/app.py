@@ -6,6 +6,11 @@ allowlisted commands reach allowlisted items (default: light commands to the Dir
 "lights" category). Locks, garage relays, alarm panels and the like are refused.
 Env: C4_USERNAME, C4_PASSWORD, C4_HOST (default ea1.onyxlens.com: the Director address),
      C4_BRIDGE_TOKEN (required), C4_BRIDGE_WRITE (default 0), PORT (default 8792),
+     C4_DIRECTOR_CERT_SHA256 (default none): SHA-256 fingerprint of the Director's self-signed
+       certificate, 64 hex digits, colons allowed. Set = REST and websocket connections to the
+       Director fail unless the certificate matches. Empty = the certificate is not checked
+       (logged once). Read-only command that prints it (use the C4_HOST value):
+         echo | openssl s_client -connect <C4_HOST>:443 2>/dev/null | openssl x509 -noout -fingerprint -sha256
      C4_BRIDGE_WRITE_CATEGORIES (comma list, default "lights"),
      C4_BRIDGE_WRITE_ITEMS (comma list of extra item ids, default none),
      C4_BRIDGE_WRITE_COMMANDS (comma list, default DEFAULT_WRITE_COMMANDS),
@@ -51,6 +56,11 @@ name, the command and the outcome (0.1.7), so a light that changes by itself can
      flag, and a login set it. Now a successful Director call sets it, and any failed read of the
      item list or a token rejected right after a new login clears it too. An error on one item
      does not: that can be a wrong id.
+0.1.13: optional SHA-256 pin of the Director certificate. C4_DIRECTOR_CERT_SHA256 pins the
+     self-signed certificate for REST calls and pyControl4's websocket (which reuses the same
+     session connector). Unset or blank keeps today's unverified behavior and logs one warning;
+     a malformed value refuses to start. With a pin, socket.io's auto-reconnect is off (it
+     reconnected without the pin): the watchdog reconnects a dropped websocket.
 aiohttp access logging is off because /ws accepts ?token= in the query string.
 """
 from __future__ import annotations
@@ -69,7 +79,7 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-VERSION = "0.1.12"
+VERSION = "0.1.13"
 log = logging.getLogger("c4-bridge")
 
 # The Director address used when C4_HOST is unset or blank (the compose passes ${C4_HOST:-}).
@@ -80,6 +90,9 @@ TOKEN_REFRESH_S = 20 * 3600
 # Websocket watchdog: check every WS_CHECK_S; reconnect only after WS_DOWN_CHECKS checks in
 # a row see it down (gives socket.io's own auto-reconnect a chance first). Retry delay
 # doubles per failed reconnect up to WS_RETRY_MAX_S.
+# With a Director pin that auto-reconnect is off (it could not pass the CA check of a
+# self-signed certificate anyway), so only this watchdog reconnects: 60-120 s after a drop
+# if the Director is up.
 WS_CHECK_S = 60.0
 WS_DOWN_CHECKS = 2
 WS_RETRY_MAX_S = 600.0
@@ -143,6 +156,7 @@ class Bridge:
         poll_skip_vars: frozenset[str] | set[str] = POLL_SKIP_VARS,
         poll_value_max: int = POLL_VALUE_MAX,
         fast_read_s: float = FAST_READ_S,
+        director_cert_sha256: str = "",
     ) -> None:
         if account_factory is None or director_factory is None or websocket_factory is None:
             from pyControl4.account import C4Account
@@ -151,10 +165,12 @@ class Bridge:
 
             account_factory = account_factory or C4Account
             director_factory = director_factory or C4Director
-            websocket_factory = websocket_factory or C4Websocket
+            websocket_factory = websocket_factory or (
+                _without_auto_reconnect(C4Websocket) if director_cert_sha256.strip() else C4Websocket)
         self._username = username
         self._password = password
         self.host = host
+        self._director_pin = _cert_fingerprint(director_cert_sha256)
         self._account_factory = account_factory
         self._director_factory = director_factory
         self._websocket_factory = websocket_factory
@@ -227,10 +243,12 @@ class Bridge:
             "queued": self._loki_queue.qsize(),
         }
 
-    @staticmethod
-    def _default_session() -> aiohttp.ClientSession:
-        # The Director uses a self-signed certificate; the library expects a no-verify session.
-        return aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False))
+    def _default_session(self) -> aiohttp.ClientSession:
+        # The Director uses a self-signed certificate, so CA checks cannot pass: pin it by SHA-256.
+        # pyControl4's websocket reuses this session's connector, so the pin covers it too.
+        if self._director_pin is None:
+            log.warning("C4_DIRECTOR_CERT_SHA256 is not set: the Director certificate is not checked")
+        return aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=self._director_pin or False))
 
     # ---- login and token lifecycle -------------------------------------------------
 
@@ -771,6 +789,39 @@ class Bridge:
             return text
 
 
+def _cert_fingerprint(value: str) -> aiohttp.Fingerprint | None:
+    """Empty = no pin. A value that is not a SHA-256 fingerprint stops the start: never run unpinned by typo."""
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        return aiohttp.Fingerprint(bytes.fromhex(value.replace(":", "")))
+    except ValueError:
+        raise RuntimeError("C4_DIRECTOR_CERT_SHA256 must be 64 hex digits (colons allowed)") from None
+
+
+def _without_auto_reconnect(websocket_class: type) -> type:
+    """pyControl4's websocket with socket.io's auto-reconnect off, for a pinned Director.
+
+    On a drop engineio closes the pinned HTTP session. socket.io's own reconnect then opens a
+    default session, with no pin, and sends it the Director token. _ws_watchdog reconnects
+    through sio_connect instead, which uses the pinned connector. sio_connect makes a new
+    client and connects it in one call, so the setting goes on when the client is assigned.
+    """
+    class PinnedWebsocket(websocket_class):
+        @property
+        def _sio(self) -> Any:
+            return self._client
+
+        @_sio.setter
+        def _sio(self, client: Any) -> None:
+            if client is not None:
+                client.reconnection = False
+            self._client = client
+
+    return PinnedWebsocket
+
+
 def _loki_push_url(url: str) -> str:
     url = (url or "").strip()
     if not url:
@@ -1083,6 +1134,7 @@ def create_app(cfg: dict, bridge: Bridge | None = None, autostart: bool = True) 
             poll_s=cfg.get("poll_s", POLL_S),
             poll_skip_vars=cfg.get("poll_skip_vars", POLL_SKIP_VARS),
             poll_value_max=cfg.get("poll_value_max", POLL_VALUE_MAX),
+            director_cert_sha256=cfg.get("director_cert_sha256", ""),
         )
     app[BRIDGE] = bridge
     app.router.add_get("/healthz", healthz)
@@ -1135,6 +1187,7 @@ def cfg_from_env() -> dict:
         "password": os.environ.get("C4_PASSWORD", ""),
         "host": os.environ.get("C4_HOST", "").strip() or C4_HOST_DEFAULT,
         "token": os.environ.get("C4_BRIDGE_TOKEN", ""),
+        "director_cert_sha256": os.environ.get("C4_DIRECTOR_CERT_SHA256", ""),
         "loki_url": os.environ.get("LOKI_URL", "").strip(),
         "loki_events": os.environ.get("LOKI_EVENTS", "1").strip() != "0",
         "write": os.environ.get("C4_BRIDGE_WRITE", "0").strip() == "1",
