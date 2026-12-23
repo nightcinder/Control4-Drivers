@@ -461,7 +461,7 @@ t.test("unifi controller: OnBindingChanged sends UO_REFRESH on bind and drops ch
     },
   })
   t.ok(ok, "controller loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "1.0.22", "controller version 1.0.22")
+  t.eq(sim._store["Driver Version"], "1.0.21", "controller version 1.0.21")
 
   -- Unrelated binding change is ignored.
   sim.sent = {}
@@ -633,99 +633,6 @@ t.test("unifi controller: a command for the state the outlet already has still s
       t.eq(con.puts, 0, "no PUT")
     end)
   end
-end)
-
--- ---------- 1.0.22: reported false relay_state must not fall through ----------
-local function loadWithDevices(devicesJson)
-  local ok = sim.load_driver(CTRL_LUA, {
-    xml = CTRL_XML,
-    deviceId = 100,
-    properties = {
-      Host = "198.51.100.10", Port = "443", ["Controller Type"] = "Auto",
-      Username = "admin", Password = "secret", Site = "default", ["Poll Interval Seconds"] = "30",
-    },
-  })
-  t.ok(ok, "controller loaded: " .. tostring(sim.errors[1]))
-  sim.exec("UO_REGISTER", { CHILD_ID = "501", KEY = "dev1:1" })
-  sim.queue_http("/api/auth/login", '{"unique_id":"u1"}', 200, { ["Set-Cookie"] = "TOKEN=tok123; Path=/" })
-  sim.queue_http("/stat/device", devicesJson, 200)
-  sim.sent = {}
-  sim.advance(5000)
-end
-
-t.test("unifi controller: reported false in outlet_table wins over true override and On writes", function()
-  local json = '{"meta":{"rc":"ok"},"data":[{' ..
-    '"_id":"dev1","model":"USPPDUP","name":"Rack PDU","relay_state":true,' ..
-    '"outlet_table":[{"index":1,"name":"NAS","relay_state":false},{"index":2,"name":"Modem","relay_state":true}],' ..
-    '"outlet_overrides":[{"index":1,"name":"NAS","relay_state":true},{"index":2,"name":"Modem","relay_state":true}]' ..
-  '}]}'
-  loadWithDevices(json)
-  t.ok(string.find(sim._store["Discovered Outlets"] or "", "dev1:1  Rack PDU / NAS (OFF)", 1, true) ~= nil,
-       "reported false wins over true override in Discovered Outlets")
-  local st = sim.last_sent("UO_STATUS")
-  t.ok(st ~= nil and st.id == 501 and st.params.STATE == "OFF", "child 501 notified OFF")
-  t.eq(sim.dvars["Outlet_dev1_1"], "0", "Outlet variable is 0")
-
-  sim.http = {}
-  sim.queue_http("/stat/device", json, 200)
-  sim.queue_http("/rest/device/dev1", '{"meta":{"rc":"ok"}}', 200)
-  sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "ON" })
-  sim.advance(0)
-  local put = nil
-  for _, req in ipairs(sim.http) do
-    if req.method == "PUT" then put = req end
-  end
-  t.ok(put ~= nil, "ON sends PUT instead of skipping as already ON")
-  if put then
-    local decoded = sim.C4:JsonDecode(put.body)
-    local got = {}
-    for _, e in ipairs(decoded.outlet_overrides) do got[e.index] = e.relay_state end
-    t.eq(got[1], true, "PUT sets outlet 1 ON")
-    t.eq(got[2], true, "PUT preserves outlet 2")
-  end
-end)
-
-t.test("unifi controller: override setting is used only when outlet_table reports no state, and false override wins over device relay_state", function()
-  local jsonTrue = '{"meta":{"rc":"ok"},"data":[{' ..
-    '"_id":"dev1","model":"USPPDUP","name":"Rack PDU","relay_state":false,' ..
-    '"outlet_table":[{"index":1,"name":"NAS"},{"index":2,"name":"Modem","relay_state":true}],' ..
-    '"outlet_overrides":[{"index":1,"name":"NAS","relay_state":true},{"index":2,"name":"Modem","relay_state":true}]' ..
-  '}]}'
-  loadWithDevices(jsonTrue)
-  t.ok(string.find(sim._store["Discovered Outlets"] or "", "dev1:1  Rack PDU / NAS (ON)", 1, true) ~= nil,
-       "true override used when outlet_table omits relay_state")
-  sim.http = {}
-  sim.queue_http("/stat/device", jsonTrue, 200)
-  sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "ON" })
-  sim.advance(0)
-  local puts = 0
-  for _, req in ipairs(sim.http) do if req.method == "PUT" then puts = puts + 1 end end
-  t.eq(puts, 0, "ON is skipped when no outlet_table state and override is already true")
-
-  local jsonFalse = '{"meta":{"rc":"ok"},"data":[{' ..
-    '"_id":"dev1","model":"USPPDUP","name":"Rack PDU","relay_state":true,' ..
-    '"outlet_table":[{"index":1,"name":"NAS"},{"index":2,"name":"Modem","relay_state":true}],' ..
-    '"outlet_overrides":[{"index":1,"name":"NAS","relay_state":false},{"index":2,"name":"Modem","relay_state":true}]' ..
-  '}]}'
-  loadWithDevices(jsonFalse)
-  t.ok(string.find(sim._store["Discovered Outlets"] or "", "dev1:1  Rack PDU / NAS (OFF)", 1, true) ~= nil,
-       "false override wins over device-level true relay_state")
-  sim.http = {}
-  sim.queue_http("/stat/device", jsonFalse, 200)
-  sim.queue_http("/rest/device/dev1", '{"meta":{"rc":"ok"}}', 200)
-  sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "ON" })
-  sim.advance(0)
-  puts = 0
-  for _, req in ipairs(sim.http) do if req.method == "PUT" then puts = puts + 1 end end
-  t.eq(puts, 1, "ON sends PUT when false override wins over true device relay_state")
-
-  local jsonDevOnly = '{"meta":{"rc":"ok"},"data":[{' ..
-    '"_id":"dev1","model":"USPPDUP","name":"Rack PDU","relay_state":true,' ..
-    '"outlet_table":[{"index":1,"name":"NAS"},{"index":2,"name":"Modem","relay_state":true}]' ..
-  '}]}'
-  loadWithDevices(jsonDevOnly)
-  t.ok(string.find(sim._store["Discovered Outlets"] or "", "dev1:1  Rack PDU / NAS (ON)", 1, true) ~= nil,
-       "device-level relay_state used when neither outlet_table nor outlet_overrides reports it")
 end)
 
 t.finish("unifi")
