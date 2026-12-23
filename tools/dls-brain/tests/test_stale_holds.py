@@ -751,3 +751,33 @@ def test_a_tap_after_a_hold_ran_out_while_the_brain_was_down_lands_as_it_would_n
         *sensor_baseline("laundry_ep1"), SnapEvent(house._reports()),
     )
     assert _hold(house, LAMP) == (want, 80)
+
+
+@pytest.mark.parametrize("read", ["link_drop", "automation", "unreadable"])
+@pytest.mark.parametrize("withdrawn_at", [(6, 25), (6, 40)], ids=["within_tolerance", "mid_fade"])
+def test_our_own_fade_to_off_read_after_a_gap_is_not_a_hand(setups, withdrawn_at, read):
+    """The last step of the wake's early-end fade is in flight: the light still reads lit, and that is our command,
+    so the off hold set aside at the ramp start comes back."""
+    case = setups("wake_ramp")
+    house = case.house
+    house.run(_at(3, *withdrawn_at))
+    house.step(PhoneAlarmEvent(None, None, house.now))
+    while house.brain.state.last_level_cmds[BED].target != 0:
+        house.wait(seconds=5)
+    last = house.brain.state.last_level_cmds[BED]
+    assert last.start_level > 0 and last.fade_end > house.now + timedelta(seconds=10)
+    house.now += timedelta(seconds=10)
+    house.levels[BED] = int(last.start_level)  # still on its way down
+    if read == "unreadable":
+        house.step(LightReportEvent(replace(house._report(BED), level=None)))
+        house.now += timedelta(seconds=2)
+        house.step(LightReportEvent(house._report(BED)))
+    else:
+        house.step(LinkDownEvent() if read == "link_drop" else AutomationEvent(False))
+        house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    assert _hold(house, BED) is None
+    assert _off_copies(house, BED) == ["wake_cleared"]
+    house.levels[BED] = 0
+    house.step(LightReportEvent(house._report(BED)))
+    house.wait(minutes=6)
+    assert _hold(house, BED) == ("hand", 0) and house.levels[BED] == 0

@@ -1167,7 +1167,8 @@ new glide baseline (section 6).
   nor the new target. A periodic-SNAP value for a light whose last command's
   fade is still running, and which lies between that command's start level
   and its target (with the 1-point tolerance), is ours and is ignored; it is
-  never a hand. Outside that range it is a hand, as above.
+  never a hand. Outside that range it is a hand, as above. The reconcile SNAP
+  of 9.3 reads the same way: an in-fade value is never a hand there.
 - **LIFX** reports its own target. A target equal to the last command's target
   is ours, whatever the level is doing mid-ramp, except for the move back from
   a newer hand override described for Lutron above. That move, like a different
@@ -1242,8 +1243,9 @@ its power returns stays on.
   the vacancy snapshot inside its grace, and the holds a wake ramp set aside.
   No copy is left that can bring the off override back.
 - The one exception to "on means a hand": a command of ours that is newer than
-  the override, is above 0, and put the light where it reads (its target, or
-  between start and target while its fade runs). Then the override stays.
+  the override put the light where it reads (its target within tolerance, or
+  between start and target while its fade runs, a fade to off included). Then
+  the override stays.
 - A hold that ran out while the brain was down is no hold at that moment.
 - A scene override stays, also the Off scene followed by a tap on during the
   gap: the scene may never have been sent (Automation Off).

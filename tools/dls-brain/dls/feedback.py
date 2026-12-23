@@ -273,11 +273,8 @@ def resolve_off_holds_after_gap(
     stores.append(rs.wake_cleared_holds)
     held = [(store, store[lid]) for store in stores if lid in store]
     last = state.last_level_cmds.get(lid)
-    # Our command explains a lit light only if it is above 0 and the light is where it put it (or on the way).
-    ours = (
-        last is not None and last.target > 0
-        and (matches_target(report, last.target) or within_periodic_fade(report, state))
-    )
+    # Our command explains a lit light only if the light is where it put it, or on the way: also a fade to off.
+    ours = last is not None and (matches_target(report, last.target) or within_periodic_fade(report, state))
     contradicted = [
         (store, ov) for store, ov in held
         if ov.is_off and ov.kind != "scene" and not (ours and last.sent_time > ov.set_time)
@@ -498,5 +495,7 @@ def reconcile_light(
     volatile.pending_reconcile.discard(lid)
     if room.source == "sensor" and rs.occupancy == "vacant":
         return level > 0
-    apply_hand_change(light, level, now, config, state, volatile, reconciled=True)
+    # A level mid-way through our own running fade is not a hand, as for a periodic SNAP (spec 9.2).
+    if not within_periodic_fade(report, state):
+        apply_hand_change(light, level, now, config, state, volatile, reconciled=True)
     return False
