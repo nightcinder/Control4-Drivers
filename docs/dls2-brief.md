@@ -447,6 +447,12 @@ or an earlier target (9.2).
 | `sensor` | when the room becomes `vacant` | when the room becomes `vacant` (owner decision 2: no return at dusk) |
 | `assumed` | a hand: after `hold` (default 4 h) or at the end of the room's hours, whichever is first. A scene: at the end of the room's hours. A raise during the end fade: by the room's `end_fade_raise` (below) | at the end of the room's hours |
 
+- **Set outside the hours** (`assumed` rooms). A scene or hand override set
+  after one day's hours end, or before the next hours start, ends when the next
+  hours start. An Off pressed after bed time therefore does not keep the lamps
+  off the next evening. Hand-on outside hours and end-fade raises keep their
+  own rules below.
+
 - **The night window** runs from the profile's `night_glide_from` until `wake`
   the next morning (23:30 to 06:45 on a workday). It governs three things:
   the night off delay (8.1), `off_delay_held` (below) and the night glide.
@@ -1145,7 +1151,11 @@ level, is still a hand. It replaces the override with a new set time and a
 new glide baseline (section 6).
 
 - **Lutron** sends exactly one report per change, carrying the final level.
-  A report equal to the last command's target is ours. Any other report is a
+  A report equal to the last command's target is ours, unless a hand override
+  newer than that command has the light elsewhere and the report shows the
+  light moving back (tap off, then tap on at the same level): that is a hand.
+  A light held off that reports off again (the periodic `SNAP`) is not a new
+  hand. Any other report is a
   hand, at once, on that single report. (Version 2 waited for a second report,
   which on Lutron could take up to 60 s.) **A periodic `SNAP` during our own
   fade** reads the load's present level mid-ramp, which is neither the old

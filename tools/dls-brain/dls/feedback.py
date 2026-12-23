@@ -10,6 +10,7 @@ from dls.model import away_lamp_active
 from dls.override import clear_room_overrides, end_fade_window, is_in_hours, record_override, snapshot_valid
 from dls.state import (
     ColourHold,
+    LastLevelCommand,
     LightReport,
     PersistedState,
     PendingLifxReport,
@@ -194,7 +195,16 @@ def handle_light_report(
             )
         state.colour_holds[lid] = ColourHold(report.kelvin, now, next_wake)
 
-    if last is not None and matches_target(report, last.target):
+    if (
+        last is not None and matches_target(report, last.target)
+        and not returned_from_hold(report, previous, last, state, volatile)
+    ):
+        volatile.pending_lifx_second.pop(lid, None)
+        return
+
+    # A light already held off reports off again (the 60 s SNAP): not a new hand, so the hold keeps its times.
+    ov = state.overrides.get(lid)
+    if level == 0 and ov is not None and ov.is_off and previous is not None and reported_target(previous) == 0:
         volatile.pending_lifx_second.pop(lid, None)
         return
 
@@ -217,6 +227,22 @@ def handle_light_report(
             return
         previous_level = prior
     apply_hand_change(light, level, now, config, state, volatile, previous_level)
+
+
+def returned_from_hold(
+    report: LightReport, previous: LightReport | None, last: LastLevelCommand,
+    state: PersistedState, volatile: VolatileState,
+) -> bool:
+    """True when a hand moved the light back to our last target: a hold newer than that command has it
+    elsewhere, so this is not our echo (spec 6, 9.2). A repeated report is not a move."""
+    ov = state.overrides.get(report.light_id)
+    if ov is None or ov.set_time <= last.sent_time or matches_target(report, ov.level):
+        return False
+    level = reported_target(report)
+    pending = volatile.pending_lifx_second.get(report.light_id)
+    if pending is not None and pending.target == level:
+        return True
+    return previous is not None and not matches_target(previous, level)
 
 
 def confirm_report(report: LightReport, volatile: VolatileState) -> None:

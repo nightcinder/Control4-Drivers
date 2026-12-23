@@ -222,6 +222,11 @@ def expire_assumed_overrides(
     end = hours_end(room, local_now.date(), config, state, now) if room.hours is not None else None
     if end is not None and local_now < end:
         end = hours_end(room, local_now.date() - timedelta(days=1), config, state, now)
+    start = None
+    if room.hours is not None:
+        start = resolve_time_expr(
+            room.hours[0], local_now.date(), config.wake_workday, config.wake_weekend, location=config.location,
+        )
     cleared: list[int] = []
     for lt in room.lights:
         ov = state.overrides.get(lt.id)
@@ -235,6 +240,8 @@ def expire_assumed_overrides(
         else:
             expired = (
                 (end is not None and ov.set_time <= end)
+                # Set outside the hours: it ends when the next hours start, not at the end of that evening.
+                or (start is not None and ov.set_time < start <= local_now)
                 or (ov.kind == "hand" and not ov.is_off and now - ov.set_time >= profile.hold)
             )
         if expired:
