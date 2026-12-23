@@ -1,0 +1,55 @@
+# Pullfrog reviews every PR. Its app dispatches this workflow on the default branch.
+# This repo is public, so it runs on GitHub's runners, never on a self-hosted one. The log is public.
+name: Pullfrog
+run-name: ${{ inputs.name || github.workflow }}
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        type: string
+        description: Agent prompt
+      name:
+        type: string
+        description: Run name
+
+permissions:
+  contents: read
+
+jobs:
+  pullfrog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      # So the reviewer can run Python tests in the versions that the repo uses.
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # tools/c4sim runs the drivers on both Lua versions.
+      - name: Set up Lua
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends lua5.4 lua5.1
+      - name: Run agent
+        uses: pullfrog/pullfrog@d06da497b8b5192665e2bd6a8f7f2267577ed3d8 # v0
+        env:
+          # Without this, the pinned action still installs the newest pullfrog from npm.
+          PULLFROG_EXACT_VERSION: "1"
+        with:
+          prompt: ${{ inputs.prompt }}
+          model: anthropic/claude-sonnet
+          push: disabled
+          progress_comments: disabled
