@@ -242,7 +242,7 @@ clears g_pendingReq and requeues the interrupted request when this happens.
 
 -- ===================== Version ============================
 -- Keep in sync with <version> in driver.xml; shown in the read-only "Driver Version" property
-DRIVER_VERSION = "223"
+DRIVER_VERSION = "224"
 PAGE_FILE  = 'fireplace5.html'   -- renamed every page release (Navigator caches controller:// pages)
 PAGE_BUILD = '5'                 -- must match the page's PAGE_BUILD and web_view_url in driver.xml
 
@@ -1152,7 +1152,10 @@ end
 -- ===================== Power command retries (v221) ============================
 -- A lost Off left the fire burning while the page said Off. An Off is now sent again, with a
 -- pause, until a /poll shows the fire is off, a newer power command arrives, or OFF_GIVE_UP_MS
--- has passed. Then the last polled state is shown at once.
+-- has passed.
+-- v224: giving up shows Off only if a /poll proved the flame out: one that proved this Off, or a
+-- power 0 with no unproven On since (see wasLighting). Anything else is shown as On at once, also
+-- when no /poll has succeeded since the driver started. The next good /poll corrects it.
 -- v222: a /poll proves an Off only once the Off has gone out, and an Off that includes the pilot
 -- needs the pilot out too. With only the pilot left, only pilot=0 is sent, PILOT_TRIES times.
 -- SAFETY: a retry must never light the fire late. An On is repeated only when the fireplace
@@ -1279,16 +1282,21 @@ function OnOffRetryTimer(idTimer)
 end
 
 function OnOffGiveUp(idTimer)
-	if (g_off == nil) then return end
-	LOG("Gave up on Off - showing what the last poll said")
-	StopPowerRetries()
+	local off = g_off
+	if (off == nil) then return end
+	StopPowerRetries() -- clears g_off
 	g_desiredPower = nil
-	if (g_polled ~= nil) then
-		g_state.power = g_polled.power
+	if (g_polled ~= nil and g_polled.power == 0 and (off.flameOut or not off.wasLighting)) then
+		LOG("Gave up on Off - a poll showed the flame out, showing that")
+		g_state.power = 0
 		if (g_polled.pilot ~= nil) then g_state.pilot = g_polled.pilot end
-		if (g_polled.power == 1 and g_polled.height ~= nil) then g_state.height = g_polled.height end
-		NotifyRelayState(false)
+	else
+		LOG("Gave up on Off - no poll proves the flame is out, showing On")
+		g_state.power = 1
+		g_state.pilot = 1
+		if (g_polled ~= nil and g_polled.power == 1 and g_polled.height ~= nil) then g_state.height = g_polled.height end
 	end
+	NotifyRelayState(false)
 	QueuePoll()
 end
 

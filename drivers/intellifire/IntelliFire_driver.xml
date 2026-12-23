@@ -5,8 +5,8 @@
 	<name>IntelliFire_driver</name>
 	<model>IntelliFire Fireplace</model>
 	<created>08/15/2026 12:00 PM</created>
-	<modified>12/22/2026 02:33 PM</modified>
-	<version>223</version>
+	<modified>12/22/2026 08:47 PM</modified>
+	<version>224</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
 	<control>lua_gen</control>
@@ -18,12 +18,15 @@
 	</search_types>
 
 	<!--
+		v224 - giving up on an Off after 3 minutes shows Off only if a poll proved the flame out; otherwise
+		       it shows On until the next good poll. Before, a lost link or a driver restart could leave Off
+		       shown with the fire burning. Commands are unchanged. Simulator only, not tested on hardware.
 		v223 - the driver's timer table no longer grows while it runs. No change in behaviour.
 		v222 - a poll under way can no longer end an Off before it was sent, and an Off that includes
 		       the pilot also waits for the pilot to go out (3 more tries, then Pilot is shown). A poll
 		       older than an On no longer settles that On. Simulator only, not tested on hardware.
 		v221 - an Off the fireplace did not take is sent again until a /poll shows it off, a newer power
-		command arrives, or 3 minutes have passed; then the page and variables show the polled state at once.
+		command arrives, or 3 minutes have passed; what is shown then is described under v224.
 		An On the fireplace did not take is repeated only within 10 s. Off can be tapped again while Off is
 		shown. Page is www/fireplace5.html (page build 5). UNTESTED on hardware.
 		v220 - web page: shows Lighting until a /poll confirms the flame, lets a flame level be picked
@@ -248,7 +251,7 @@
 				<name>Driver Version</name>
 				<type>STRING</type>
 				<readonly>true</readonly>
-				<default>223</default>
+				<default>224</default>
 			</property>
 			<property>
 				<name>Web Page Status</name>

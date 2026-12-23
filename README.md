@@ -17,7 +17,7 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 | `lifx-lan` | LIFX LAN Light | 15 (1.1.4) | `lifx_lan.c4z` | Local UDP, no cloud |
 | `haiku-senseme-fan` | Haiku Fan (parent) | 407 | `Haiku_SenseME_Fan.c4z` | Fan only |
 | `haiku-senseme-light` | Haiku Fan Light (child) | 407 (406) | `Haiku_SenseME_Light.c4z` | Optional, one per fan with a light kit |
-| `intellifire` | IntelliFire Fireplace | 223 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
+| `intellifire` | IntelliFire Fireplace | 224 | `IntelliFire_driver.c4z` | Web view tile, untested items noted below |
 | `moen-smart-shower` | Moen Smart Shower, standalone (cloud) | 210 | `Moen_Smart_Shower_Standalone_driver_v200.c4z` | Depends on Moen's cloud service |
 | `moenshower` | Moen Smart Shower, web view (local bridge) | 317 | `moenshower.c4z` | Uses `tools/moen-bridge` over HomeKit |
 | `yale-assure-lock-2` | Yale Assure Lock 2 (Wi-Fi Smart Module) | 123 | `Yale_AssureLock2.c4z` | |
@@ -72,6 +72,7 @@ Controls IntelliFire Wi-Fi fireplace modules (IFT-WFM) over the local HTTP/JSON 
 - The page shows Lighting until the fireplace confirms the flame, lets a flame level be picked before lighting, and has an off timer (30 min to 3 hr). The timer command (`time_remaining`) comes from `intellifire4py` and is untested on hardware
 - Since 221 an Off that the fireplace did not take is sent again until a poll shows the fire is off, a newer power command arrives, or 3 minutes have passed. After that the page, the variables and the events follow the polls at once, so "Fireplace Turned On" can follow a "Fireplace Turned Off" that did not work. A lost On is repeated only within 10 seconds, and only when the fireplace certainly did not take it. Untested on hardware
 - Since 222 a poll can no longer end an Off before it was sent, and an Off that includes the pilot counts as done only when the pilot is out too. If the pilot is still lit after 3 more tries, the driver stops and shows Pilot. Untested on hardware
+- Since 224 giving up on an Off after those 3 minutes shows Off only if a poll proved the flame is out. Otherwise the page and the variables show On, also when no poll has succeeded since the driver started. The next good poll corrects it. Untested on hardware
 - Requests go through `C4:url()` instead of a raw socket. The module handles only one connection and answers `/poll` slowly (about 5 s)
 - Known open risk: the `/post` command-signing scheme (`SHA256(challenge + api_key + payload)`) comes from community reverse-engineering (`intellifire4py` and related integrations), not vendor documentation
 - The commits for releases 205 to 211 mark their changes as untested. Later releases are not confirmed in Composer
