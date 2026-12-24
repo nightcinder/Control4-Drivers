@@ -1275,6 +1275,11 @@ level or off.
 - The override stays, with its set time, when the light reads the override's
   level or the level is explained. Scene overrides and shadow are unchanged.
 - A hold that ran out while the brain was down is no hold at that moment.
+- The rule also covers the copy in the vacancy snapshot inside its grace, so a
+  return does not bring the old level back. That copy also stays when the light
+  still shows the level the room was left at.
+- A sensor room that a restart judges `vacant` records nothing, as for an off
+  override.
 - A light that only returns from offline, with no restart or reconnect, keeps
   its on override (night spec 7.5).
 

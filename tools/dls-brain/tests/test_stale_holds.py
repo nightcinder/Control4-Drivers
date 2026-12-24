@@ -16,7 +16,7 @@ from dls.brain import (
 from dls.curve import HOME_TZ, resolve_time_expr
 from dls.feedback import handle_light_report, queue_snapshot, reconcile_light
 from dls.override import snapshot_valid
-from dls.state import LastLevelCommand, LightReport, OverrideRecord, PersistedState, VolatileState
+from dls.state import LastLevelCommand, LightReport, OverrideRecord, PersistedState, VacancySnapshot, VolatileState
 from tests.conftest import sensor_baseline
 
 LAMPS = (480, 478, 476)
@@ -1120,3 +1120,59 @@ def test_every_on_hold_kind_but_a_scene_is_replaced_by_a_changed_level(house_con
     )
     ov = state.overrides[LAMP]
     assert ov is hold if kind == "scene" else (ov.level, ov.set_time) == (30, now)
+
+
+def _left_on_hold(config) -> Case:
+    """A hand hold on the TV light; the room then empties and the vacancy fade ends, so only the snapshot holds it."""
+    case = _on_hold(config, "sensor")
+    case.house.step(case.presence(False))
+    case.house.wait(seconds=90)
+    assert case.house.levels[TV] == 0 and TV not in case.house.brain.state.overrides
+    return case
+
+
+@pytest.mark.parametrize("walk_in", [None, "before", "with", "after"])
+@pytest.mark.parametrize("read", READS)
+@pytest.mark.parametrize("how", GAPS)
+def test_a_dim_during_a_gap_replaces_the_on_hold_kept_for_a_return(house_config, how, read, walk_in):
+    case = _left_on_hold(house_config)
+    house = case.house
+    old = house.brain.state.rooms["living_room"].snapshot.overrides[TV].level
+    _gap(case, how, read, 30, walk_in=walk_in)
+    house.wait(minutes=1)
+    if walk_in is None:
+        house.step(case.presence(True))
+        house.wait(seconds=30)
+    # A restart into a room judged vacant records nothing (night spec 4.3); either way the old level is gone.
+    ov = house.brain.state.overrides.get(TV)
+    assert ov is None or ov.level == 30, (old, ov)
+    assert house.levels[TV] != old and house.levels[TV] > 0
+    if how != "restart":
+        assert (ov.level, house.levels[TV]) == (30, 30)
+
+
+@pytest.mark.parametrize("how", GAPS)
+def test_an_untouched_light_keeps_the_on_hold_kept_for_a_return(house_config, how):
+    case = _left_on_hold(house_config)
+    house = case.house
+    old = deepcopy(house.brain.state.rooms["living_room"].snapshot.overrides[TV])
+    _gap(case, how, "read", None, walk_in="after")
+    assert _hold(house, TV) == ("hand", old.level) and house.levels[TV] == old.level
+
+
+def test_a_light_still_where_the_room_left_it_is_not_a_hand(house_config):
+    """The room empties while the link is down, so no fade is sent and no command is on record. The light shows the
+    level it was left at, not the hold's own (a glided hold)."""
+    state, volatile, hold, _ = _held(house_config, "hand", 80, shown=60, lifx=False)
+    now = hold.set_time + timedelta(minutes=10)
+    room_id = house_config.lights_by_id[LAMP].room_id
+    del state.overrides[LAMP]
+    state.last_level_cmds.clear()
+    state.rooms[room_id].snapshot = VacancySnapshot(
+        time=now - timedelta(seconds=30), levels={LAMP: 60}, overrides={LAMP: hold}, curve_level=50,
+    )
+    queue_snapshot([LightReport(LAMP, 60, None, None, None, False, now)], volatile, {LAMP})
+    reconcile_light(
+        house_config.lights_by_id[LAMP], now, house_config, state, volatile, first_start=False, occupancy_known=True,
+    )
+    assert LAMP not in state.overrides and state.rooms[room_id].snapshot.overrides[LAMP] is hold
