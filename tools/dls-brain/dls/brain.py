@@ -890,8 +890,12 @@ class Brain:
         self.occupancy.start_room(room, False, now)
         walked_in = self.occupancy.core.is_lit(room.id)
         if walked_in:
-            # Settle the dark room first, so that the sensor rise is a walk-in into it.
-            self.occupancy._settle_holds(room)
+            # Settle the dark room first, so that the sensor rise is a walk-in into it: only hand-off holds stay.
+            for lt in room.lights:
+                ov = self.state.overrides.get(lt.id)
+                if ov is not None and not _is_hand_off(ov):
+                    del self.state.overrides[lt.id]
+                    self.state.last_level_cmds.pop(lt.id, None)
         for lid, (ov, last) in keep.items():
             self.state.overrides[lid] = ov
             if last is not None:
