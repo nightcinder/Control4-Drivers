@@ -21,6 +21,7 @@ from dls.state import (
     VacancySnapshot,
     VolatileState,
 )
+from dls.wake import wake_runs
 
 LUTRON_TOL = 1
 LIFX_TOL = 2
@@ -92,7 +93,9 @@ def handle_scene_event(
         for lt in room.lights:
             cancel_pending(lt.id, volatile)
             ov = state.overrides.get(lt.id)
-            if ov is not None and ov.kind == "hand" and now - ov.set_time <= timedelta(seconds=5):
+            # Also the `wake_hand` a sensor room records for a switch-off during its wake.
+            off_in_wake = ov is not None and ov.kind == "wake_hand" and ov.is_off and room.source == "sensor"
+            if ov is not None and (ov.kind == "hand" or off_in_wake) and now - ov.set_time <= timedelta(seconds=5):
                 record_override(lt, ov.level, "scene", now, config, state)
 
     for lid, lvl in scene.levels.items():
@@ -523,7 +526,8 @@ def apply_hand_change(
         return
 
     kind = "hand"
-    if rs.occupancy == "wake":
+    # A sensor room's switch-off while today's wake runs is saved as made during the wake, in any room state.
+    if rs.occupancy == "wake" or (level == 0 and room.source == "sensor" and wake_runs(room, now, config, state)):
         kind = "wake_hand"
     elif room.source == "assumed" and not is_in_hours(room, now, config, state):
         was_off = last is None or last.target == 0

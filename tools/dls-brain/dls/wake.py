@@ -12,7 +12,7 @@ from datetime import UTC, date, datetime, timedelta
 
 from dls.config import HouseConfig, RoomConfig
 from dls.curve import resolve_time_expr
-from dls.state import HousePersistedState, PersistedState
+from dls.state import HousePersistedState, OverrideRecord, PersistedState
 
 WAKE_FADE = timedelta(minutes=5)  # the wake early-end fade and the fade-out after the hold (spec 7.3)
 FIRED_LEAD = timedelta(minutes=2)  # from this long before its time an alarm counts as fired
@@ -122,6 +122,24 @@ def wake_time(room: RoomConfig, day: date, config: HouseConfig, state: Persisted
         return None
     at = _utc(alarm, config)
     return WakeTime(source, at - room.wake.ramp, at, at + config.phone_alarm.hold)
+
+
+def wake_runs(room: RoomConfig, now: datetime, config: HouseConfig, state: PersistedState) -> bool:
+    """Today's wake runs at `now`: inside its window, effectively Home, and the day not ended."""
+    day = _local_day(now, config)
+    wake = wake_time(room, day, config, state)
+    rs = state.rooms.get(room.id)
+    return (
+        wake is not None and wake.ramp_start <= _utc(now, config) < wake.hold_end
+        and (state.house.home or state.house.presence_latch)
+        and (rs is None or rs.wake_ended_day != day.isoformat())
+    )
+
+
+def made_in_wake(ov: OverrideRecord, day: date, config: HouseConfig) -> bool:
+    """A hand switch-off saved as made during a wake of the local `day` (spec 4.3): kind `wake_hand`, set when the
+    hand acts. It is never worked out from the ramp start, which an alarm report can set or move afterwards."""
+    return ov.is_off and ov.kind == "wake_hand" and _local_day(ov.set_time, config) == day
 
 
 def wake_hold_end(room: RoomConfig, day: date, config: HouseConfig, state: PersistedState) -> datetime:

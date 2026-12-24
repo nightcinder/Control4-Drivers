@@ -57,6 +57,7 @@ from dls.wake import (
     WakeAlarmStatus,
     apply_alarm_report,
     latch_fired_alarm,
+    made_in_wake,
     wake_alarm_status,
     wake_hold_end,
     wake_time,
@@ -1361,12 +1362,15 @@ class Brain:
                 rs.wake_cleared_holds = {}
                 rs.wake_drove = False
             # The ramp start: a hand-off hold (light switched off at bedtime) is cleared so the ramp can run. A hold
-            # above 0 is kept (W1). The sleeper seen now makes the room occupied (OR20). A wake that began in fallback
-            # first gets here when the sensor is back, so a switch-off made since the ramp start stays.
+            # above 0 is kept (W1). The sleeper seen now makes the room occupied (OR20). A switch-off saved as made
+            # during today's wake stays: also in fallback before this step, or before the alarm moved the ramp.
             rs.wake_session_day = today
             for lt in room.lights:
                 ov = self.state.overrides.get(lt.id)
-                if ov is not None and (ov.is_off or ov.level <= 0) and ov.set_time < session[0]:
+                if (
+                    ov is not None and (ov.is_off or ov.level <= 0)
+                    and not made_in_wake(ov, local_now.date(), self.config)
+                ):
                     if room.wake.follow is not None:
                         rs.wake_cleared_holds[lt.id] = ov
                         # As `clear_room_overrides` does: a command older than the hand would fail the blind check of
