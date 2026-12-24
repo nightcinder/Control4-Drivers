@@ -47,12 +47,6 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends lua5.4 lua5.1
           sudo ln -s "$(command -v lua5.4)" /usr/local/bin/lua  # the default version, as in ci.yml
       - name: Run agent
-        uses: pullfrog/pullfrog@d06da497b8b5192665e2bd6a8f7f2267577ed3d8 # v0
-        env:
-          # Without this, the pinned action still installs the newest pullfrog from npm.
-          PULLFROG_EXACT_VERSION: "1"
+        uses: pullfrog/pullfrog@v0
         with:
           prompt: ${{ inputs.prompt }}
-          model: anthropic/claude-sonnet
-          push: disabled
-          progress_comments: disabled
