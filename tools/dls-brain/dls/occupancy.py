@@ -25,7 +25,7 @@ from dls.override import (
     take_vacancy_snapshot,
 )
 from dls.presence_core import Edge, PresenceCore, RoomSpec, SensorSpec
-from dls.state import PersistedState
+from dls.state import OverrideRecord, PersistedState
 from dls.wake import wake_time, wake_withdrawn
 
 LOGGER = logging.getLogger("dls.presence")
@@ -104,6 +104,9 @@ class OccupancyManager:
             log=LOGGER.warning,
         )
         self.pending_edges: dict[str, list[Edge]] = {}
+        # Rooms a start or return found dark with presence (spec 4.3): their hand-off holds, and since when the
+        # presence has been gone. Not saved: every start derives it again from the holds and the live sensors.
+        self._kept_holds: dict[str, tuple[dict[int, OverrideRecord], datetime | None]] = {}
         self.occupancy_events: list[OccupancyEvent] = []
         self._published: dict[str, tuple[str, str]] = {}
 
@@ -274,7 +277,10 @@ class OccupancyManager:
         if home_exited or (old_eff and not self.effectively_home()):
             for rid, room in self.config.rooms.items():
                 rs = self.state.rooms.get(rid)
-                if rs is not None and room.source == "sensor" and rs.occupancy == "vacant":
+                if (
+                    rs is not None and room.source == "sensor" and rs.occupancy == "vacant"
+                    and not self.holds_kept(rid)  # someone is still there, as in a `people` room
+                ):
                     clear_room_overrides(room, self.state)
 
         # Arrival lighting (spec 8.5): Home edge after dark, arrival: true, not occupied
@@ -287,6 +293,8 @@ class OccupancyManager:
                     self.core.mode(rid) == "fallback" or not self.core.started(rid)
                 ):
                     continue  # a room in fallback runs the assumed rules; one not started has no state yet
+                if self.holds_kept(rid):
+                    continue  # occupied: arrival must not light what a person there switched off
                 if rs.occupancy == "vacant":
                     rs.occupancy = "people"
                     rs.since = now
@@ -357,6 +365,7 @@ class OccupancyManager:
         rs = self.state.rooms[room.id]
         rs.clearing_delay = None
         rs.arrival_end_time = None
+        self._kept_holds.pop(room.id, None)
         verdict = self.core.verdict(room.id)
         if verdict.occupied:
             if rs.occupancy != "people":
@@ -378,9 +387,58 @@ class OccupancyManager:
                 rs.occupancy = "vacant"
                 rs.since = now
                 rs.walk_in_level = None
-            # A room judged vacant clears its holds; the vacancy fade then follows (spec 4.3).
-            clear_room_overrides(room, self.state)
+            # A room judged vacant clears its holds; the vacancy fade then follows (spec 4.3). Hand-off holds stay
+            # while a sensor still reports presence: the lights are off then, and no release edge will come.
+            self._settle_holds(room)
             self._publish(room.id, now, rs.occupancy, "vacant")
+
+    def holds_kept(self, room_id: str) -> bool:
+        return room_id in self._kept_holds
+
+    def _settle_holds(self, room: RoomConfig) -> None:
+        present = self.core.present(room.id)
+        kept: dict[int, OverrideRecord] = {}
+        for lt in room.lights:
+            ov = self.state.overrides.get(lt.id)
+            if ov is None:
+                continue
+            if present and ov.is_off and ov.kind != "scene":
+                kept[lt.id] = ov
+            else:
+                del self.state.overrides[lt.id]
+                self.state.last_level_cmds.pop(lt.id, None)
+        if kept:
+            self._kept_holds[room.id] = (kept, None)
+
+    def _end_kept_holds(self, room_id: str) -> None:
+        """Delete the kept holds. A hold recorded since (a newer hand) is another record and stays."""
+        kept, _ = self._kept_holds.pop(room_id, ({}, None))
+        for lid, ov in kept.items():
+            if self.state.overrides.get(lid) is ov:
+                del self.state.overrides[lid]
+                self.state.last_level_cmds.pop(lid, None)
+
+    def _step_kept_holds(self, room: RoomConfig, now: datetime, current_levels: dict[int, int]) -> None:
+        """The vacancy of a room that has no lit period to release: presence gone for the off delay ends the kept
+        holds, with the usual snapshot so that a quick return finds them again."""
+        if room.id not in self._kept_holds:
+            return
+        kept, gone = self._kept_holds[room.id]
+        rs = self.state.rooms[room.id]
+        if (
+            self.core.is_lit(room.id) or rs.occupancy not in ("vacant", "robot")
+            or not any(self.state.overrides.get(lid) is ov for lid, ov in kept.items())
+        ):
+            del self._kept_holds[room.id]  # the room is lit again (normal rules) or the holds are gone
+            return
+        if self.core.holding(room.id):
+            self._kept_holds[room.id] = (kept, None)
+            return
+        gone = gone or now
+        self._kept_holds[room.id] = (kept, gone)
+        if now - gone >= effective_off_delay(room, now, self.config, self.state):
+            take_vacancy_snapshot(room, now, current_levels, self.config, self.state)
+            self._end_kept_holds(room.id)
 
     def wake_claim(self, room: RoomConfig, now: datetime) -> bool:
         """A wake session opens with the sleeper seen (spec 7.3, OR21): the room becomes `people` with no on-edge
@@ -407,6 +465,7 @@ class OccupancyManager:
         rs = self.state.rooms[room.id]
         rs.clearing_delay = None
         rs.arrival_end_time = None
+        self._end_kept_holds(room.id)  # a down sensor reports no presence: it must not keep a hold for ever
         if room.hours is None:
             rs.occupancy = "vacant"
             rs.since = now
@@ -476,6 +535,7 @@ class OccupancyManager:
                     events.append(OccupancyTransition(room.id, "people", "clearing", "sensors_clear"))
                 self._publish(room.id, now, rs.occupancy, edge.reason, "release")
 
+        self._step_kept_holds(room, now, current_levels)
         verdict = self.core.verdict(room.id)
         lit = verdict.occupied
 

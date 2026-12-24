@@ -1259,6 +1259,8 @@ its power returns stays on.
   gap: the scene may never have been sent (Automation Off).
 - A sensor room that a restart judges `vacant` follows the night spec 4.3
   instead: the holds are cleared, the light fades off, nothing is recorded.
+  Not so when the room is dark and a sensor reports presence: its hand-off
+  holds are kept (night spec 4.3), and the rule above applies to them.
 - Shadow mode changes nothing this way: its commands are never sent.
 
 A brain that restarts at 06:25 in the middle of the wake ramp finds light 337

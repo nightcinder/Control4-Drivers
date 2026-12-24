@@ -605,9 +605,9 @@ def test_a_light_read_on_after_a_gap_ends_like_a_live_tap(setups, state, walk_in
     _gap(gap, how, read, level, walk_in=walk_in)
     # Night spec 4.3 wins after a restart into a room judged vacant: the holds are cleared and the lights fade.
     # The bedroom has one light: unreadable at the restart, the room counts as dark and so is judged vacant.
-    judged_vacant = how == "restart" and (
-        state == "vacant" and (walk_in in (None, "after") or (walk_in == "with" and read == "unreadable_then_read"))
-        or state == "wake_withdrawn" and read == "unreadable_then_read"
+    # A dark room with presence (`wake_withdrawn`) is not judged so: its hand-off hold is kept, and 9.3 applies.
+    judged_vacant = how == "restart" and state == "vacant" and (
+        walk_in in (None, "after") or (walk_in == "with" and read == "unreadable_then_read")
     )
     # During our own wake steps a read of the step's level is ours: the set-aside off hold stays for a withdrawn wake.
     our_step = state in ("wake_ramp", "wake_fading") and not other
@@ -646,8 +646,6 @@ def test_a_light_still_off_after_a_gap_keeps_its_off_hold(setups, state, how, re
     _gap(gap, how, read, None)
     if how == "restart" and state == "vacant":
         assert _off_copies(gap.house, gap.lid) == ["snapshot"]
-    elif how == "restart" and state == "wake_withdrawn":
-        assert not _off_copies(gap.house, gap.lid)  # every bedroom light is off: 4.3 clears the room's holds
     else:
         assert _off_copies(gap.house, gap.lid) == before
     assert gap.house.levels[gap.lid] == 0

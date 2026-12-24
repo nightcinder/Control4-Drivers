@@ -835,7 +835,7 @@ class Brain:
             ):
                 self._unlit_at_start.add(rid)  # lights on and nothing holds the room: vacancy fade (4.3)
             rs = self.state.rooms[rid]
-            if self._restarted and rs.occupancy == "vacant":
+            if self._restarted and rs.occupancy == "vacant" and not self.occupancy.holds_kept(rid):
                 for lt in room.lights:
                     report = self.volatile.latest_reports.get(lt.id)
                     if lt.id in self.volatile.pending_reconcile or report is None or report.level is None:
