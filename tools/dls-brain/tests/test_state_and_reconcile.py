@@ -146,7 +146,7 @@ def test_reconcile_9_3_all_cells(house_config) -> None:
     b.state.last_level_cmds[476] = LastLevelCommand(50.0, 50, t - timedelta(minutes=1), t, "drift")
     b.state.last_level_cmds[480] = LastLevelCommand(50.0, 50, t - timedelta(minutes=1), t, "drift")
 
-    # Cell 1: saved override -> nothing even if report differs
+    # Cell 1: saved on override and the light reads another level -> a hand at that level
     b.state.overrides[331] = OverrideRecord(level=60, is_off=False, kind="hand", set_time=t - timedelta(minutes=5))
     # Cell 2: matches saved last command -> carry on (no override, no vacancy)
     b.state.last_level_cmds[333] = LastLevelCommand(40.0, 45, t - timedelta(minutes=1), t, "drift")
@@ -199,7 +199,7 @@ def test_reconcile_9_3_all_cells(house_config) -> None:
     # Only 568 gets a vacancy fade-off command, once the laundry sensor is re-read
     assert [c.light_id for c in cmds] == [568]
     assert cmds[0].transition == "vacancy" and cmds[0].value == 0
-    assert b.state.overrides[331].level == 60
+    assert b.state.overrides[331].level == 20
     assert 333 not in b.state.overrides
     assert b.state.overrides[335].level == 80
     assert b.state.overrides[482].level == 70
