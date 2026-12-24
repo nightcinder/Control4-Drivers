@@ -16,7 +16,9 @@ from dls.brain import (
 from dls.curve import HOME_TZ, resolve_time_expr
 from dls.feedback import handle_light_report, queue_snapshot, reconcile_light
 from dls.override import snapshot_valid
-from dls.state import LastLevelCommand, LightReport, OverrideRecord, PersistedState, VacancySnapshot, VolatileState, load_state
+from dls.state import (
+    LastLevelCommand, LightReport, OverrideRecord, PersistedState, VacancySnapshot, VolatileState, load_state,
+)
 from tests.conftest import sensor_baseline
 
 LAMPS = (480, 478, 476)
