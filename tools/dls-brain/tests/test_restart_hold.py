@@ -20,7 +20,7 @@ from dls.brain import (
     SensorUnknownEvent,
     SnapEvent,
 )
-from dls.state import PersistedState
+from dls.state import PersistedState, load_state
 from dls.wake import wake_runs
 from tests.conftest import sensor_baseline, sensor_link
 from tests.test_stale_holds import LIVING, House, _at
@@ -1117,3 +1117,16 @@ def test_an_empty_room_drops_a_switch_off_made_before_the_wake(house_config, res
     house.now = restart_at
     _restart(house, occupancy=False)
     assert BED not in house.brain.state.overrides
+
+
+def test_a_switch_off_made_during_the_wake_is_on_disk_at_once(house_config, tmp_path):
+    """A brain killed right after the hand finds the mark in the state file."""
+    path = tmp_path / "state.json"
+    house = House(house_config, _at(2, 22))
+    house.brain.state_path = path
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    house.step(PhoneAlarmEvent(_at(3, 6, 45), _CLOCK, house.now))
+    house.run(_at(3, 6, 30))
+    house.hand(BED, 0)
+    saved = load_state(path).overrides[BED]
+    assert saved.kind == "wake_hand" and saved == house.brain.state.overrides[BED]
