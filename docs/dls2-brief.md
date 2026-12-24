@@ -1282,6 +1282,8 @@ level or off.
   run out. Another level lands as a tap on an unheld light the fade had put out.
   The raise's own level, off, or a level our newer command explains leaves no
   hold and no hand, and nothing is sent.
+  A light that only returns from offline loses such a raise too: it is not a
+  hand, and the light falls back into line (night spec 7.5).
 - A sensor room that a restart judges `vacant` records nothing, as for an off
   override.
 - A light that only returns from offline, with no restart or reconnect, keeps

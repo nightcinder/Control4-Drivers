@@ -158,8 +158,7 @@ def handle_light_report(
     level = reported_target(report)
     if level is None:
         return
-    if level == 0:
-        mark_left_off(light, now, config, state)
+    mark_left_off(light, report, now, config, state)
     if previous is not None and previous.level is None:
         # An offline light is back (spec 7.5): its report is not a hand. The brain puts it back in line.
         confirm_report(report, volatile)
@@ -264,8 +263,13 @@ def returned_from_hold(
     return previous is not None and previous.reported_at >= last.sent_time and not matches_target(previous, level)
 
 
-def mark_left_off(light: LightConfig, now: datetime, config: HouseConfig, state: PersistedState) -> None:
-    """A light seen off no longer shows the level its room was left at: a later read of that level is a hand."""
+def mark_left_off(
+    light: LightConfig, report: LightReport, now: datetime, config: HouseConfig, state: PersistedState,
+) -> None:
+    """A light seen off no longer shows the level its room was left at: a later read of that level is a hand. A 0
+    with ramp time left is only the start of a fade."""
+    if reported_target(report) != 0 or report.ramp_left_ms:
+        return
     snapshot = state.rooms[config.rooms[light.room_id].id].snapshot
     if snapshot_valid(snapshot, now) and light.id in snapshot.levels:
         snapshot.levels[light.id] = 0
@@ -287,7 +291,8 @@ def resolve_holds_after_gap(
     as a live tap, and no stored copy of the old hold stays. Off holds are judged after every gap, on holds only on
     the first read after a restart or reconnect (`pending_reconcile`). Scene holds stay (one may never have been
     sent), and shadow's commands are virtual, so it changes nothing (Decision [99]). An end-fade raise that ran
-    out during the gap is dropped, and another level then lands as on an unheld light the fade had put out.
+    out during the gap is dropped. After a restart or reconnect another level then lands as on an unheld light the
+    fade had put out.
     Returns whether the read is settled here: a hand was applied, or a ran-out raise was dropped."""
     lid = report.light_id
     vacant_since = volatile.restart_vacant.pop(lid, None)
@@ -308,8 +313,10 @@ def resolve_holds_after_gap(
     )
     on_holds = lid in volatile.pending_reconcile
     raised = state.overrides.get(lid)
-    if on_holds and raise_has_ended(raised, room, now, config):
+    if raise_has_ended(raised, room, now, config):
         del state.overrides[lid]
+        if not on_holds:
+            return False  # back from offline: not a hand (spec 7.5), and the brain puts the light back in line
         unchanged = level == 0 or matches_target(report, raised.level) or (ours and last.sent_time > raised.set_time)
         if unchanged:
             state.last_level_cmds.pop(lid, None)  # as when a hold expires: nothing is sent until the next hours
@@ -337,8 +344,7 @@ def resolve_holds_after_gap(
         return left_at is None or not matches_target(report, left_at)
 
     contradicted = [(store, ov) for store, ov in held if contradicts(store, ov)]
-    if level == 0:
-        mark_left_off(light, now, config, state)
+    mark_left_off(light, report, now, config, state)
     if not contradicted:
         return False
     # A restart into a room judged vacant clears its holds and fades it (night spec 4.3): nothing is recorded.

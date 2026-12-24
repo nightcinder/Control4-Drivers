@@ -1323,3 +1323,46 @@ def test_a_light_first_read_off_after_a_gap_and_set_back_behind_the_next_is_a_ha
     assert state.rooms[room_id].snapshot.overrides[LAMP] is hold and brain._save_marks() != marks
     read(60)
     assert state.rooms[room_id].snapshot.overrides.get(LAMP) is not hold
+
+
+def test_a_raise_that_ran_out_while_its_light_was_offline_is_no_hold(house_config):
+    """Spec 7.5: the return is not a hand, and the light falls back into line."""
+    house, _ = _raised(house_config)
+    real = house._report
+    house._report = lambda lid, lifx=False: replace(real(lid), level=None) if lid == LAMP else real(lid, lifx)
+    house.step(LightReportEvent(house._report(LAMP)))
+    house.run(_at(3, 10))
+    house._report = real
+    house.step(LightReportEvent(house._report(LAMP)))
+    house.wait(minutes=2)
+    assert _hold(house, LAMP) is None and house.levels[LAMP] == 0
+    house.run(_at(3, 18))
+    assert _hold(house, LAMP) is None and house.levels[LAMP] > 0
+
+
+def test_a_step_of_our_raise_fade_read_after_it_ran_out_is_not_a_hand(house_config):
+    """The brain went down during the raise fade: the lamp shows the last step it was sent."""
+    house, ended = _raised(house_config)
+    house.run(ended - timedelta(minutes=2))
+    step = house.brain.state.last_level_cmds[LAMP]
+    assert step.sent_time > house.brain.state.overrides[LAMP].set_time and 0 < house.levels[LAMP] < 89
+    _away_until(house, "restart", _at(3, 10), house.levels[LAMP])
+    assert _hold(house, LAMP) is None
+
+
+@pytest.mark.parametrize("ramping", [False, True], ids=["finished", "still_ramping"])
+def test_only_a_finished_fade_marks_a_light_as_left_off(house_config, ramping):
+    """A 0 that comes with ramp time left is the start of the fade, not the light off."""
+    case = _on_hold(house_config, "sensor")
+    house = case.house
+    shown = house.levels[TV]
+    house.brain.step(house.now, [case.presence(False)])
+    for _ in range(3600):
+        house.now += timedelta(seconds=1)
+        house.brain.step(house.now, [])
+        snapshot = house.brain.state.rooms["living_room"].snapshot
+        if snapshot is not None:
+            break
+    zero = LightReport(TV, 0, None, None, 40000 if ramping else 0, False, house.now)
+    house.brain.step(house.now, [LightReportEvent(zero)])
+    assert snapshot.levels[TV] == (shown if ramping else 0)
