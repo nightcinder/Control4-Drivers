@@ -16,7 +16,7 @@ from dls.brain import (
 from dls.curve import HOME_TZ, resolve_time_expr
 from dls.feedback import handle_light_report, queue_snapshot, reconcile_light
 from dls.override import snapshot_valid
-from dls.state import LastLevelCommand, LightReport, OverrideRecord, PersistedState, VacancySnapshot, VolatileState
+from dls.state import LastLevelCommand, LightReport, OverrideRecord, PersistedState, VacancySnapshot, VolatileState, load_state
 from tests.conftest import sensor_baseline
 
 LAMPS = (480, 478, 476)
@@ -1615,3 +1615,39 @@ def test_a_hand_level_room_judges_both_read_types_alike(house_config, how, level
         house.wait(minutes=2)
         seen.append((_hold(house, lid), house.levels[lid]))
     assert seen[0] == seen[1] and seen[0][0] != ("hand", 55) and seen[0][1] > 0, seen
+
+
+# -- the marks a later read is judged against are on disk at once ----------------------------------------------
+
+
+def _restart_saving(case: Case, path) -> None:
+    """A restart with a state file; one step, so only a changed mark can write it again within the next minute."""
+    house = case.house
+    saved = PersistedState.from_dict(house.brain.state.to_dict())
+    house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now, state_path=path)
+    house.step(PhoneEvent("p", True))
+
+
+def test_a_0_read_before_judgement_is_saved_at_once(house_config, tmp_path):
+    case, _ = _left_unfaded(house_config, "restart")
+    path = tmp_path / "state.json"
+    _restart_saving(case, path)
+    house = case.house
+    assert load_state(path).rooms["living_room"].snapshot.seen_off == []
+    house.wait(seconds=1)
+    house.levels[TV] = 0
+    house.step(SnapEvent(house._reports()))
+    assert load_state(path).rooms["living_room"].snapshot.seen_off == [TV]
+
+
+def test_a_0_that_ends_the_left_level_is_saved_at_once(house_config, tmp_path):
+    case, left = _walked_in_unread(house_config, "restart")
+    path = tmp_path / "state.json"
+    _restart_saving(case, path)
+    house = case.house
+    house.step(SnapEvent([replace(r, level=None) if r.light_id == TV else r for r in house._reports()]))
+    assert load_state(path).overrides[TV].left_at == left
+    house.wait(seconds=1)
+    house.levels[TV] = 0
+    house.step(LightReportEvent(house._report(TV)))
+    assert load_state(path).overrides[TV].left_at is None
