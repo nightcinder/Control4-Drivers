@@ -13,6 +13,7 @@ from dls.brain import (
     AutomationEvent, Brain, LightReportEvent, LinkDownEvent, PhoneAlarmEvent, PhoneEvent, SceneEvent, SensorEvent,
     SnapEvent,
 )
+from dls.config import SceneConfig
 from dls.curve import HOME_TZ, resolve_time_expr
 from dls.feedback import handle_light_report, queue_snapshot, reconcile_light
 from dls.override import snapshot_valid
@@ -1963,6 +1964,71 @@ def test_a_waiting_room_whose_sensors_stay_down_still_falls_back(house_config):
     assert house.brain.state.rooms["living_room"].fallback_since is not None
 
 
+@pytest.mark.parametrize("how", ["report", "snap"])
+def test_a_hand_in_a_waiting_room_turns_on_no_other_light(house_config, how):
+    """A room DLS had dark, a still person, a restart. A tap on one lamp is the same with the third lamp unread."""
+    seen = []
+    for unread in ((), (TV,)):
+        house = _living_evening(house_config)
+        house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
+        house.wait(minutes=60)
+        assert not any(house.levels[lid] for lid in LIVING)
+        _restart_with_unread(house, unread, present="bar_epp")
+        house.wait(seconds=30)
+        if how == "report":
+            house.hand(LEFT_LAMP, 40)
+        else:
+            house.levels[LEFT_LAMP] = 40  # the report was lost: the next periodic SNAP shows it
+        house.wait(minutes=3)
+        seen.append(({lid: house.levels[lid] for lid in LIVING}, _hold(house, LEFT_LAMP), _room(house, "living_room")))
+    assert seen[0] == seen[1] and seen[0][0] == {TV: 0, LEFT_LAMP: 40, RIGHT_LAMP: 0}, seen
+
+
+def test_a_first_read_and_a_tap_in_one_step_keep_the_first_read_light_on(house_config):
+    """The tap ends the wait, but the lamp read just before it was on: the room starts lit."""
+    house = _living_evening(house_config)
+    house.hand(LEFT_LAMP, 0)
+    house.hand(RIGHT_LAMP, 0)
+    left = house.levels[TV]
+    _restart_with_unread(house, (TV,), present="bar_epp")
+    house.wait(seconds=30)
+    house.unread.clear()
+    house.levels[LEFT_LAMP] = 40
+    house.step(LightReportEvent(house._report(TV)), LightReportEvent(house._report(LEFT_LAMP)))
+    house.wait(minutes=2)
+    assert house.levels[TV] >= left and house.levels[LEFT_LAMP] == 40 and house.levels[RIGHT_LAMP] == 0
+    assert _room(house, "living_room") == "people" and _hold(house, LEFT_LAMP) == ("hand", 40)
+
+
+def test_a_waiting_room_does_not_set_the_home_latch(house_config):
+    """The saved record still says `people`. With no phone home that must not count as someone there."""
+    seen = []
+    for unread in ((), (TV,)):
+        house = _living_evening(house_config)
+        for lid in LIVING:
+            house.levels[lid] = 0
+        house.step(PhoneEvent("p", False))
+        _restart_with_unread(house, unread, present="bar_epp")
+        house.step(PhoneEvent("p", False))
+        house.wait(minutes=20)
+        seen.append((house.brain.state.house.home, house.brain.state.house.presence_latch))
+    assert seen[0] == seen[1] == (False, False), seen
+
+
+def test_a_scene_pressed_in_a_waiting_room_is_sent(house_config):
+    scene = SceneConfig("Living", "Movie", ["living_room"], {LEFT_LAMP: 20, RIGHT_LAMP: 20})
+    config = replace(house_config, scenes={**house_config.scenes, "Living": {"Movie": scene}})
+    house = _living_evening(config)
+    for lid in LIVING:
+        house.levels[lid] = 0
+    _restart_with_unread(house, (TV,), present="bar_epp")
+    house.wait(seconds=30)
+    house.step(SceneEvent("Living", "Movie"))
+    house.wait(minutes=2)
+    assert house.levels[LEFT_LAMP] == house.levels[RIGHT_LAMP] == 20 and not _sent(house, TV)
+    assert _hold(house, LEFT_LAMP) == _hold(house, RIGHT_LAMP) == ("scene", 20)
+
+
 # -- an end-fade raise whose fade never reaches the lamp --------------------------------------------------------
 
 
@@ -2028,6 +2094,16 @@ def test_a_raise_that_ends_while_the_link_is_down_is_judged_at_the_reconnect(hou
     house.levels[LAMP] = 60
     house.step(SnapEvent(house._reports()))
     assert _hold(house, LAMP) == ("hand_outside_hours", 60)
+
+
+def test_a_lifx_hand_being_confirmed_as_a_raise_ends_is_not_dropped(house_config):
+    house, over = _raised_in_end_fade(house_config)
+    house.deaf.add(LAMP)
+    house.run(over - timedelta(seconds=10))
+    house.now, house.levels[LAMP] = over, 50
+    house.step(LightReportEvent(house._report(LAMP, lifx=True)))  # the first report, in the step where the raise ends
+    house.wait(seconds=30)
+    assert _hold(house, LAMP) == ("end_fade_raise", 50)
 
 
 def test_a_raise_that_stays_has_no_end(house_config):

@@ -454,6 +454,8 @@ An on-edge makes the room lit and the normal rules take over (the held light sta
 
 **On holds after a gap.** After a restart, a reconnect or Automation off and on, a saved non-scene on hold that the light no longer shows, and no command of ours explains, is replaced as by a hand (v8 9.3).
 
+**An end-fade raise with the brain up.** It ends when its fade back to off is over (`end_time` + `end_fade`), also when that fade never reached the lamp: no hold is left and nothing more is sent (v8 9.3).
+
 - If the room is in a lit period and the sensor returns inside the grace, hold and release continue from the new states.
 - If the room is in fallback mode, the return follows 4.4.
 

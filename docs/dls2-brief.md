@@ -1300,8 +1300,9 @@ level or off.
   hand, and the light falls back into line (night spec 7.5).
 - With the brain up and no gap open, a raise ends at that same time (`end_time`
   + `end_fade`) even if its fade never reached the lamp: no hold, no hand, and
-  nothing more is sent. A lamp that does not show the last command loses that
-  command too, so the next hours drive it from what it reads. A light unread
+  nothing more is sent, unconfirmed off retries included. A LIFX change still
+  being confirmed lands first. A lamp that does not show the last command loses
+  that command too, so the next hours drive it from what it reads. A light unread
   since a gap keeps the raise until it is read, for the rule above.
 - A sensor room that a restart judges `vacant` records nothing, as for an off
   override.
@@ -1313,7 +1314,8 @@ as lit from its last command. A sensor room with no light read on, and with a
 light unread, is not started while the result depends on that light: its
 sensors hold it (presence, or they cannot say) or its saved off delay is still
 running. While it waits, its saved record is left as it is, nothing is judged
-and DLS sends its lights nothing; a second restart waits the same way.
+and DLS sends its lights nothing; a second restart waits the same way. A waiting
+room does not set the house Home latch.
 
 - When the level arrives, it is judged by the tables above, as a readable first
   read is.
@@ -1321,8 +1323,12 @@ and DLS sends its lights nothing; a second restart waits the same way.
   rises (a walk-in), a wake session is open, nobody holds the room and no off
   delay runs, or the 3 min sensor grace is over. While the room is still held,
   the holds of an unread light are kept and judged when it is read.
-- A scene pressed during the wait stays held. Hand-off holds of a room whose
-  presence went during the wait end after the off delay, as in a dark room.
+- A hand or a scene also ends the wait: a light already read goes on, or a
+  scene that names the room is pressed. The room starts as read so far (dark),
+  and the change then lands as a live one: it does not make the room lit, so DLS
+  turns on no other light, and a pressed scene is sent.
+- A scene pressed during the wait while the link is down stays held. Hand-off
+  holds of a room whose presence went during the wait end after the off delay, as in a dark room.
 - A light that never becomes readable is sent nothing. A hand can still switch
   it. No alert names such a light. Only the actuator-reboot check reports unread
   levels (`DLS2 actuator levels did not stabilize after reboot`).
