@@ -2236,6 +2236,29 @@ def test_presence_leaving_a_waiting_room_with_automation_off_sends_nothing(house
     assert not _sent(house, *LIVING) and house.levels[LEFT_LAMP] == 40
 
 
+def test_a_scene_that_names_the_unread_light_leaves_no_lamp_on_in_an_empty_room(house_config):
+    scene = SceneConfig("Living", "Movie", ["living_room"], {lid: 20 for lid in LIVING})
+    config = replace(house_config, scenes={**house_config.scenes, "Living": {"Movie": scene}})
+    seen = []
+    for unread in ((), (TV,)):
+        house = _living_evening(config)
+        house.hand(LEFT_LAMP, 0)
+        house.hand(RIGHT_LAMP, 0)
+        _restart_with_unread(house, unread, present="bar_epp")
+        house.wait(seconds=30)
+        house.levels.update({lid: 20 for lid in LIVING})
+        house.step(SceneEvent("Living", "Movie"))
+        house.wait(seconds=30)
+        if unread:
+            _read(house, TV)
+        house.wait(minutes=2)
+        there = _living_result(house)
+        house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
+        house.wait(minutes=5)
+        seen.append((there, _living_result(house)))
+    assert seen[0] == seen[1] and not any(seen[0][1][0].values()), seen
+
+
 # -- an end-fade raise whose fade never reaches the lamp --------------------------------------------------------
 
 

@@ -1023,8 +1023,8 @@ class Brain:
             if light is None or light.room_id not in self.volatile.rooms_awaiting_lights:
                 continue
             report = self.volatile.latest_reports.get(light_id)
-            if report is None or not reported_target(report):
-                self._lit_in_wait(light_id)
+            if report is not None and reported_target(report) == 0:
+                self._lit_in_wait(light_id)  # an unread one counts when read: the scene holds the room's lights
 
     def _lit_in_wait(self, light_id: int) -> None:
         self.volatile.lit_in_wait.add(light_id)

@@ -1326,7 +1326,8 @@ room does not set the house Home latch.
   and judged when it is read.
 - A hand or a scene does not end the wait. It lands as a live one: the hand is
   recorded, a pressed scene is sent. A lamp it lit does not make the room lit,
-  so DLS turns on no other light. A lamp first read after the scene's window,
+  so DLS turns on no other light. An unread light that a scene names counts as
+  it then reads. A lamp first read after the scene's window,
   and by the time the room starts, gets the scene hold at the level it then
   shows.
 - Presence lost while the room waits starts its off delay, as in a started room,
