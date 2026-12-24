@@ -511,6 +511,9 @@ class VolatileState:
     pending_lifx_second: dict[int, PendingLifxReport] = field(default_factory=dict)
     automation_enabled: bool = False
     rooms_awaiting_sensor_reread: set[str] = field(default_factory=set)
+    # Sensor rooms not started because the result depends on a light not read yet (spec 9.3): since when, and whether
+    # the sensors held the room then. Not saved: the saved record stays as it is while a room waits.
+    rooms_awaiting_lights: dict[str, tuple[datetime, bool]] = field(default_factory=dict)
 
 
 def save_state(path: str | Path, state: PersistedState) -> None:

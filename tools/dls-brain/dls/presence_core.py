@@ -407,6 +407,11 @@ class PresenceCore:
                 return False
         return True
 
+    def rise_pending(self, room_id: str) -> bool:
+        """A sensor rose before the room started and still reports presence: the start turns it into an on-edge."""
+        room = self._rooms.get(room_id)
+        return bool(room and not room.started and room.pending_on is not None and self._present(room) is not None)
+
     def sensor_down(self, sensor: str) -> bool:
         return self._sensors[sensor].down
 

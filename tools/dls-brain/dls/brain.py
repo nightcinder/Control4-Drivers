@@ -25,19 +25,23 @@ from dls.feedback import (
     handle_light_report,
     handle_scene_event,
     adopt_lifx_timeouts,
+    cancel_pending,
     matches_kelvin,
     matches_target,
     note_light_on,
     note_seen_off,
     queue_snapshot,
+    raise_has_ended,
     reconcile_light,
     reported_target,
     within_periodic_fade,
 )
 from dls.model import away_lamp_active, desired, desired_cct
-from dls.occupancy import OccupancyEvent, OccupancyManager, OccupancyTransition
+from dls.occupancy import OccupancyEvent, OccupancyManager, OccupancyTransition, _is_hand_off
 from dls.override import clear_room_overrides, end_fade_window, night_glide_target, snapshot_valid
+from dls.presence_core import GRACE_S
 from dls.sender import (
+    CONFIRM_TIMEOUT,
     DRIFT_INTERVAL,
     Command,
     Sender,
@@ -706,7 +710,7 @@ class Brain:
         for rid in sorted(self.volatile.rooms_awaiting_sensor_reread):
             if self.occupancy.core.room_ready(rid):
                 self.volatile.rooms_awaiting_sensor_reread.discard(rid)
-        self._start_rooms(now)
+        self._start_rooms(now, commands)
         self.occupancy.tick(now)
 
         for lid, level in scene_commands:
@@ -757,6 +761,7 @@ class Brain:
         for rid in self.assumed_rooms:
             room = self.config.rooms[rid]
             self._reconcile_room(room, now, commands, effectively_home=new_eff)
+            self._end_run_out_raises(room, now)
             self._step_assumed_room(
                 room, now, local_now, current_levels, commands,
                 home_changed=home_entered or home_exited or old_eff != new_eff,
@@ -837,9 +842,62 @@ class Brain:
         if all(lt.id not in self._first_start_lights for lt in room.lights):
             self._first_start_rooms.discard(room.id)
 
-    def _start_rooms(self, now: datetime) -> None:
+    def _unread(self, light_id: int) -> bool:
+        report = self.volatile.latest_reports.get(light_id)
+        return report is None or report.level is None
+
+    def _has_unread(self, room: RoomConfig) -> bool:
+        return any(self._unread(lt.id) for lt in room.lights)
+
+    def _start_depends_on_unread(self, room: RoomConfig, now: datetime) -> bool:
+        """For a room with no read light on: whether it is lit, keeps its off delay and keeps its holds depends on a
+        light not read yet. A walk-in, a wake session or a room nobody holds any more does not wait for it."""
+        if not self._has_unread(room):
+            return False
+        core = self.occupancy.core
+        down = core.room_down_since(room.id)
+        if down is not None and now.timestamp() - down >= GRACE_S:
+            return False  # start first: the fallback follows in this step
+        if core.rise_pending(room.id) or self._wake_session(room, now, self.occupancy.effectively_home()):
+            return False
+        clearing = self._saved_clearing.get(room.id)
+        return core.holding(room.id) or (clearing is not None and now < clearing[0] + clearing[1])
+
+    def _start_dark_with_unread(
+        self, room: RoomConfig, now: datetime, waited: tuple[datetime, bool] | None, commands: list[Command],
+    ) -> None:
+        """Start a room with no read light on that waited for a light, or still has one unread."""
+        holding = self.occupancy.core.holding(room.id)
+        since, present = waited or (now, holding)
+        keep = {}
+        for lt in room.lights:
+            ov = self.state.overrides.get(lt.id)
+            if ov is not None and (
+                ov.set_time >= since  # a scene pressed during the wait
+                or (holding and self._unread(lt.id))  # someone may be there: judged when the light is read
+                or (present and not holding and _is_hand_off(ov))  # ends after the off delay
+            ):
+                keep[lt.id] = (ov, self.state.last_level_cmds.get(lt.id))
+        self.occupancy.start_room(room, False, now)
+        walked_in = self.occupancy.core.is_lit(room.id)
+        if walked_in:
+            # Settle the dark room first, so that the sensor rise is a walk-in into it.
+            self.occupancy._settle_holds(room)
+        for lid, (ov, last) in keep.items():
+            self.state.overrides[lid] = ov
+            if last is not None:
+                self.state.last_level_cmds[lid] = last
+            if not holding and _is_hand_off(ov):
+                self.volatile.kept_holds[room.id] = None
+        if walked_in:
+            rs = self.state.rooms[room.id]
+            rs.occupancy, rs.since, rs.walk_in_level = "vacant", now, None
+            self._reconcile_room(room, now, commands)  # its lights are read as off, not switched off under a person
+
+    def _start_rooms(self, now: datetime, commands: list[Command]) -> None:
         """Start each sensor room from the real light levels and sensor presence once its snapshot and sensors
-        have reported (spec 4.3). Nothing saved says a room is lit."""
+        have reported (spec 4.3). Nothing saved says a room is lit: an unread light is not lit, and a room whose
+        start depends on one waits (9.3)."""
         if not self._has_snapshot:
             return
         levels = self._current_levels()
@@ -847,11 +905,20 @@ class Brain:
             if rid in self._started_rooms or rid in self.volatile.rooms_awaiting_sensor_reread:
                 continue
             room = self.config.rooms[rid]
+            lights_on = any(levels.get(lt.id, 0) > 0 and not self._unread(lt.id) for lt in room.lights)
+            if not lights_on and self._start_depends_on_unread(room, now):
+                if rid not in self.volatile.rooms_awaiting_lights:
+                    LOGGER.info("%s start waits for an unread light", rid)
+                    self.volatile.rooms_awaiting_lights[rid] = (now, self.occupancy.core.holding(rid))
+                continue
+            waited = self.volatile.rooms_awaiting_lights.pop(rid, None)
             self._started_rooms.add(rid)
             self._wake_check_rooms.add(rid)
             self.state.rooms[rid].fallback_since = None  # a room starts in sensor mode; the core re-enters fallback
-            lights_on = any(levels.get(lt.id, 0) > 0 for lt in room.lights)
-            self.occupancy.start_room(room, lights_on, now, self._saved_clearing.get(rid))
+            if not lights_on and (waited or self._has_unread(room)):
+                self._start_dark_with_unread(room, now, waited, commands)
+            else:
+                self.occupancy.start_room(room, lights_on, now, self._saved_clearing.get(rid))
             if (
                 lights_on and not self.occupancy.core.is_lit(rid)
                 and self.state.rooms[rid].occupancy != "clearing"
@@ -893,6 +960,27 @@ class Brain:
                     commands, light, tgt.level, "return" if tgt.level > 0 else "vacancy", now,
                     ignore_dead_band=True,
                 )
+
+    def _end_run_out_raises(self, room: RoomConfig, now: datetime) -> None:
+        """An end-fade raise ends when its own fade back to off is over (spec 9.3), also when that fade never reached
+        the lamp: no hold, no hand, and nothing more is sent. Not while a gap is open or the light is unread since
+        one: that read judges the raise."""
+        if not self._has_snapshot or self._reconcile_next_snapshot:
+            return
+        for lt in room.lights:
+            ov = self.state.overrides.get(lt.id)
+            if not raise_has_ended(ov, room, now, self.config) or lt.id in self.volatile.pending_reconcile:
+                continue
+            last = self.state.last_level_cmds.get(lt.id)
+            report = self.volatile.latest_reports.get(lt.id)
+            shown = last is None or (report is not None and matches_target(report, last.target))
+            if not shown and now < last.fade_end + CONFIRM_TIMEOUT:
+                continue  # our last step may still be reported
+            del self.state.overrides[lt.id]
+            if not shown:
+                # As when a hold expires: the reading is not judged against a command the lamp never followed.
+                cancel_pending(lt.id, self.volatile)
+                del self.state.last_level_cmds[lt.id]
 
     def _lights_on(self, room: RoomConfig) -> bool:
         return any(self.sender.current_known_level(lt.id) > 0 for lt in room.lights)

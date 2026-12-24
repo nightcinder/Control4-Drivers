@@ -1298,15 +1298,39 @@ level or off.
   so a lamp may stay at the raised level until the next hours start.
   A light that only returns from offline loses such a raise too: it is not a
   hand, and the light falls back into line (night spec 7.5).
+- With the brain up and no gap open, a raise ends at that same time (`end_time`
+  + `end_fade`) even if its fade never reached the lamp: no hold, no hand, and
+  nothing more is sent. A lamp that does not show the last command loses that
+  command too, so the next hours drive it from what it reads. A light unread
+  since a gap keeps the raise until it is read, for the rule above.
 - A sensor room that a restart judges `vacant` records nothing, as for an off
   override.
 - A light that only returns from offline, with no restart or reconnect, keeps
   its on override (night spec 7.5).
 
-**Accepted limits of a `-` first read (decided; row
-440145eff9f581748353ec4a3478dd7c).** In these two cases a `-` first read does
-not give the same result as a readable one. They are not defects to fix under
-the rules above.
+**A room start and a light that reads `-`.** An unread light is never counted
+as lit from its last command. A sensor room with no light read on, and with a
+light unread, is not started while the result depends on that light: its
+sensors hold it (presence, or they cannot say) or its saved off delay is still
+running. While it waits, its saved record is left as it is, nothing is judged
+and DLS sends its lights nothing; a second restart waits the same way.
+
+- When the level arrives, it is judged by the tables above, as a readable first
+  read is.
+- The wait also ends, with the unread light counted as not lit, when a sensor
+  rises (a walk-in), a wake session is open, nobody holds the room and no off
+  delay runs, or the 3 min sensor grace is over. While the room is still held,
+  the holds of an unread light are kept and judged when it is read.
+- A scene pressed during the wait stays held. Hand-off holds of a room whose
+  presence went during the wait end after the off delay, as in a dark room.
+- A light that never becomes readable is sent nothing. A hand can still switch
+  it. No alert names such a light. Only the actuator-reboot check reports unread
+  levels (`DLS2 actuator levels did not stabilize after reboot`).
+
+**Accepted limit of a `-` first read (decided; row
+440145eff9f581748353ec4a3478dd7c).** In this case a `-` first read does not
+give the same result as a readable one. It is not a defect to fix under the
+rules above.
 
 1. A walk-in while the light still reads `-`. The hold is restored, the light
    cannot be commanded, and the walk-in is not replayed.
@@ -1317,10 +1341,6 @@ the rules above.
      walk-in, which then lights it.
    - Light dimmed in the gap, after a restart: it is recorded as a hand at that
      level. A readable first read in a room judged `vacant` records nothing.
-2. A restart, a `hand: level` room, the light switched off in the gap and
-   someone present. Room start counts an unread light as lit from its last
-   command, so the room starts as `people`. A readable first read leaves the
-   light off; a `-` first read turns it back on at the held level.
 
 A brain that restarts at 06:25 in the middle of the wake ramp finds light 337
 at the 5 it last commanded and continues to 6, 7, 8. Version 2 compared with
