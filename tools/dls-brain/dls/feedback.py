@@ -162,7 +162,10 @@ def handle_light_report(
         confirm_report(report, volatile)
         cancel_pending(lid, volatile)
         resolve_off_holds_after_gap(report, now, config, state, volatile)
-        volatile.pending_reconcile.discard(lid)
+        if lid in volatile.pending_reconcile:
+            # Unreadable at the reconcile: this is the first read since the restart or reconnect.
+            resolve_on_hold_after_gap(report, now, config, state, volatile)
+            volatile.pending_reconcile.discard(lid)
         volatile.returned_lights.add(lid)
         return
     colour_pending = volatile.pending_colour_confirms.get(lid)
@@ -301,6 +304,31 @@ def resolve_off_holds_after_gap(
     for store, ov in contradicted:
         if store.get(lid) is ov:
             del store[lid]
+
+
+def resolve_on_hold_after_gap(
+    report: LightReport, now: datetime, config: HouseConfig, state: PersistedState, volatile: VolatileState,
+) -> bool:
+    """The first level read after a restart or reconnect against the on hold of the light (spec 9.3). A level away
+    from the hold that no newer command of ours explains is a hand, applied as a live one. Scene holds stay (one may
+    never have been sent), and shadow changes nothing. Returns whether a hand was applied."""
+    lid = report.light_id
+    level = reported_target(report)
+    ov = state.overrides.get(lid)
+    if config.shadow or level is None or ov is None or ov.is_off or ov.kind == "scene":
+        return False
+    if level and matches_target(report, ov.level):
+        return False
+    last = state.last_level_cmds.get(lid)
+    if last is not None and last.sent_time > ov.set_time and (
+        matches_target(report, last.target) or within_periodic_fade(report, state)
+    ):
+        return False
+    light = config.lights_by_id[lid]
+    # A hold that ran out while the brain was down shapes nothing, as for an off hold.
+    expire_assumed_overrides(replace(config.rooms[light.room_id], lights=(light,)), now, config, state)
+    apply_hand_change(light, level, now, config, state, volatile, previous_level=ov.level, reconciled=False)
+    return True
 
 
 def confirm_report(report: LightReport, volatile: VolatileState) -> None:
@@ -451,7 +479,8 @@ def reconcile_light(
     if level is None:
         return False
     resolve_off_holds_after_gap(report, now, config, state, volatile)
-    if lid in state.overrides:
+    # A contradicted on hold ends the reconcile of this light, also when the hand leaves no hold behind.
+    if resolve_on_hold_after_gap(report, now, config, state, volatile) or lid in state.overrides:
         volatile.pending_reconcile.discard(lid)
         return False
     room = config.rooms[light.room_id]

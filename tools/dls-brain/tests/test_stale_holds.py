@@ -14,7 +14,7 @@ from dls.brain import (
     SnapEvent,
 )
 from dls.curve import HOME_TZ, resolve_time_expr
-from dls.feedback import handle_light_report
+from dls.feedback import handle_light_report, queue_snapshot, reconcile_light
 from dls.override import snapshot_valid
 from dls.state import LastLevelCommand, LightReport, OverrideRecord, PersistedState, VolatileState
 from tests.conftest import sensor_baseline
@@ -964,3 +964,159 @@ def test_a_load_moved_inside_the_scene_window_is_still_recorded(house_config, pe
     report = house._report(480)
     house.brain.step(house.now, [SnapEvent([report], reconcile=False) if periodic else LightReportEvent(report)])
     assert _hold(house, 480) == ("scene", 40)
+
+
+# -- an on hold read after a restart or reconnect -------------------------------------------------------------
+
+
+@LIFX
+@pytest.mark.parametrize("level", [30, 0], ids=["dimmed", "off"])
+def test_a_reconcile_read_that_leaves_an_on_hold_is_a_hand(house_config, level, lifx):
+    """Hand hold 80, last command 50 (older than the hold), and the light reads something else after a gap."""
+    state, volatile, hold, report = _held(house_config, "hand", 80, shown=80, lifx=lifx)
+    now = hold.set_time + timedelta(minutes=10)
+    queue_snapshot([LightReport(LAMP, level, level if lifx else None, None, None, lifx, now)], volatile, {LAMP})
+    reconcile_light(
+        house_config.lights_by_id[LAMP], now, house_config, state, volatile, first_start=False, occupancy_known=True,
+    )
+    report(level, 660)
+    ov = state.overrides[LAMP]
+    assert (ov.level, ov.is_off, ov.set_time) == (level, level == 0, now)
+    assert ov.kind == "hand"
+    assert not volatile.pending_reconcile
+
+
+def _on_hold(config, place: str) -> Case:
+    """A hand hold above the DLS level: on a light of a sensor room, or of an assumed room inside its hours."""
+    if place == "sensor":
+        house, _ = _living(config)
+        case = Case(house, TV, "bar_epp", present=True)
+    else:
+        house = House(config, _at(2, 15))
+        house.run(_at(2, 18))
+        case = Case(house, LAMP, None, present=False)
+    house.hand(case.lid, case.level + 20)
+    house.wait(minutes=2)
+    assert _hold(house, case.lid) == ("hand", case.level + 20)
+    return case
+
+
+PLACES = ("sensor", "assumed")
+
+
+@pytest.mark.parametrize("change", ["dimmed", "back_to_dls_level", "off"])
+@pytest.mark.parametrize("read", READS)
+@pytest.mark.parametrize("how", GAPS)
+@pytest.mark.parametrize("place", PLACES)
+def test_an_on_hold_changed_during_a_gap_takes_the_new_level(house_config, place, how, read, change):
+    case = _on_hold(house_config, place)
+    house, lid = case.house, case.lid
+    old = house.brain.state.overrides[lid]
+    level = {"dimmed": case.level - 10, "back_to_dls_level": case.level, "off": 0}[change]
+    assert level >= 0 and level != old.level
+    _gap(case, how, read, level)
+    house.wait(minutes=3)  # the 60 s SNAPs repeat the new level
+    ov = house.brain.state.overrides[lid]
+    assert (ov.level, ov.is_off) == (level, level == 0) and ov.set_time > old.set_time
+    assert ov.kind in ("hand", "end_fade_off") and house.levels[lid] == level
+    _gap(case, how, read, None)  # a second gap with no change keeps the new hold and its time
+    assert house.brain.state.overrides[lid].set_time == ov.set_time
+
+
+@pytest.mark.parametrize("read", READS)
+@pytest.mark.parametrize("how", GAPS)
+@pytest.mark.parametrize("place", PLACES)
+def test_an_unchanged_on_hold_survives_a_gap_with_its_time(house_config, place, how, read):
+    case = _on_hold(house_config, place)
+    old = case.house.brain.state.overrides[case.lid]
+    _gap(case, how, read, None)
+    assert case.house.brain.state.overrides[case.lid] == old
+
+
+@pytest.mark.parametrize("state_of_fade", ["arrived", "mid_fade"])
+@pytest.mark.parametrize("how", GAPS)
+def test_a_level_our_newer_command_explains_keeps_the_on_hold(house_config, how, state_of_fade):
+    case = _on_hold(house_config, "assumed")
+    house = case.house
+    old = house.brain.state.overrides[LAMP]
+    fade = timedelta(minutes=10)
+    house.brain.state.last_level_cmds[LAMP] = LastLevelCommand(
+        start_level=old.level, target=old.level - 30, sent_time=house.now,
+        fade_end=house.now + (fade if state_of_fade == "mid_fade" else timedelta(0)), transition_type="drift",
+    )
+    _gap(case, how, "read", old.level - (15 if state_of_fade == "mid_fade" else 30))
+    assert house.brain.state.overrides[LAMP] == old
+
+
+@pytest.mark.parametrize("how", GAPS)
+def test_a_hold_in_shadow_is_not_touched_by_a_gap(house_config, how):
+    case = _on_hold(house_config, "assumed")
+    house = case.house
+    house.brain.config = replace(house.brain.config, shadow=True)
+    if how != "restart":
+        house.brain = Brain(house.brain.config, state=PersistedState.from_dict(house.brain.state.to_dict()))
+        house.step(SnapEvent(house._reports()))
+    old = house.brain.state.overrides[LAMP]
+    _gap(case, how, "read", 30)
+    assert house.brain.state.overrides.get(LAMP) == old
+
+
+def test_a_light_back_from_offline_with_no_gap_keeps_its_on_hold(house_config):
+    """Spec 7.5: the return report is not a hand."""
+    case = _on_hold(house_config, "assumed")
+    house = case.house
+    old = house.brain.state.overrides[LAMP]
+    house.step(LightReportEvent(replace(house._report(LAMP), level=None)))
+    house.wait(seconds=20)
+    house.levels[LAMP] = 100
+    house.step(LightReportEvent(house._report(LAMP)))
+    assert house.brain.state.overrides[LAMP] == old
+
+
+@pytest.mark.parametrize("level", [1, 0], ids=["below_the_line", "off"])
+def test_an_on_hold_that_ran_out_while_the_brain_was_down_lands_as_a_tap_now(house_config, level):
+    """Down from before hours end to inside the end fade: a dim below the fade line rejoins the fade and leaves no
+    hold (the reconcile must not then park the light); an off holds it off to the next hours."""
+    house = House(house_config, _at(2, 21))
+    house.run(_at(2, 23, 20))
+    house.hand(LAMP, 90)
+    house.now = _at(2, 23, 40)
+    saved = PersistedState.from_dict(house.brain.state.to_dict())
+    house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+    house.levels[LAMP] = level
+    house.step(
+        PhoneEvent("p", True), *sensor_baseline("bar_epp"), *sensor_baseline("bedroom_epp"),
+        *sensor_baseline("laundry_ep1"), SnapEvent(house._reports()),
+    )
+    assert _hold(house, LAMP) == (None if level else ("end_fade_off", 0))
+    assert LAMP not in house.brain.volatile.unadopted_lights and not house.brain.volatile.pending_reconcile
+
+
+@pytest.mark.parametrize("lost", [False, True], ids=["arrived", "last_step_lost"])
+@pytest.mark.parametrize("how", GAPS)
+def test_a_night_glided_on_hold_survives_a_gap(house_config, how, lost):
+    """The light reads far below the hold because our own glide took it there."""
+    house = House(house_config, _at(2, 18))
+    house.step(AutomationEvent(True), SensorEvent("bar_epp", occupancy=True, pir=True))
+    house.run(_at(2, 23, 20))
+    house.hand(TV, 90)
+    house.run(_at(2, 23, 50))
+    old = house.brain.state.overrides[TV]
+    assert house.levels[TV] < 60
+    if lost:
+        house.levels[TV] = int(house.brain.state.last_level_cmds[TV].start_level)
+    _gap(Case(house, TV, "bar_epp", present=True), how, "read", None)
+    ov = house.brain.state.overrides[TV]
+    assert (ov.level, ov.set_time) == (90, old.set_time)
+
+
+@pytest.mark.parametrize("kind", ["hand", "wake_hand", "hand_outside_hours", "end_fade_raise", "scene"])
+def test_every_on_hold_kind_but_a_scene_is_replaced_by_a_changed_level(house_config, kind):
+    state, volatile, hold, _ = _held(house_config, kind, 80, shown=80, lifx=False)
+    now = hold.set_time + timedelta(minutes=10)
+    queue_snapshot([LightReport(LAMP, 30, None, None, None, False, now)], volatile, {LAMP})
+    reconcile_light(
+        house_config.lights_by_id[LAMP], now, house_config, state, volatile, first_start=False, occupancy_known=True,
+    )
+    ov = state.overrides[LAMP]
+    assert ov is hold if kind == "scene" else (ov.level, ov.set_time) == (30, now)

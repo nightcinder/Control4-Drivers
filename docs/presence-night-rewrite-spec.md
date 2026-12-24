@@ -438,6 +438,8 @@ At every start of DLS 2:
 
 **Reconnect.** Every connect, reconnect or `on_up` starts a fresh baseline for that sensor. The first value of each entity after the connect is a baseline, whatever order the transport delivers `on_up`, the entity list and the first states. A link-up event is published before any state of that connection on every path (adapter, runtime replay). This closes the Neon MAJOR where an `on_up` without an entity list compared an initial `True` with the old `False` (8.2).
 
+**On holds after a gap.** After a restart, a reconnect or Automation off and on, a saved non-scene on hold that the light no longer shows, and no command of ours explains, is replaced as by a hand (v8 9.3).
+
 - If the room is in a lit period and the sensor returns inside the grace, hold and release continue from the new states.
 - If the room is in fallback mode, the return follows 4.4.
 

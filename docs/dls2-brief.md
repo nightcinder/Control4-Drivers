@@ -1231,6 +1231,7 @@ for the visit (section 6).
 | Light | Then |
 |---|---|
 | has a saved off override (not a scene override) and the light reads on | The off-override rule below applies. |
+| has a saved on override (not a scene override) and the light reads another level or off | The on-override rule below applies. |
 | has any other saved override | Nothing. The override stands as saved, whatever the light reports. |
 | reports `-` | Nothing until a real level arrives; then this table applies. |
 | no saved command for this light, in any room type (after a restart; for a first start see above) | Leave it alone and create no override; until it is adopted the brain sends it nothing. The brain adopts it at the room's next vacancy (sensor room: it fades off with the room) or at the next hours end (assumed room: it fades with the hours end). |
@@ -1260,6 +1261,22 @@ its power returns stays on.
 - A sensor room that a restart judges `vacant` follows the night spec 4.3
   instead: the holds are cleared, the light fades off, nothing is recorded.
 - Shadow mode changes nothing this way: its commands are never sent.
+
+**An on override and a light read elsewhere.** After a restart, a reconnect or
+Automation off and on, the first level read from a light with a non-scene on
+override is a hand when it differs from the override (another level, or off)
+and no command of ours explains it. It is applied as a live hand, so the room's
+rules of section 6 decide what stays: normally a new hand override at that
+level or off.
+
+- A command of ours explains the level only when it is newer than the override
+  and the light reads its target within tolerance, or a value between start and
+  target while its fade runs. Night-glide and fade steps are such commands.
+- The override stays, with its set time, when the light reads the override's
+  level or the level is explained. Scene overrides and shadow are unchanged.
+- A hold that ran out while the brain was down is no hold at that moment.
+- A light that only returns from offline, with no restart or reconnect, keeps
+  its on override (night spec 7.5).
 
 A brain that restarts at 06:25 in the middle of the wake ramp finds light 337
 at the 5 it last commanded and continues to 6, 7, 8. Version 2 compared with
