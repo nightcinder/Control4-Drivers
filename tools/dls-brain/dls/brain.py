@@ -1067,7 +1067,11 @@ class Brain:
                     assert rs.snapshot is not None
                     for lid, saved in rs.snapshot.overrides.items():
                         held = self.state.overrides.setdefault(lid, saved)  # a hand since the room emptied is newer
-                        if held is saved and lid in self.volatile.pending_reconcile:
+                        # Not read yet: its SNAP waits to be judged, or a link drop or Automation off is still open.
+                        if held is saved and (
+                            lid in self.volatile.pending_reconcile or self._reconcile_next_snapshot
+                            or not (self.config.shadow or self.volatile.automation_enabled)
+                        ):
                             saved.left_at = 0 if lid in rs.snapshot.seen_off else rs.snapshot.levels.get(lid)
                 rs.snapshot = None
                 walk_in_factor, _, _ = self.daylight.factor(room.id, now, walk_in=True)

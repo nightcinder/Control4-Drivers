@@ -1153,13 +1153,19 @@ def test_a_dim_during_a_gap_replaces_the_on_hold_kept_for_a_return(house_config,
         assert (ov.level, house.levels[TV]) == (30, 30)
 
 
-@pytest.mark.parametrize("how", GAPS)
-def test_an_untouched_light_keeps_the_on_hold_kept_for_a_return(house_config, how):
+@pytest.mark.parametrize(
+    "how, walk_in",
+    # No `before` for a restart: someone present as the brain starts is no walk-in.
+    [(how, "after") for how in GAPS] + [("link_drop", "before"), ("automation", "before")],
+)
+def test_an_untouched_light_keeps_the_on_hold_kept_for_a_return(house_config, how, walk_in):
     case = _left_on_hold(house_config)
     house = case.house
     old = deepcopy(house.brain.state.rooms["living_room"].snapshot.overrides[TV])
-    _gap(case, how, "read", None, walk_in="after")
-    assert _hold(house, TV) == ("hand", old.level) and house.levels[TV] == old.level
+    _gap(case, how, "read", None, walk_in=walk_in)
+    assert _hold(house, TV) == ("hand", old.level)
+    # A walk-in while the link or Automation is off cannot command the light, and is not replayed.
+    assert house.levels[TV] == (0 if walk_in == "before" else old.level)
 
 
 def test_a_light_still_where_the_room_left_it_is_not_a_hand(house_config):
@@ -1520,6 +1526,26 @@ def test_a_walk_in_before_an_unreadable_light_is_read_keeps_the_hold(house_confi
     assert _hold(house, TV) == ("hand", left + 20)
 
 
+@pytest.mark.parametrize("read", READS)
+@pytest.mark.parametrize("how", ["link_drop", "automation", "on_again_before_the_snap"])
+def test_a_walk_in_before_the_reconcile_snap_keeps_the_hold(house_config, how, read):
+    """The light was left below its hold (a night glide) and nobody touched it."""
+    case, left = _left_unfaded(house_config, "link_drop" if how == "link_drop" else "automation")
+    house = case.house
+    house.brain.state.rooms["living_room"].snapshot.overrides[TV].level = left + 20
+    if how == "on_again_before_the_snap":
+        house.brain.step(house.now, [AutomationEvent(True)])
+    house.brain.step(house.now, [case.presence(True)])  # any walk-in SET is lost
+    house.now += timedelta(seconds=30)  # and its fade is over, so it explains no level
+    reports = house._reports()
+    if read == "unreadable_then_read":
+        reports = [replace(r, level=None) if r.light_id == TV else r for r in reports]
+    house.step(AutomationEvent(True), SnapEvent(reports))
+    house.step(LightReportEvent(house._report(TV)))
+    house.wait(minutes=3)
+    assert _hold(house, TV) == ("hand", left + 20)
+
+
 def test_a_snapshot_saved_without_seen_off_still_loads(house_config):
     case, _ = _left_unfaded(house_config, "link_drop")
     raw = case.house.brain.state.to_dict()
@@ -1594,6 +1620,17 @@ def test_a_light_that_never_becomes_readable_keeps_its_hold_and_gets_nothing(hou
     house = case.house
     house.wait(minutes=20)
     assert _hold(house, TV) == ("hand", left + 20) and house.levels[TV] == left
+
+
+@pytest.mark.parametrize("how", GAPS)
+def test_the_left_level_is_forgotten_once_the_light_is_read(house_config, how):
+    """It reads the hold's level. Set back to the left-at level behind a second gap, that is a hand."""
+    case, left = _walked_in_unread(house_config, how)
+    house = case.house
+    house.levels[TV] = left + 20
+    house.step(LightReportEvent(house._report(TV)))
+    _gap(case, how, "read", left)
+    assert _hold(house, TV) == ("hand", left)
 
 
 @pytest.mark.parametrize("level", [30, 0], ids=["dimmed", "off"])
