@@ -1317,8 +1317,8 @@ running. While it waits, its saved record is left as it is, nothing is judged
 and DLS sends its lights nothing; a second restart waits the same way. A waiting
 room does not set the house Home latch.
 
-- When the level arrives, it is judged by the tables above, as a readable first
-  read is.
+- When the level arrives while the room waits, it is judged by the tables above,
+  as a readable first read is.
 - The wait also ends, with the unread light counted as not lit, when a sensor
   rises (a walk-in), a wake session is open, nobody holds the room and no off
   delay runs, or the 3 min sensor grace is over. While the room is still held,
@@ -1328,7 +1328,8 @@ room does not set the house Home latch.
   and the change then lands as a live one: it does not make the room lit, so DLS
   turns on no other light, and a pressed scene is sent.
 - A scene pressed during the wait while the link is down stays held. Hand-off
-  holds of a room whose presence went during the wait end after the off delay, as in a dark room.
+  holds of a room whose presence went during the wait end after the off delay,
+  as in a dark room.
 - A light that never becomes readable is sent nothing. A hand can still switch
   it. No alert names such a light. Only the actuator-reboot check reports unread
   levels (`DLS2 actuator levels did not stabilize after reboot`).
@@ -1347,6 +1348,14 @@ rules above.
      walk-in, which then lights it.
    - Light dimmed in the gap, after a restart: it is recorded as a hand at that
      level. A readable first read in a room judged `vacant` records nothing.
+
+**Two other cases still differ (open, not decided).**
+
+- A room that another, read light starts as lit does not wait. A light read
+  after that is put back in line (night spec 7.5), so one switched off in the
+  gap comes on again, where a readable first read records a hand off.
+- At the return from fallback, a light still unread counts from its last
+  command.
 
 A brain that restarts at 06:25 in the middle of the wake ramp finds light 337
 at the 5 it last commanded and continues to 6, 7, 8. Version 2 compared with
