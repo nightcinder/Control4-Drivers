@@ -132,7 +132,7 @@ class VacancySnapshot:
     """Section 5 row 5: Vacancy snapshot per room (life: vacancy fade + 120 s)."""
 
     time: datetime
-    levels: dict[int, int]
+    levels: dict[int, int]  # what each light was left at; 0 once it has reported off
     overrides: dict[int, OverrideRecord]
     curve_level: int
 

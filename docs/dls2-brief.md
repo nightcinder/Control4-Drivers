@@ -1277,7 +1277,11 @@ level or off.
 - A hold that ran out while the brain was down is no hold at that moment.
 - The rule also covers the copy in the vacancy snapshot inside its grace, so a
   return does not bring the old level back. That copy also stays when the light
-  still shows the level the room was left at.
+  still shows the level the room was left at and has not reported off since.
+- An end-fade raise whose fade back to off is over (`end_time` + `end_fade`) has
+  run out. Another level lands as a tap on an unheld light the fade had put out.
+  The raise's own level, off, or a level our newer command explains leaves no
+  hold and no hand, and nothing is sent.
 - A sensor room that a restart judges `vacant` records nothing, as for an off
   override.
 - A light that only returns from offline, with no restart or reconnect, keeps

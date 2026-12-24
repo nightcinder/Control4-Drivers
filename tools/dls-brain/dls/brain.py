@@ -343,7 +343,8 @@ class Brain:
         rooms = tuple(
             (rid, rs.occupancy, rs.since, rs.clearing_delay, rs.fallback_since, rs.wake_session_day,
              rs.wake_ended_day, rs.wake_early_end_start, rs.wake_drove, tuple(rs.wake_cleared_holds),
-             tuple(rs.snapshot.overrides) if rs.snapshot is not None else ())
+             tuple(rs.snapshot.overrides) if rs.snapshot is not None else (),
+             tuple(rs.snapshot.levels.items()) if rs.snapshot is not None else ())
             for rid, rs in sorted(self.state.rooms.items())
         )
         holds = tuple(sorted((lid, ov.kind, ov.set_time, ov.level) for lid, ov in self.state.overrides.items()))
