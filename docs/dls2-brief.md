@@ -1127,6 +1127,9 @@ On `LinkDown` the core:
 Inputs (sensors, phones, the robot) and timers, the night gate included, run
 on unchanged while the link is down. The next session begins as every session
 does: `AUTH`, the actuator's `A` line, `WATCH`, then the reconcile `SNAP`.
+`L` lines read before that `SNAP` is sent (`WATCH` feedback ahead of a
+`WATCH+` or `CWATCH` answer) are not passed to the core: the `SNAP` repeats
+every light. Their numbers still count for the gap rule.
 
 **Command answers: `Ack`** (v7, M5). The link passes every `OK <seq>` and
 `ERR <seq> <reason>` to the core as `Ack(seq, ok, reason)`. An answer for a
@@ -1159,8 +1162,12 @@ new glide baseline (section 6).
   elsewhere since that command, and the report shows it moving back (tap off,
   then tap on at the same level): that is a hand. A late report of our own
   command is therefore still ours.
-  A light held off that reports off again (the periodic `SNAP`) is not a new
-  hand. Any other report is a
+  A repeat of the light's previous report while it is held (the periodic `SNAP`)
+  is not a new hand, whatever level it shows: it does not renew or re-kind the
+  hold, so a lost Off or Max command keeps its hold, pending confirm and alert.
+  After a restart or reconnect 9.3 decides. A first report outside it (of a
+  light with no report yet) is skipped only when it agrees with the hold's
+  on/off and level. Any other report is a
   hand, at once, on that single report. (Version 2 waited for a second report,
   which on Lutron could take up to 60 s.) **A periodic `SNAP` during our own
   fade** reads the load's present level mid-ramp, which is neither the old
@@ -1182,7 +1189,8 @@ new glide baseline (section 6).
 - A report with level `-` is neither ours nor a hand (9.1).
 - **Scenes and report order.** Reports for a room that arrive within 5 s
   after its `S` line belong to the scene (the Lutron keypad moves its own
-  loads). Reports can also arrive before the `S` line. When the `S` line
+  loads). A periodic `SNAP` that repeats the light's previous report is not
+  one of them. Reports can also arrive before the `S` line. When the `S` line
   arrives, any hand overrides created in that room in the 5 s before it are
   re-labelled as scene overrides, with the scene's time as their set time.
 - A colour command is confirmed by a report whose kelvin is within 50 K of it.

@@ -4,8 +4,10 @@ from secrets import token_urlsafe
 
 import pytest
 
-from dls.brain import AckEvent, AutomationEvent, LinkDownEvent, RangeEvent, SceneEvent, SnapEvent
+from dls.brain import AckEvent, AutomationEvent, Brain, LinkDownEvent, RangeEvent, SceneEvent, SnapEvent
+from dls.curve import HOME_TZ
 from dls.sender import Command
+from dls.state import LightReport, PersistedState
 from dls2rt.link import ActuatorLink, ActuatorMonitor, LinkTimings, UNSTABLE_LEVELS, parse_line, watch_lines
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -271,3 +273,55 @@ def test_pong_recovers_a_missed_automation_change_then_times_out():
         assert any("PONG timeout" in line for line in logs)
 
     asyncio.run(run())
+
+
+def test_watch_feedback_after_a_restart_with_curtains_keeps_a_lost_scene_off(house_config):
+    """CWATCH is answered after the WATCH feedback, so those L lines are read before the reconcile SNAP is sent."""
+    at = datetime(2026, 12, 2, 18, tzinfo=HOME_TZ)
+    lamp = 480
+    before = Brain(house_config)
+    before.step(at, [SnapEvent([LightReport(lamp, 50, None, None, None, False, at)])])
+    before.step(at, [SceneEvent("Downstairs", "Off")])  # never sent: the lamp stays at 50
+    assert (before.state.overrides[lamp].kind, before.state.overrides[lamp].level) == ("scene", 0)
+
+    async def run():
+        events, published = [], asyncio.Event()
+
+        def on_event(event):
+            events.append(event)
+            if isinstance(event, SnapEvent):
+                published.set()
+
+        async def peer(reader, writer):
+            try:
+                async for raw in reader:
+                    line = raw.decode().strip()
+                    if line.startswith("AUTH "):
+                        writer.write(b"OK version boot\nA on\n")
+                    elif line == "PING":
+                        writer.write(b"C on\nPONG on\n")
+                    elif line.startswith("WATCH "):
+                        writer.write(f"OK\nL 1 {lamp} 50 - - -\n".encode())
+                    elif line.startswith("CWATCH "):
+                        writer.write(b"OK\n")
+                    elif line == "SNAP":
+                        writer.write(f"L 2 {lamp} 50 - - -\nEND\n".encode())
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        async with await asyncio.start_server(peer, "127.0.0.1", 0) as server:
+            link = ActuatorLink("127.0.0.1", server.sockets[0].getsockname()[1], token_urlsafe(8),
+                                on_event=on_event, shadow=False, watch_ids=[lamp], curtain_ids={900: "blind"})
+            task = asyncio.create_task(link.run())
+            try:
+                await asyncio.wait_for(published.wait(), 2)
+            finally:
+                await link.stop()
+                await asyncio.gather(task, return_exceptions=True)
+        return events
+
+    after = Brain(house_config, PersistedState.from_dict(before.state.to_dict()))
+    after.step(at, asyncio.run(run()))
+    hold = after.state.overrides[lamp]
+    assert (hold.kind, hold.level) == ("scene", 0)

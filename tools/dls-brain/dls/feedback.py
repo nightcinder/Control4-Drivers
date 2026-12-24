@@ -172,6 +172,9 @@ def handle_light_report(
 
     scene = active_scene(light, now, volatile)
     if scene is not None:
+        # A periodic SNAP repeating the previous report is no keypad move: a lost scene command keeps its hold.
+        if periodic and previous is not None and reported_target(previous) == level:
+            return
         last = state.last_level_cmds.get(lid)
         if last is None or not matches_target(report, last.target):
             cancel_pending(lid, volatile)
@@ -206,9 +209,17 @@ def handle_light_report(
         volatile.pending_lifx_second.pop(lid, None)
         return
 
-    # A light already held off reports off again (the 60 s SNAP): not a new hand, so the hold keeps its times.
+    # A repeat of the previous report (the 60 s SNAP of a held light) is not a new hand, whatever level it shows, so
+    # the hold keeps its times and kind. Without a previous report, the hold must also agree with the light
+    # (on/off and level). The second report of a LIFX change repeats the first, and is a hand.
     ov = state.overrides.get(lid)
-    if level == 0 and ov is not None and ov.is_off and previous is not None and reported_target(previous) == 0:
+    pending = volatile.pending_lifx_second.get(lid)
+    repeat = previous is not None and reported_target(previous) == level
+    agrees = previous is None and ov is not None and ov.is_off == (level == 0) and matches_target(report, ov.level)
+    if (
+        ov is not None and (repeat or agrees)
+        and (pending is None or pending.target != level)
+    ):
         volatile.pending_lifx_second.pop(lid, None)
         return
 
