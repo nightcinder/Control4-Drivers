@@ -897,8 +897,7 @@ def test_a_report_of_1_does_not_count_as_repeating_an_off_hold(house_config):
 def test_periodic_repeats_after_a_lost_command_keep_the_hold(house_config, held, lost, lifx):
     """A scene Off (or Max from off) was never sent, so the lamp keeps reporting its old level. The repeats are
     not hands: the hold keeps its set_time and kind, and no hand override replaces it."""
-    config = _with_short_hold(house_config)
-    state, volatile, hold, report = _held(config, "scene", held, shown=lost, lifx=lifx, target=80)
+    state, volatile, hold, report = _held(house_config, "scene", held, shown=lost, lifx=lifx, target=80)
     before = deepcopy(hold)
     for minute in range(1, 11):
         report(lost, 60 * minute)
@@ -929,11 +928,39 @@ def test_a_lutron_move_back_to_the_level_of_the_hold_still_records(house_config)
 @LIFX
 def test_a_repeat_at_a_glided_level_does_not_renew_or_re_kind_a_scene_hold(house_config, lifx):
     """A scene hold at 90 glided to 86 while DLS last sent 80 and the lamp ignores it (80 is out of a LIFX tolerance
-    of 86): the 60 s repeats at 86 are no hand, so the hold keeps its set_time and kind past its hold time."""
-    config = _with_short_hold(house_config)
-    state, volatile, hold, report = _held(config, "scene", 90, shown=86, lifx=lifx, target=80)
+    of 86): the 60 s repeats at 86 are no hand, so the hold keeps its set_time and kind."""
+    state, volatile, hold, report = _held(house_config, "scene", 90, shown=86, lifx=lifx, target=80)
     before = deepcopy(hold)
     for minute in range(1, 11):
         report(86, 60 * minute)
     assert state.overrides[LAMP] is hold and hold == before
     assert LAMP not in volatile.pending_lifx_second
+
+
+def _lose_downstairs_off(house: House) -> None:
+    """The Off scene is held, but none of its SETs reaches a lamp."""
+    house.brain.step(house.now, [SceneEvent("Downstairs", "Off")])
+
+
+def test_a_snap_inside_the_scene_window_keeps_a_lost_scene_off(house_config):
+    house = House(house_config, _at(2, 15))
+    house.run(_at(2, 18))
+    _lose_downstairs_off(house)
+    for second in range(1, 61):  # past the fade and inside the window at 3 s; the retries are lost as well
+        house.now += timedelta(seconds=1)
+        house.brain.step(house.now, [SnapEvent(house._reports(), reconcile=False)] if second == 3 else [])
+    for lid in (480, 476):
+        assert _hold(house, lid) == ("scene", 0)
+        assert lid in house.brain.volatile.not_responding
+
+
+@pytest.mark.parametrize("periodic", [False, True], ids=["live", "snap"])
+def test_a_load_moved_inside_the_scene_window_is_still_recorded(house_config, periodic):
+    house = House(house_config, _at(2, 15))
+    house.run(_at(2, 18))
+    _lose_downstairs_off(house)
+    house.now += timedelta(seconds=3)
+    house.levels[480] = 40
+    report = house._report(480)
+    house.brain.step(house.now, [SnapEvent([report], reconcile=False) if periodic else LightReportEvent(report)])
+    assert _hold(house, 480) == ("scene", 40)

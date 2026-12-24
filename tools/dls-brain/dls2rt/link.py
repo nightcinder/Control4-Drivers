@@ -417,6 +417,10 @@ class ActuatorMonitor:
                 return
             self._commands_refused = False
             self._automation_event(event.enabled, explicit=explicit)
+        elif self.state == "watching" and isinstance(event, LightReportEvent):
+            # WATCH feedback read ahead of a later answer (WATCH+, CWATCH). The reconcile SNAP repeats every light,
+            # and 9.3 decides on it: none of these is a live report.
+            pass
         elif self._snapshot is not None and isinstance(event, LightReportEvent):
             # WATCH feedback has no end marker. The subsequent SNAP provides
             # the last report per light before END.
