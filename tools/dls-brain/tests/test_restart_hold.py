@@ -1340,6 +1340,45 @@ def test_a_light_switched_off_in_a_link_drop_over_an_on_hold_is_a_switch_off_of_
     _alarm_moves_and_it_stays_off(house, hold)
 
 
+def _in_a_sensor_wake(config, at: datetime, *, bedtime_off: bool = False) -> House:
+    """The sleeper is in bed for a 06:45 alarm (ramp from 06:15)."""
+    house = House(config, _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    house.wait(minutes=5)
+    if bedtime_off:
+        house.hand(BED, 0)
+    house.step(PhoneAlarmEvent(_at(3, 6, 45), _CLOCK, house.now))
+    house.run(at)
+    return house
+
+
+@_HOW
+def test_a_ramp_switched_off_unheard_in_a_gap_stays_off(house_config, how):
+    """No hold exists yet: the first read after the gap is the switch-off. A link drop records the hold at that read,
+    a restart at a later periodic read; the ramp lights nothing in between."""
+    house = _in_a_sensor_wake(house_config, _at(3, 6, 25))
+    assert house.levels[BED] > 0 and BED not in house.brain.state.overrides
+    _wake_gap(house, how, 0)
+    assert house.levels[BED] == 0
+    house.wait(minutes=2)
+    assert house.levels[BED] == 0
+    hold = house.brain.state.overrides[BED]
+    assert hold.is_off and hold.kind == "wake_hand"
+    _alarm_moves_and_it_stays_off(house, hold)
+
+
+@pytest.mark.parametrize(
+    "at,bedtime_off", [(_at(3, 6, 25), False), (_at(3, 6, 25), True), (_at(3, 6, 10), True)],
+    ids=["mid_ramp", "mid_ramp_after_a_bedtime_off", "before_the_ramp_after_a_bedtime_off"],
+)
+@_HOW
+def test_a_gap_with_nobody_touching_the_light_leaves_the_wake_running(house_config, how, at, bedtime_off):
+    house = _in_a_sensor_wake(house_config, at, bedtime_off=bedtime_off)
+    _wake_gap(house, how)
+    house.run(_at(3, 6, 45))
+    assert house.levels[BED] > 0 and BED not in house.brain.state.overrides
+
+
 @pytest.mark.parametrize("by", ["hand", "scene"])
 def test_a_walk_in_before_the_light_is_read_gives_back_the_wake_switch_off_and_its_mark(house_config, by):
     make = _off_in_a_sensor_wake if by == "hand" else _scene_off_in_a_sensor_wake
@@ -1361,5 +1400,6 @@ def test_a_walk_in_before_the_light_is_read_gives_back_the_wake_switch_off_and_i
     house.step(SensorEvent(EPP, occupancy=True, pir=True))
     house.step(AutomationEvent(True), SnapEvent(house._reports()))
     house.wait(seconds=40)
+    assert house.brain.state.overrides[BED] == hold  # read now, so no left-at level stays on it
     house.run(_at(3, 7, 20))
     _assert_still_off(house, hold)
