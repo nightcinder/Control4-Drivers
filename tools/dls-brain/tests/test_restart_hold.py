@@ -21,7 +21,7 @@ from dls.brain import (
 )
 from dls.state import PersistedState
 from tests.conftest import sensor_baseline, sensor_link
-from tests.test_stale_holds import House, _at
+from tests.test_stale_holds import LIVING, House, _at
 
 BED, TV = 337, 331
 EPP = "bedroom_epp"
@@ -629,3 +629,286 @@ def test_a_switch_off_during_a_wake_in_fallback_stays_through_an_away_and_back(h
     house.wait(minutes=1)
     assert _room(house).occupancy == "wake"
     assert house.levels[BED] == 0 and house.brain.state.overrides[BED].is_off
+
+
+# -- a switch-off made since today's wake ramp start (06:15 for the 06:45 alarm on Thursday the 3rd) -----------------
+
+_CLOCK = "com.google.android.deskclock"
+
+
+def _wake_config(config, follow: bool):
+    """`follow=False`: the same wake on the fixed schedule (06:45 on workdays)."""
+    if follow:
+        return config
+    room = config.rooms["upstairs"]
+    room = replace(room, wake=replace(room.wake, follow=None))
+    return replace(config, rooms={**config.rooms, "upstairs": room})
+
+
+def _hand_in_a_fallback_wake(config, level: int = 0) -> House:
+    """The sensor is lost the evening before, the wake runs in fallback, and a hand moves the light at 06:30."""
+    house = House(config, _at(2, 19))
+    house.step(PhoneAlarmEvent(_at(3, 6, 45), _CLOCK, house.now))
+    house.step(SensorLostEvent(EPP))
+    house.run(_at(3, 6, 30))
+    assert house.brain.occupancy.core.mode("upstairs") == "fallback" and house.levels[BED] > 0
+    house.hand(BED, level)
+    assert house.brain.state.overrides[BED].level == level
+    return house
+
+
+def _sleeper_seen(house: House) -> None:
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    house.wait(minutes=5)
+
+
+def _assert_still_off(house: House, hold) -> None:
+    assert house.levels[BED] == 0 and house.brain.state.overrides.get(BED) == hold
+    assert BED not in _room(house).wake_cleared_holds
+
+
+_FOLLOW = pytest.mark.parametrize("follow", [True, False], ids=["follow", "schedule"])
+_PRESENT = pytest.mark.parametrize("present", [True, False], ids=["present", "empty"])
+
+
+@_FOLLOW
+@_PRESENT
+def test_a_switch_off_in_a_fallback_wake_stays_through_the_return(house_config, follow, present):
+    house = _hand_in_a_fallback_wake(_wake_config(house_config, follow))
+    hold = house.brain.state.overrides[BED]
+    _sensor_back(house, occupancy=present)
+    house.wait(minutes=5)
+    _assert_still_off(house, hold)
+    _sleeper_seen(house)
+    _assert_still_off(house, hold)
+
+
+@_PRESENT
+@pytest.mark.parametrize("set_time,stays", [(_at(3, 6, 15), True), (_at(3, 6, 14), False)], ids=["at", "before"])
+def test_the_ramp_start_itself_counts_as_during_the_wake(house_config, present, set_time, stays):
+    house = _hand_in_a_fallback_wake(house_config)
+    hold = replace(house.brain.state.overrides[BED], set_time=set_time)
+    house.brain.state.overrides[BED] = hold
+    _sensor_back(house, occupancy=present)
+    _sleeper_seen(house)
+    if stays:
+        _assert_still_off(house, hold)
+    else:
+        assert house.levels[BED] > 0 and BED not in house.brain.state.overrides
+
+
+@pytest.mark.parametrize(
+    "at_restart,present", [(None, True), (None, False), (True, True), (False, True), (False, False)],
+    ids=["silent-present", "silent-empty", "present-present", "empty-present", "empty-empty"],
+)
+def test_a_restart_between_the_switch_off_and_the_return_keeps_it(house_config, at_restart, present):
+    house = _hand_in_a_fallback_wake(house_config)
+    hold = house.brain.state.overrides[BED]
+    for _ in range(2):
+        _restart(house, occupancy=at_restart)
+        house.wait(minutes=5)
+        _assert_still_off(house, hold)
+    if at_restart is None:
+        _sensor_back(house, occupancy=present)
+    else:
+        house.step(SensorEvent(EPP, occupancy=present, pir=False))
+    _sleeper_seen(house)
+    _assert_still_off(house, hold)
+
+
+def _off_in_a_sensor_wake(config) -> House:
+    """The sensor is up: the sleeper switches the ramp off at 06:30."""
+    house = House(config, _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    house.step(PhoneAlarmEvent(_at(3, 6, 45), _CLOCK, house.now))
+    house.run(_at(3, 6, 30))
+    assert house.levels[BED] > 0
+    house.hand(BED, 0)
+    return house
+
+
+@pytest.mark.parametrize("first_report", [0, 60], ids=["at_start", "late"])
+@_FOLLOW
+def test_a_restart_that_finds_nobody_keeps_a_switch_off_made_with_the_sensor_up(house_config, follow, first_report):
+    """A first reading after the start ends a kept hold on its own path, not at the start read."""
+    house = _off_in_a_sensor_wake(_wake_config(house_config, follow))
+    hold = house.brain.state.overrides[BED]
+    if first_report:
+        _restart(house, occupancy=None)
+        house.wait(seconds=first_report)
+        assert house.brain.occupancy.core.mode("upstairs") == "sensor"
+        _sensor_back(house, occupancy=False)
+    else:
+        _restart(house, occupancy=False)
+    house.wait(minutes=5)
+    _sleeper_seen(house)
+    _assert_still_off(house, hold)
+
+
+def test_a_release_after_the_return_is_a_vacancy_as_before(house_config):
+    """The sensor saw the sleeper and then saw them go: the hold ends, and a later walk-in gets the wake level."""
+    house = _hand_in_a_fallback_wake(house_config)
+    _sensor_back(house)
+    house.step(SensorEvent(EPP, occupancy=False, pir=False))
+    house.wait(minutes=4)
+    assert BED not in house.brain.state.overrides
+    _sleeper_seen(house)
+    assert house.levels[BED] > 0
+
+
+@_PRESENT
+def test_a_sensor_that_drops_and_returns_twice_keeps_the_switch_off(house_config, present):
+    house = _hand_in_a_fallback_wake(house_config)
+    hold = house.brain.state.overrides[BED]
+    for _ in range(2):
+        _sensor_back(house, occupancy=present)
+        house.wait(minutes=2)
+        house.step(SensorLostEvent(EPP))
+        house.wait(minutes=4)
+        assert house.brain.occupancy.core.mode("upstairs") == "fallback"
+        _assert_still_off(house, hold)
+    _sensor_back(house, occupancy=present)
+    _sleeper_seen(house)
+    _assert_still_off(house, hold)
+
+
+def test_an_on_hold_made_in_a_fallback_wake_is_treated_as_before(house_config):
+    house = _hand_in_a_fallback_wake(house_config, level=25)
+    hold = house.brain.state.overrides[BED]
+    _sensor_back(house)
+    house.wait(minutes=5)
+    assert house.levels[BED] == 25 and house.brain.state.overrides[BED] == hold
+    house = _hand_in_a_fallback_wake(house_config, level=25)
+    _sensor_back(house, occupancy=False)  # a return to nobody ends an "on" hold and fades the light
+    assert BED not in house.brain.state.overrides and house.levels[BED] == 0
+    _sleeper_seen(house)
+    assert house.levels[BED] > 0
+
+
+@pytest.mark.parametrize("at_restart", [None, True, False], ids=["silent", "present", "empty"])
+def test_a_switch_off_before_the_ramp_start_still_lets_the_wake_run(house_config, at_restart):
+    """A room without `follow` is not covered: a bedtime off blocks its ramp, as before (test_phone_alarm)."""
+    house = _off_in_bed(house_config, _at(2, 22))
+    house.step(PhoneAlarmEvent(_at(3, 6, 45), _CLOCK, house.now))
+    house.now = _at(3, 6, 20)
+    _restart(house, occupancy=at_restart)
+    if at_restart is None:
+        house.wait(minutes=5)
+        _sensor_back(house)
+    _sleeper_seen(house)
+    assert house.levels[BED] > 0 and BED not in house.brain.state.overrides
+
+
+@_PRESENT
+def test_yesterdays_switch_off_does_not_stop_todays_wake(house_config, present):
+    house = _hand_in_a_fallback_wake(house_config)
+    house.run(_at(3, 20))
+    house.step(PhoneAlarmEvent(_at(4, 6, 45), _CLOCK, house.now))
+    assert house.brain.state.overrides[BED].is_off
+    house.now = _at(4, 6, 30)
+    _restart(house, occupancy=present)
+    _sleeper_seen(house)
+    assert house.levels[BED] > 0 and BED not in house.brain.state.overrides
+
+
+def test_a_withdrawn_and_reissued_alarm_keeps_the_switch_off(house_config):
+    """Spec 7.3: a hand during the session is not cleared again that day."""
+    house = _hand_in_a_fallback_wake(house_config)
+    hold = house.brain.state.overrides[BED]
+    _sensor_back(house)
+    house.step(PhoneAlarmEvent(None, None, house.now))
+    house.wait(minutes=2)
+    _assert_still_off(house, hold)
+    house.step(PhoneAlarmEvent(_at(3, 6, 45), _CLOCK, house.now))
+    house.wait(minutes=5)
+    _assert_still_off(house, hold)
+
+
+def test_an_alarm_withdrawn_from_an_empty_room_ends_the_hold(house_config):
+    """With no wake left, the normal rule applies to a room that reports nobody."""
+    house = _hand_in_a_fallback_wake(house_config)
+    _sensor_back(house, occupancy=False)
+    assert BED in house.brain.state.overrides
+    house.step(PhoneAlarmEvent(None, None, house.now))
+    house.wait(minutes=1)
+    assert BED not in house.brain.state.overrides and not _room(house).wake_cleared_holds
+
+
+def test_a_switch_off_kept_in_an_empty_room_ends_with_the_wake(house_config):
+    house = _hand_in_a_fallback_wake(house_config)
+    _sensor_back(house, occupancy=False)
+    house.run(_at(3, 7, 44))
+    assert house.brain.state.overrides[BED].is_off
+    house.run(_at(3, 7, 50))  # past `hold_until` and the 180 s snapshot grace
+    assert BED not in house.brain.state.overrides
+    _sleeper_seen(house)
+    assert house.levels[BED] > 0
+
+
+def test_going_away_ends_a_switch_off_kept_in_an_empty_room(house_config):
+    """Away ends the day's wake, so nothing keeps the hold of a room that reports nobody."""
+    house = _hand_in_a_fallback_wake(house_config)
+    _sensor_back(house, occupancy=False)
+    house.step(PhoneEvent("p", False))
+    house.wait(minutes=10)
+    assert not house.brain.state.house.home and BED not in house.brain.state.overrides
+
+
+def test_a_return_to_an_empty_house_keeps_the_switch_off_for_a_later_home(house_config):
+    house = _hand_in_a_fallback_wake(house_config)
+    hold = house.brain.state.overrides[BED]
+    house.step(PhoneEvent("p", False))
+    house.wait(minutes=6)
+    _sensor_back(house, occupancy=False)
+    house.wait(minutes=1)
+    house.step(PhoneEvent("p", True))
+    _sleeper_seen(house)
+    _assert_still_off(house, hold)
+
+
+def test_an_off_in_a_room_that_reports_nobody_during_the_wake_is_no_hold(house_config):
+    """The sensor never failed. A room not yet seen occupied records no hold (spec 4.3), so the sleeper gets the wake
+    level for that moment (W2)."""
+    house = House(house_config, _at(2, 22))
+    house.step(PhoneAlarmEvent(_at(3, 6, 45), _CLOCK, house.now))
+    house.run(_at(3, 6, 30))
+    house.hand(BED, 20)
+    house.hand(BED, 0)
+    assert BED not in house.brain.state.overrides
+    _sleeper_seen(house)
+    assert house.levels[BED] > 0
+
+
+# -- arrival lighting with a silent sensor and a kept hold ------------------------------------------------------
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["held", "no_hold"])
+def test_arrival_does_not_light_a_room_with_holds_kept_for_a_silent_sensor(house_config, held):
+    """Without the check the room would turn `people`, and the arrival timeout would then delete the holds."""
+    house = House(house_config, _at(2, 19))
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
+    house.wait(minutes=5)
+    if held:
+        for lid in LIVING:  # the keypad's room off
+            house.hand(lid, 0)
+    else:
+        house.step(SensorEvent("bar_epp", occupancy=False, pir=False))  # the room empties, the lights fade off
+        house.wait(minutes=5)
+    assert not any(house.levels[lid] for lid in LIVING)
+    saved = PersistedState.from_dict(house.brain.state.to_dict())
+    saved.house.home, saved.house.away_since = False, None
+    house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+    house.step(
+        PhoneEvent("p", False), sensor_link("bar_epp"), *sensor_baseline("bedroom_epp"),
+        *sensor_baseline("laundry_ep1"), SnapEvent(house._reports()),
+    )
+    house.wait(seconds=60)  # past the start ceiling, inside the 3 min grace: a sensor room that cannot say
+    assert house.brain.occupancy.core.mode("living_room") == "sensor"
+    sets = house.step(PhoneEvent("p", True))
+    lit = {c.light_id for c in sets if c.light_id in LIVING and c.value > 0}
+    if not held:
+        assert lit == set(LIVING)  # the control: the same Home edge does light the room
+        return
+    assert not lit and house.brain.state.rooms["living_room"].occupancy == "vacant"
+    house.wait(minutes=25)  # past the arrival hold
+    assert all(house.brain.state.overrides[lid].is_off for lid in LIVING)
