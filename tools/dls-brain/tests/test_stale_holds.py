@@ -1192,8 +1192,9 @@ def _raised(config) -> tuple[House, datetime]:
     return house, ov.end_time + profile.end_fade
 
 
-def _away_until(house: House, how: str, until: datetime, level: int) -> None:
-    """The brain hears nothing until `until`; the lamp reads `level` then."""
+def _away_until(house: House, how: str, until: datetime, level: int, read: str = "read") -> None:
+    """The brain hears nothing until `until`; the lamp reads `level` then. `unreadable_then_read`: the SNAP cannot
+    read it, and its level follows 10 s later."""
     if how == "restart":
         saved = PersistedState.from_dict(house.brain.state.to_dict())
         house.now = house.snapped = until
@@ -1205,15 +1206,22 @@ def _away_until(house: House, how: str, until: datetime, level: int) -> None:
         house.now = house.snapped = until
         first = [AutomationEvent(True)]
     house.levels[LAMP] = level
-    house.step(*first, SnapEvent(house._reports()))
+    reports = house._reports()
+    if read == "unreadable_then_read":
+        reports = [replace(r, level=None) if r.light_id == LAMP else r for r in reports]
+    house.step(*first, SnapEvent(reports))
+    if read == "unreadable_then_read":
+        house.wait(seconds=10)
+        house.step(LightReportEvent(house._report(LAMP)))
 
 
+@pytest.mark.parametrize("read", READS)
 @pytest.mark.parametrize("when", [_at(3, 1, 40), _at(3, 10), _at(3, 18)], ids=["at_night", "morning", "in_hours"])
 @pytest.mark.parametrize("how", GAPS)
-def test_a_tap_behind_a_gap_after_a_raise_ran_out_lands_on_an_unheld_light(house_config, how, when):
+def test_a_tap_behind_a_gap_after_a_raise_ran_out_lands_on_an_unheld_light(house_config, how, when, read):
     house, ended = _raised(house_config)
     assert ended <= when
-    _away_until(house, how, when, 40)
+    _away_until(house, how, when, 40, read)
     kind = "hand" if when == _at(3, 18) else "hand_outside_hours"
     assert _hold(house, LAMP) == (kind, 40)
     house.wait(minutes=90)
@@ -1227,12 +1235,15 @@ def test_a_tap_while_the_raise_fade_still_runs_keeps_the_raise(house_config, how
     assert _hold(house, LAMP) == ("end_fade_raise", 40)
 
 
+@pytest.mark.parametrize("read", READS)
 @pytest.mark.parametrize("level", [90, 0], ids=["untouched", "off"])
 @pytest.mark.parametrize("how", GAPS)
-def test_a_raise_that_ran_out_is_no_hold_and_no_hand(house_config, how, level):
+def test_a_raise_that_ran_out_is_no_hold_and_no_hand(house_config, how, level, read):
     normal = _normal_evening(house_config)
     house, _ = _raised(house_config)
-    _away_until(house, how, _at(3, 10), level)
+    _away_until(house, how, _at(3, 10), level, read)
+    assert _hold(house, LAMP) is None and house.levels[LAMP] == level
+    house.wait(minutes=2)  # nothing that fell due while down is sent
     assert _hold(house, LAMP) is None and house.levels[LAMP] == level
     assert not house.brain.volatile.pending_reconcile
     house.run(_at(3, 18))
@@ -1366,3 +1377,149 @@ def test_only_a_finished_fade_marks_a_light_as_left_off(house_config, ramping):
     zero = LightReport(TV, 0, None, None, 40000 if ramping else 0, False, house.now)
     house.brain.step(house.now, [LightReportEvent(zero)])
     assert snapshot.levels[TV] == (shown if ramping else 0)
+
+
+# -- what a gap read is judged against ------------------------------------------------------------------------
+
+
+def _left_unfaded(config, how: str) -> tuple[Case, int, int]:
+    """A hand hold on the TV light; the room empties while the brain cannot send, so no fade goes out and only the
+    snapshot holds it. Returns the hold's level (also the level the light was left at)."""
+    case = _on_hold(config, "sensor")
+    house = case.house
+    shown = house.levels[TV]
+    house.step(AutomationEvent(False) if how == "automation" else LinkDownEvent())
+    house.step(case.presence(False))
+    house.wait(seconds=10)
+    assert house.brain.state.rooms["living_room"].snapshot.overrides[TV].level == shown
+    return case, shown
+
+
+def _come_back(case: Case, how: str, reads: list) -> None:
+    """The gap ends. `reads` are what the TV light reads, in order, before it can be judged: an int is a report,
+    `("snap", level)` the reconcile SNAP (level None: unreadable). After a restart the room has not started yet."""
+    house = case.house
+    if how == "restart":
+        saved = PersistedState.from_dict(house.brain.state.to_dict())
+        house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+        pre = [PhoneEvent("p", True)]
+    else:
+        pre = [AutomationEvent(True)]
+    snapped = False
+    for read in reads:
+        house.now += timedelta(seconds=1)
+        snap = isinstance(read, tuple)
+        level = read[1] if snap else read
+        if level is not None:
+            house.levels[TV] = level
+        if snap:
+            snapped = True
+            event = SnapEvent([replace(r, level=level) if r.light_id == TV else r for r in house._reports()])
+        else:
+            event = LightReportEvent(house._report(TV))
+        if how != "restart" and not snapped:  # a WATCH report ahead of the reconcile SNAP
+            house.brain.step(house.now, [*pre, event])
+        else:
+            house.step(*pre, event)
+        pre = []
+    if how == "restart":
+        house.step(*case.baselines())
+    house.wait(seconds=10)
+
+
+def _walk_in(case: Case) -> None:
+    case.house.step(case.presence(True))
+    case.house.wait(seconds=30)
+
+
+@pytest.mark.parametrize("reads", [
+    [("snap", 0)], [("snap", None), 0], [("snap", 0), ("snap", 0)], [0, ("snap", 0)],
+], ids=["read", "unreadable_then_read", "snap_twice", "report_then_snap"])
+@pytest.mark.parametrize("how", GAPS)
+def test_a_light_switched_off_in_a_gap_with_no_fade_sent_loses_the_old_hold(house_config, how, reads):
+    case, held = _left_unfaded(house_config, how)
+    house = case.house
+    _come_back(case, how, reads)
+    _walk_in(case)
+    ov = house.brain.state.overrides.get(TV)
+    assert ov is None or ov.level != held, ov
+    assert house.levels[TV] != held
+
+
+@pytest.mark.parametrize("reads", [
+    [0, ("snap", None)], [("snap", 0), None], [0, None, ("snap", None)], [("snap", None), 0, None],
+], ids=["report_then_snap", "snap_then_report", "two_reports_then_snap", "unreadable_zero_then"])
+@pytest.mark.parametrize("how", GAPS)
+def test_a_0_then_the_left_level_before_judgement_is_a_hand(house_config, how, reads):
+    """None stands for the left-at level."""
+    case, left = _left_unfaded(house_config, how)
+    house = case.house
+    # A night-glided hold: the light is left below the hold's own level.
+    house.brain.state.rooms["living_room"].snapshot.overrides[TV].level = held = left + 20
+    fixed = []
+    for i, read in enumerate(reads):
+        if read == ("snap", None) and i:  # the SNAP that shows the light back at the left-at level
+            read = ("snap", left)
+        elif read is None:
+            read = left
+        fixed.append(read)
+    _come_back(case, how, fixed)
+    _walk_in(case)
+    ov = house.brain.state.overrides.get(TV)
+    assert ov is None or ov.level == left, ov
+    assert house.levels[TV] != held
+
+
+@pytest.mark.parametrize("second", [0, None], ids=["still_off", "set_back"])
+def test_a_second_gap_before_judgement_is_judged_like_one_read(house_config, second):
+    case, left = _left_unfaded(house_config, "restart")
+    house = case.house
+    house.brain.state.rooms["living_room"].snapshot.overrides[TV].level = held = left + 20
+    saved = PersistedState.from_dict(house.brain.state.to_dict())
+    house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+    house.levels[TV] = 0
+    house.step(PhoneEvent("p", True), SnapEvent(house._reports()))  # the room has not started: nothing is judged
+    _come_back(case, "restart", [("snap", left if second is None else second)])
+    _walk_in(case)
+    ov = house.brain.state.overrides.get(TV)
+    assert ov is None or ov.level == left, ov
+    assert house.levels[TV] != held
+
+
+@pytest.mark.parametrize("level", [30, 0], ids=["dimmed", "off"])
+def test_a_level_read_before_the_room_has_started_lands_the_same_after_an_unreadable_read(house_config, level):
+    seen = []
+    for reads in ([("snap", level)], [("snap", None), level]):
+        case, _ = _left_unfaded(house_config, "restart")
+        _come_back(case, "restart", reads)
+        house = case.house
+        first = (_hold(house, TV), house.levels[TV])
+        _walk_in(case)
+        seen.append((first, _hold(house, TV), house.levels[TV]))
+    assert seen[0] == seen[1]
+
+
+@pytest.mark.parametrize("how", GAPS)
+def test_a_walk_in_before_an_unreadable_light_is_read_keeps_the_hold(house_config, how):
+    """The light was left below its hold (a night glide) and nobody touched it."""
+    case, left = _left_unfaded(house_config, how)
+    house = case.house
+    house.brain.state.rooms["living_room"].snapshot.overrides[TV].level = left + 20
+    if how == "restart":
+        saved = PersistedState.from_dict(house.brain.state.to_dict())
+        house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+        first = [PhoneEvent("p", True), *case.baselines()]
+    else:
+        first = [AutomationEvent(True)]
+    house.step(*first, SnapEvent([replace(r, level=None) if r.light_id == TV else r for r in house._reports()]))
+    _walk_in(case)
+    house.step(LightReportEvent(house._report(TV)))
+    house.wait(minutes=3)
+    assert _hold(house, TV) == ("hand", left + 20)
+
+
+def test_a_snapshot_saved_without_seen_off_still_loads(house_config):
+    case, _ = _left_unfaded(house_config, "link_drop")
+    raw = case.house.brain.state.to_dict()
+    del raw["rooms"]["living_room"]["snapshot"]["seen_off"]
+    assert PersistedState.from_dict(raw).rooms["living_room"].snapshot.seen_off == []

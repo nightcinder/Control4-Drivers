@@ -135,6 +135,7 @@ class VacancySnapshot:
     levels: dict[int, int]  # what each light was left at; 0 once it has reported off
     overrides: dict[int, OverrideRecord]
     curve_level: int
+    seen_off: list[int] = field(default_factory=list)   # read off before the light could be judged (9.3)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -142,6 +143,7 @@ class VacancySnapshot:
             "levels": {str(k): v for k, v in self.levels.items()},
             "overrides": {str(k): v.to_dict() for k, v in self.overrides.items()},
             "curve_level": self.curve_level,
+            "seen_off": list(self.seen_off),
         }
 
     @classmethod
@@ -156,6 +158,7 @@ class VacancySnapshot:
                 for k, v in d["overrides"].items()
             },
             curve_level=int(d["curve_level"]),
+            seen_off=[int(v) for v in d.get("seen_off", [])],
         )
 
 
@@ -477,6 +480,8 @@ class VolatileState:
     # Lights not yet read in a room a restart judged vacant, with that vacancy's start (night spec 4.3).
     restart_vacant: dict[int, tuple[datetime | None]] = field(default_factory=dict)
     returned_lights: set[int] = field(default_factory=set)   # offline lights that just reported a level (7.5)
+    # Holds a walk-in restored for a light not yet read after a gap: the level the light was left at (9.3).
+    restored_left_at: dict[int, int] = field(default_factory=dict)
     startup_off_lights: set[int] = field(default_factory=set)
     not_responding: set[int] = field(default_factory=set)
     refused_lights: dict[int, str] = field(default_factory=dict)
