@@ -1313,17 +1313,19 @@ level or off.
 as lit from its last command. A sensor room with no light read on, and with a
 light unread, is not started while the result depends on that light: its
 sensors hold it (presence, or they cannot say) or its saved off delay is still
-running. While it waits, its saved record is left as it is, nothing is judged
-and DLS sends its lights nothing; a second restart waits the same way. A waiting
-room does not set the house Home latch.
+running. While it waits, no light is judged by the room and DLS sends its lights
+nothing of its own. The saved record still follows what happens: presence moves
+it between `people` and `clearing`, and hands and scenes record their holds, as
+below. A second restart waits the same way. A waiting room does not set the house
+Home latch.
 
 - When the level arrives while the room waits, it is judged by the tables above,
   as a readable first read is.
 - The wait also ends, with the unread light counted as not lit, when a sensor
-  rises with no dropout before it in this wait (a walk-in), a wake session is
-  open, nobody holds the room and no off delay runs, or the 3 min sensor grace
-  is over. While the room is still held, the holds of an unread light are kept
-  and judged when it is read.
+  rises (a walk-in; see the 2 minute limit below), a wake session is open,
+  nobody holds the room and no off delay runs, or the 3 min sensor grace is over.
+  While the room is still held, the holds of an unread light are kept and judged
+  when it is read.
 - A hand or a scene does not end the wait. It lands as a live one: the hand is
   recorded, a pressed scene is sent. A lamp it lit does not make the room lit,
   so DLS turns on no other light. An unread light that a scene names counts as
@@ -1332,15 +1334,23 @@ room does not set the house Home latch.
   shows.
 - Presence lost while the room waits starts its off delay, as in a started room,
   and a return inside it ends the delay. A saved `people` record follows, so a
-  second restart continues it. After a dropout a sensor rise is a return, not a
-  walk-in: the room waits for the read, which says whether it was lit (no
-  command) or dark (walk-in). When the off delay runs out the room is vacant:
+  second restart continues it. When the off delay runs out the room is vacant:
   the vacancy snapshot keeps its holds for a quick return, lamps read as on fade
   off, and an unread light is sent nothing. With an off delay of 0 this happens
   as soon as presence is lost.
-- A light that never becomes readable is sent nothing. A hand can still switch
-  it. No alert names such a light. Only the actuator-reboot check reports unread
-  levels (`DLS2 actuator levels did not stabilize after reboot`).
+- A return is presence reported again while the off delay runs, whether that
+  delay began before the restart or in the wait. A sensor that is down reports
+  no presence: it is not a return and the delay runs on. The return may have
+  been someone who never left, so the walk-in waits for the read: up to 2
+  minutes after the first return of this wait, a sensor rise does not end it. A
+  later return does not move that time. A read inside it is judged as a readable
+  first read. With the light still unread at the end of it, a sensor rise before
+  or after that moment is a walk-in (limit 1 below); hand-off holds already
+  recorded stay. With no off delay running, a rise is a walk-in at once.
+- A light that never becomes readable gets nothing while its room waits, and
+  does not keep the other lights from a walk-in or a vacancy. A hand can still
+  switch it. No alert names such a light. Only the actuator-reboot check reports
+  unread levels (`DLS2 actuator levels did not stabilize after reboot`).
 
 **Accepted limit of a `-` first read (decided; row
 440145eff9f581748353ec4a3478dd7c).** In this case a `-` first read does not
@@ -1348,7 +1358,10 @@ give the same result as a readable one. It is not a defect to fix under the
 rules above.
 
 1. A walk-in while the light still reads `-`. The hold is restored, the light
-   cannot be commanded, and the walk-in is not replayed.
+   cannot be commanded, and the walk-in is not replayed. This includes a walk-in
+   at or after the end of the 2 minutes of a return, and a sensor rise after a
+   further restart that followed the return (the return is not saved). Lamps
+   switched off in the gap and not yet recorded as hand off come on.
    - Untouched light, after a restart: the lamp stays at the level the room
      left it at, where a readable first read brings it to the held level.
    - Light switched off in the gap: it is read in an occupied room, so it is

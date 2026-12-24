@@ -11,6 +11,7 @@ import pytest
 
 from dls.brain import (
     AutomationEvent, Brain, LightReportEvent, LinkDownEvent, PhoneAlarmEvent, PhoneEvent, SceneEvent, SensorEvent,
+    SensorLinkEvent,
     SnapEvent,
 )
 from dls.config import SceneConfig
@@ -2344,3 +2345,143 @@ def test_a_raise_that_stays_has_no_end(house_config):
     house.hand(LAMP, 90)
     house.run(_at(3, 3))
     assert _hold(house, LAMP) == ("end_fade_raise", 90)
+
+
+# -- a return inside an off delay waits for the read, for a limited time ----------------------------------------
+
+LONG_DELAY = timedelta(minutes=30)
+
+
+def _sensed_gone(house: House, seconds: int = 30) -> None:
+    house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
+    house.wait(seconds=seconds)
+
+
+def _sensed_again(house: House) -> None:
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
+
+
+def _away_with_lamps_switched_off(config, unread: tuple[int, ...]) -> House:
+    """Nobody there, the off delay running; two lamps switched off by hand, then a restart."""
+    house = _living_evening(config, off_delay=LONG_DELAY)
+    _sensed_gone(house)
+    house.levels[LEFT_LAMP] = house.levels[RIGHT_LAMP] = 0
+    _restart_with_unread(house, unread, present=None)
+    house.wait(seconds=30)
+    return house
+
+
+@pytest.mark.parametrize("off_delay", [10, 30])
+def test_a_lamp_that_never_reads_does_not_keep_a_returned_room_dark(house_config, off_delay):
+    house = _living_evening(house_config, off_delay=timedelta(minutes=off_delay))
+    for lid in LIVING:
+        house.levels[lid] = 0
+    _restart_with_unread(house, (TV,), present="bar_epp")
+    house.wait(seconds=30)
+    _sensed_gone(house, 300)
+    _sensed_again(house)
+    house.wait(seconds=90)
+    assert not any(house.levels[lid] for lid in LIVING) and not _sent(house, *LIVING)
+    house.wait(minutes=60)
+    house.step(SensorEvent("bar_epp", pir=False))
+    house.step(SensorEvent("bar_epp", pir=True))
+    assert all(house.levels[lid] == 45 for lid in (LEFT_LAMP, RIGHT_LAMP)), house.levels
+    assert not _sent(house, TV)
+
+
+def test_the_walk_in_runs_at_the_limit_without_a_new_rise(house_config):
+    house = _away_with_lamps_switched_off(house_config, (TV,))
+    _sensed_again(house)
+    house.wait(seconds=90)
+    assert not _sent(house, *LIVING)
+    house.wait(seconds=30)
+    assert all(house.levels[lid] > 0 for lid in (LEFT_LAMP, RIGHT_LAMP)), house.levels
+
+
+@pytest.mark.parametrize("when", ["waiting", "return_before_the_wait", "second_restart"])
+def test_a_return_inside_a_saved_off_delay_is_judged_like_a_readable_read(house_config, when):
+    seen = []
+    for unread in ((), (TV,)):
+        if when == "second_restart":
+            house = _living_evening(house_config, off_delay=LONG_DELAY)
+            house.levels[LEFT_LAMP] = house.levels[RIGHT_LAMP] = 0
+            _restart_with_unread(house, unread, present="bar_epp")
+            _sensed_gone(house)
+            _restart_with_unread(house, unread, present=None)
+            house.wait(seconds=30)
+        elif when == "waiting":
+            house = _away_with_lamps_switched_off(house_config, unread)
+        else:
+            house = _living_evening(house_config, off_delay=LONG_DELAY)
+            _sensed_gone(house)
+            house.levels[LEFT_LAMP] = house.levels[RIGHT_LAMP] = 0
+            saved = PersistedState.from_dict(house.brain.state.to_dict())
+            house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+            house.unread = set(unread)
+            house.sent.clear()
+            house.step(PhoneEvent("p", True), *(e for sid in SENSORS for e in sensor_baseline(sid)))
+            _sensed_again(house)
+            house.step(SnapEvent(house._reports()))
+        if when != "return_before_the_wait":
+            _sensed_again(house)
+        house.wait(seconds=30)
+        if unread:
+            _read(house, TV)
+        house.wait(minutes=3)
+        seen.append(_living_result(house))
+    assert seen[0] == seen[1], seen
+    assert seen[0][0][LEFT_LAMP] == seen[0][0][RIGHT_LAMP] == 0 and seen[0][0][TV] > 0, seen
+    assert seen[0][1][LEFT_LAMP] == seen[0][1][RIGHT_LAMP] == ("hand", 0), seen
+
+
+def test_a_lamp_that_reads_on_after_the_limit_is_never_switched_off(house_config):
+    house = _away_with_lamps_switched_off(house_config, (TV,))
+    _sensed_again(house)
+    house.wait(minutes=4)
+    _read(house, TV)
+    house.wait(minutes=5)
+    assert house.levels[TV] > 0 and not [c for c in _sent(house, TV) if not c.value]
+
+
+def test_a_second_return_does_not_extend_the_limit(house_config):
+    house = _away_with_lamps_switched_off(house_config, (TV,))
+    _sensed_again(house)
+    house.wait(seconds=30)
+    _sensed_gone(house)
+    _sensed_again(house)
+    house.wait(seconds=30)
+    assert not _sent(house, *LIVING)
+    house.wait(seconds=30)  # 2 min after the first return
+    assert house.levels[LEFT_LAMP] > 0
+
+
+@pytest.mark.parametrize("unread", [(), (TV,)], ids=["read", "unread"])
+def test_a_sensor_link_drop_in_an_off_delay_is_not_a_return(house_config, unread):
+    house = _away_with_lamps_switched_off(house_config, unread)
+    since = house.brain.state.rooms["living_room"].since
+    house.step(SensorLinkEvent("bar_epp", False))
+    house.wait(seconds=60)
+    assert _room(house, "living_room") == "clearing" and house.brain.state.rooms["living_room"].since == since
+    if unread:
+        assert house.brain._saved_clearing["living_room"][0] == since
+        assert house.brain.volatile.rooms_awaiting_lights["living_room"][2] is None
+
+
+def test_saved_hand_off_holds_outlast_the_limit(house_config):
+    house = _living_evening(house_config, off_delay=LONG_DELAY)
+    house.hand(LEFT_LAMP, 0)
+    _sensed_gone(house)
+    _restart_with_unread(house, (TV,), present=None)
+    house.wait(seconds=30)
+    _sensed_again(house)
+    house.wait(minutes=4)
+    assert _hold(house, LEFT_LAMP) == ("hand", 0) and house.levels[LEFT_LAMP] == 0
+    assert house.levels[RIGHT_LAMP] > 0 and _room(house, "living_room") == "people"
+
+
+def test_leaving_again_after_a_return_ends_the_wait_as_vacant(house_config):
+    house = _away_with_lamps_switched_off(house_config, (TV,))
+    _sensed_again(house)
+    house.wait(seconds=30)
+    _sensed_gone(house, 31 * 60)
+    assert _room(house, "living_room") == "vacant" and not _sent(house, LEFT_LAMP, RIGHT_LAMP)

@@ -512,8 +512,8 @@ class VolatileState:
     automation_enabled: bool = False
     rooms_awaiting_sensor_reread: set[str] = field(default_factory=set)
     # Sensor rooms not started because the result depends on a light not read yet (spec 9.3): since when, whether the
-    # sensors have held the room, and whether presence then dropped. Not saved.
-    rooms_awaiting_lights: dict[str, tuple[datetime, bool, bool]] = field(default_factory=dict)
+    # sensors have held the room, and when someone first came back inside its off delay. Not saved.
+    rooms_awaiting_lights: dict[str, tuple[datetime, bool, datetime | None]] = field(default_factory=dict)
     scenes_in_wait: dict[str, datetime] = field(default_factory=dict)  # a scene pressed while the room waited
     lit_in_wait: set[int] = field(default_factory=set)  # lit by a hand or a scene while their room waited
 

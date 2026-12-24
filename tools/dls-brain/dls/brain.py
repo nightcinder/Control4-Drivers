@@ -79,6 +79,7 @@ from dls.wake import (
 
 LOGGER = logging.getLogger(__name__)
 SAVE_INTERVAL = timedelta(minutes=1)
+RETURN_READ_LIMIT = timedelta(minutes=2)  # two 60 s SNAPs for an unread light to report before a walk-in (spec 9.3)
 RADIATION_TO_LUX = 110.0  # outdoor lux per W/m2 of shortwave radiation (spec 7.4)
 
 
@@ -873,7 +874,8 @@ class Brain:
     def _start_depends_on_unread(self, room: RoomConfig, now: datetime) -> bool:
         """For a room with no read light on: whether it is lit, keeps its off delay and keeps its holds depends on a
         light not read yet. It waits while the sensors hold it or its off delay runs, also one with nobody there. A
-        wake session does not wait, nor does a walk-in: a sensor rise with no dropout before it in this wait."""
+        wake session does not wait, nor does a walk-in (a sensor rise). A rise at or after a return inside the off
+        delay waits for the read until RETURN_READ_LIMIT after that return, and is a walk-in from then on."""
         if not self._has_unread(room):
             return False
         core = self.occupancy.core
@@ -881,12 +883,20 @@ class Brain:
         if down is not None and now.timestamp() - down >= GRACE_S:
             return False  # start first: the fallback follows in this step
         waited = self.volatile.rooms_awaiting_lights.get(room.id)
-        returned = waited is not None and waited[2]  # a rise after a dropout is a return, known only from the read
-        if (core.rise_pending(room.id) and not returned) or self._wake_session(
-            room, now, self.occupancy.effectively_home(),
-        ):
+        returned = waited[2] if waited else self._return_time(room, now)
+        walk_in = core.rise_pending(room.id) and (returned is None or now - returned >= RETURN_READ_LIMIT)
+        if walk_in or self._wake_session(room, now, self.occupancy.effectively_home()):
             return False
         return core.holding(room.id) or self._off_delay_runs(room.id, now)
+
+    def _return_time(self, room: RoomConfig, now: datetime) -> datetime | None:
+        """`now` when someone is back inside the running off delay. A sensor that is down does not say so."""
+        return now if self._present(room) and self._off_delay_runs(room.id, now) else None
+
+    def _present(self, room: RoomConfig) -> bool:
+        """Some sensor of the room that is up reports PIR or presence now."""
+        core = self.occupancy.core
+        return any(True in core.sensor_values(sid).values() for sid in room.sensors if not core.sensor_down(sid))
 
     def _off_delay_runs(self, room_id: str, now: datetime) -> bool:
         clearing = self._saved_clearing.get(room_id)
@@ -894,24 +904,28 @@ class Brain:
 
     def _follow_presence_in_wait(self, room: RoomConfig, now: datetime) -> None:
         """Presence lost while a room waits starts its off delay, and a return ends it, as in a started room. A saved
-        `people` record follows, so that a second restart continues the same delay."""
-        since, held, dropped = self.volatile.rooms_awaiting_lights[room.id]
+        `people` record follows, so that a second restart continues the same delay. The first return is remembered;
+        a later one does not move it."""
+        since, held, returned = self.volatile.rooms_awaiting_lights[room.id]
         rs = self.state.rooms[room.id]
         if self.occupancy.core.holding(room.id):
             held = True
-            self._saved_clearing.pop(room.id, None)
-            if rs.occupancy == "clearing":
-                rs.occupancy, rs.since, rs.clearing_delay = "people", now, None
+            # A down sensor also holds, but it says nobody is back: the delay runs on.
+            if self._present(room):
+                returned = returned or self._return_time(room, now)
+                self._saved_clearing.pop(room.id, None)
+                if rs.occupancy == "clearing":
+                    rs.occupancy, rs.since, rs.clearing_delay = "people", now, None
         elif held and room.id not in self._saved_clearing:
-            dropped = True
             delay = effective_off_delay(room, now, self.config, self.state)
             self._saved_clearing[room.id] = (now, delay)
             if rs.occupancy == "people":
                 rs.occupancy, rs.since, rs.clearing_delay = "clearing", now, delay
-        self.volatile.rooms_awaiting_lights[room.id] = (since, held, dropped)
+        self.volatile.rooms_awaiting_lights[room.id] = (since, held, returned)
 
     def _start_dark_with_unread(
-        self, room: RoomConfig, now: datetime, waited: tuple[datetime, bool, bool] | None, commands: list[Command],
+        self, room: RoomConfig, now: datetime, waited: tuple[datetime, bool, datetime | None] | None,
+        commands: list[Command],
     ) -> None:
         """Start a room with no read light on that waited for a light, or still has one unread."""
         holding = self.occupancy.core.holding(room.id)
@@ -971,7 +985,9 @@ class Brain:
             if not lights_on and self._start_depends_on_unread(room, now):
                 if rid not in self.volatile.rooms_awaiting_lights:
                     LOGGER.info("%s start waits for an unread light", rid)
-                    self.volatile.rooms_awaiting_lights[rid] = (now, self.occupancy.core.holding(rid), False)
+                    self.volatile.rooms_awaiting_lights[rid] = (
+                        now, self.occupancy.core.holding(rid), self._return_time(room, now),
+                    )
                 continue
             self._start_room(room, lights_on, now, commands)
 
