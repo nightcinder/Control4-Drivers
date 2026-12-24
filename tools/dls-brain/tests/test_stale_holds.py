@@ -827,7 +827,7 @@ def test_snaps_do_not_turn_a_scene_hold_on_an_uncommanded_light_into_a_hand_hold
     assert house.brain.state.overrides[LOUNGE] is hold
 
 
-def _held(config, kind: str, level: int, *, shown: int, lifx: bool):
+def _held(config, kind: str, level: int, *, shown: int, lifx: bool, target: int = 50):
     """A hold at `level` on a lamp whose last report showed `shown`, with a different level last sent by DLS."""
     set_time = _at(2, 18)
     state = PersistedState.from_dict(Brain(config).state.to_dict())
@@ -837,7 +837,7 @@ def _held(config, kind: str, level: int, *, shown: int, lifx: bool):
     )
     state.overrides[LAMP] = hold
     state.last_level_cmds[LAMP] = LastLevelCommand(
-        target=50, sent_time=set_time - TICK, fade_end=set_time - TICK, start_level=0, transition_type="walk_in",
+        target=target, sent_time=set_time - TICK, fade_end=set_time - TICK, start_level=0, transition_type="walk_in",
     )
     volatile = VolatileState()
 
@@ -897,3 +897,16 @@ def test_a_lutron_move_back_to_the_level_of_the_hold_still_records(house_config)
     state, _, hold, report = _held(house_config, "hand", 80, shown=30, lifx=False)
     report(80, 60)
     assert state.overrides[LAMP] is not hold and state.overrides[LAMP].level == 80
+
+
+@LIFX
+def test_a_repeat_at_a_glided_level_does_not_renew_or_re_kind_a_scene_hold(house_config, lifx):
+    """A scene hold at 90 glided to 86 while DLS last sent 80 and the lamp ignores it (80 is out of a LIFX tolerance
+    of 86): the 60 s repeats at 86 are no hand, so the hold keeps its set_time and kind past its hold time."""
+    config = _with_short_hold(house_config)
+    state, volatile, hold, report = _held(config, "scene", 90, shown=86, lifx=lifx, target=80)
+    before = deepcopy(hold)
+    for minute in range(1, 11):
+        report(86, 60 * minute)
+    assert state.overrides[LAMP] is hold and hold == before
+    assert LAMP not in volatile.pending_lifx_second

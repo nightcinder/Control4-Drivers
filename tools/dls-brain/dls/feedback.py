@@ -210,9 +210,10 @@ def handle_light_report(
     # its times and kind. The second report of a LIFX change repeats the first, and is a hand.
     ov = state.overrides.get(lid)
     pending = volatile.pending_lifx_second.get(lid)
+    repeat = previous is not None and reported_target(previous) == level
     if (
-        ov is not None and ov.is_off == (level == 0) and matches_target(report, ov.level)
-        and (previous is None or reported_target(previous) == level)
+        ov is not None and ov.is_off == (level == 0) and (matches_target(report, ov.level) or repeat)
+        and (previous is None or repeat)
         and (pending is None or pending.target != level)
     ):
         volatile.pending_lifx_second.pop(lid, None)
