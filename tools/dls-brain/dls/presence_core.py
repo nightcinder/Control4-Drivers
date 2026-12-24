@@ -384,11 +384,6 @@ class PresenceCore:
         r = self._rooms.get(room)
         return bool(r and r.lit)
 
-    def present(self, room: str) -> bool:
-        """Some up sensor reports PIR or presence True now."""
-        r = self._rooms.get(room)
-        return bool(r and self._present(r) is not None)
-
     def holding(self, room: str) -> bool:
         """A lit room would stay lit now: presence, or sensors down or not yet reported (no release)."""
         r = self._rooms.get(room)
