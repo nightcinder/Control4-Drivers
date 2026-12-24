@@ -2029,6 +2029,213 @@ def test_a_scene_pressed_in_a_waiting_room_is_sent(house_config):
     assert _hold(house, LEFT_LAMP) == _hold(house, RIGHT_LAMP) == ("scene", 20)
 
 
+# -- a room that waits is judged like a readable one, whatever happens before the read ---------------------------
+
+
+def _movie(config):
+    scene = SceneConfig("Living", "Movie", ["living_room"], {LEFT_LAMP: 20, RIGHT_LAMP: 20})
+    return replace(config, scenes={**config.scenes, "Living": {"Movie": scene}})
+
+
+def _living_result(house: House) -> tuple:
+    return (
+        {lid: house.levels[lid] for lid in LIVING}, {lid: _hold(house, lid) for lid in LIVING},
+        _room(house, "living_room"),
+    )
+
+
+@pytest.mark.parametrize("again", [False, True], ids=["one_restart", "second_restart"])
+@pytest.mark.parametrize("what", ["tap", "scene", "tap_then_read", "read_then_tap"])
+def test_a_hand_or_scene_before_the_read_is_judged_like_a_readable_read(house_config, what, again):
+    """Only the TV light is on. After a restart a tap or a scene lands before its first read, or in the same step."""
+    seen = []
+    for unread in ((), (TV,)):
+        house = _living_evening(_movie(house_config))
+        house.hand(LEFT_LAMP, 0)
+        house.hand(RIGHT_LAMP, 0)
+        _restart_with_unread(house, unread, present="bar_epp")
+        house.wait(seconds=30)
+        if what == "scene":
+            house.levels[LEFT_LAMP] = house.levels[RIGHT_LAMP] = 20
+            house.step(SceneEvent("Living", "Movie"))
+        elif what == "tap":
+            house.hand(LEFT_LAMP, 40)
+        else:
+            house.unread.clear()
+            house.levels[LEFT_LAMP] = 40
+            order = (LEFT_LAMP, TV) if what == "tap_then_read" else (TV, LEFT_LAMP)
+            house.step(*(LightReportEvent(house._report(lid)) for lid in order))
+        if again:
+            _restart_with_unread(house, tuple(house.unread), present="bar_epp")
+        house.wait(seconds=30)
+        if house.unread:
+            _read(house, TV)
+        house.wait(minutes=3)
+        seen.append(_living_result(house))
+    assert seen[0] == seen[1] and seen[0][0][TV] > 0, seen
+
+
+@pytest.mark.parametrize("what", ["tap", "scene"])
+def test_a_hand_before_an_unread_light_reads_off_turns_nothing_on(house_config, what):
+    house = _living_evening(_movie(house_config))
+    for lid in LIVING:
+        house.levels[lid] = 0
+    _restart_with_unread(house, (TV,), present="bar_epp")
+    house.wait(seconds=30)
+    if what == "tap":
+        house.hand(LEFT_LAMP, 40)
+    else:
+        house.step(SceneEvent("Living", "Movie"))
+    house.wait(seconds=30)
+    _read(house, TV)
+    house.wait(minutes=3)
+    assert house.levels[TV] == 0 and not [c for c in _sent(house, TV) if c.value]
+
+
+@pytest.mark.parametrize("read_after", [1, 40], ids=["in_delay", "after_delay"])
+def test_a_tap_in_a_running_off_delay_before_the_read(house_config, read_after):
+    """Nobody there, the off delay running at the restart: the tap, then the read, ends like reading at once."""
+    seen = []
+    for unread in ((), (TV,)):
+        house = _living_evening(house_config, off_delay=timedelta(minutes=30))
+        house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
+        house.wait(seconds=30)
+        house.levels[LEFT_LAMP] = house.levels[RIGHT_LAMP] = 0
+        _restart_with_unread(house, unread, present=None)
+        house.wait(seconds=30)
+        house.hand(LEFT_LAMP, 40)
+        house.wait(minutes=read_after)
+        if unread:
+            _read(house, TV)
+        house.wait(minutes=2)
+        early = _living_result(house)
+        house.wait(minutes=62)
+        seen.append((early, _living_result(house)))
+    if read_after > 30:  # the delay ran out with the TV light unread: it is faded off when read, as a vacant room's
+        assert seen[0][1] == seen[1][1], seen
+    else:
+        assert seen[0] == seen[1], seen
+    assert not any(seen[1][1][0].values()), seen
+
+
+@pytest.mark.parametrize("again", [False, True], ids=["one_restart", "second_restart"])
+@pytest.mark.parametrize("blips", [1, 2])
+@pytest.mark.parametrize("off_delay", [0, 10], ids=["no_delay", "delay"])
+def test_a_dropout_during_the_wait_keeps_the_hold_of_the_unread_light(house_config, off_delay, blips, again):
+    utility = replace(house_config.profiles["utility"], off_delay=timedelta(minutes=off_delay))
+    config = replace(house_config, profiles={**house_config.profiles, "utility": utility})
+    seen = []
+    for unread in ((), (LAUNDRY,)):
+        house = _laundry(config)
+        _restart_with_unread(house, unread, present="laundry_ep1")
+        house.wait(seconds=30)
+        for _ in range(blips):
+            house.step(SensorEvent("laundry_ep1", occupancy=False, pir=False))
+            house.wait(seconds=20)
+            if again and off_delay:
+                _restart_with_unread(house, unread, present=None)
+                house.wait(seconds=10)
+            house.step(SensorEvent("laundry_ep1", occupancy=True, pir=True))
+            house.wait(seconds=30)
+            if again and not off_delay:
+                _restart_with_unread(house, unread, present="laundry_ep1")
+                house.wait(seconds=30)
+        if unread:
+            _read(house, LAUNDRY)
+        house.wait(minutes=2)
+        seen.append((_hold(house, LAUNDRY), house.levels[LAUNDRY], _room(house, "laundry")))
+    assert seen[0] == seen[1] == (("hand", 55), 55, "people"), seen
+
+
+@pytest.mark.parametrize("gone", [2, 20], ids=["in_delay", "past_delay"])
+def test_an_unread_light_read_after_a_dropout_is_judged_like_a_readable_one(house_config, gone):
+    utility = replace(house_config.profiles["utility"], off_delay=timedelta(minutes=10))
+    config = replace(house_config, profiles={**house_config.profiles, "utility": utility})
+    seen = []
+    for unread in ((), (LAUNDRY,)):
+        house = _laundry(config)
+        _restart_with_unread(house, unread, present="laundry_ep1")
+        house.wait(seconds=30)
+        house.step(SensorEvent("laundry_ep1", occupancy=False, pir=False))
+        house.wait(minutes=gone)
+        if unread:
+            _read(house, LAUNDRY)
+        house.wait(minutes=2)
+        during = (_hold(house, LAUNDRY), house.levels[LAUNDRY], _room(house, "laundry"))
+        house.wait(minutes=20)
+        seen.append((during, _hold(house, LAUNDRY), house.levels[LAUNDRY], _room(house, "laundry")))
+    assert seen[0] == seen[1] and seen[0][2] == 0, seen
+
+
+def _blip(house: House, sensor: str, seconds: int) -> None:
+    house.step(SensorEvent(sensor, occupancy=False, pir=False))
+    house.wait(seconds=seconds)
+    house.step(SensorEvent(sensor, occupancy=True, pir=True))
+    house.wait(seconds=30)
+
+
+@pytest.mark.parametrize("off_delay", [0, 10], ids=["no_delay", "delay"])
+def test_a_return_to_a_waiting_room_that_reads_dark_is_a_walk_in(house_config, off_delay):
+    """Everything off. Presence drops and returns during the wait: once the light reads off, as a readable read."""
+    seen = []
+    for unread in ((), (TV,)):
+        house = _living_evening(house_config, off_delay=timedelta(minutes=off_delay))
+        for lid in LIVING:
+            house.levels[lid] = 0
+        _restart_with_unread(house, unread, present="bar_epp")
+        house.wait(seconds=30)
+        _blip(house, "bar_epp", 30)
+        if unread:
+            _read(house, TV)
+        house.wait(minutes=2)
+        seen.append(_living_result(house))
+    assert seen[0] == seen[1] and seen[0][0][LEFT_LAMP] > 0, seen
+
+
+def test_a_lamp_lit_by_hand_in_a_waiting_room_fades_off_when_presence_leaves(house_config):
+    house = _living_evening(house_config)
+    for lid in LIVING:
+        house.levels[lid] = 0
+    _restart_with_unread(house, (TV,), present="bar_epp")
+    house.wait(seconds=30)
+    house.hand(LEFT_LAMP, 40)
+    house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
+    house.wait(minutes=2)
+    assert house.levels[LEFT_LAMP] == 0 and _hold(house, LEFT_LAMP) is None
+    assert not _sent(house, TV) and _room(house, "living_room") == "vacant"
+
+
+def test_a_read_inside_the_scene_window_is_held_like_a_readable_one(house_config):
+    seen = []
+    for unread in ((), (TV,)):
+        house = _living_evening(_movie(house_config))
+        house.hand(LEFT_LAMP, 0)
+        house.hand(RIGHT_LAMP, 0)
+        _restart_with_unread(house, unread, present="bar_epp")
+        house.wait(seconds=30)
+        house.levels[LEFT_LAMP] = house.levels[RIGHT_LAMP] = 20
+        house.step(SceneEvent("Living", "Movie"))
+        if unread:
+            _read(house, TV)
+        house.wait(minutes=3)
+        seen.append(_living_result(house))
+    assert seen[0] == seen[1], seen
+
+
+def test_presence_leaving_a_waiting_room_with_automation_off_sends_nothing(house_config):
+    house = _living_evening(house_config)
+    for lid in LIVING:
+        house.levels[lid] = 0
+    _restart_with_unread(house, (TV,), present="bar_epp")
+    house.step(AutomationEvent(False))
+    house.wait(seconds=30)
+    house.hand(LEFT_LAMP, 40)
+    house.sent.clear()
+    house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
+    house.wait(minutes=2)
+    assert not _sent(house, *LIVING) and house.levels[LEFT_LAMP] == 40
+
+
 # -- an end-fade raise whose fade never reaches the lamp --------------------------------------------------------
 
 

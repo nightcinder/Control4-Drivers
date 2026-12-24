@@ -1320,16 +1320,23 @@ room does not set the house Home latch.
 - When the level arrives while the room waits, it is judged by the tables above,
   as a readable first read is.
 - The wait also ends, with the unread light counted as not lit, when a sensor
-  rises (a walk-in), a wake session is open, nobody holds the room and no off
-  delay runs, or the 3 min sensor grace is over. While the room is still held,
-  the holds of an unread light are kept and judged when it is read.
-- A hand or a scene also ends the wait: a light already read goes on, or a
-  scene that names the room is pressed. The room starts as read so far (dark),
-  and the change then lands as a live one: it does not make the room lit, so DLS
-  turns on no other light, and a pressed scene is sent.
-- A scene pressed during the wait while the link is down stays held. Hand-off
-  holds of a room whose presence went during the wait end after the off delay,
-  as in a dark room.
+  rises with no dropout before it in this wait (a walk-in), a wake session is
+  open, nobody holds the room and no off delay runs, or the 3 min sensor grace
+  is over. While the room is still held, the holds of an unread light are kept
+  and judged when it is read.
+- A hand or a scene does not end the wait. It lands as a live one: the hand is
+  recorded, a pressed scene is sent. A lamp it lit does not make the room lit,
+  so DLS turns on no other light. A lamp first read after the scene's window,
+  and by the time the room starts, gets the scene hold at the level it then
+  shows.
+- Presence lost while the room waits starts its off delay, as in a started room,
+  and a return inside it ends the delay. A saved `people` record follows, so a
+  second restart continues it. After a dropout a sensor rise is a return, not a
+  walk-in: the room waits for the read, which says whether it was lit (no
+  command) or dark (walk-in). When the off delay runs out the room is vacant:
+  the vacancy snapshot keeps its holds for a quick return, lamps read as on fade
+  off, and an unread light is sent nothing. With an off delay of 0 this happens
+  as soon as presence is lost.
 - A light that never becomes readable is sent nothing. A hand can still switch
   it. No alert names such a light. Only the actuator-reboot check reports unread
   levels (`DLS2 actuator levels did not stabilize after reboot`).
