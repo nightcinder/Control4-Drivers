@@ -313,6 +313,9 @@ def note_seen_off(
     snapshot = _snapshot_of_off_light(light, report, now, config, state)
     if snapshot is not None and light.id not in snapshot.seen_off:
         snapshot.seen_off.append(light.id)
+    ov = state.overrides.get(light.id)
+    if ov is not None and ov.left_at and reported_target(report) == 0 and not report.ramp_left_ms:
+        ov.left_at = None  # seen off after a walk-in restored the hold: no level explains it any more
 
 
 def raise_has_ended(ov: OverrideRecord | None, room: RoomConfig, now: datetime, config: HouseConfig) -> bool:
@@ -361,7 +364,6 @@ def _judge_holds_after_gap(
         matches_target(report, last.target) or (not faded_off and within_periodic_fade(report, state))
     )
     on_holds = lid in volatile.pending_reconcile
-    restored_left_at = volatile.restored_left_at.pop(lid, None)
     raised = state.overrides.get(lid)
     if raise_has_ended(raised, room, now, config):
         del state.overrides[lid]
@@ -390,12 +392,14 @@ def _judge_holds_after_gap(
             return False
         # A vacancy drops the command record, so a snapshot copy is also explained by the level the room was left at
         # (0 once the light has reported off).
-        left_at = restored_left_at if store is state.overrides else None
+        left_at = ov.left_at if store is state.overrides else None
         if snap is not None and store is snap.overrides:
             left_at = 0 if seen_off else snap.levels.get(lid)
         return left_at is None or not matches_target(report, left_at)
 
     contradicted = [(store, ov) for store, ov in held if contradicts(store, ov)]
+    if on_holds and lid in state.overrides:
+        state.overrides[lid].left_at = None  # judged: the light has been read
     if not contradicted:
         return False
     # A restart into a room judged vacant clears its holds and fades it (night spec 4.3): nothing is recorded.

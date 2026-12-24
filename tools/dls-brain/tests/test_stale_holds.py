@@ -1523,3 +1523,95 @@ def test_a_snapshot_saved_without_seen_off_still_loads(house_config):
     raw = case.house.brain.state.to_dict()
     del raw["rooms"]["living_room"]["snapshot"]["seen_off"]
     assert PersistedState.from_dict(raw).rooms["living_room"].snapshot.seen_off == []
+
+
+# -- the left-at level of a hold a walk-in restored for a light not read yet -----------------------------------
+
+
+def _walked_in_unread(config, how: str) -> tuple[Case, int]:
+    """A glided hold; the gap read is `-` and someone walks in. Returns the level the light was left at."""
+    case, left = _left_unfaded(config, how)
+    house = case.house
+    house.brain.state.rooms["living_room"].snapshot.overrides[TV].level = left + 20
+    if how == "restart":
+        saved = PersistedState.from_dict(house.brain.state.to_dict())
+        house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+        first = [PhoneEvent("p", True), *case.baselines()]
+    else:
+        first = [AutomationEvent(True)]
+    house.step(*first, SnapEvent([replace(r, level=None) if r.light_id == TV else r for r in house._reports()]))
+    _walk_in(case)
+    return case, left
+
+
+def _restart_unread(case: Case, reads: list[int]) -> None:
+    """A restart; the SNAP cannot read the TV light, then `reads` arrive before its room has started."""
+    house = case.house
+    saved = PersistedState.from_dict(house.brain.state.to_dict())
+    house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+    house.step(PhoneEvent("p", True), SnapEvent(
+        [replace(r, level=None) if r.light_id == TV else r for r in house._reports()]))
+    for level in reads:
+        house.wait(seconds=1)
+        house.levels[TV] = level
+        house.step(LightReportEvent(house._report(TV)))
+    house.step(*case.baselines())
+    house.wait(minutes=1)
+
+
+@pytest.mark.parametrize("how", GAPS)
+def test_a_restart_between_a_walk_in_and_the_first_read_keeps_the_left_level(house_config, how):
+    case, left = _walked_in_unread(house_config, how)
+    _restart_unread(case, [left])
+    assert _hold(case.house, TV) == ("hand", left + 20)
+
+
+@pytest.mark.parametrize("how", GAPS)
+def test_a_0_after_that_walk_in_and_restart_still_makes_the_left_level_a_hand(house_config, how):
+    case, left = _walked_in_unread(house_config, how)
+    _restart_unread(case, [0, left])
+    assert _hold(case.house, TV) == ("hand", left)
+
+
+@pytest.mark.parametrize("how", GAPS)
+def test_a_second_vacancy_while_unread_keeps_the_left_level(house_config, how):
+    case, left = _walked_in_unread(house_config, how)
+    house = case.house
+    house.step(case.presence(False))
+    house.wait(seconds=30)
+    assert TV not in house.brain.state.overrides
+    _walk_in(case)
+    house.step(LightReportEvent(house._report(TV)))
+    house.wait(minutes=1)
+    assert _hold(house, TV) == ("hand", left + 20)
+
+
+@pytest.mark.parametrize("how", GAPS)
+def test_a_light_that_never_becomes_readable_keeps_its_hold_and_gets_nothing(house_config, how):
+    case, left = _walked_in_unread(house_config, how)
+    house = case.house
+    house.wait(minutes=20)
+    assert _hold(house, TV) == ("hand", left + 20) and house.levels[TV] == left
+
+
+@pytest.mark.parametrize("level", [30, 0], ids=["dimmed", "off"])
+@pytest.mark.parametrize("how", GAPS)
+def test_a_hand_level_room_judges_both_read_types_alike(house_config, how, level, request):
+    if how == "restart" and level == 0:
+        request.applymarker(pytest.mark.xfail(strict=True, reason=(
+            "room start counts an unread light as lit from its last command, so the room starts as `people` "
+            "and the re-on is sent (also on e8ad984)")))
+    lid = house_config.rooms["laundry"].lights[0].id
+    seen = []
+    for read in READS:
+        house = House(house_config, _at(2, 18))
+        house.step(SensorEvent("laundry_ep1", occupancy=True, pir=True))
+        house.wait(minutes=10)
+        house.hand(lid, 55)
+        house.wait(minutes=2)
+        assert _hold(house, lid) == ("hand", 55)
+        case = Case(house, lid, "laundry_ep1", present=True)
+        _gap(case, how, read, level)
+        house.wait(minutes=2)
+        seen.append((_hold(house, lid), house.levels[lid]))
+    assert seen[0] == seen[1] and seen[0][0] != ("hand", 55) and seen[0][1] > 0, seen

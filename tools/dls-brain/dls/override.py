@@ -284,6 +284,8 @@ def take_vacancy_snapshot(
         levels_copy[lt.id] = current_levels.get(lt.id, 0)
         if lt.id in state.overrides:
             ov = state.overrides[lt.id]
+            if ov.left_at is not None:  # still not read since a walk-in: the level it was left at stands
+                levels_copy[lt.id] = ov.left_at
             ov_copy[lt.id] = OverrideRecord(
                 level=ov.level,
                 is_off=ov.is_off,

@@ -38,9 +38,12 @@ class OverrideRecord:
     set_time: datetime
     glide_baseline: float = 1.0  # lowest g observed since baseline time b
     end_time: datetime | None = None
+    # Set on a hold a walk-in restored for a light not yet read after a gap: the level the light was left at (9.3).
+    left_at: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "left_at": self.left_at,
             "level": self.level,
             "is_off": self.is_off,
             "kind": self.kind,
@@ -60,6 +63,7 @@ class OverrideRecord:
             set_time=dt,
             glide_baseline=float(d.get("glide_baseline", 1.0)),
             end_time=_iso_to_dt(d.get("end_time")),
+            left_at=None if d.get("left_at") is None else int(d["left_at"]),
         )
 
 
@@ -480,8 +484,6 @@ class VolatileState:
     # Lights not yet read in a room a restart judged vacant, with that vacancy's start (night spec 4.3).
     restart_vacant: dict[int, tuple[datetime | None]] = field(default_factory=dict)
     returned_lights: set[int] = field(default_factory=set)   # offline lights that just reported a level (7.5)
-    # Holds a walk-in restored for a light not yet read after a gap: the level the light was left at (9.3).
-    restored_left_at: dict[int, int] = field(default_factory=dict)
     startup_off_lights: set[int] = field(default_factory=set)
     not_responding: set[int] = field(default_factory=set)
     refused_lights: dict[int, str] = field(default_factory=dict)

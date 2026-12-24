@@ -349,7 +349,9 @@ class Brain:
              tuple(rs.snapshot.seen_off) if rs.snapshot is not None else ())
             for rid, rs in sorted(self.state.rooms.items())
         )
-        holds = tuple(sorted((lid, ov.kind, ov.set_time, ov.level) for lid, ov in self.state.overrides.items()))
+        holds = tuple(sorted(
+            (lid, ov.kind, ov.set_time, ov.level, str(ov.left_at)) for lid, ov in self.state.overrides.items()
+        ))
         house = self.state.house
         alarm = (house.alarm_at, house.alarm_reported_at, house.alarm_ever_reported, house.alarm_fired_at)
         return rooms, holds, alarm
@@ -1066,9 +1068,7 @@ class Brain:
                     for lid, saved in rs.snapshot.overrides.items():
                         held = self.state.overrides.setdefault(lid, saved)  # a hand since the room emptied is newer
                         if held is saved and lid in self.volatile.pending_reconcile:
-                            left = 0 if lid in rs.snapshot.seen_off else rs.snapshot.levels.get(lid)
-                            if left is not None:
-                                self.volatile.restored_left_at[lid] = left
+                            saved.left_at = 0 if lid in rs.snapshot.seen_off else rs.snapshot.levels.get(lid)
                 rs.snapshot = None
                 walk_in_factor, _, _ = self.daylight.factor(room.id, now, walk_in=True)
                 for lt in room.lights:
