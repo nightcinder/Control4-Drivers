@@ -887,9 +887,36 @@ def test_a_new_level_over_an_on_hold_still_records(house_config, lifx):
 
 
 def test_a_report_of_1_does_not_count_as_repeating_an_off_hold(house_config):
-    state, _, hold, report = _held(house_config, "hand", 0, shown=1, lifx=False)
+    state, _, hold, report = _held(house_config, "hand", 0, shown=0, lifx=False)
     report(1, 60)
     assert state.overrides[LAMP] is not hold and state.overrides[LAMP].level == 1
+
+
+@LIFX
+@pytest.mark.parametrize("held, lost", [(0, 50), (100, 0)], ids=["lost_off", "lost_max"])
+def test_periodic_repeats_after_a_lost_command_keep_the_hold(house_config, held, lost, lifx):
+    """A scene Off (or Max from off) was never sent, so the lamp keeps reporting its old level. The repeats are
+    not hands: the hold keeps its set_time and kind, and no hand override replaces it."""
+    config = _with_short_hold(house_config)
+    state, volatile, hold, report = _held(config, "scene", held, shown=lost, lifx=lifx, target=80)
+    before = deepcopy(hold)
+    for minute in range(1, 11):
+        report(lost, 60 * minute)
+    assert state.overrides[LAMP] is hold and hold == before
+    assert LAMP not in volatile.pending_lifx_second
+
+
+@LIFX
+def test_a_restart_report_of_0_on_an_off_hold_is_skipped(house_config, lifx):
+    state, _, hold, report = _held(house_config, "hand", 0, shown=None, lifx=lifx)
+    report(0, 60)
+    assert state.overrides[LAMP] is hold
+
+
+def test_a_restart_report_of_a_lit_lamp_under_an_off_hold_still_records(house_config):
+    state, _, hold, report = _held(house_config, "hand", 0, shown=None, lifx=False, target=80)
+    report(50, 60)
+    assert state.overrides[LAMP] is not hold and state.overrides[LAMP].level == 50
 
 
 def test_a_lutron_move_back_to_the_level_of_the_hold_still_records(house_config):

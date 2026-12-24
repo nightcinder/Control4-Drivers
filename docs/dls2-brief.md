@@ -1159,8 +1159,12 @@ new glide baseline (section 6).
   elsewhere since that command, and the report shows it moving back (tap off,
   then tap on at the same level): that is a hand. A late report of our own
   command is therefore still ours.
-  A light held off that reports off again (the periodic `SNAP`) is not a new
-  hand. Any other report is a
+  A repeat of the light's previous report while it is held (the periodic `SNAP`)
+  is not a new hand, whatever level it shows: it does not renew or re-kind the
+  hold, so a lost Off or Max command keeps its hold, pending confirm and alert.
+  After a restart, with no previous report, a report is skipped only when it
+  agrees with the hold's on/off and level (a lit lamp under an off hold is a
+  hand). Any other report is a
   hand, at once, on that single report. (Version 2 waited for a second report,
   which on Lutron could take up to 60 s.) **A periodic `SNAP` during our own
   fade** reads the load's present level mid-ramp, which is neither the old
