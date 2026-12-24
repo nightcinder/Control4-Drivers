@@ -27,6 +27,7 @@ from dls.feedback import (
     adopt_lifx_timeouts,
     matches_kelvin,
     matches_target,
+    note_seen_off,
     queue_snapshot,
     reconcile_light,
     reported_target,
@@ -344,13 +345,21 @@ class Brain:
         rooms = tuple(
             (rid, rs.occupancy, rs.since, rs.clearing_delay, rs.fallback_since, rs.wake_session_day,
              rs.wake_ended_day, rs.wake_early_end_start, rs.wake_drove, tuple(rs.wake_cleared_holds),
-             tuple(rs.snapshot.overrides) if rs.snapshot is not None else ())
+             tuple(rs.snapshot.overrides) if rs.snapshot is not None else (),
+             tuple(rs.snapshot.levels.items()) if rs.snapshot is not None else (),
+             tuple(rs.snapshot.seen_off) if rs.snapshot is not None else ())
             for rid, rs in sorted(self.state.rooms.items())
         )
-        holds = tuple(sorted((lid, ov.kind, ov.set_time, ov.level) for lid, ov in self.state.overrides.items()))
+        holds = tuple(sorted(
+            (lid, ov.kind, ov.set_time, ov.level, str(ov.left_at)) for lid, ov in self.state.overrides.items()
+        ))
         house = self.state.house
         alarm = (house.alarm_at, house.alarm_reported_at, house.alarm_ever_reported, house.alarm_fired_at)
         return rooms, holds, alarm
+
+    def _note_seen_off(self, report: LightReport, now: datetime) -> None:
+        if report.light_id in self.watched_lights:
+            note_seen_off(self.config.lights_by_id[report.light_id], report, now, self.config, self.state)
 
     def wake_alarm_status(self, now: datetime) -> WakeAlarmStatus:
         return wake_alarm_status(now, self.config, self.state)
@@ -649,8 +658,12 @@ class Brain:
                         previous is None or ev.report.reported_at >= previous.reported_at
                     ):
                         self.volatile.latest_reports[ev.report.light_id] = ev.report
+                        self._note_seen_off(ev.report, now)
                 else:
-                    handle_light_report(ev.report, now, self.config, self.state, self.volatile)
+                    handle_light_report(
+                        ev.report, now, self.config, self.state, self.volatile,
+                        before_snapshot=not self._has_snapshot or self._reconcile_next_snapshot,
+                    )
             elif isinstance(ev, SceneEvent):
                 levels = handle_scene_event(
                     ev.room_key, ev.scene_name, now, self.config, self.state, self.volatile,
@@ -670,6 +683,8 @@ class Brain:
                     for report in ev.reports:
                         self._log_writer(report, now)
                     queue_snapshot(ev.reports, self.volatile, self.watched_lights)
+                    for report in ev.reports:
+                        self._note_seen_off(report, now)  # a later read can replace this one before it is judged
                     if now - self._started_at < timedelta(seconds=30):
                         self.volatile.rooms_awaiting_sensor_reread.update(
                             rid for rid in self.sensor_rooms if rid in self._first_start_rooms
@@ -1052,7 +1067,13 @@ class Brain:
                 if oev.old_state == "vacant" and snapshot_valid(rs.snapshot, now):
                     assert rs.snapshot is not None
                     for lid, saved in rs.snapshot.overrides.items():
-                        self.state.overrides.setdefault(lid, saved)  # a hand since the room emptied is newer
+                        held = self.state.overrides.setdefault(lid, saved)  # a hand since the room emptied is newer
+                        # Not read yet: its SNAP waits to be judged, or a link drop or Automation off is still open.
+                        if held is saved and (
+                            lid in self.volatile.pending_reconcile or self._reconcile_next_snapshot
+                            or not (self.config.shadow or self.volatile.automation_enabled)
+                        ):
+                            saved.left_at = 0 if lid in rs.snapshot.seen_off else rs.snapshot.levels.get(lid)
                 rs.snapshot = None
                 walk_in_factor, _, _ = self.daylight.factor(room.id, now, walk_in=True)
                 for lt in room.lights:

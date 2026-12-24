@@ -15,8 +15,10 @@ from dls.state import (
     ColourHold,
     LastLevelCommand,
     LightReport,
+    OverrideRecord,
     PersistedState,
     PendingLifxReport,
+    VacancySnapshot,
     VolatileState,
 )
 
@@ -141,6 +143,7 @@ def handle_light_report(
     volatile: VolatileState,
     *,
     periodic: bool = False,
+    before_snapshot: bool = False,
 ) -> None:
     """Confirm our latest commands and resolve reports that may be from a hand."""
     lid = report.light_id
@@ -157,18 +160,29 @@ def handle_light_report(
     level = reported_target(report)
     if level is None:
         return
-    if previous is not None and previous.level is None:
-        # An offline light is back (spec 7.5): its report is not a hand. The brain puts it back in line.
+    # A held light whose room has not started waits for the reconcile, as a readable first read does.
+    waits = (
+        lid in volatile.pending_reconcile and light.room_id in volatile.rooms_awaiting_sensor_reread
+        and is_held(light, config, state)
+    )
+    if previous is not None and previous.level is None and not waits:
+        # An offline light is back (spec 7.5): its report is not a hand. The brain puts it back in line, unless the
+        # read after a gap settled its holds: then it lands as a readable first read would.
         confirm_report(report, volatile)
         cancel_pending(lid, volatile)
-        resolve_off_holds_after_gap(report, now, config, state, volatile)
+        if resolve_holds_after_gap(report, now, config, state, volatile):
+            volatile.returned_lights.discard(lid)
+        else:
+            volatile.returned_lights.add(lid)
         volatile.pending_reconcile.discard(lid)
-        volatile.returned_lights.add(lid)
         return
     colour_pending = volatile.pending_colour_confirms.get(lid)
     confirm_report(report, volatile)
     if lid in volatile.pending_reconcile:
+        note_seen_off(light, report, now, config, state)
         return
+    # A report ahead of the reconcile SNAP must not change what that SNAP is judged against.
+    (note_seen_off if before_snapshot else mark_left_off)(light, report, now, config, state)
 
     scene = active_scene(light, now, volatile)
     if scene is not None:
@@ -261,21 +275,106 @@ def returned_from_hold(
     return previous is not None and previous.reported_at >= last.sent_time and not matches_target(previous, level)
 
 
-def resolve_off_holds_after_gap(
-    report: LightReport, now: datetime, config: HouseConfig, state: PersistedState, volatile: VolatileState,
+def is_held(light: LightConfig, config: HouseConfig, state: PersistedState) -> bool:
+    """True when any stored copy of a hold names the light."""
+    rs = state.rooms[config.rooms[light.room_id].id]
+    return (
+        light.id in state.overrides or light.id in rs.wake_cleared_holds
+        or (rs.snapshot is not None and light.id in rs.snapshot.overrides)
+    )
+
+
+def _snapshot_of_off_light(
+    light: LightConfig, report: LightReport, now: datetime, config: HouseConfig, state: PersistedState,
+) -> VacancySnapshot | None:
+    """The live vacancy snapshot when this report shows its light off. A 0 with ramp time left is only the start of
+    a fade."""
+    if reported_target(report) != 0 or report.ramp_left_ms:
+        return None
+    snapshot = state.rooms[config.rooms[light.room_id].id].snapshot
+    return snapshot if snapshot_valid(snapshot, now) and light.id in snapshot.levels else None
+
+
+def mark_left_off(
+    light: LightConfig, report: LightReport, now: datetime, config: HouseConfig, state: PersistedState,
 ) -> None:
-    """A level read after an observation gap (restart, reconnect, offline light) against the saved off holds of the
-    light (spec 9.3). A light on that no newer command of ours explains was turned on by hand: it ends in the hold a
-    live tap gives, and no stored copy of the off hold stays. Scene holds stay (one may never have been sent), and
-    shadow's commands are virtual, so it changes nothing (Decision [99])."""
+    """A light seen off no longer shows the level its room was left at: a later read of that level is a hand. Only
+    for a report that has been judged."""
+    snapshot = _snapshot_of_off_light(light, report, now, config, state)
+    if snapshot is not None:
+        snapshot.levels[light.id] = 0
+
+
+def note_seen_off(
+    light: LightConfig, report: LightReport, now: datetime, config: HouseConfig, state: PersistedState,
+) -> None:
+    """A 0 read before the light could be judged. The level it was left at stays, so a 0 judged later is judged like
+    the first one; a level above 0 judged later was set by hand."""
+    snapshot = _snapshot_of_off_light(light, report, now, config, state)
+    if snapshot is not None and light.id not in snapshot.seen_off:
+        snapshot.seen_off.append(light.id)
+    ov = state.overrides.get(light.id)
+    if ov is not None and ov.left_at and reported_target(report) == 0 and not report.ramp_left_ms:
+        ov.left_at = None  # seen off after a walk-in restored the hold: no level explains it any more
+
+
+def raise_has_ended(ov: OverrideRecord | None, room: RoomConfig, now: datetime, config: HouseConfig) -> bool:
+    """True for an end-fade raise whose own fade back to off is over (spec 9.3): it is no hold any more."""
+    return (
+        ov is not None and ov.kind == "end_fade_raise" and ov.end_time is not None
+        and ov.end_time + config.profiles[room.profile].end_fade <= now
+    )
+
+
+def resolve_holds_after_gap(
+    report: LightReport, now: datetime, config: HouseConfig, state: PersistedState, volatile: VolatileState,
+) -> bool:
+    """Judge the read against the saved holds (`_judge_holds_after_gap`), and only then mark a light read off."""
+    settled = _judge_holds_after_gap(report, now, config, state, volatile)
+    mark_left_off(config.lights_by_id[report.light_id], report, now, config, state)
+    return settled
+
+
+def _judge_holds_after_gap(
+    report: LightReport, now: datetime, config: HouseConfig, state: PersistedState, volatile: VolatileState,
+) -> bool:
+    """A level read after an observation gap (restart, reconnect, offline light) against the saved holds of the
+    light (spec 9.3). A level away from the hold that no newer command of ours explains was set by hand: it is applied
+    as a live tap, and no stored copy of the old hold stays. Off holds are judged after every gap, on holds only on
+    the first read after a restart or reconnect (`pending_reconcile`). Scene holds stay (one may never have been
+    sent), and shadow's commands are virtual, so it changes nothing (Decision [99]). An end-fade raise that ran
+    out during the gap is dropped. After a restart or reconnect another level then lands as on an unheld light the
+    fade had put out.
+    Returns whether the read is settled here: a hand was applied, or a ran-out raise was dropped."""
     lid = report.light_id
     vacant_since = volatile.restart_vacant.pop(lid, None)
     level = reported_target(report)
-    if config.shadow or not level:
-        return
+    if config.shadow or level is None:
+        return False
     light = config.lights_by_id[lid]
     room = config.rooms[light.room_id]
     rs = state.rooms[room.id]
+    last = state.last_level_cmds.get(lid)
+    # Our command explains a light only if the light is where it put it, or on the way: also a fade to off. A fade to
+    # off that the light has already reported finished explains no level on the way.
+    snap = rs.snapshot if snapshot_valid(rs.snapshot, now) else None
+    seen_off = snap is not None and level > 0 and lid in snap.seen_off
+    faded_off = last is not None and last.target == 0 and snap is not None and (seen_off or snap.levels.get(lid) == 0)
+    ours = last is not None and (
+        matches_target(report, last.target) or (not faded_off and within_periodic_fade(report, state))
+    )
+    on_holds = lid in volatile.pending_reconcile
+    raised = state.overrides.get(lid)
+    if raise_has_ended(raised, room, now, config):
+        del state.overrides[lid]
+        if not on_holds:
+            return False  # back from offline: not a hand (spec 7.5), and the brain puts the light back in line
+        unchanged = level == 0 or matches_target(report, raised.level) or (ours and last.sent_time > raised.set_time)
+        if unchanged:
+            state.last_level_cmds.pop(lid, None)  # as when a hold expires: nothing is sent until the next hours
+        else:
+            apply_hand_change(light, level, now, config, state, volatile, previous_level=0)
+        return True
     # The stores a hold can come back from, the one in force first: a walk-in restores the vacancy snapshot inside
     # its grace, and a withdrawn wake restores the holds its ramp start set aside.
     stores = [state.overrides]
@@ -283,24 +382,38 @@ def resolve_off_holds_after_gap(
         stores.append(rs.snapshot.overrides)
     stores.append(rs.wake_cleared_holds)
     held = [(store, store[lid]) for store in stores if lid in store]
-    last = state.last_level_cmds.get(lid)
-    # Our command explains a lit light only if the light is where it put it, or on the way: also a fade to off.
-    ours = last is not None and (matches_target(report, last.target) or within_periodic_fade(report, state))
-    contradicted = [
-        (store, ov) for store, ov in held
-        if ov.is_off and ov.kind != "scene" and not (ours and last.sent_time > ov.set_time)
-    ]
+
+    def contradicts(store: dict, ov) -> bool:
+        if ov.kind == "scene" or (ours and last.sent_time > ov.set_time):
+            return False
+        if ov.is_off:
+            return level > 0
+        if not on_holds or (level > 0 and matches_target(report, ov.level)):
+            return False
+        # A vacancy drops the command record, so a snapshot copy is also explained by the level the room was left at
+        # (0 once the light has reported off).
+        left_at = ov.left_at if store is state.overrides else None
+        if snap is not None and store is snap.overrides:
+            left_at = 0 if seen_off else snap.levels.get(lid)
+        return left_at is None or not matches_target(report, left_at)
+
+    contradicted = [(store, ov) for store, ov in held if contradicts(store, ov)]
+    if on_holds and lid in state.overrides:
+        state.overrides[lid].left_at = None  # judged: the light has been read
     if not contradicted:
-        return
+        return False
     # A restart into a room judged vacant clears its holds and fades it (night spec 4.3): nothing is recorded.
     judged_vacant = rs.occupancy == "vacant" and vacant_since == (rs.since,)
-    if contradicted[0][1] is held[0][1] and not judged_vacant:
+    applied = contradicted[0][1] is held[0][1] and not judged_vacant
+    if applied:
         # A hold that ran out while the brain was down shapes nothing: the tap lands as it would now.
+        previous = 0 if contradicted[0][1].is_off else contradicted[0][1].level
         expire_assumed_overrides(replace(room, lights=(light,)), now, config, state)
-        apply_hand_change(light, level, now, config, state, volatile, previous_level=0, reconciled=False)
+        apply_hand_change(light, level, now, config, state, volatile, previous_level=previous, reconciled=False)
     for store, ov in contradicted:
         if store.get(lid) is ov:
             del store[lid]
+    return applied
 
 
 def confirm_report(report: LightReport, volatile: VolatileState) -> None:
@@ -451,8 +564,8 @@ def reconcile_light(
     level = reported_target(report)
     if level is None:
         return False
-    resolve_off_holds_after_gap(report, now, config, state, volatile)
-    if lid in state.overrides:
+    # A hand ends the reconcile of this light, also when it leaves no hold behind.
+    if resolve_holds_after_gap(report, now, config, state, volatile) or lid in state.overrides:
         volatile.pending_reconcile.discard(lid)
         return False
     room = config.rooms[light.room_id]

@@ -1231,8 +1231,9 @@ for the visit (section 6).
 | Light | Then |
 |---|---|
 | has a saved off override (not a scene override) and the light reads on | The off-override rule below applies. |
+| has a saved on override (not a scene override) and the light reads another level or off | The on-override rule below applies. |
 | has any other saved override | Nothing. The override stands as saved, whatever the light reports. |
-| reports `-` | Nothing until a real level arrives; then this table applies. |
+| reports `-` | Nothing until a real level arrives; then this table applies. A light whose holds that read settles (a hand, or a raise that ran out) is not also put back in line. |
 | no saved command for this light, in any room type (after a restart; for a first start see above) | Leave it alone and create no override; until it is adopted the brain sends it nothing. The brain adopts it at the room's next vacancy (sensor room: it fades off with the room) or at the next hours end (assumed room: it fades with the hours end). |
 | reports the saved last command's target (Lutron: level; LIFX: target, variable 1110) | The light is where the brain left it. Carry on: the next drift, wake or hours step moves it toward the current target by the normal rules. |
 | differs, `hand: level` room that is `people` or `uncertain`, light off | Not stored as an off override. The re-on is derived and sent (section 6). |
@@ -1262,6 +1263,64 @@ its power returns stays on.
   Not so when the room is dark and a sensor reports presence: its hand-off
   holds are kept (night spec 4.3), and the rule above applies to them.
 - Shadow mode changes nothing this way: its commands are never sent.
+
+**An on override and a light read elsewhere.** After a restart, a reconnect or
+Automation off and on, the first level read from a light with a non-scene on
+override is a hand when it differs from the override (another level, or off)
+and no command of ours explains it. It is applied as a live hand, so the room's
+rules of section 6 decide what stays: normally a new hand override at that
+level or off.
+
+- A command of ours explains the level only when it is newer than the override
+  and the light reads its target within tolerance, or a value between start and
+  target while its fade runs. Night-glide and fade steps are such commands.
+- The override stays, with its set time, when the light reads the override's
+  level or the level is explained. Scene overrides and shadow are unchanged.
+- A hold that ran out while the brain was down is no hold at that moment.
+- The rule also covers the copy in the vacancy snapshot inside its grace, so a
+  return does not bring the old level back. That copy also stays when the light
+  still shows the level the room was left at and has not reported off since.
+- A read never changes what it is judged against: the light counts as left off
+  only after that read is judged. A 0 read before the light can be judged (its
+  room has not started, or the report comes ahead of the reconcile `SNAP`) is
+  remembered and saved, so a level above 0 judged after it is a hand, also the
+  level the room was left at.
+- A walk-in while the light still reads `-` restores the hold but cannot
+  command the light. When the level arrives, the level the room left the light
+  at is still no hand. The walk-in is not replayed.
+- While our fade to off runs, a level between its start and target is explained
+  by it, unless the light has already reported that fade finished.
+- An end-fade raise whose fade back to off is over (`end_time` + `end_fade`) has
+  run out. Another level lands as a tap on an unheld light the fade had put out.
+  The raise's own level, off, or a level our newer command explains leaves no
+  hold and no hand, and nothing is sent: also when the first read was `-` and
+  the level came later. A restart sends none of what fell due while down (OR16),
+  so a lamp may stay at the raised level until the next hours start.
+  A light that only returns from offline loses such a raise too: it is not a
+  hand, and the light falls back into line (night spec 7.5).
+- A sensor room that a restart judges `vacant` records nothing, as for an off
+  override.
+- A light that only returns from offline, with no restart or reconnect, keeps
+  its on override (night spec 7.5).
+
+**Accepted limits of a `-` first read (decided; row
+440145eff9f581748353ec4a3478dd7c).** In these two cases a `-` first read does
+not give the same result as a readable one. They are not defects to fix under
+the rules above.
+
+1. A walk-in while the light still reads `-`. The hold is restored, the light
+   cannot be commanded, and the walk-in is not replayed.
+   - Untouched light, after a restart: the lamp stays at the level the room
+     left it at, where a readable first read brings it to the held level.
+   - Light switched off in the gap: it is read in an occupied room, so it is
+     recorded as a hand off. A readable first read clears the hold before the
+     walk-in, which then lights it.
+   - Light dimmed in the gap, after a restart: it is recorded as a hand at that
+     level. A readable first read in a room judged `vacant` records nothing.
+2. A restart, a `hand: level` room, the light switched off in the gap and
+   someone present. Room start counts an unread light as lit from its last
+   command, so the room starts as `people`. A readable first read leaves the
+   light off; a `-` first read turns it back on at the held level.
 
 A brain that restarts at 06:25 in the middle of the wake ramp finds light 337
 at the 5 it last commanded and continues to 6, 7, 8. Version 2 compared with

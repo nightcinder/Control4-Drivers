@@ -38,9 +38,12 @@ class OverrideRecord:
     set_time: datetime
     glide_baseline: float = 1.0  # lowest g observed since baseline time b
     end_time: datetime | None = None
+    # Set on a hold a walk-in restored for a light not yet read after a gap: the level the light was left at (9.3).
+    left_at: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "left_at": self.left_at,
             "level": self.level,
             "is_off": self.is_off,
             "kind": self.kind,
@@ -60,6 +63,7 @@ class OverrideRecord:
             set_time=dt,
             glide_baseline=float(d.get("glide_baseline", 1.0)),
             end_time=_iso_to_dt(d.get("end_time")),
+            left_at=None if d.get("left_at") is None else int(d["left_at"]),
         )
 
 
@@ -132,9 +136,10 @@ class VacancySnapshot:
     """Section 5 row 5: Vacancy snapshot per room (life: vacancy fade + 120 s)."""
 
     time: datetime
-    levels: dict[int, int]
+    levels: dict[int, int]  # what each light was left at; 0 once it has reported off
     overrides: dict[int, OverrideRecord]
     curve_level: int
+    seen_off: list[int] = field(default_factory=list)   # read off before the light could be judged (9.3)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -142,6 +147,7 @@ class VacancySnapshot:
             "levels": {str(k): v for k, v in self.levels.items()},
             "overrides": {str(k): v.to_dict() for k, v in self.overrides.items()},
             "curve_level": self.curve_level,
+            "seen_off": list(self.seen_off),
         }
 
     @classmethod
@@ -156,6 +162,7 @@ class VacancySnapshot:
                 for k, v in d["overrides"].items()
             },
             curve_level=int(d["curve_level"]),
+            seen_off=[int(v) for v in d.get("seen_off", [])],
         )
 
 
