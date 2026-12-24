@@ -6,7 +6,13 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 
 from dls.brain import (
-    Brain, LightReportEvent, PhoneAlarmEvent, PhoneEvent, SensorEvent, SensorLostEvent, SnapEvent,
+    Brain,
+    LightReportEvent,
+    PhoneAlarmEvent,
+    PhoneEvent,
+    SensorEvent,
+    SensorLostEvent,
+    SnapEvent,
 )
 from dls.state import PersistedState
 from tests.conftest import sensor_baseline, sensor_link
