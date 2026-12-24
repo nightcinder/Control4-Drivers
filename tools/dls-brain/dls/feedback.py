@@ -206,9 +206,15 @@ def handle_light_report(
         volatile.pending_lifx_second.pop(lid, None)
         return
 
-    # A light already held off reports off again (the 60 s SNAP): not a new hand, so the hold keeps its times.
+    # A held light repeats its level (the 60 s SNAP) and agrees with the hold: not a new hand, so the hold keeps
+    # its times and kind. The second report of a LIFX change repeats the first, and is a hand.
     ov = state.overrides.get(lid)
-    if level == 0 and ov is not None and ov.is_off and previous is not None and reported_target(previous) == 0:
+    pending = volatile.pending_lifx_second.get(lid)
+    if (
+        ov is not None and ov.is_off == (level == 0) and matches_target(report, ov.level)
+        and (previous is None or reported_target(previous) == level)
+        and (pending is None or pending.target != level)
+    ):
         volatile.pending_lifx_second.pop(lid, None)
         return
 

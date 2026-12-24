@@ -14,8 +14,9 @@ from dls.brain import (
     SnapEvent,
 )
 from dls.curve import HOME_TZ, resolve_time_expr
+from dls.feedback import handle_light_report
 from dls.override import snapshot_valid
-from dls.state import LightReport, OverrideRecord, PersistedState
+from dls.state import LastLevelCommand, LightReport, OverrideRecord, PersistedState, VolatileState
 from tests.conftest import sensor_baseline
 
 LAMPS = (480, 478, 476)
@@ -781,3 +782,118 @@ def test_our_own_fade_to_off_read_after_a_gap_is_not_a_hand(setups, withdrawn_at
     house.step(LightReportEvent(house._report(BED)))
     house.wait(minutes=6)
     assert _hold(house, BED) == ("hand", 0) and house.levels[BED] == 0
+
+
+# -- a repeated report does not renew a hold -----------------------------------------------------------------
+
+
+def _with_short_hold(config):
+    lamps = replace(config.profiles["lamps"], hold=timedelta(minutes=5))
+    return replace(config, profiles={**config.profiles, "lamps": lamps})
+
+
+def test_snaps_past_the_hold_time_let_a_hand_on_hold_expire(house_config):
+    house = House(_with_short_hold(house_config), _at(2, 15))
+    house.run(_at(2, 18))
+    normal = house.levels[LAMP]
+    house.hand(LAMP, 80)
+    set_time = house.brain.state.overrides[LAMP].set_time
+    house.wait(minutes=4)
+    assert house.brain.state.overrides[LAMP].set_time == set_time
+    house.wait(minutes=3)
+    assert LAMP not in house.brain.state.overrides
+    house.wait(minutes=15)
+    assert house.levels[LAMP] == normal
+
+
+def test_snaps_do_not_renew_a_hand_hold_in_a_sensor_room(house_config):
+    house, level = _living(house_config)
+    house.hand(TV, level + 20)
+    hold = house.brain.state.overrides[TV]
+    house.wait(minutes=10)
+    assert house.brain.state.overrides[TV] is hold
+
+
+def test_snaps_do_not_turn_a_scene_hold_on_an_uncommanded_light_into_a_hand_hold(house_config):
+    """The Off scene leaves the Lounge Lamp as it is and holds it there, which is not what DLS last sent it."""
+    house = House(house_config, _at(2, 15))
+    house.run(_at(2, 18))
+    house.hand(LOUNGE, 80)
+    house.wait(seconds=10)
+    house.scene("Off")
+    hold = house.brain.state.overrides[LOUNGE]
+    assert (hold.kind, hold.level) == ("scene", 80)
+    house.wait(minutes=10)
+    assert house.brain.state.overrides[LOUNGE] is hold
+
+
+def _held(config, kind: str, level: int, *, shown: int, lifx: bool):
+    """A hold at `level` on a lamp whose last report showed `shown`, with a different level last sent by DLS."""
+    set_time = _at(2, 18)
+    state = PersistedState.from_dict(Brain(config).state.to_dict())
+    hold = OverrideRecord(
+        level=level, is_off=level == 0, kind=kind, set_time=set_time, glide_baseline=0.5,
+        end_time=set_time + timedelta(hours=1),
+    )
+    state.overrides[LAMP] = hold
+    state.last_level_cmds[LAMP] = LastLevelCommand(
+        target=50, sent_time=set_time - TICK, fade_end=set_time - TICK, start_level=0, transition_type="walk_in",
+    )
+    volatile = VolatileState()
+
+    def report(value: int, seconds: int) -> None:
+        now = set_time + timedelta(seconds=seconds)
+        rep = LightReport(LAMP, value, value if lifx else None, None, None, lifx, now)
+        handle_light_report(rep, now, config, state, volatile)
+
+    if shown is not None:
+        volatile.latest_reports[LAMP] = LightReport(LAMP, shown, shown if lifx else None, None, None, lifx, set_time)
+    return state, volatile, hold, report
+
+
+LIFX = pytest.mark.parametrize("lifx", [False, True], ids=["lutron", "lifx"])
+
+
+@LIFX
+@pytest.mark.parametrize("shown", [80, None], ids=["repeat", "first_report"])
+@pytest.mark.parametrize("kind", ["hand", "scene", "wake_hand", "hand_outside_hours", "end_fade_raise"])
+def test_repeated_reports_keep_an_on_hold_of_any_kind(house_config, kind, shown, lifx):
+    state, volatile, hold, report = _held(house_config, kind, 80, shown=shown, lifx=lifx)
+    before = deepcopy(hold)
+    for minute in range(1, 6):
+        report(80, 60 * minute)
+    assert state.overrides[LAMP] is hold and hold == before
+    assert LAMP not in volatile.pending_lifx_second
+
+
+@pytest.mark.parametrize("level", [80, 0], ids=["on", "off"])
+def test_a_lifx_change_to_the_level_of_the_hold_still_records_on_its_second_report(house_config, level):
+    """The light showed something else than its hold: moving it there is a hand, not a repeat."""
+    state, _, hold, report = _held(house_config, "scene", level, shown=30, lifx=True)
+    report(level, 60)
+    assert state.overrides[LAMP] is hold
+    report(level, 61)
+    ov = state.overrides[LAMP]
+    assert ov is not hold and (ov.level, ov.is_off) == (level, level == 0)
+
+
+@LIFX
+def test_a_new_level_over_an_on_hold_still_records(house_config, lifx):
+    state, _, hold, report = _held(house_config, "hand", 80, shown=80, lifx=lifx)
+    report(60, 60)
+    report(60, 61)
+    ov = state.overrides[LAMP]
+    assert ov is not hold and (ov.level, ov.set_time > hold.set_time) == (60, True)
+
+
+def test_a_report_of_1_does_not_count_as_repeating_an_off_hold(house_config):
+    state, _, hold, report = _held(house_config, "hand", 0, shown=1, lifx=False)
+    report(1, 60)
+    assert state.overrides[LAMP] is not hold and state.overrides[LAMP].level == 1
+
+
+def test_a_lutron_move_back_to_the_level_of_the_hold_still_records(house_config):
+    """A held lamp glided to 30 and pushed back up by hand: a new level, although it is the hold's own."""
+    state, _, hold, report = _held(house_config, "hand", 80, shown=30, lifx=False)
+    report(80, 60)
+    assert state.overrides[LAMP] is not hold and state.overrides[LAMP].level == 80
