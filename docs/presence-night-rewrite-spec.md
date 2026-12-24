@@ -426,10 +426,11 @@ At every start of DLS 2:
 **Kept hand-off holds (dark room with presence).** The room is not lit, so no release edge can come. A hand-off hold the wake ramp had set aside (7.3) is kept too, and a hand that switches a light off in this state records a hand-off hold, as in a `people` room. The room's hand-off holds end when:
 
 - no up sensor reports PIR or presence True any more, for the profile off delay: as at a normal vacancy, with the vacancy snapshot, so a quick return finds them again. A sensor that dropped or has not reported yet does not count as "gone" inside its grace;
-- the room enters fallback (4.4): a sensor that is down keeps no hold;
-- the wake ramp starts (7.3, W1), as for any hand-off hold.
+- the wake ramp starts (7.3, W1), as for any hand-off hold. This also applies to a wake in fallback mode (4.4), unless that day's ramp had already started.
 
-An on-edge makes the room lit and the normal rules take over (the held light stays off). Until the holds end the room counts as occupied for the house-Away hold clearing (v8 6) and for arrival lighting (v8 8.5): neither touches it. A later restart applies the table again. A sensor that is down or has not reported at the start-up read reports no presence. The same table applies on the return from fallback (4.4).
+Entering fallback (4.4) does not end them, in or outside the room's `hours`, at home or Away: a down sensor cannot say that the person has gone. The return from fallback applies the table again, which clears them if nobody is present.
+
+An on-edge makes the room lit and the normal rules take over (the held light stays off). Until the holds end the room counts as occupied for the house-Away hold clearing (v8 6) and for arrival lighting (v8 8.5): neither touches it. A room that has not started is left alone by the house-Away clearing too: the table settles its holds when it starts. A later restart applies the table again. A sensor that is down or has not reported at the start-up read reports no presence. The same table applies on the return from fallback (4.4).
 
 5. A sensor counts as down when it has not connected by the 30 s start-up ceiling (step 6). Then `presence_sensor_down{sensor}` is raised (Neon MAJOR, 8.2). If all of a room's sensors are down at that point, the room's 3 min grace (4.4) is counted from the start. If the state file shows the room already in fallback mode, the room resumes fallback at once with no new grace.
 6. Start-up read is complete for a room when every declared entity of every one of its sensors has reported a value, or the sensor is down. A PIR-only report counts (Neon MINOR, 8.2). The v8 30 s ceiling is the upper bound.
