@@ -1301,6 +1301,25 @@ level or off.
 - A light that only returns from offline, with no restart or reconnect, keeps
   its on override (night spec 7.5).
 
+**Accepted limits of a `-` first read (decided; row
+440145eff9f581748353ec4a3478dd7c).** In these two cases a `-` first read does
+not give the same result as a readable one. They are not defects to fix under
+the rules above.
+
+1. A walk-in while the light still reads `-`. The hold is restored, the light
+   cannot be commanded, and the walk-in is not replayed.
+   - Untouched light, after a restart: the lamp stays at the level the room
+     left it at, where a readable first read brings it to the held level.
+   - Light switched off in the gap: it is read in an occupied room, so it is
+     recorded as a hand off. A readable first read clears the hold before the
+     walk-in, which then lights it.
+   - Light dimmed in the gap, after a restart: it is recorded as a hand at that
+     level. A readable first read in a room judged `vacant` records nothing.
+2. A restart, a `hand: level` room, the light switched off in the gap and
+   someone present. Room start counts an unread light as lit from its last
+   command, so the room starts as `people`. A readable first read leaves the
+   light off; a `-` first read turns it back on at the held level.
+
 A brain that restarts at 06:25 in the middle of the wake ramp finds light 337
 at the 5 it last commanded and continues to 6, 7, 8. Version 2 compared with
 the current target and would have frozen the ramp as a "hand".
