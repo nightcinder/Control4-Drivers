@@ -1075,7 +1075,7 @@ def test_a_scene_right_after_a_switch_off_in_the_wake_makes_it_a_scene_hold(hous
     "now,change,runs",
     [
         (_at(3, 6, 14), {}, False), (_at(3, 6, 15), {}, True), (_at(3, 7, 44), {}, True), (_at(3, 7, 45), {}, False),
-        (_at(3, 6, 30), {"home": False}, False), (_at(3, 6, 30), {"home": False, "presence_latch": True}, True),
+        (_at(3, 6, 30), {"home": False}, True), (_at(3, 6, 30), {"home": False, "presence_latch": True}, True),
         (_at(3, 6, 30), {"ended": "2026-12-03"}, False), (_at(3, 6, 30), {"ended": "2026-12-02"}, True),
         (_at(3, 6, 30), {"alarm_at": None}, False),
     ],
@@ -1130,3 +1130,109 @@ def test_a_switch_off_made_during_the_wake_is_on_disk_at_once(house_config, tmp_
     house.hand(BED, 0)
     saved = load_state(path).overrides[BED]
     assert saved.kind == "wake_hand" and saved == house.brain.state.overrides[BED]
+
+
+# -- a keypad scene "off" made during the wake is a hand there too ----------------------------------------------------
+
+def _with_bedroom_scene(config):
+    off = replace(config.scenes["Downstairs"]["Off"], rooms=("upstairs",), levels={BED: 0})
+    return replace(config, scenes={**config.scenes, "Upstairs": {"Off": off}})
+
+
+def _scene_off(house: House) -> None:
+    """The keypad moves its load, then sends its S line."""
+    house.levels[BED] = 0
+    house.step(LightReportEvent(house._report(BED)), SceneEvent("Upstairs", "Off"))
+
+
+def _scene_off_in_a_sensor_wake(config) -> House:
+    house = House(_with_bedroom_scene(config), _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    house.step(PhoneAlarmEvent(_at(3, 6, 45), _CLOCK, house.now))
+    house.run(_at(3, 6, 30))
+    assert house.levels[BED] > 0
+    _scene_off(house)
+    house.wait(minutes=1)
+    assert house.brain.state.overrides[BED].kind == "scene"
+    return house
+
+
+@pytest.mark.parametrize("hand_first", [False, True], ids=["scene_only", "hand_then_scene"])
+def test_a_scene_off_in_the_wake_stays_when_the_alarm_moves_later(house_config, hand_first):
+    if hand_first:
+        config = _with_bedroom_scene(house_config)
+        unnamed = replace(config.scenes["Upstairs"]["Off"], levels={})
+        house = _off_in_a_sensor_wake(replace(config, scenes={**config.scenes, "Upstairs": {"Off": unnamed}}))
+        house.step(SceneEvent("Upstairs", "Off"))
+    else:
+        house = _scene_off_in_a_sensor_wake(house_config)
+    house.wait(minutes=1)
+    hold = house.brain.state.overrides[BED]
+    assert hold.kind == "scene" and hold.in_wake
+    assert PersistedState.from_dict(house.brain.state.to_dict()).overrides[BED] == hold
+    _set_alarm(house, 7, 30)
+    house.run(_at(3, 7, 20))
+    _assert_still_off(house, hold)
+
+
+def test_the_vacancy_snapshot_gives_back_a_scene_off_made_during_the_wake(house_config):
+    house = _scene_off_in_a_sensor_wake(house_config)
+    hold = house.brain.state.overrides[BED]
+    _set_alarm(house, 7, 30)
+    house.step(SensorEvent(EPP, occupancy=False, pir=False))
+    house.wait(minutes=1)
+    assert BED not in house.brain.state.overrides
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    assert house.brain.state.overrides[BED] == hold
+    house.run(_at(3, 7, 20))
+    _assert_still_off(house, hold)
+
+
+def test_a_scene_off_at_the_ramp_start_stays_off(house_config):
+    """The S line and the ramp start share a step: the scene window records the hold again."""
+    house = House(_with_bedroom_scene(house_config), _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    house.step(PhoneAlarmEvent(_at(3, 6, 45), _CLOCK, house.now))
+    house.run(_at(3, 6, 14))
+    house.now = _at(3, 6, 15)
+    _scene_off(house)
+    house.wait(minutes=10)
+    _assert_still_off(house, house.brain.state.overrides[BED])
+
+
+def test_a_scene_off_before_the_alarm_was_set_does_not_block_its_ramp(house_config):
+    house = House(_with_bedroom_scene(house_config), _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    house.step(PhoneAlarmEvent(None, None, house.now))
+    house.run(_at(3, 6, 20))
+    house.levels[BED] = 20
+    house.step(LightReportEvent(house._report(BED)))
+    _scene_off(house)
+    house.wait(minutes=1)
+    _set_alarm(house, 6, 45)
+    _assert_ramps(house)
+
+
+@pytest.mark.parametrize("by", ["hand", "scene"])
+def test_a_switch_off_in_the_wake_window_while_away_stays_when_the_phone_returns(house_config, by):
+    """The house reads Away (a dead or dropped phone), but somebody in the bedroom switches the light off."""
+    house = House(_with_bedroom_scene(house_config), _at(2, 22))
+    house.step(PhoneAlarmEvent(_at(3, 6, 45), _CLOCK, house.now))
+    house.step(PhoneEvent("p", False))
+    house.run(_at(3, 6, 0))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    house.run(_at(3, 6, 20))
+    assert not house.brain.occupancy.effectively_home()
+    house.levels[BED] = 20
+    house.step(LightReportEvent(house._report(BED)))
+    house.wait(minutes=1)
+    if by == "hand":
+        house.levels[BED] = 0
+        house.step(LightReportEvent(house._report(BED)))
+    else:
+        _scene_off(house)
+    house.wait(minutes=4)
+    hold = house.brain.state.overrides[BED]
+    house.step(PhoneEvent("p", True))
+    house.wait(minutes=5)
+    _assert_still_off(house, hold)

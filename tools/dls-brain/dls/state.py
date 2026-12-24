@@ -40,6 +40,7 @@ class OverrideRecord:
     end_time: datetime | None = None
     # Set on a hold a walk-in restored for a light not yet read after a gap: the level the light was left at (9.3).
     left_at: int | None = None
+    in_wake: bool = False  # a scene switch-off made during a running wake (4.3); a hand's is the kind `wake_hand`
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -47,6 +48,7 @@ class OverrideRecord:
             "level": self.level,
             "is_off": self.is_off,
             "kind": self.kind,
+            "in_wake": self.in_wake,
             "set_time": _dt_to_iso(self.set_time),
             "glide_baseline": self.glide_baseline,
             "end_time": _dt_to_iso(self.end_time),
@@ -64,6 +66,7 @@ class OverrideRecord:
             glide_baseline=float(d.get("glide_baseline", 1.0)),
             end_time=_iso_to_dt(d.get("end_time")),
             left_at=None if d.get("left_at") is None else int(d["left_at"]),
+            in_wake=bool(d.get("in_wake", False)),
         )
 
 

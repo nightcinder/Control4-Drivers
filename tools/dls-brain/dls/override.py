@@ -12,7 +12,7 @@ from dls.state import (
     VacancySnapshot,
 )
 from dls import vacation
-from dls.wake import wake_hold_end
+from dls.wake import wake_hold_end, wake_runs
 
 
 def hours_end(
@@ -203,6 +203,7 @@ def record_override(
         set_time=now,
         glide_baseline=1.0,
         end_time=end_time,
+        in_wake=level == 0 and kind == "scene" and room.source == "sensor" and wake_runs(room, now, config, state),
     )
     state.overrides[light.id] = ov
     return ov
@@ -292,6 +293,7 @@ def take_vacancy_snapshot(
                 kind=ov.kind,
                 set_time=ov.set_time,
                 glide_baseline=ov.glide_baseline,
+                in_wake=ov.in_wake,
             )
     snap = VacancySnapshot(
         time=now,
