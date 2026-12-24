@@ -476,6 +476,9 @@ class VolatileState:
     unadopted_lights: set[int] = field(default_factory=set)
     # Lights not yet read in a room a restart judged vacant, with that vacancy's start (night spec 4.3).
     restart_vacant: dict[int, tuple[datetime | None]] = field(default_factory=dict)
+    # Sensor rooms a start or return found dark with presence (spec 4.3), and since when the presence has been gone.
+    # Not saved: every start derives it again from the holds and the live sensors.
+    kept_holds: dict[str, datetime | None] = field(default_factory=dict)
     returned_lights: set[int] = field(default_factory=set)   # offline lights that just reported a level (7.5)
     startup_off_lights: set[int] = field(default_factory=set)
     not_responding: set[int] = field(default_factory=set)

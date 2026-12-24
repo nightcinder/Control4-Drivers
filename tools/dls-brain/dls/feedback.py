@@ -404,7 +404,8 @@ def apply_hand_change(
                     state.last_level_cmds.pop(lid, None)
             return
 
-    if room.source == "sensor" and rs.occupancy == "vacant" and level == 0:
+    # In a dark room with presence (spec 4.3 kept holds) an off is a hand-off hold, as in a `people` room.
+    if room.source == "sensor" and rs.occupancy == "vacant" and level == 0 and room.id not in volatile.kept_holds:
         state.overrides.pop(lid, None)
         return
 

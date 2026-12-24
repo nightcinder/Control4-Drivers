@@ -25,7 +25,7 @@ from dls.override import (
     take_vacancy_snapshot,
 )
 from dls.presence_core import Edge, PresenceCore, RoomSpec, SensorSpec
-from dls.state import OverrideRecord, PersistedState
+from dls.state import PersistedState
 from dls.wake import wake_time, wake_withdrawn
 
 LOGGER = logging.getLogger("dls.presence")
@@ -104,9 +104,7 @@ class OccupancyManager:
             log=LOGGER.warning,
         )
         self.pending_edges: dict[str, list[Edge]] = {}
-        # Rooms a start or return found dark with presence (spec 4.3): their hand-off holds, and since when the
-        # presence has been gone. Not saved: every start derives it again from the holds and the live sensors.
-        self._kept_holds: dict[str, tuple[dict[int, OverrideRecord], datetime | None]] = {}
+        self.kept_holds: dict[str, datetime | None] = {}  # the brain shares `VolatileState.kept_holds`
         self.occupancy_events: list[OccupancyEvent] = []
         self._published: dict[str, tuple[str, str]] = {}
 
@@ -365,7 +363,7 @@ class OccupancyManager:
         rs = self.state.rooms[room.id]
         rs.clearing_delay = None
         rs.arrival_end_time = None
-        self._kept_holds.pop(room.id, None)
+        self.kept_holds.pop(room.id, None)
         verdict = self.core.verdict(room.id)
         if verdict.occupied:
             if rs.occupancy != "people":
@@ -393,52 +391,52 @@ class OccupancyManager:
             self._publish(room.id, now, rs.occupancy, "vacant")
 
     def holds_kept(self, room_id: str) -> bool:
-        return room_id in self._kept_holds
+        return room_id in self.kept_holds
 
     def _settle_holds(self, room: RoomConfig) -> None:
         present = self.core.present(room.id)
-        kept: dict[int, OverrideRecord] = {}
+        # A hold the wake ramp set aside is a saved hand-off hold too: a withdrawn wake gives it back.
+        keep = present and bool(self.state.rooms[room.id].wake_cleared_holds)
         for lt in room.lights:
             ov = self.state.overrides.get(lt.id)
             if ov is None:
                 continue
             if present and ov.is_off and ov.kind != "scene":
-                kept[lt.id] = ov
+                keep = True
             else:
                 del self.state.overrides[lt.id]
                 self.state.last_level_cmds.pop(lt.id, None)
-        if kept:
-            self._kept_holds[room.id] = (kept, None)
+        if keep:
+            self.kept_holds[room.id] = None
 
-    def _end_kept_holds(self, room_id: str) -> None:
-        """Delete the kept holds. A hold recorded since (a newer hand) is another record and stays."""
-        kept, _ = self._kept_holds.pop(room_id, ({}, None))
-        for lid, ov in kept.items():
-            if self.state.overrides.get(lid) is ov:
-                del self.state.overrides[lid]
-                self.state.last_level_cmds.pop(lid, None)
+    def _end_kept_holds(self, room: RoomConfig) -> None:
+        """Delete the room's hand-off holds, also one made or given back since the start. Other holds stay."""
+        if room.id not in self.kept_holds:
+            return
+        del self.kept_holds[room.id]
+        self.state.rooms[room.id].wake_cleared_holds = {}
+        for lt in room.lights:
+            ov = self.state.overrides.get(lt.id)
+            if ov is not None and ov.is_off and ov.kind != "scene":
+                del self.state.overrides[lt.id]
+                self.state.last_level_cmds.pop(lt.id, None)
 
     def _step_kept_holds(self, room: RoomConfig, now: datetime, current_levels: dict[int, int]) -> None:
-        """The vacancy of a room that has no lit period to release: presence gone for the off delay ends the kept
-        holds, with the usual snapshot so that a quick return finds them again."""
-        if room.id not in self._kept_holds:
+        """The vacancy of a room that has no lit period to release: presence gone for the off delay ends the
+        hand-off holds, with the usual snapshot so that a quick return finds them again."""
+        if room.id not in self.kept_holds:
             return
-        kept, gone = self._kept_holds[room.id]
-        rs = self.state.rooms[room.id]
-        if (
-            self.core.is_lit(room.id) or rs.occupancy not in ("vacant", "robot")
-            or not any(self.state.overrides.get(lid) is ov for lid, ov in kept.items())
-        ):
-            del self._kept_holds[room.id]  # the room is lit again (normal rules) or the holds are gone
+        if self.core.is_lit(room.id) or self.state.rooms[room.id].occupancy not in ("vacant", "robot"):
+            del self.kept_holds[room.id]  # the room is lit again: the normal rules take over
             return
         if self.core.holding(room.id):
-            self._kept_holds[room.id] = (kept, None)
+            self.kept_holds[room.id] = None
             return
-        gone = gone or now
-        self._kept_holds[room.id] = (kept, gone)
+        gone = self.kept_holds[room.id] or now
+        self.kept_holds[room.id] = gone
         if now - gone >= effective_off_delay(room, now, self.config, self.state):
             take_vacancy_snapshot(room, now, current_levels, self.config, self.state)
-            self._end_kept_holds(room.id)
+            self._end_kept_holds(room)
 
     def wake_claim(self, room: RoomConfig, now: datetime) -> bool:
         """A wake session opens with the sleeper seen (spec 7.3, OR21): the room becomes `people` with no on-edge
@@ -465,7 +463,7 @@ class OccupancyManager:
         rs = self.state.rooms[room.id]
         rs.clearing_delay = None
         rs.arrival_end_time = None
-        self._end_kept_holds(room.id)  # a down sensor reports no presence: it must not keep a hold for ever
+        self._end_kept_holds(room)  # a down sensor reports no presence: it must not keep a hold for ever
         if room.hours is None:
             rs.occupancy = "vacant"
             rs.since = now

@@ -239,3 +239,53 @@ def test_shadow_invents_no_hold(house_config):
     house.wait(minutes=5)
     _restart(house)
     assert not house.brain.state.overrides
+
+
+def test_a_tap_on_then_off_while_kept_still_holds_the_light_off(house_config):
+    house = _off_in_bed(house_config)
+    _restart(house)
+    house.hand(BED, 25)
+    house.wait(seconds=30)
+    house.hand(BED, 0)
+    house.step(SensorEvent(EPP, pir=True))
+    house.wait(seconds=30)
+    assert house.levels[BED] == 0 and house.brain.state.overrides[BED].is_off
+    house.step(SensorEvent(EPP, pir=False, occupancy=False))
+    house.wait(seconds=30)
+    assert BED not in house.brain.state.overrides
+
+
+def test_a_hold_made_while_kept_ends_with_the_presence(house_config):
+    house = _off_in_bed(house_config)
+    _restart(house)
+    house.hand(BED, 25)
+    house.hand(BED, 0)
+    house.step(SensorEvent(EPP, occupancy=False))
+    assert BED not in house.brain.state.overrides
+
+
+def _set_aside(config) -> House:
+    """The wake ramp set the bedtime hold aside, the alarm was removed, and the light is dark at the restart."""
+    house = _off_in_bed(config, _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=False))
+    house.step(PhoneAlarmEvent(_at(3, 6, 45), "com.google.android.deskclock", house.now))
+    house.run(_at(3, 6, 25))
+    house.step(PhoneAlarmEvent(None, None, house.now))
+    assert BED in _room(house).wake_cleared_holds
+    house.levels[BED] = 0
+    return house
+
+
+def test_a_restart_keeps_a_hold_the_wake_ramp_set_aside(house_config):
+    house = _set_aside(house_config)
+    _restart(house)
+    house.wait(minutes=10)
+    assert house.brain.state.overrides[BED].is_off and house.levels[BED] == 0
+
+
+def test_a_set_aside_hold_ends_when_the_presence_goes(house_config):
+    house = _set_aside(house_config)
+    _restart(house)
+    house.step(SensorEvent(EPP, occupancy=False))
+    house.wait(minutes=10)
+    assert BED not in house.brain.state.overrides and not _room(house).wake_cleared_holds

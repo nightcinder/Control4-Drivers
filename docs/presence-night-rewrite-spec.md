@@ -423,7 +423,7 @@ At every start of DLS 2:
 | on | no presence | an off delay that is still running at the current time | The off delay continues for its remaining time, holds included. Example: the December workday restart at 18:45 keeps the Dinner scene until its 60 min held off delay (`off_delay_held`) ends. A PIR rise in that time returns the room to `people` (4.2). |
 | on | no presence | an off delay that expired while DLS 2 was down, or no off delay saved | Vacancy transition now (v8 9.3 row "differs, sensor room vacant"). Saved holds are cleared. |
 
-**Kept hand-off holds (dark room with presence).** The room is not lit, so no release edge can come. The kept holds end when:
+**Kept hand-off holds (dark room with presence).** The room is not lit, so no release edge can come. A hand-off hold the wake ramp had set aside (7.3) is kept too, and a hand that switches a light off in this state records a hand-off hold, as in a `people` room. The room's hand-off holds end when:
 
 - no up sensor reports PIR or presence True any more, for the profile off delay: as at a normal vacancy, with the vacancy snapshot, so a quick return finds them again. A sensor that dropped or has not reported yet does not count as "gone" inside its grace;
 - the room enters fallback (4.4): a sensor that is down keeps no hold;
