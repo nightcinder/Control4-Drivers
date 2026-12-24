@@ -331,6 +331,7 @@ class Brain:
                 room_daylight = self.daylight.rooms[rid]
                 room_daylight.restart_warmup = len(room_daylight.samples) < 3
         self.occupancy = OccupancyManager(config, self.state)
+        self.occupancy.kept_holds = self.volatile.kept_holds
         self.occupancy.core.expect_fallback(self._saved_fallback)
         self.sender = Sender(config, self.state, self.volatile)
         self._last_saved_snapshot: dict | None = None
@@ -835,7 +836,7 @@ class Brain:
             ):
                 self._unlit_at_start.add(rid)  # lights on and nothing holds the room: vacancy fade (4.3)
             rs = self.state.rooms[rid]
-            if self._restarted and rs.occupancy == "vacant":
+            if self._restarted and rs.occupancy == "vacant" and not self.occupancy.holds_kept(rid):
                 for lt in room.lights:
                     report = self.volatile.latest_reports.get(lt.id)
                     if lt.id in self.volatile.pending_reconcile or report is None or report.level is None:
@@ -1286,7 +1287,7 @@ class Brain:
         today = local_now.date().isoformat()
         rs.wake_quiet_since = None  # the v8 quiet end is removed (v4.4)
         people = rs.occupancy == "people"
-        if rs.occupancy in ("vacant", "robot"):
+        if rs.occupancy in ("vacant", "robot") and not self.occupancy.holds_kept(room.id):
             rs.wake_cleared_holds = {}  # holds do not outlive the visit
 
         if self._wake_to_withdraw(room, now, eff_home):

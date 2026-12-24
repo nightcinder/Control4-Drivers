@@ -67,7 +67,7 @@ jobs:
         working-directory: tools/dls-brain
         run: |
           python -m pip install --quiet -r requirements.txt
-          python -m pytest -q tests/test_stale_holds.py tests/rt
+          python -m pytest -q tests/test_stale_holds.py tests/rt tests/test_restart_hold.py
 
       - name: Build-hook tests
         run: python tools/c4sim/test_build_hook.py
