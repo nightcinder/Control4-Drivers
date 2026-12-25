@@ -216,12 +216,7 @@ def run_scenario(
                 current_phones[pid] = pval
                 tick_events.append(PhoneEvent(phone_id=pid, home=pval))
             elif etype == "arrival_trigger":
-                tick_events.append(
-                    ArrivalTriggerEvent(
-                        only_when_away=bool(sev.get("only_when_away", False)),
-                        reason=str(sev.get("reason", "")),
-                    )
-                )
+                tick_events.append(ArrivalTriggerEvent())
             elif etype == "robot":
                 tick_events.append(
                     RobotEvent(room_id=str(sev["room_id"]), active=bool(sev["active"]))

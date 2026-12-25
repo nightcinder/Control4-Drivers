@@ -1,10 +1,9 @@
 # Tailwind arrival trigger
 
 Polls the Tailwind iQ3 garage door controller on the LAN (local API, no cloud) and calls the
-dls-presence `/arrival` endpoint (`reason: "tailwind-close"` or `"tailwind-open"`) when a garage
-door changes state. DLS 2 forces HOME for 15 minutes only when the debounced house state is AWAY,
-which covers the phone's slow return to home Wi-Fi after Android Auto. A door open or close while
-leaving (house HOME or in the 5-minute Away debounce) is ignored.
+dls-presence `/arrival` endpoint when a garage door closes. The bridge forces HOME for 15 minutes
+only when the household is currently AWAY, which covers the phone's slow return to home Wi-Fi
+after Android Auto. A door close while leaving is a no-op because the house is still HOME.
 
 ## Setup
 
@@ -19,11 +18,9 @@ leaving (house HOME or in the 5-minute Away debounce) is ignored.
    container restart.
 
 Test: `docker logs -f tailwind-arrival` while opening and closing the garage door. An open edge
-logs `door1: close -> open` and the arrival POST result (`{"ok": true, "action": "submitted"}`;
-DLS 2 logs and records whether it forced HOME or ignored the signal). `OPEN_TRIGGER=1`
+logs `door1: close -> open` and the arrival POST result (`noop` when already home). `OPEN_TRIGGER=1`
 (default) fires on the open edge; set 0 to use only the close edge. A 20 s cooldown stops the
 open+close pair firing twice.
 
 The dls-presence side: `POST /arrival` with `X-Arrival-Token`; `GET /state` returns the current
-household state and `last_arrival` (the last forced `/arrival`). The endpoint is on the freshness
-port (8731), token-protected.
+state and force expiry. The endpoint is on the freshness port (8731), token-protected.

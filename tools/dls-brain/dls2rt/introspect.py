@@ -81,13 +81,6 @@ class BrainLog:
                     room=event.room_id, state=event.state, reason=event.reason, edge=event.edge,
                 ))
             occupancy.clear()
-        arrivals = getattr(brain, "arrival_outcomes", None)
-        if arrivals:
-            for outcome in list(arrivals):
-                self.emit("occupancy", outcome.time, logfmt(
-                    room="house", event="arrival", outcome=outcome.outcome, why=outcome.why,
-                    reason=outcome.reason or "none", only_when_away=int(outcome.only_when_away),
-                ))
         curtains = getattr(brain, "curtains", None)
         if curtains is not None:
             for at, fields in curtains.log:

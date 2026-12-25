@@ -880,37 +880,6 @@ def test_j19_arrival_forces_home_15m(rig_factory):
     assert rig.level(LIGHT + 1) == 0, "phone Away did not take over after forced Home and normal debounce"
 
 
-def test_j19_garage_arrival_only_when_away(rig_factory):
-    doc = H.house()
-    doc["rooms"][ROOM]["arrival"] = True
-    doc["rooms"]["scheduled"] = {
-        "profile": "judge", "source": "assumed", "hours": "18:00..23:00",
-        "lights": [H.light(LIGHT + 1, "Entry Light")],
-    }
-    # Come Home cleanly so scheduled light is at LEVEL, then phones leave and garage closes 10 s into debounce
-    rig = rig_factory("dls2", H.clock(20), document=doc, home=False)
-    rig.advance(6 * 60, step=10)
-    rig.inject(PhoneEvent("phone", True))
-    rig.advance(5)
-    assert rig.level(LIGHT + 1) == LEVEL
-    left = rig.t
-    rig.inject(PhoneEvent("phone", False))
-    rig.at(left + 10)
-    rig.inject(ArrivalTriggerEvent(only_when_away=True, reason="tailwind-close"))
-    rig.at(left + 6 * 60 + 2, step=1)
-    assert any(
-        cmd.value == 0 and cmd.time.timestamp() <= left + 5 * 60
-        for cmd in rig.commands(left, lid=LIGHT + 1)
-    ), "garage signal during Away debounce delayed the Away transition"
-    assert rig.level(LIGHT + 1) == 0, "garage signal during Away debounce held house Home"
-
-    # Now Away after dark: garage signal forces Home for 15 min and lights arrival room
-    rig.inject(ArrivalTriggerEvent(only_when_away=True, reason="protect-garage"))
-    rig.advance(5)
-    assert rig.level() == LEVEL, "garage arrival while Away after dark did not light arrival room"
-    assert rig.level(LIGHT + 1) == LEVEL, "garage arrival while Away did not force household Home"
-
-
 def test_j21_fallback_entry_uses_same_step_away(rig_factory):
     doc = H.house(hours="14:00..16:00")
     scheduled_light = LIGHT + 1
