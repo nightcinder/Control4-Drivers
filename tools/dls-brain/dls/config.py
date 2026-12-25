@@ -184,7 +184,7 @@ def _owner_scan(data: dict[str, Any]) -> None:
 def _timedelta_or_config_error(amount: float, unit: str, raw: Any) -> timedelta:
     """Build a timedelta, or raise ConfigError when the value is not finite or too large to hold."""
     if not math.isfinite(amount):
-        raise ConfigError(f"Duration is not a finite number: {raw!r}")
+        raise ConfigError(f"Duration is not a finite number or is out of range: {raw!r}")
     try:
         if unit == "ms":
             return timedelta(milliseconds=amount)

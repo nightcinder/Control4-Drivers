@@ -72,3 +72,16 @@ def test_readable_nonzero_off_delay_still_refused_next_to_nonfinite():
     raw["profiles"]["living"]["off_delay_held"] = "20m"
     with pytest.raises(ConfigError):
         load_config_dict(raw)
+
+
+@pytest.mark.parametrize("text", [".nan", ".inf", "-.inf"])
+def test_yaml_nonfinite_scalars_are_config_errors(text):
+    """The values a YAML file really gives: .nan and .inf load as floats and must be refused as ConfigError."""
+    raw = yaml.safe_load(f"off_delay: {text}\n")
+    with pytest.raises(ConfigError):
+        parse_duration(raw["off_delay"])
+
+
+def test_huge_digit_string_message_says_out_of_range():
+    with pytest.raises(ConfigError, match="out of range"):
+        parse_duration("9" * 400 + "s")
