@@ -23,7 +23,7 @@ the service log).
 
 - `secrets/protect.env` (mode 0600) on liesa: `PROTECT_URL`, `PROTECT_USER`, `PROTECT_PASS`
   (a UniFi OS user with Protect access; the unpoller user works), `PROTECT_CAMERAS=Garage`,
-  `ARRIVAL_URL=http://dls-presence:8731/arrival`, `ARRIVAL_TOKEN` (same as dls-presence.env).
+  `ARRIVAL_URL=http://dls2-presence:8733/arrival`, `ARRIVAL_TOKEN` (same as dls-presence.env).
 - Container `protect-arrival` in the `automation-pollers` Portainer stack; it polls the Protect
   events API every 3 s and posts once per vehicle event (60 s cooldown).
 - Test without firing: `python3 protect_arrival.py --test --minutes 60` (prints matching events).

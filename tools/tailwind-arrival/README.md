@@ -14,7 +14,7 @@ leaving (house HOME or in the 5-minute Away debounce) is ignored.
 2. The same file needs `ARRIVAL_TOKEN` matching `dls-presence.env`.
 3. The container is `tailwind-arrival` in the `automation-pollers` Portainer stack. It mounts
    this directory at `/app`, the env file at `/run/tailwind.env`, and talks to
-   `http://dls-presence:8731/arrival` on the `monitoring` network.
+   `http://dls2-presence:8733/arrival` on the `monitoring` network.
 4. The script re-reads `TAILWIND_TOKEN` while it is empty, so adding the key does not need a
    container restart.
 
@@ -37,5 +37,5 @@ in the event log: dls-presence stopped within those 60 s, or could not write the
 the service log).
 
 The dls-presence side: `POST /arrival` with `X-Arrival-Token`; `GET /state` returns the current
-household state and `last_arrival` (the last forced `/arrival`). The endpoint is on the freshness
-port (8731), token-protected.
+household state and `last_arrival` (the last forced `/arrival`). The endpoint is on the DLS 2
+instance's freshness port (`FRESH_PORT`, default 8733), token-protected.
