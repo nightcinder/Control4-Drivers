@@ -3491,3 +3491,69 @@ def test_one_stray_lifx_reading_during_our_fade_is_no_hand(house_config):
     house.levels[TV] = 20
     house.step(LightReportEvent(house._report(TV, True)))
     assert TV not in house.brain.state.overrides
+
+
+def _fading_in_the_unread_wait(config) -> tuple[House, LastLevelCommand]:
+    """A restart during our fade to off of the TV, which cannot be read yet, so living_room waits for it."""
+    house = House(config, _at(2, 18, 0))
+    house.step(AutomationEvent(True), SensorEvent("bar_epp", occupancy=False, pir=False))
+    house.wait(seconds=10)
+    last = LastLevelCommand(40, 0, house.now, house.now + timedelta(seconds=60), "vacancy")
+    house.brain.state.last_level_cmds[TV] = last
+    house.unread = {TV}
+    _restart_waiting_for_sensor(house, sensor="bar_epp")
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=False))
+    assert "living_room" in house.brain.volatile.rooms_awaiting_lights
+    house.wait(seconds=10)
+    house.unread.clear()
+    return house, last
+
+
+def _reads(house: House, *levels: int) -> None:
+    """Reports of the TV that the runtime drains from its queue into one step."""
+    events = []
+    for level in levels:
+        house.levels[TV] = level
+        events.append(LightReportEvent(house._report(TV)))
+    house.step(*events)
+
+
+@pytest.mark.parametrize("restart_again", [False, True], ids=["one_restart", "second_restart"])
+def test_a_dim_then_off_during_our_fade_in_the_unread_wait_stays_off(house_config, restart_again):
+    house, last = _fading_in_the_unread_wait(house_config)
+    _reads(house, _on_the_way(last, house.now), 10, 0)
+    assert house.now < last.fade_end
+    assert house.brain.state.overrides[TV].is_off
+    if restart_again:
+        _restart_waiting_for_sensor(house, sensor="bar_epp")
+        house.step(SensorEvent("bar_epp", occupancy=True, pir=False))
+    house.wait(seconds=40)
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
+    house.wait(seconds=40)
+    assert house.levels[TV] == 0 and house.brain.state.overrides[TV].is_off
+
+
+def test_an_untouched_fade_read_in_one_step_in_the_unread_wait_is_no_hand(house_config):
+    house, last = _fading_in_the_unread_wait(house_config)
+    first = _on_the_way(last, house.now)
+    _reads(house, first, first - 3, 0)
+    assert TV not in house.brain.state.overrides
+    house.wait(seconds=40)
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
+    house.wait(seconds=40)
+    assert house.levels[TV] > 0
+
+
+def test_shadow_records_no_hand_for_a_dim_then_off_in_the_unread_wait(house_config):
+    house, last = _fading_in_the_unread_wait(replace(house_config, shadow=True))
+    _reads(house, _on_the_way(last, house.now), 10, 0)
+    assert TV not in house.brain.state.overrides
+
+
+def test_a_dim_alone_in_the_unread_wait_is_held_and_the_room_starts(house_config):
+    house, last = _fading_in_the_unread_wait(house_config)
+    _reads(house, _on_the_way(last, house.now), 10)
+    assert "living_room" not in house.brain.volatile.rooms_awaiting_lights
+    assert not house.brain.volatile.dimmed_in_wait
+    hold = house.brain.state.overrides[TV]
+    assert (hold.level, hold.is_off) == (10, False) and house.levels[TV] == 10

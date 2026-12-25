@@ -532,6 +532,7 @@ class VolatileState:
     rooms_awaiting_lights: dict[str, datetime] = field(default_factory=dict)
     scenes_in_wait: dict[str, datetime] = field(default_factory=dict)  # a scene pressed while the room waited
     lit_in_wait: set[int] = field(default_factory=set)  # lit by a hand or a scene while their room waited
+    dimmed_in_wait: set[int] = field(default_factory=set)  # dimmed off our fade's way while their room waited
 
 
 def save_state(path: str | Path, state: PersistedState) -> None:

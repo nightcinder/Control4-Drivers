@@ -1103,6 +1103,7 @@ class Brain:
             self.occupancy.start_room(room, lights_on, now, self._saved_clearing.get(rid))
         self.volatile.rooms_awaiting_lights.pop(rid, None)
         self.volatile.lit_in_wait.difference_update(lt.id for lt in room.lights)
+        self.volatile.dimmed_in_wait.difference_update(lt.id for lt in room.lights)
         if (
             lights_on and not self.occupancy.core.is_lit(rid)
             and self.state.rooms[rid].occupancy != "clearing"
@@ -1120,7 +1121,8 @@ class Brain:
 
     def _note_hand_in_wait(self, report: LightReport, *, periodic: bool = False) -> None:
         """A light goes on or off while its room has not started: a hand, not the start reading, so it lands as a live
-        one. In the unread-light wait only a switch-on can be one, and that light does not make the room lit. In the
+        one. In the unread-light wait a light switched on does not make the room lit, a light dimmed off our fade's way
+        is judged live from then on, and a switch-off with no such move before it is left to the start reading. In the
         sensor wait it counts like any other light, so a room with presence goes on with its lit period."""
         light = self.config.lights_by_id.get(report.light_id)
         if (
@@ -1144,9 +1146,12 @@ class Brain:
         if not switched and not dimmed:
             return
         if light.room_id in self.volatile.rooms_awaiting_lights:
-            if switched and after > 0:
-                self._lit_in_wait(light.id)
-            return
+            if switched:
+                if after > 0:
+                    self._lit_in_wait(light.id)
+                return
+            if not self.config.shadow:
+                self.volatile.dimmed_in_wait.add(light.id)  # or the 0 that may follow reads as the end of our fade
         if self.config.shadow:
             return  # shadow judges no hand, so its start reading must keep the light
         if periodic and within_periodic_fade(report, self.state, previous):

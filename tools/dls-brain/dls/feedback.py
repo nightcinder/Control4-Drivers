@@ -243,7 +243,7 @@ def handle_light_report(
     volatile.latest_reports[lid] = report
     if level is None:
         return
-    if light.room_id in volatile.rooms_awaiting_lights and lid not in volatile.lit_in_wait:
+    if light.room_id in volatile.rooms_awaiting_lights and lid not in volatile.lit_in_wait | volatile.dimmed_in_wait:
         # The room has not started: the reconcile judges this read once it does.
         confirm_report(report, volatile)
         volatile.pending_reconcile.add(lid)

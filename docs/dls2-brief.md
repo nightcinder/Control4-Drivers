@@ -1148,11 +1148,9 @@ new glide baseline (section 6).
   hand, at once, on that single report. (Version 2 waited for a second report,
   which on Lutron could take up to 60 s.) **A periodic `SNAP` during our own
   fade** reads the load's present level mid-ramp, which is neither the old
-  nor the new target. A periodic-SNAP value for a light whose last command's
-  fade is still running, and which lies between that command's start level
-  and its target (with the 1-point tolerance), is ours and is ignored; it is
-  never a hand. Outside that range it is a hand, as above. The reconcile SNAP
-  of 9.3 reads the same way: an in-fade value is never a hand there.
+  nor the new target. A periodic-SNAP value that the echo rule of 9.3 explains
+  is ours and is ignored; it is never a hand. A value that rule does not
+  explain is a hand, as above. The reconcile SNAP of 9.3 reads the same way.
 - **LIFX** reports its own target. A target equal to the last command's target
   is ours, whatever the level is doing mid-ramp, except for the move back from
   a newer hand override described for Lutron above. That move, like a different
@@ -1293,7 +1291,9 @@ level or off.
   that has not turned back from an earlier reading on the way (else the start
   level) and is at most 10 s ahead of the fade's straight line; a reading may
   lag. Once the light has reported a fade finished (and for LIFX, which reports
-  its target) only the target is explained.
+  its target) only the target is explained. Accepted limit: a dim that lands
+  less than 10 s ahead of the straight line reads as our fade, also when a
+  switch-off follows it.
 - An end-fade raise whose fade back to off is over (`end_time` + `end_fade`) has
   run out. Another level lands as a tap on an unheld light the fade had put out.
   The raise's own level, off, or a level our newer command explains leaves no
@@ -1344,7 +1344,7 @@ sensors hold it (presence, or they cannot say). It waits at most 2 minutes from
 when its wait began; then it starts with that light counted as not lit, as when
 the sensor grace ends the wait. A second restart starts a new 2 minutes. While it waits, no light is
 judged by the room and DLS sends its lights nothing of its own. Hands and
-scenes record their holds, as below. A second restart waits the same way. A
+scenes record their holds, as below. A
 waiting room does not set the house Home latch. Off delays above `0s`
 (`off_delay`, `off_delay_held`, `off_delay_night`) are refused at config load,
 and the waiting room has no off-delay or return handling.
@@ -1364,13 +1364,18 @@ and the waiting room has no off-delay or return handling.
   it then reads. A lamp first read after the scene's window,
   and by the time the room starts, gets the scene hold at the level it then
   shows.
+- A dim during our running fade that the echo rule does not explain is a hand
+  here too: it and what follows it on that light are judged live, so a
+  switch-off after it is held. A switch-off with no such move before it is
+  judged with the first read. A first report from an unread light cannot be told
+  from a tap.
 - When presence is lost while the room waits, the room is vacant at once: the
   vacancy snapshot keeps its holds for a quick return, lamps read as on fade
   off, and an unread light is sent nothing.
 - A light that never becomes readable gets nothing while its room waits, and
   does not keep the other lights from a walk-in or a vacancy. A hand can still
-  switch it. No alert names such a light. Only the actuator-reboot check reports
-  unread levels (`DLS2 actuator levels did not stabilize after reboot`).
+  switch it. After 2 minutes unread the alerts name it as
+  `<light name> not readable` (above).
 
 **Accepted limit of a `-` first read (decided; row
 440145eff9f581748353ec4a3478dd7c).** In this case a `-` first read does not
