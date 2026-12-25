@@ -1,6 +1,7 @@
 -- Sun-time accuracy: sunrise/sunset must be the real crossing, not the next 5-minute sample.
--- Regression for 2026-11-18: sunrise 07:16 was recorded as 07:20, so the curtains opened at 07:35
--- instead of 07:31. Run: python tools/c4sim/run.py test dls_sun_times
+-- Regression: at 40.0, -75.0 on 2026-11-16 (America/New_York), sunrise is 06:46, so a 5-minute
+-- sample would record 06:50 and open curtains at 07:05 instead of 07:01.
+-- Run: python tools/c4sim/run.py test dls_sun_times
 local sim = require("c4sim")
 local t = require("t")
 _G.DLS_TEST_SYNC = true
@@ -16,7 +17,7 @@ local function start_ms(y, mo, d, h, mi)
   return (os.time({ year = y, month = mo, day = d, hour = h, min = mi, sec = 0 }) - EPOCH) * SEC
 end
 
--- House coordinates and the first curtain opening after them.
+-- Neutral test location and the first curtain opening after sunrise.
 local LAT = "40.0"
 local LON = "-75.0"
 
@@ -37,17 +38,17 @@ local function load_at(h, m)
       ["Latitude"] = LAT,
       ["Longitude"] = LON,
     },
-    start_ms = start_ms(2026, 11, 18, h, m),
+    start_ms = start_ms(2026, 11, 16, h, m),
   })
   t.ok(ok, "load: " .. tostring(sim.errors[1]))
   sim.sent = {}
-  START_MIN = start_ms(2026, 11, 18, h, m) / 60000
+  START_MIN = start_ms(2026, 11, 16, h, m) / 60000
 end
 
 t.test("curtains open at the real sunrise+15, not at the next 5-minute sample", function()
   sim.reset(1)
-  load_at(7, 0)
-  sim.advance(40 * MIN)                       -- 07:00 -> 07:40; sunrise is 07:16, open_at 07:31
+  load_at(6, 30)
+  sim.advance(40 * MIN)                       -- 06:30 -> 07:10; sunrise is 06:46, open_at 07:01
   local first = nil
   for _, s in ipairs(sim.sent) do
     if s.id == BLIND and s.cmd == "OPEN" then first = s; break end
@@ -64,8 +65,8 @@ t.test("open_at sunrise uses the real sunrise, not the next 5-minute sample", fu
   sim.reset(1)
   ROOMS = '[{"name":"Downstairs","facing_deg":0,"curtains":[{"id":493,"name":"Den West",'
     .. '"facing_deg":90,"open_at":"sunrise+10","close_at":"sunset+30"}]}]'
-  load_at(7, 0)
-  sim.advance(30 * MIN)                       -- 07:00 -> 07:30; sunrise 07:16, so open_at 07:26
+  load_at(6, 30)
+  sim.advance(30 * MIN)                       -- 06:30 -> 07:00; sunrise 06:46, so open_at 06:56
   local first = nil
   for _, s in ipairs(sim.sent) do
     if s.id == BLIND and s.cmd == "OPEN" then first = s; break end

@@ -7,6 +7,7 @@ import io
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -201,6 +202,224 @@ class PublicDataTests(unittest.TestCase):
 
     def test_normal_text_passes(self):
         self.assertEqual(kinds("The bridge listens on port 8788 and returns JSON."), [])
+
+    def test_precise_coordinates_fail_without_value(self):
+        # Split literals so this test file does not itself trip the repo scan.
+        lat_val = "40." + "12345"
+        lon_val = "-75." + "67890"
+        cases = (
+            'local LAT = "' + lat_val + '"',
+            'local LON = "' + lon_val + '"',
+            '["Latitude"] = "' + lat_val + '"',
+            '["Longitude"] = "' + lon_val + '"',
+            "lat = " + lat_val,
+            "lon: " + lon_val,
+            "lng: " + lon_val,
+            "HOME_LAT=" + lat_val,
+            "homeLon = " + lon_val,
+            "latlng = '" + lat_val + ", " + lon_val + "'",
+            "LatLng = '" + lat_val + "'",
+            "LatitudeDeg = " + lat_val,
+            "LonDeg = " + lon_val,
+            "LatDeg = " + lat_val,
+            "LngDeg = " + lon_val,
+            "Latitude is " + lat_val + ".",
+            "Longitude is " + lon_val + ". Next sentence.",
+            "latitude=" + lat_val + "&longitude=" + lon_val,
+            "lat = -0." + "123",
+            "lon = -122." + "4194",
+        )
+        for sample in cases:
+            with self.subTest(sample=sample):
+                results = list(scan_text(sample))
+                self.assertTrue(results)
+                for _, kind, text in results:
+                    self.assertEqual(kind, "precise coordinate")
+                    self.assertEqual(text, "")
+                    self.assertNotIn(lat_val, text)
+                    self.assertNotIn(lon_val, text)
+
+    def test_precise_coordinate_cli_omits_value(self):
+        lat_val = "40." + "123456"
+        with tempfile.NamedTemporaryFile("w", suffix=".lua", delete=False, encoding="utf-8") as fh:
+            fh.write('local LAT = "' + lat_val + '"\n')
+            tmp_path = fh.name
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = check_public.main([tmp_path])
+            self.assertEqual(rc, 1)
+            output = out.getvalue()
+            self.assertIn(f"{tmp_path}:1", output)
+            self.assertIn("precise coordinate", output)
+            self.assertNotIn(lat_val, output)
+        finally:
+            os.unlink(tmp_path)
+
+    def test_coarse_coordinates_and_non_coordinates_pass(self):
+        cases = (
+            'local LAT = "40"',
+            'local LAT = "40.0"',
+            'local LAT = "40.8"',
+            'local LAT = "40.12"',
+            'local LON = "-75.0"',
+            'local LON = "-75.12"',
+            "local L = (280.460 + 0.9856474 * n) % 360",
+            "local gmst = (18.697374558 + 24.06570982441908 * n) % 24",
+            "local SUN_HORIZON = -0.833",
+            "local eps = rad(23.439 - 0.0000004 * n)",
+            "local later = 40.12345",
+            "local standalone = -75.12345",
+            "local plate = 12.3456",
+            "local Latest = 40.12345",
+            "local Longer = -75.12345",
+            "local OnDriverLateInit = 40.12345",
+            "local lat = 91.234",
+            "local lon = -181.234",
+            "local Latitude = 1.17.123",
+        )
+        for sample in cases:
+            with self.subTest(sample=sample):
+                self.assertEqual(kinds(sample), [])
+
+    def test_zero_padded_coarse_coordinates_pass(self):
+        # Trailing zeros are padding: a coarse value written with four decimals is not precise.
+        cases = (
+            'local LAT = "40.' + '0000"',
+            'local LON = "-75.' + '0000"',
+            "lat = 40." + "0000",
+            "lon: -75." + "0000",
+            "latlng = '40." + "0000, -75.0000'",
+            "Latitude is 40." + "0000.",
+            "lat = 40." + "120",
+        )
+        for sample in cases:
+            with self.subTest(sample=sample):
+                self.assertEqual(kinds(sample), [])
+        xml = (
+            "<property>\n"
+            "  <name>Latitude</name>\n"
+            "  <default>40." + "0000</default>\n"
+            "</property>\n"
+            "<property>\n"
+            "  <name>Longitude</name>\n"
+            "  <default>\n"
+            "    -75." + "0000\n"
+            "  </default>\n"
+            "</property>\n"
+        )
+        self.assertEqual(list(scan_text(xml)), [])
+
+    def test_precise_coordinates_with_trailing_or_middle_zeros_fail_without_value(self):
+        # A precise value stays a finding when zeros follow its last real digit or sit in the middle.
+        cases = (
+            ("lat = " + "12." + "3450", "precise coordinate"),
+            ("lon = -" + "75." + "67890", "precise coordinate"),
+            ("lat = " + "40." + "0010", "precise coordinate"),
+            ('local LAT = "' + "12." + '3450"', "precise coordinate"),
+        )
+        for sample, expected in cases:
+            with self.subTest(sample=sample):
+                results = list(scan_text(sample))
+                self.assertEqual(len(results), 1)
+                _, kind, text = results[0]
+                self.assertEqual(kind, expected)
+                self.assertEqual(text, "")
+        xml = (
+            "<property>\n"
+            "  <name>Latitude</name>\n"
+            "  <default>" + "12." + "3450</default>\n"
+            "</property>\n"
+            "<property>\n"
+            "  <name>Longitude</name>\n"
+            "  <default>-" + "75." + "67890</default>\n"
+            "</property>\n"
+        )
+        self.assertEqual(list(scan_text(xml)), [(3, "precise coordinate", ""), (7, "precise coordinate", "")])
+
+    def test_multiline_xml_property_coordinates_fail_without_value(self):
+        lat_val = "40." + "12345"
+        lon_val = "-122." + "4194"
+        for prop_name, val, expected_line in (
+            ("Latitude", lat_val, 4),
+            ("Longitude", lon_val, 4),
+        ):
+            xml = (
+                "<property>\n"
+                f"  <name>{prop_name}</name>\n"
+                "  <type>STRING</type>\n"
+                f"  <default>{val}</default>\n"
+                "</property>\n"
+            )
+            with self.subTest(prop_name=prop_name):
+                results = list(scan_text(xml))
+                self.assertEqual(results, [(expected_line, "precise coordinate", "")])
+
+    def test_multiline_xml_default_block_fails_without_value(self):
+        lat_val = "40." + "12345"
+        xml = (
+            "<property>\n"
+            "  <name>Latitude</name>\n"
+            "  <type>STRING</type>\n"
+            "  <default>\n"
+            f"    {lat_val}\n"
+            "  </default>\n"
+            "</property>\n"
+        )
+        self.assertEqual(list(scan_text(xml)), [(5, "precise coordinate", "")])
+
+    def test_multiline_xml_property_bounds_and_isolation(self):
+        val = "40." + "12345"
+        lon_only = "122." + "4194"
+        after_close = (
+            "<property>\n"
+            "  <name>Latitude</name>\n"
+            "  <type>STRING</type>\n"
+            "  <default></default>\n"
+            "</property>\n"
+            f"<default>{val}</default>\n"
+        )
+        other_prop = (
+            "<property>\n"
+            "  <name>Latitude</name>\n"
+            "  <default></default>\n"
+            "</property>\n"
+            "<property>\n"
+            "  <name>Threshold</name>\n"
+            f"  <default>{val}</default>\n"
+            "</property>\n"
+        )
+        unclosed_prop = (
+            "<property>\n"
+            "  <name>Latitude</name>\n"
+            "  <type>STRING</type>\n"
+            "<property>\n"
+            "  <name>Threshold</name>\n"
+            f"  <default>{val}</default>\n"
+            "</property>\n"
+        )
+        unclosed_unnamed = (
+            "<property>\n"
+            "  <name>Latitude</name>\n"
+            "<property>\n"
+            f"  <default>{val}</default>\n"
+            "</property>\n"
+        )
+        lat_out_of_range = (
+            "<property>\n"
+            "  <name>Latitude</name>\n"
+            f"  <default>{lon_only}</default>\n"
+            "</property>\n"
+        )
+        for label, xml in (
+            ("after_close", after_close),
+            ("other_prop", other_prop),
+            ("unclosed_prop", unclosed_prop),
+            ("unclosed_unnamed", unclosed_unnamed),
+            ("lat_out_of_range", lat_out_of_range),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(list(scan_text(xml)), [])
 
     def test_git_files_fails_closed_on_error_and_empty(self):
         failed = subprocess.CompletedProcess(

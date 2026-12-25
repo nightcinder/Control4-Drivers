@@ -53,7 +53,7 @@ PLEX_EPISODE_SESSION = {
                     "title": "SHIELD",
                     "product": "Plex for Android (TV)",
                     "state": "playing",
-                    "address": "73.154.57.22",
+                    "address": "203.0.113.22",
                     "machineIdentifier": "c4a4513162927419-com-plexapp-android",
                 },
             }
