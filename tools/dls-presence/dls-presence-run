@@ -1,5 +1,31 @@
 #!/bin/sh
 # Wrapper used by dls-presence.service. Finds the Prometheus container's IP (port 9090 is not published
-# on the host), then starts the presence reporter in its Python venv. Adjust the paths for your host.
-PIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' prometheus | awk '{print $1}')
-exec env PROM_URL=http://$PIP:9090 /home/USER/l360venv/bin/python /home/USER/dls_presence.py
+# on the host), then starts the presence reporter in its Python venv with the DLS 2 brain packages on
+# PYTHONPATH. Adjust the paths below (or set them in /etc/dls-presence.env) for your host.
+#
+# Install layout:
+#   /home/USER/dls_presence.py
+#   /home/USER/dls-brain/dls/
+#   /home/USER/dls-brain/dls2rt/
+#   /home/USER/l360venv/          (packages from tools/dls-presence/requirements.txt)
+#
+# Required private config (referenced by DLS2_CONFIG in /etc/dls-presence.env):
+#   location: { lat: <float>, lon: <float>, tz: <IANA timezone> }
+#   DLS2_SHADOW_ONLY=0  (only when house.yaml sets shadow: false)
+set -eu
+APP_DIR="${DLS_PRESENCE_DIR:-/home/USER}"
+BRAIN_DIR="${DLS_BRAIN_DIR:-$APP_DIR/dls-brain}"
+VENV_PYTHON="${DLS_PRESENCE_PYTHON:-$APP_DIR/l360venv/bin/python}"
+PROM_CONTAINER="${PROM_CONTAINER:-prometheus}"
+if [ ! -d "$BRAIN_DIR/dls" ] || [ ! -d "$BRAIN_DIR/dls2rt" ]; then
+  echo "dls-presence-run: missing dls/dls2rt packages under $BRAIN_DIR (set DLS_BRAIN_DIR)" >&2
+  exit 1
+fi
+if [ -z "${PROM_URL:-}" ]; then
+  PIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$PROM_CONTAINER" | awk '{print $1}')
+  PROM_URL="http://$PIP:9090"
+fi
+exec env \
+  PROM_URL="$PROM_URL" \
+  PYTHONPATH="$BRAIN_DIR${PYTHONPATH:+:$PYTHONPATH}" \
+  "$VENV_PYTHON" "$APP_DIR/dls_presence.py"
