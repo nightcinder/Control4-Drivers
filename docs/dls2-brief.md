@@ -546,8 +546,8 @@ walk-in, not an arrival.
 | scene | keypad scene | 2 s for the lights the brain moves |
 | arrival | house Home edge after dark, room not already occupied | 3 s |
 | robot on / off | robot arrives in a dark room / robot gone 90 s | 2 s / 30 s |
-| people to robot | last person leaves, robot still in the room, off delay over | 30 s to `robot.level` |
-| vacancy | room becomes `vacant` (off delay over, `uncertain_off` over, degraded timed out), and a lit vacant sensor room found at reconcile after its sensors are re-read | 30 s. Sent when a degraded room times out, although a degraded room otherwise gets no on or off (8.4) |
+| people to robot | last person leaves, robot still in the room | 30 s to `robot.level` |
+| vacancy | room becomes `vacant` (sensors clear, `uncertain_off` over, degraded timed out), and a lit vacant sensor room found at reconcile after its sensors are re-read | 30 s. Sent when a degraded room times out, although a degraded room otherwise gets no on or off (8.4) |
 | wake | section 8.3 | defined there; ends early with its own 5-minute fade if the house goes Away |
 | hours start | an `assumed` room's hours begin while effectively Home | `start_fade` (default 10 min), stepped |
 | hours end | an `assumed` room's hours end | `end_fade` (lamps 30 min, bedroom 5 min), stepped |
@@ -683,9 +683,8 @@ moment, so the walk-in leaves within S1's 300 ms of the gate end.
 
 **Keeping the lights on: either signal.** Once a room is `people`, any PIR
 that counts (not a `night_pir: ignore` PIR at night) or any trusted presence
-or tracking from its sensors keeps it `people`. The room enters `clearing`
-only when every sensor of the room reports neither, and becomes `vacant`
-after the off delay below.
+or tracking from its sensors keeps it `people`. The room becomes `vacant`
+at once when every sensor of the room reports neither.
 
 **Stuck-static guard.** A sensor whose presence input has stayed true with no
 PIR and no tracking from that same sensor for `static_trust` (default: the
@@ -805,9 +804,8 @@ after the room goes **quiet**:
 - **Definition of quiet.** Using the existing occupancy states of section 8 (no
   new sensors), the room is **quiet** when its sensor occupancy is `vacant` —
   that is, none of `people`, `clearing`, `uncertain` (or `robot`) is active, so
-  the room's occupancy state is `wake` alone. Neither `clearing` (during
-  `off_delay`) nor `uncertain` (during `uncertain_off`) is quiet; S2 continues
-  to protect those states.
+  the room's occupancy state is `wake` alone. `uncertain` (during
+  `uncertain_off`) is not quiet; S2 continues to protect that state.
 - **When the 15-minute wait runs.** The 15-minute quiet countdown runs only from
   `wake` (the end of the ramp, e.g. 06:45) onward, never during the ramp. If the
   room is already quiet at `wake`, the 15-minute wait starts at `wake`. If the

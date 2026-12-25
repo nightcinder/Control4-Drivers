@@ -385,7 +385,6 @@ A **lit period** starts at an on-edge and ends at the release edge.
 | no hold outside | no lit period | PIR True alone does nothing until it rises; presence True does nothing until it rises from clear (`nopos`, `nopos-nopir`) or ever (`xy`) |
 
 - After `release` the room becomes `vacant` and fades off at once.
-- **Nothing rises during the off delay (OR24).** While a room is `clearing`, on-from-off and upward drift do not run: a light that is off stays off, and a lit light is never raised by the curve or the daylight factor (dusk included). Downward drift, the night glide and the vacancy transition at the end of the off delay still run. An on-edge during `clearing` returns the room to `people` (next bullet); from then on, on-from-off and drift run as usual.
 - **(Superseded 2026-12-21, see 0.2a.) A returning person: lights always fade back gradually (OR10, OA3, OA4).** This is a general rule for every presence return: an on-edge during `clearing`, and the v8 grace restore (a person seen during the vacancy fade or within 120 s after it). The room returns to `people` at once, but no light jumps:
   - a light already at its target gets no command;
   - a light below its target rises to it by one 30 s fade (the drift fade) on the normal lane;
@@ -393,7 +392,7 @@ A **lit period** starts at an on-edge and ends at the release edge.
   - a held light keeps its hold.
   This replaces Build A's re-sent `SET` of `max(target, current)` and the v8 1 s grace restore fade. Since 2026-12-21 every walk-in uses the 3 s house fade (0.2a).
 - A presence re-rise with no PIR after release does not turn an `xy` room on. The sensor said vacant; O3 forbids a non-PIR on there.
-- The core adds no stillness timer. The only time values are the sensor's own timeouts (PIR motion timeout, device occupancy timeout), the DLS 2 off delay, and the 3 min drop grace (4.4).
+- The core adds no stillness timer. The only time values are the sensor's own timeouts (PIR motion timeout, device occupancy timeout) and the 3 min drop grace (4.4).
 - No time-of-day edge causes an on, a hold change or a release.
 - A latched sensor holds its room for as long as it reports presence. No DLS rule ends that hold. The fix is on the sensor (Appendix A, Appendix B).
 
@@ -534,11 +533,11 @@ Every sensor room has an instant on path. The hallway PIR view and the slow EP1 
 | F2 | All sensors down while vacant | no on; after 3 min, fallback mode | dark for 3 min, then the `hours`; with no `hours`, left as it is | J11 |
 | F3 | Reconnect with a latched ghost, PIR False | baseline only, no edge | no on | J9 |
 | F4 | Restart or power recovery | recover saved timers and holds, fast-forward; real light state and live presence win (4.3) | lights on with presence stay on, holds kept; lights on without presence finish a still-running off delay, else fade off; dark rooms stay dark | J16, J21 |
-| F5 | Cat PIR, no radar, presence False | ON-1, then release when PIR and presence are False | lit for PIR time + off delay | J7 |
+| F5 | Cat PIR, no radar, presence False | ON-1, then release when PIR and presence are False | lit for PIR time | J7 |
 | F6 | Ghost or static latch, no PIR, `xy` room | never an on | none | J3 |
 | F7 | Ghost or latch after a real lit period | sensor says present | lit while present (6.1) | J8 |
 | F8 | Person enters an `xy` room with no PIR rise | no on from radar or presence | dark until the first PIR rise; every observed entry had PIR | J3 |
-| F9 | Still person the sensor misses | release when PIR and presence are both False | dark after the off delay until the next PIR rise; tuning (2.5) | J5 |
+| F9 | Still person the sensor misses | release when PIR and presence are both False | dark at once until the next PIR rise; tuning (2.5) | J5 |
 | F10 | Robot vacuum | v8 robot rules; robot evidence never feeds the core | as v8 | existing robot tests |
 | F11 | DST change, midnight wrap | no time-of-day rule; DLS 2 uses monotonic time for delays | no change | J12 |
 | F12 | Device missing a declared entity | sensor down (3.2), alert once per connect | as F1 / F2 | J11 |
@@ -590,7 +589,7 @@ The rewrite changes how a sensor room becomes and stops being occupied. It keeps
   - **Occupied at the ramp start** (the sleeper is seen): the wake takes over from the curve. Each light follows the ramp's clock level, then the wake level from `wake` until `hold_until`. The wake never lowers a light: a light already above the clock level stays until the ramp passes it.
   - **Off hold at the ramp start.** A hand-off hold on a light of the room (the light switched off by keypad at bedtime) is cleared at the ramp start, so the ramp can run. A hold at a level above 0 is kept. A hand change during the session is a hold as usual (v8 6) and is not cleared again that day (11.1, writer choice); a switch-off is saved as made during the wake (4.3), so a later ramp of the same day does not clear it.
   - **Becomes occupied after the ramp start and before `hold_until`** (walk-in or return): the lights go to the wake level for that moment (the clock level during the ramp, the wake level after it) by one 30 s fade (the return fade of 4.2), with no replay of missed steps; the ramp then continues on the clock. This is the late-start rule of 4.3 applied to a walk-in (11.1, writer choice).
-  - **Goes vacant mid-session** (core `release`): the wake light is not held through the off delay. The 5 min stepped early-end fade starts at the release edge, from the current level to 0. The room becomes `vacant` at once. The session stays open: a PIR return before `hold_until` brings the room back to `people` and the lights back to the wake level for that moment by the 30 s return fade (11.1, writer choice).
+  - **Goes vacant mid-session** (core `release`): the room becomes `vacant` at once and gets the normal vacancy fade. The 5 min early-end fade that OR21 keeps does not run here yet (open; row 441145eff9f581428dace4b6a880f33f). The session stays open: a PIR return before `hold_until` brings the room back to `people` and the lights back to the wake level for that moment by the 30 s return fade (11.1, writer choice).
   - **Vacant for the whole session:** nothing is sent. No wake light, no quiet wait.
   - **At `hold_until` while occupied:** the session ends and the room's normal `people` target (the profile curve) takes over by drift, with no fade-out.
   - **Fallback mode (4.4):** the sensor cannot say vacant, so the room uses the assumed-room wake rule (hold to `hold_until`), as every fallback schedule does. Assumed rooms are unchanged.
@@ -848,8 +847,8 @@ Replay fixtures: trimmed, secret-free extracts of `greatroom-capture.csv` (12-02
 | J3 | `radar_static_never_on` | vacant `xy` room at each hour 00:00-23:00: `occupancy`, `static_presence`, `tracking_presence` rise with no PIR; replay 12-02 23:00 → 23:24 (ghost, no PIR); replay of a latched-static night with no PIR | no on at any hour; in the 23:00 replay the first on is the 23:24 PIR rise |
 | J4 | `napper_presence_holds_hours` | 14:00 PIR on; person lies down; `occupancy` True for 3 h, no PIR | occupied the whole 3 h, `reason` `presence` |
 | J5 | `bedroom_replay_follows_sensor` | bedroom replay 12-02 22:38 → 12-03 07:30 and 12-03 22:40 → 12-04 08:04 | occupied while PIR or `occupancy` is True; where both read False the room releases, then turns on at the next PIR rise (expected O1 result) |
-| J6 (v4.1) | `release_and_gradual_return` | lit room; PIR False, then `occupancy` False; separately a one-sample `occupancy` False with PIR False; a PIR rise during the off delay; a PIR rise during the vacancy fade and one 100 s after it (grace restore) | release at the instant both are False; off delay runs; each PIR rise returns to `people`; no command to a light at target; a light below target gets one 30 s fade; no 1 s or instant jump on any return (4.2) |
-| J7 | `pir_only_cat_burst` | replay 12-03 23:30 → 12-04 02:10 (PIR at 23:40, 23:43, 01:36, 02:00, 02:01, presence False) | each on ≤ 0.5 s; each releases when PIR falls, then off after the off delay |
+| J6 (v4.1) | `release_and_gradual_return` | lit room; PIR False, then `occupancy` False; separately a one-sample `occupancy` False with PIR False; a PIR rise during the vacancy fade and one 100 s after it (grace restore) | release at the instant both are False; the vacancy fade starts at once; each PIR rise returns to `people`; no command to a light at target; a light below target gets one 30 s fade; no 1 s or instant jump on any return (4.2) |
+| J7 | `pir_only_cat_burst` | replay 12-03 23:30 → 12-04 02:10 (PIR at 23:40, 23:43, 01:36, 02:00, 02:01, presence False) | each on ≤ 0.5 s; each releases when PIR falls, then fades off at once |
 | J8 | `ghost_after_real_period_stays_lit` | bar replay 12-02 23:00 → 12-03 21:45 | dark until the 23:24 PIR rise; then lit while PIR or `occupancy` is True (6.1) |
 | J9 (v4.1) | `reconnect_latched_ghost_no_on` | vacant; reconnect delivers `occupancy` True, `static_presence` True, PIR False; also `on_up` then `motion` True with no entity list | no on in either order (the legacy `numbers` / Apply check is withdrawn, OA1) |
 | J10 (v4.1) | `sensor_down_grace_then_fallback` | lit room; link drops; separately `occupancy` goes unknown; separately the link returns after 2 min and after 10 min; a room with `hours` and a room without; a two-sensor room with one sensor down | for 3 min occupied (`link_down` / `unknown`); then fallback: the `hours` schedule, or nothing automatic and lights left as they are when the room has no `hours`; on return the startup rule of 4.3 applies; no 2 h timer exists; the two-sensor room keeps sensor rules on the sensor that is up |
@@ -978,7 +977,7 @@ Whole house, the reverse of 10.2 step 7. Try it once before go-live.
 
 - **W1 (OR21).** A hand-off hold in the wake room is cleared at the ramp start; otherwise a keypad off at bedtime, held while the room stays occupied, would stop every wake. A hold above 0 is kept.
 - **W2 (OR21).** A room that becomes occupied after the ramp start and before `hold_until` gets the wake level for that moment by one 30 s fade, with no step replay (the 4.3 late-start rule applied to a walk-in).
-- **W3 (OR21, the safer behaviour).** A release mid-session ends the wake light at once with the 5 min early-end fade from the release edge; the wake light is never held through the off delay. The session stays open until `hold_until`, so a return brings the wake level back. The alternative (hold the light for the off delay) would keep a light on in a vacant room for up to the off delay and was rejected.
+- **W3 (OR21, the safer behaviour).** A release mid-session ends the wake light at once with the 5 min early-end fade from the release edge (not in the code yet, see 7.3). The session stays open until `hold_until`, so a return brings the wake level back. The alternative (hold the light after the release) would keep a light on in a vacant room and was rejected.
 - **W4 (OR21).** The ramp never lowers a light that is already above its clock level. In fallback mode the room keeps the assumed-room wake rule (the sensor cannot say vacant).
 - **W5 (OR22).** A reading older than 6 h counts as no reading. With no usable reading the glare state is frozen as it is (and saved in the state file), not computed from a clear sky. DLS 1's clear-sky substitute is dropped.
 - **W6 (Fable MAJOR 2).** Curtain guard window 240 s, from the SwitchBot driver's follow-up chase (about 190 s at a 2 s cloud round trip). A repeated report is never a hand move; `-` resets the previous report.
