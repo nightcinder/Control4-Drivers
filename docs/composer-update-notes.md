@@ -79,6 +79,9 @@ The Lua and programming-interface checks below also fail the build:
 `tools/check_public.py` runs the S001 rules over every git-tracked file in CI and fails on any finding. The
 documentation ranges `192.0.2.0/24`, `198.51.100.0/24` and `203.0.113.0/24`, loopback and CIDR ranges are allowed.
 
+S001 also rejects device MAC addresses. A lower-case or all-digit one without separators is only caught on a line that
+names a MAC or appliance ID, or as a whole `<default>` value. Obvious placeholders such as `aa:bb:cc:dd:ee:ff` pass.
+
     python tools/check_c4z.py --all --no-version-check
     python tools/check_c4z.py drivers/<name>
 

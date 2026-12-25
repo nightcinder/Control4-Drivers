@@ -146,6 +146,59 @@ class PublicDataTests(unittest.TestCase):
         self.assertIn("credential-like token", kinds("AKIA" + "A" * 16))
         self.assertIn("credential-like token", kinds("-----BEGIN " + "RSA PRIVATE KEY-----"))
 
+    def test_mac_address_fails_without_full_value(self):
+        # Split literals so this test file does not itself trip the repo scan.
+        cases = (
+            "bulb 3C:5A:B4:" + "12:34:56 is online",
+            "bulb 3c-5a-b4-" + "12-34-56",
+            "mac:3c:5a:b4:" + "12:34:56",
+            "<default>3C5AB4" + "123456</default>",
+            "oven `3C5AB4" + "123456` (online)",
+            'local MAC = "3c5ab4' + '123456"',
+            'bulbMac = "3c5ab4' + '123456"',
+            '["Appliance ID"] = "3c5ab4' + '123456"',
+            '"applianceId": "3c5ab4' + '123456"',
+            "mac 305090" + "123456",
+            "Bulb MACs: 3c5ab4" + "123456",
+            '"macaddress": "3c5ab4' + '123456"',
+            "macaddr=3c5ab4" + "123456",
+            "macAddress = 3c5ab4" + "123456",
+            "uuid 2FAC1234-31F8-11B4-A222-3C5AB4" + "123456",
+            "MAC in uuid 2fac1234-31f8-11b4-a222-3c5ab4" + "123456",
+            'local appId = "3c5ab4' + '123456"',
+            "<default>3c5ab4" + "123456</default>",
+        )
+        for sample in cases:
+            with self.subTest(sample=sample):
+                results = list(scan_text(sample))
+                self.assertEqual([kind for _, kind, _ in results], ["device MAC address"])
+                self.assertLessEqual(len(results[0][2]), 9)
+
+    def test_placeholder_macs_pass(self):
+        for sample in ("aa:bb:cc:dd:ee:ff", "aa:bb:cc:dd:ee:01", "00:00:5E:00:53:0A", "MAC 00005E005301",
+                       "ff:ff:ff:ff:ff:ff", "20:F8:5E:00:00:11", 'local MAC = "d073d5010203"'):
+            with self.subTest(sample=sample):
+                self.assertEqual(kinds(sample), [])
+
+    def test_mac_lookalikes_pass(self):
+        cases = (
+            "from 12:05:35-12:05:50",
+            "commit 3c5ab4" + "123456",
+            "machine image 3c5ab4" + "123456",
+            "stamp 202612251155",
+            "macOS image 3c5ab4" + "123456",
+            "0000180F-0000-1000-8000-00805F9B34FB",
+            'appId = "0000180f-0000-1000-8000-00805f9b34fb"',
+            "<default>0000180F-0000-1000-8000-00805F9B34FB</default>",
+            "GUID 258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+            "appliance id 258eafa5-e914-47da-95ca-c5ab0dc85b11",
+            "sha256 " + "3C5AB4" + "123456" + "3C5AB4",
+            "fingerprint 3C:5A:B4:12:34:56:78:9A:BC:DE",
+        )
+        for sample in cases:
+            with self.subTest(sample=sample):
+                self.assertEqual(kinds(sample), [])
+
     def test_normal_text_passes(self):
         self.assertEqual(kinds("The bridge listens on port 8788 and returns JSON."), [])
 

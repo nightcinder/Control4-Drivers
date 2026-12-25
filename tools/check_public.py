@@ -9,6 +9,10 @@ ranges), personal home paths and credential-looking strings. Agent instruction f
 AGENTS.md and similar) also fail on private infrastructure hostnames, when a list is configured (see
 C4_PRIVATE_HOSTS below). Binary files are skipped. The exit status is 1 on any finding and 2 on
 scanner/git error.
+
+Device MAC addresses also fail, except placeholders (see _is_placeholder_mac). A lower-case or all-digit MAC
+without separators only fails where the line names a MAC or appliance ID, or where it is a whole <default>
+value.
 """
 import argparse
 import ipaddress
@@ -37,6 +41,24 @@ UNIX_HOME = re.compile(
     r"(?:/home|(?<![A-Za-z0-9_.)}~-])/Users)/([A-Za-z0-9_][A-Za-z0-9._-]*)"
 )
 ROOT_HOME = re.compile(r"(?<![A-Za-z0-9_.)}~-])/root(?:/[A-Za-z0-9._-]+|(?![A-Za-z0-9_.-]))")
+# A MAC with one separator used throughout. A time range such as 12:05:35-12:05:50 mixes them, so it does
+# not match. The lookarounds skip longer strings of pairs, such as certificate fingerprints.
+MAC_SEPARATED = re.compile(
+    r"(?<![0-9A-Za-z])(?<!\b[0-9A-Fa-f]{2}[:-])[0-9A-Fa-f]{2}([:-])(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}"
+    r"(?![0-9A-Za-z]|[:-][0-9A-Fa-f]{2}\b)"
+)
+# A MAC without separators. Lower-case 12-digit hex is also how short commit hashes, image ids and row ids
+# look, so it only counts on a line that names a MAC or an appliance ID, or as a whole <default> value (its
+# property name is on another line). The last group of a UUID is skipped, except in versions 1 and 6, where it
+# can be the host's MAC. The Bluetooth base UUID reads as version 1 but is a constant, so it is skipped too.
+NOT_UUID_TAIL = (r"(?<![0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[02-57-9A-Fa-f][0-9A-Fa-f]{3}-[0-9A-Fa-f]{4}-)"
+                 r"(?<!-0000-1000-8000-)")
+MAC_BARE_UPPER = re.compile(NOT_UUID_TAIL + r"(?<![0-9A-Za-z])(?=[0-9]*[A-F])[0-9A-F]{12}(?![0-9A-Za-z])")
+MAC_BARE_ANY = re.compile(NOT_UUID_TAIL + r"(?<![0-9A-Za-z])[0-9A-Fa-f]{12}(?![0-9A-Za-z])")
+MAC_LABEL = re.compile(
+    r"(?<![A-Za-z])(?:mac|Mac|MAC)(?:s|addr(?:ess)?(?:es)?)?(?![a-z]|OS)|[a-z]M(?:ac|AC)s?(?![a-z])"
+    r"|(?i:app(?:liance)?[ _-]?id)|<default>\s*[0-9A-Fa-f]{12}\s*</default>"
+)
 ALLOWED_USERS = {"user", "users", "example", "runner", "public"}
 # Agent instruction files must not name private infrastructure hosts.
 AGENT_FILE = re.compile(
@@ -77,6 +99,22 @@ def is_text(path, data):
     return b"\x00" not in data[:8192]
 
 
+def _is_placeholder_mac(value):
+    """Return True for an address that is clearly made up.
+
+    These are the RFC 7042 documentation range (00:00:5E:00:53:xx), one digit repeated, aa:bb:cc:dd:ee:xx,
+    and any vendor prefix followed by 00:00:xx or 01:02:03.
+    """
+    digits = re.sub(r"[:-]", "", value).lower()
+    return (digits.startswith(("00005e0053", "aabbccddee")) or len(set(digits)) == 1
+            or digits[6:10] == "0000" or digits[6:] == "010203")
+
+
+def _mac_matches(line):
+    yield from MAC_SEPARATED.finditer(line)
+    yield from (MAC_BARE_ANY if MAC_LABEL.search(line) else MAC_BARE_UPPER).finditer(line)
+
+
 def _is_cidr_network(line, match):
     """Return True only for a private IPv4 CIDR network address, never a URL or host."""
     before = line[:match.start()]
@@ -106,6 +144,10 @@ def scan_text(text, agent_file=False, infra_host=None):
             if _is_cidr_network(line, m):
                 continue
             yield lineno, "private IPv4 address", ip
+        for m in _mac_matches(line):
+            if not _is_placeholder_mac(m.group(0)):
+                # Only the vendor part is printed: CI logs are public.
+                yield lineno, "device MAC address", m.group(0)[:6] + "..."
         win_spans = []
         for m in WINDOWS_HOME.finditer(line):
             win_spans.append(m.span())
