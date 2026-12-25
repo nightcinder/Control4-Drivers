@@ -5,7 +5,8 @@ Usage:
   python3 tools/check_public.py [path ...]     (default: every git-tracked file)
 
 Fails on private IPv4 addresses (except the RFC 5737 documentation ranges, loopback and CIDR network
-ranges), personal home paths, precise coordinates (3+ decimal places on a lat/lon line) and
+ranges), personal home paths, precise coordinates (3+ decimal places on a lat/lon line or inside a
+Latitude/Longitude XML property `<default>`) and
 credential-looking strings. Agent instruction files (CLAUDE.md,
 AGENTS.md and similar) also fail on private infrastructure hostnames, when a list is configured (see
 C4_PRIVATE_HOSTS below). Binary files are skipped. The exit status is 1 on any finding and 2 on
@@ -70,19 +71,26 @@ TOKEN = re.compile(
     r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|pcp_board_[A-Za-z0-9]{20,}|"
     r"sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})\b|-----BEGIN [A-Z ]*PRIVATE KEY-----"
 )
-# Precise coordinates (3+ decimal places) on a line that names latitude or longitude.
+# Precise coordinates (3+ decimal places) on a line that names latitude or longitude, or inside a
+# Latitude/Longitude XML <property>'s <default>.
 # Word/identifier boundaries avoid matching ordinary words like "later", "plate", "long" or "clone".
 LAT_LABEL = re.compile(
     r"(?<![A-Za-z])[Ll][Aa][Tt](?:[Ii][Tt][Uu][Dd][Ee])?(?![A-Za-z])"
-    r"|(?<![A-Za-z])lat(?:itude)?(?=[A-Z])"
+    r"|(?<![A-Za-z])[Ll]at(?:itude)?(?=[A-Z])"
     r"|(?<=[a-z])Lat(?:itude)?(?![a-z])"
 )
 LON_LABEL = re.compile(
-    r"(?<![A-Za-z])(?:[Ll][Oo][Nn](?:[Gg][Ii][Tt][Uu][Dd][Ee])?|[Ll][Nn][Gg]|[Ll][Aa][Tt][Ll][Oo][Nn])(?![A-Za-z])"
-    r"|(?<![A-Za-z])(?:lon(?:gitude)?|lng)(?=[A-Z])"
+    r"(?<![A-Za-z])(?:[Ll][Oo][Nn](?:[Gg][Ii][Tt][Uu][Dd][Ee])?|[Ll][Nn][Gg]|[Ll][Aa][Tt][Ll](?:[Oo][Nn]|[Nn][Gg]))(?![A-Za-z])"
+    r"|(?<![A-Za-z])(?:[Ll]on(?:gitude)?|[Ll]ng)(?=[A-Z])"
     r"|(?<=[a-z])(?:Lon(?:gitude)?|Lng)(?![a-z])"
 )
-COORD_DECIMAL = re.compile(r"(?<![A-Za-z0-9_.])[+-]?\d{1,3}\.\d{3,}(?![A-Za-z0-9_.])")
+COORD_DECIMAL = re.compile(r"(?<![A-Za-z0-9_.])[+-]?\d{1,3}\.\d{3,}(?![A-Za-z0-9_]|\.\d)")
+PROP_OPEN = re.compile(r"<property(?:\s[^>]*)?(?<!/)>", re.IGNORECASE)
+PROP_CLOSE = re.compile(r"</property\s*>", re.IGNORECASE)
+PROP_NAME = re.compile(r"<name>(.*?)</name>", re.IGNORECASE)
+PROP_DEFAULT_INLINE = re.compile(r"<default>(.*?)</default>", re.IGNORECASE)
+PROP_DEFAULT_OPEN = re.compile(r"<default(?:\s[^>]*)?(?<!/)>(.*)", re.IGNORECASE)
+PROP_DEFAULT_CLOSE = re.compile(r"(.*?)</default\s*>", re.IGNORECASE)
 
 
 def is_text(path, data):
@@ -107,8 +115,17 @@ def _is_cidr_network(line, match):
     return net.prefixlen < 32
 
 
+def _coord_matches(text, limit):
+    for m in COORD_DECIMAL.finditer(text):
+        if abs(float(m.group(0))) <= limit:
+            yield m
+
+
 def scan_text(text, agent_file=False, infra_host=None):
     """Yield (line number, kind, matched text) for private data in one file's text."""
+    in_prop = False
+    prop_limit = None
+    in_default = False
     for lineno, line in enumerate(text.splitlines(), 1):
         if agent_file and infra_host:
             for m in infra_host.finditer(line):
@@ -144,12 +161,56 @@ def scan_text(text, agent_file=False, infra_host=None):
             yield lineno, "credential-like token", m.group(0)[:8] + "..."
         has_lat = bool(LAT_LABEL.search(line))
         has_lon = bool(LON_LABEL.search(line))
+        reported_coord = False
         if has_lat or has_lon:
             limit = 180.0 if has_lon else 90.0
-            for m in COORD_DECIMAL.finditer(line):
-                if abs(float(m.group(0))) <= limit:
-                    # Never emit the coordinate value: CI logs are public.
-                    yield lineno, "precise coordinate", ""
+            for _ in _coord_matches(line, limit):
+                # Never emit the coordinate value: CI logs are public.
+                yield lineno, "precise coordinate", ""
+                reported_coord = True
+        if PROP_OPEN.search(line):
+            # Reset on every <property> so an unclosed block cannot leak its label.
+            in_prop = True
+            prop_limit = None
+            in_default = False
+        if in_prop:
+            name_m = PROP_NAME.search(line)
+            if name_m:
+                prop_name = name_m.group(1)
+                if LON_LABEL.search(prop_name):
+                    prop_limit = 180.0
+                elif LAT_LABEL.search(prop_name):
+                    prop_limit = 90.0
+                else:
+                    prop_limit = None
+            if prop_limit is not None:
+                default_inline = PROP_DEFAULT_INLINE.search(line)
+                if default_inline:
+                    if not reported_coord:
+                        for _ in _coord_matches(default_inline.group(1), prop_limit):
+                            yield lineno, "precise coordinate", ""
+                    in_default = False
+                elif in_default:
+                    default_close = PROP_DEFAULT_CLOSE.search(line)
+                    fragment = default_close.group(1) if default_close else line
+                    if not reported_coord:
+                        for _ in _coord_matches(fragment, prop_limit):
+                            yield lineno, "precise coordinate", ""
+                    if default_close:
+                        in_default = False
+                else:
+                    default_open = PROP_DEFAULT_OPEN.search(line)
+                    if default_open:
+                        in_default = True
+                        if not reported_coord:
+                            for _ in _coord_matches(default_open.group(1), prop_limit):
+                                yield lineno, "precise coordinate", ""
+            elif PROP_DEFAULT_CLOSE.search(line):
+                in_default = False
+        if PROP_CLOSE.search(line):
+            in_prop = False
+            prop_limit = None
+            in_default = False
 
 
 def git_files():

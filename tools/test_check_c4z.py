@@ -15,7 +15,8 @@ sys.path.insert(0, HERE)
 
 from check_c4z import (  # noqa: E402
     check_c4_methods, check_command_descriptions, check_command_handlers, check_destroy, check_duplicate_functions,
-    check_lua51, check_lua_sandbox, check_lua_vs_xml, check_params, check_readme_versions, check_timers, check_unique,
+    check_folder, check_lua51, check_lua_sandbox, check_lua_vs_xml, check_params, check_readme_versions, check_timers,
+    check_unique,
 )
 
 
@@ -436,6 +437,39 @@ class ReadmeVersionTests(unittest.TestCase):
             "| `ignored` | Ignored | 99 | `ignored.c4z` | |\n"
         )
         self.assertEqual(self.run_check({"alpha": (2, "2")}, readme, check_all=True), [])
+
+
+class S001Tests(unittest.TestCase):
+    def test_multiline_xml_coordinate_fails_without_value_or_empty_parens(self):
+        lat_val = "40." + "12345"
+        xml = (
+            "<devicedata>\n"
+            "  <version>1</version>\n"
+            "  <modified>01/01/2026 12:00 PM</modified>\n"
+            "  <config>\n"
+            "    <properties>\n"
+            "      <property>\n"
+            "        <name>Latitude</name>\n"
+            "        <type>STRING</type>\n"
+            f"        <default>{lat_val}</default>\n"
+            "      </property>\n"
+            "    </properties>\n"
+            "  </config>\n"
+            "</devicedata>\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="c4s001_") as tmp:
+            driver_dir = os.path.join(tmp, "sample-driver")
+            os.makedirs(driver_dir)
+            with open(os.path.join(driver_dir, "driver.xml"), "w", encoding="utf-8") as fh:
+                fh.write(xml)
+            with open(os.path.join(driver_dir, "driver.lua"), "w", encoding="utf-8") as fh:
+                fh.write("function OnDriverInit() end\n")
+            problems, _ = check_folder(driver_dir, version_check=False)
+        s001 = [p for p in problems if "[S001]" in p]
+        self.assertEqual(len(s001), 1, problems)
+        self.assertIn("driver.xml:9 precise coordinate", s001[0])
+        self.assertNotIn("()", s001[0])
+        self.assertNotIn(lat_val, s001[0])
 
 
 if __name__ == "__main__":

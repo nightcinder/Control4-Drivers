@@ -164,6 +164,14 @@ class PublicDataTests(unittest.TestCase):
             "lng: " + lon_val,
             "HOME_LAT=" + lat_val,
             "homeLon = " + lon_val,
+            "latlng = '" + lat_val + ", " + lon_val + "'",
+            "LatLng = '" + lat_val + "'",
+            "LatitudeDeg = " + lat_val,
+            "LonDeg = " + lon_val,
+            "LatDeg = " + lat_val,
+            "LngDeg = " + lon_val,
+            "Latitude is " + lat_val + ".",
+            "Longitude is " + lon_val + ". Next sentence.",
             "latitude=" + lat_val + "&longitude=" + lon_val,
             "lat = -0." + "123",
             "lon = -122." + "4194",
@@ -210,6 +218,8 @@ class PublicDataTests(unittest.TestCase):
             "local later = 40.12345",
             "local standalone = -75.12345",
             "local plate = 12.3456",
+            "local Latest = 40.12345",
+            "local Longer = -75.12345",
             "local OnDriverLateInit = 40.12345",
             "local lat = 91.234",
             "local lon = -181.234",
@@ -218,6 +228,90 @@ class PublicDataTests(unittest.TestCase):
         for sample in cases:
             with self.subTest(sample=sample):
                 self.assertEqual(kinds(sample), [])
+
+    def test_multiline_xml_property_coordinates_fail_without_value(self):
+        lat_val = "40." + "12345"
+        lon_val = "-122." + "4194"
+        for prop_name, val, expected_line in (
+            ("Latitude", lat_val, 4),
+            ("Longitude", lon_val, 4),
+        ):
+            xml = (
+                "<property>\n"
+                f"  <name>{prop_name}</name>\n"
+                "  <type>STRING</type>\n"
+                f"  <default>{val}</default>\n"
+                "</property>\n"
+            )
+            with self.subTest(prop_name=prop_name):
+                results = list(scan_text(xml))
+                self.assertEqual(results, [(expected_line, "precise coordinate", "")])
+
+    def test_multiline_xml_default_block_fails_without_value(self):
+        lat_val = "40." + "12345"
+        xml = (
+            "<property>\n"
+            "  <name>Latitude</name>\n"
+            "  <type>STRING</type>\n"
+            "  <default>\n"
+            f"    {lat_val}\n"
+            "  </default>\n"
+            "</property>\n"
+        )
+        self.assertEqual(list(scan_text(xml)), [(5, "precise coordinate", "")])
+
+    def test_multiline_xml_property_bounds_and_isolation(self):
+        val = "40." + "12345"
+        lon_only = "122." + "4194"
+        after_close = (
+            "<property>\n"
+            "  <name>Latitude</name>\n"
+            "  <type>STRING</type>\n"
+            "  <default></default>\n"
+            "</property>\n"
+            f"<default>{val}</default>\n"
+        )
+        other_prop = (
+            "<property>\n"
+            "  <name>Latitude</name>\n"
+            "  <default></default>\n"
+            "</property>\n"
+            "<property>\n"
+            "  <name>Threshold</name>\n"
+            f"  <default>{val}</default>\n"
+            "</property>\n"
+        )
+        unclosed_prop = (
+            "<property>\n"
+            "  <name>Latitude</name>\n"
+            "  <type>STRING</type>\n"
+            "<property>\n"
+            "  <name>Threshold</name>\n"
+            f"  <default>{val}</default>\n"
+            "</property>\n"
+        )
+        unclosed_unnamed = (
+            "<property>\n"
+            "  <name>Latitude</name>\n"
+            "<property>\n"
+            f"  <default>{val}</default>\n"
+            "</property>\n"
+        )
+        lat_out_of_range = (
+            "<property>\n"
+            "  <name>Latitude</name>\n"
+            f"  <default>{lon_only}</default>\n"
+            "</property>\n"
+        )
+        for label, xml in (
+            ("after_close", after_close),
+            ("other_prop", other_prop),
+            ("unclosed_prop", unclosed_prop),
+            ("unclosed_unnamed", unclosed_unnamed),
+            ("lat_out_of_range", lat_out_of_range),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(list(scan_text(xml)), [])
 
     def test_git_files_fails_closed_on_error_and_empty(self):
         failed = subprocess.CompletedProcess(

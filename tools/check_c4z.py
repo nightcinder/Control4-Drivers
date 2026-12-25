@@ -305,7 +305,8 @@ def check_folder(path, xml_override=None, version_check=True, *, overrides=None)
         if not is_text(rel, data):
             continue
         for lineno, kind, text in scan_text(data.decode("utf-8", "replace")):
-            fail("S001", f"{rel}:{lineno} {kind} ({text})")
+            detail = f" ({text})" if text else ""
+            fail("S001", f"{rel}:{lineno} {kind}{detail}")
 
     # a. driver.xml starts directly with <devicedata>, no BOM, declaration or comment; it parses.
     if raw.startswith(BOM):
