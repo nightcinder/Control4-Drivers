@@ -1264,6 +1264,28 @@ def test_a_raise_that_ran_out_is_no_hold_and_no_hand(house_config, how, level, r
     assert house.levels[LAMP] == normal[LAMP]
 
 
+@pytest.mark.parametrize("mid_fade", [False, True], ids=["raised_level", "fade_back_step"])
+def test_ran_out_raise_after_link_drop_sends_nothing_until_next_hours(house_config, mid_fade):
+    """Guard for spec 9.3 / OR16: a reconnect after a ran-out end-fade raise sends nothing that fell due in the gap."""
+    house = House(house_config, _at(2, 21))
+    house.step(AutomationEvent(True))
+    house.run(_at(2, 23, 40))
+    house.hand(LAMP, 80)
+    if mid_fade:
+        house.run(_at(3, 0, 55))
+        shown = house.brain.state.last_level_cmds[LAMP].target
+        assert 0 < shown < 80
+    else:
+        shown = 80
+    house.step(LinkDownEvent())
+    house.now = house.snapped = _at(3, 1, 20)
+    house.levels[LAMP] = shown
+    house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    assert _hold(house, LAMP) is None and house.levels[LAMP] == shown
+    house.run(_at(3, 12))
+    assert _hold(house, LAMP) is None and house.levels[LAMP] == shown
+
+
 def _faded_off_glided(config) -> tuple[Case, int, int]:
     """A night-glided hand hold; the room empties and the vacancy fade reaches 0. Returns the hold's level and the
     level the light was left at."""

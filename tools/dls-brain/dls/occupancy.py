@@ -411,8 +411,10 @@ class OccupancyManager:
 
     def _offs_during_wake(self, room: RoomConfig, now: datetime) -> set[int]:
         """The lights switched off by hand during today's wake, while today still has a wake that could light them:
-        also one whose ramp has since moved later. A sensor that reports nobody does not end these holds. They end
-        with `hold_until`, with the alarm removed, and by Away: an ended day, or Away while no wake runs."""
+        also one whose ramp has since moved later. In a dark room (start, return from fallback, or kept holds), a
+        sensor reporting nobody does not end these holds; a normal release after the room was occupied still clears
+        them (spec 4.3). They end with `hold_until`, with the alarm removed, and by Away: an ended day, or Away
+        while no wake runs."""
         active, _, hold_end = self.wake_window(room, now)
         day = now.astimezone(self.config.location.tz).date()
         if (
