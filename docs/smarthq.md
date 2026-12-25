@@ -44,7 +44,7 @@ The dropdown for the appliance IDs is a free-text field in this version. Control
 
 ## Confirmed fields (oven, upper cavity)
 
-Seen in a real reply from oven `D828C9B3D140` (online):
+Seen in a real reply from the oven (online):
 
 - `upper_current_temp_f`, `upper_target_temp_f` (numbers, showed 0 while idle)
 - `upper_cook_mode` (returned as a Python repr string, not parsed; not used)
@@ -70,7 +70,7 @@ Lower cavity fields are present (`lower_current_temp_f`, `lower_target_temp_f`, 
 
 Adds control of the GE Cafe vent hood light through the bridge. Nothing else is writable.
 
-- Property `Hood Appliance ID`: the hood MAC address, `D828C9A77374` on the current install. Set it in Composer.
+- Property `Hood Appliance ID`: the hood MAC address (12 hex digits, no separators). Set it in Composer.
 - Proxy `Hood Light` (type `light_v2`, binding 5001): ON sends `level:"on"` (HIGH), OFF sends `level:"off"`. SET_LEVEL 1 to 50 sends `dim`, above 50 sends `on`. The light state follows the polled hood state. The notify calls (`ON`/`OFF` via `C4:SendToProxy`) are UNCONFIRMED against the Control4 light_v2 spec.
 - Programming actions: `Hood Light On`, `Hood Light Off`.
 - Variable `Hood Light` holds the bridge `light_level` string.
@@ -96,8 +96,8 @@ Door Left Open fires once per opening after Door Open Alert Minutes (default 2, 
 ### Binding the children in Composer (by hand)
 
 1. Add the SmartHQ Bridge driver to the project. Set Host, Port and Poll Interval if they differ from the defaults.
-2. Add one SmartHQ Appliance driver per appliance. Set Appliance Type and paste the Appliance ID from `GET /inventory` (oven D828C9B3D140, beverage center D828C947C21D, dishwasher D828C9B56AC7, fridge D828C9814D8C, washer D828C98E297F, dryer D828C972D59D).
-3. Add the SmartHQ Hood Light driver. Its Appliance ID defaults to the hood, D828C9A77374. Place it in the Downstairs room.
+2. Add one SmartHQ Appliance driver per appliance. Set Appliance Type and paste the Appliance ID from `GET /inventory`.
+3. Add the SmartHQ Hood Light driver. Paste the hood's Appliance ID from `GET /inventory` (blank by default since 0.3.7). Place it in the Downstairs room.
 4. In Connections for each child (Appliance and Hood Light), bind "SmartHQ Bridge" to the SmartHQ Bridge driver. The children find the parent only through this binding.
 5. Wait one poll interval. Each child's Status should change to "Updated" (appliances) or "Hood light ..." (hood).
 

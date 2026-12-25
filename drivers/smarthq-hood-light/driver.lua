@@ -1,6 +1,6 @@
 --[[
   SmartHQ Hood Light (child) for Control4 DriverWorks, OS 3.4.x
-  Version: 0.3.6  (0.3.6: registers when it is bound to the parent after loading; variables and 0.3.4 feedback fix UNTESTED in Composer/Director; see docs/smarthq.md)
+  Version: 0.3.7  (0.3.7: Appliance ID is blank by default; 0.3.6: registers when it is bound to the parent after loading; variables and 0.3.4 feedback fix UNTESTED in Composer/Director; see docs/smarthq.md)
 
   The hood light as a light_v2 proxy (binding 5001), so it can sit in a room for lighting automation.
   Levels: off=0, dim=33, high=100. A Control4 ON sends high. SET_LEVEL and RAMP_TO_LEVEL: 0 sends off,
@@ -28,7 +28,7 @@
     BridgeReachable  BOOL    1 = the SmartHQ Bridge parent reaches the liesa bridge, 0 = not
 ]]
 
-local DRIVER_VERSION = "0.3.6"
+local DRIVER_VERSION = "0.3.7"
 local BRIDGE_BINDING = 1
 local PROXY_BINDING = 5001
 local APPLIANCE_KIND = "hood"

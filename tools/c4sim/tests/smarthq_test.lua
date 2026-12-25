@@ -274,7 +274,7 @@ t.test("hood vars: AddVariable once per name with right type and default", funct
   local ok = loadHood()
   sp.restore()
   t.ok(ok, "loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "0.3.6", "hood version 0.3.6")
+  t.eq(sim._store["Driver Version"], "0.3.7", "hood version 0.3.7")
   local want = { LightState = { "unknown", "STRING" }, LightLevel = { "0", "NUMBER" }, FanSpeed = { "unknown", "STRING" },
                  Online = { "0", "BOOL" }, BridgeReachable = { "0", "BOOL" } }
   for n, w in pairs(want) do

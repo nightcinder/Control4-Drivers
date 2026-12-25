@@ -26,7 +26,7 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 | `roborock` | Roborock Vacuum | 27 (0.7.5) | `roborock.c4z` | Uses `tools/roborock-bridge`, untested |
 | `smarthq-bridge` | SmartHQ Hub (parent) | 20 (0.3.10) | `smarthq-bridge.c4z` | Uses `tools/smarthq-bridge`, untested |
 | `smarthq-appliance` | SmartHQ Appliance (child) | 7 (0.3.5) | `smarthq-appliance.c4z` | Oven, fridge, dishwasher and more, untested |
-| `smarthq-hood-light` | SmartHQ Hood Light (child) | 9 (0.3.6) | `smarthq-hood-light.c4z` | Light proxy, untested |
+| `smarthq-hood-light` | SmartHQ Hood Light (child) | 10 (0.3.7) | `smarthq-hood-light.c4z` | Light proxy, untested |
 | `jellyfin` | Media Server Now Playing (Jellyfin and Plex) | 8 (0.3.3) | `jellyfin.c4z` | Untested, Plex backend unverified |
 | `media-remote-bridge-untested` | Media Remote Bridge | 11 (0.4.4) | `MediaRemoteBridge.c4z` | For the phone and watch remote app, untested |
 | `shield-tv-bridge` | NVIDIA Shield TV | 37 (1.5.9) | `shield-tv-bridge.c4z` | Keys, app slots and now playing through `tools/shield-bridge` |
