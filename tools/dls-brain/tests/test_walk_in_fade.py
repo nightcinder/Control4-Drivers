@@ -117,3 +117,16 @@ def test_per_room_fade_is_refused():
     assert "x" not in cfg.profiles
     assert "r" not in cfg.rooms
     assert "fade_in" in cfg.room_errors["r"]
+
+
+def test_living_room_walk_in_sends_tv_dining_then_fireplace(house_config):
+    """Shipped house.yaml orders living_room so TV and Dining leave first, Fireplace last."""
+    assert [lt.id for lt in house_config.rooms["living_room"].lights] == [331, 335, 333]
+    b = _brain(house_config, "bar_epp")
+    first = _enter(b, "bar_epp", (331, 335, 333), T0 + timedelta(seconds=1))
+    assert [c.light_id for c in first] == [331, 335, 333]
+    assert all(c.transition == "walk_in" and c.fade_ms == 3000 and c.priority for c in first)
+    _leave(b, "bar_epp", (331, 335, 333), T0 + timedelta(minutes=1))
+    back = _enter(b, "bar_epp", (331, 335, 333), T0 + timedelta(minutes=2))
+    assert [c.light_id for c in back] == [331, 335, 333]
+    assert all(c.transition == "walk_in" and c.fade_ms == 3000 and c.priority for c in back)

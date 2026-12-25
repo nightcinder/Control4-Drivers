@@ -1490,7 +1490,7 @@ rooms:
     source: sensor
     sensors: [bar_epp]                 # the great room's only EPP since 2026-12-02
     daylight: { lux: bar_epp, dark: 2, bright: 12, own_light: [[0,0],[25,3.7],[50,11.0],[75,20.5],[100,28.8]] }
-    lights: [331, 333, 335]
+    lights: [331, 335, 333]
     arrival: true
     dls_key: LivingRoom
   laundry:
