@@ -49,13 +49,14 @@ class Runtime:
     """The injected link factory receives watch_ids, on_event and shadow by keyword."""
 
     def __init__(self, config_path, state_path, *, link_factory=None, sinks=(), clock=None,
-                 brain_factory=Brain, sensor_hosts=None, kuma=None, notify=None):
+                 brain_factory=Brain, sensor_hosts=None, kuma=None, notify=None, on_arrival=None):
         self.config_path, self.state_path = config_path, Path(state_path)
         self.link_factory, self.clock, self.brain_factory = link_factory, clock or Clock(), brain_factory
         self.sinks = tuple(sinks) if isinstance(sinks, (list, tuple)) else (sinks,)
         self.sensor_hosts = sensor_hosts
         self.kuma = kuma
         self.mail = Mailrise(notify, monotonic=self.clock.monotonic) if notify else None
+        self._on_arrival = on_arrival
         self.config = self.adapter = self.robot = self.link = None
         self.alerts = set()
         self._source_alerts = set()
@@ -74,7 +75,7 @@ class Runtime:
         self._wake_alarm = None
 
     @classmethod
-    def from_env(cls, notify):
+    def from_env(cls, notify, *, on_arrival=None):
         level = os.environ.get("DLS2_LOG_LEVEL", "INFO").upper()
         logging.basicConfig(level=getattr(logging, level, logging.INFO), stream=sys.stdout)
         for name in REMOVED_ENV:
@@ -87,6 +88,7 @@ class Runtime:
             sensor_hosts=os.environ.get("DLS2_SENSOR_HOSTS", ""),
             kuma=KumaPush(os.environ.get("DLS2_KUMA_PUSH_URL")),
             notify=notify,
+            on_arrival=on_arrival,
         )
 
     def prepare(self):
@@ -164,6 +166,20 @@ class Runtime:
             self._wake_alarm = build(now)  # one reference swap
         except Exception:
             LOG.exception("DLS2 wake alarm status failed")  # a status view never stops the lights
+
+    def _drain_arrivals(self, brain):
+        outcomes = getattr(brain, "arrival_outcomes", None)
+        if not outcomes:
+            return
+        batch = list(outcomes)
+        outcomes.clear()
+        if self._on_arrival is None:
+            return
+        for outcome in batch:
+            try:
+                self._on_arrival(outcome)
+            except Exception:
+                LOG.exception("DLS2 arrival outcome callback failed")  # logging never stops the lights
 
     def _enqueue(self, item):
         if self._loop is not None:
@@ -371,6 +387,7 @@ class Runtime:
                     if brain.snapshot_requested:
                         self.link.request_snap()
                     logger.step(brain, now)
+                    self._drain_arrivals(brain)
                     self._publish_wake_alarm(brain, now)
                     self._publish(brain)
                 pending = await self._sleep_until_step(brain)
