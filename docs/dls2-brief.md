@@ -1309,7 +1309,11 @@ level or off.
   nothing more is sent, unconfirmed off retries included. A LIFX change still
   being confirmed lands first. A lamp that does not show the last command loses
   that command too, so the next hours drive it from what it reads. A light unread
-  since a gap keeps the raise until it is read, for the rule above.
+  since a gap keeps the raise for the rule above until 2 minutes after that time
+  (`end_time` + `end_fade` + 2 minutes). Then the raise ends, also if the gap
+  itself was longer, and when the light is read it falls back into line as one
+  back from offline does (night spec 7.5). This is saved, so it holds across
+  another restart or reconnect.
 - A sensor room that a restart judges `vacant` records nothing when the
   sensors report the room empty (marking a read `0` judged off so a later
   periodic `SNAP` does not invent a switch-off), except a saved switch-off made
@@ -1326,10 +1330,19 @@ level or off.
 - A light that only returns from offline, with no restart or reconnect, keeps
   its on override (night spec 7.5).
 
+**A light that stays unreadable.** A light of an enabled room that has been
+unread for 2 minutes in a row, with the link up and a snapshot received, is
+named in the sender's alerts as `<light name> not readable`. It replaces that
+light's other alert lines and goes away when the light reports a level. After a
+restart the 2 minutes count from the restart. One 2 minute constant
+(`UNREAD_LIMIT`) serves this, the room wait and the raise above.
+
 **A room start and a light that reads `-`.** An unread light is never counted
 as lit from its last command. A sensor room with no light read on, and with a
 light unread, is not started while the result depends on that light: its
-sensors hold it (presence, or they cannot say). While it waits, no light is
+sensors hold it (presence, or they cannot say). It waits at most 2 minutes from
+when its wait began; then it starts with that light counted as not lit, as when
+the sensor grace ends the wait. A second restart starts a new 2 minutes. While it waits, no light is
 judged by the room and DLS sends its lights nothing of its own. Hands and
 scenes record their holds, as below. A second restart waits the same way. A
 waiting room does not set the house Home latch. Off delays above `0s`

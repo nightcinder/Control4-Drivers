@@ -148,9 +148,14 @@ class Sender:
 
     @property
     def alerts(self) -> list[str]:
+        unread = self.volatile.not_readable  # one line per light: it replaces the others
         return [
-            *(f"{self.config.light_name(lid)} not responding" for lid in sorted(self.volatile.not_responding)),
-            *(f"{self.config.light_name(lid)} refused {reason}" for lid, reason in sorted(self.volatile.refused_lights.items())),
+            *(f"{self.config.light_name(lid)} not readable" for lid in sorted(unread)),
+            *(f"{self.config.light_name(lid)} not responding" for lid in sorted(self.volatile.not_responding - unread)),
+            *(
+                f"{self.config.light_name(lid)} refused {reason}"
+                for lid, reason in sorted(self.volatile.refused_lights.items()) if lid not in unread
+            ),
         ]
 
     def stop(self) -> None:

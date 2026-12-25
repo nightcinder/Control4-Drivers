@@ -367,6 +367,8 @@ class PersistedState:
     curtains: dict[str, CurtainPersistedState] = field(default_factory=dict)
     # Per light: local date (ISO) of the running wake when DLS last heard the light on (spec 4.3).
     last_on_wake_day: dict[int, str] = field(default_factory=dict)
+    # Lights whose end-fade raise ended while they were unread: they fall back into line when read (spec 9.3).
+    lapsed_raises: set[int] = field(default_factory=set)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -385,6 +387,7 @@ class PersistedState:
             },
             "curtains": {name: curtain.to_dict() for name, curtain in self.curtains.items()},
             "last_on_wake_day": {str(k): v for k, v in self.last_on_wake_day.items()},
+            "lapsed_raises": sorted(self.lapsed_raises),
         }
 
     @classmethod
@@ -397,6 +400,8 @@ class PersistedState:
         ):
             if key in d and not isinstance(d[key], dict):
                 raise ValueError(f"state {key} must be a mapping")
+        if not isinstance(d.get("lapsed_raises", []), list):
+            raise ValueError("state lapsed_raises must be a list")
         return cls(
             overrides={
                 int(k): OverrideRecord.from_dict(v)
@@ -425,6 +430,7 @@ class PersistedState:
             last_on_wake_day={
                 int(k): str(v) for k, v in (d.get("last_on_wake_day") or {}).items()
             },
+            lapsed_raises={int(lid) for lid in d.get("lapsed_raises", [])},
         )
 
     def prune_unowned(self, owned_rooms: set[str], owned_lights: set[int]) -> None:
@@ -439,6 +445,7 @@ class PersistedState:
         }
         self.colour_holds = {k: v for k, v in self.colour_holds.items() if k in owned_lights}
         self.last_on_wake_day = {k: v for k, v in self.last_on_wake_day.items() if k in owned_lights}
+        self.lapsed_raises &= owned_lights
 
 
 @dataclass
@@ -511,6 +518,8 @@ class VolatileState:
     returned_lights: set[int] = field(default_factory=set)   # offline lights that just reported a level (7.5)
     startup_off_lights: set[int] = field(default_factory=set)
     not_responding: set[int] = field(default_factory=set)
+    unread_since: dict[int, datetime] = field(default_factory=dict)  # link up and a snapshot received
+    not_readable: set[int] = field(default_factory=set)  # unread for the limit: alerted (spec 9.3)
     refused_lights: dict[int, str] = field(default_factory=dict)
     drift_ticks: dict[int, datetime] = field(default_factory=dict)
     colour_drift_ticks: dict[int, datetime] = field(default_factory=dict)

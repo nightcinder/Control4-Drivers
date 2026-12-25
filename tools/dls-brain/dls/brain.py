@@ -84,6 +84,8 @@ from dls.wake import (
 
 LOGGER = logging.getLogger(__name__)
 SAVE_INTERVAL = timedelta(minutes=1)
+# How long a light may stay unread before DLS stops waiting for it and says so (spec 9.3).
+UNREAD_LIMIT = timedelta(minutes=2)
 RADIATION_TO_LUX = 110.0  # outdoor lux per W/m2 of shortwave radiation (spec 7.4)
 
 
@@ -445,9 +447,9 @@ class Brain:
     def alerts(self) -> list[str]:
         alerts = [alert for alert in (self._state_read_alert, self._state_write_alert) if alert is not None]
         alerts.extend(sorted(self.occupancy.alerts))
-        alerts.extend(self.sender.alerts)  # "<light name> not responding" / "refused" (spec 7.10)
+        alerts.extend(self.sender.alerts)  # "<light name> not readable" / "not responding" / "refused" (spec 7.10)
         away = not self.occupancy.effectively_home()
-        for lid in sorted(self._unknown_writes):
+        for lid in sorted(self._unknown_writes - self.volatile.not_readable):
             room = self.config.rooms[self.config.lights_by_id[lid].room_id]
             if away or (room.source == "sensor" and self.state.rooms[room.id].occupancy == "vacant"):
                 alerts.append(f"{self.config.light_name(lid)} unknown writer")
@@ -619,6 +621,8 @@ class Brain:
                 self.curtains.link_down(now)
                 self.volatile.latest_commands.clear()
                 self.volatile.pending_reconcile.clear()
+                self.volatile.unread_since.clear()
+                self.volatile.not_readable.clear()
                 self._reconcile_next_snapshot = True
                 commands.clear()
                 scene_commands.clear()
@@ -767,7 +771,9 @@ class Brain:
                 del self.state.colour_holds[lid]
         self._sample_daylight(now)
 
+        self._track_unread(now)
         current_levels = self._current_levels()
+        self._return_lapsed_raises()
         self._return_lights(now, commands)
         fallback_rooms: list = []
         for rid in self.sensor_rooms:
@@ -921,6 +927,28 @@ class Brain:
     def _has_unread(self, room: RoomConfig) -> bool:
         return any(self._unread(lt.id) for lt in room.lights)
 
+    def _track_unread(self, now: datetime) -> None:
+        """Name a light that stays unread while the link is up and a snapshot has arrived (spec 9.3)."""
+        if not self._has_snapshot or self._reconcile_next_snapshot:
+            return
+        for room in self.config.rooms.values():
+            if not room.enabled:
+                continue
+            for lt in room.lights:
+                if not self._unread(lt.id):
+                    self.volatile.unread_since.pop(lt.id, None)
+                    self.volatile.not_readable.discard(lt.id)
+                elif now - self.volatile.unread_since.setdefault(lt.id, now) >= UNREAD_LIMIT:
+                    self.volatile.not_readable.add(lt.id)
+
+    def _return_lapsed_raises(self) -> None:
+        """A light read after its raise ended unread falls back into line as one back from offline (OR11)."""
+        for lid in sorted(self.state.lapsed_raises):
+            if not self._unread(lid):
+                self.state.lapsed_raises.discard(lid)
+                self.volatile.pending_reconcile.discard(lid)
+                self.volatile.returned_lights.add(lid)
+
     def _read_on(self, room: RoomConfig, levels: dict[int, int]) -> bool:
         """Some light of the room has been read and is on. An unread light never counts, nor does one that a hand or a
         scene lit while the room waited (9.3)."""
@@ -934,6 +962,9 @@ class Brain:
         It waits while the sensors hold it. A wake session does not wait, nor does a walk-in (a sensor rise)."""
         if not self._has_unread(room):
             return False
+        waited = self.volatile.rooms_awaiting_lights.get(room.id)
+        if waited is not None and now - waited >= UNREAD_LIMIT:
+            return False  # as when the sensor grace ends the wait: the unread light counts as not lit
         core = self.occupancy.core
         down = core.room_down_since(room.id)
         if down is not None and now.timestamp() - down >= GRACE_S:
@@ -1196,16 +1227,23 @@ class Brain:
 
     def _end_run_out_raises(self, room: RoomConfig, now: datetime) -> None:
         """An end-fade raise ends when its own fade back to off is over (spec 9.3), also when that fade never reached
-        the lamp: no hold, no hand, and nothing more is sent. Not while a gap is open or the light is unread since
-        one: that read judges the raise."""
+        the lamp: no hold, no hand, and nothing more is sent. Not while a gap is open. A light unread since one
+        keeps it, for that read to judge, for `UNREAD_LIMIT` past that time; read later it is back from offline."""
         if not self._has_snapshot or self._reconcile_next_snapshot:
             return
         for lt in room.lights:
             ov = self.state.overrides.get(lt.id)
-            if (
-                not raise_has_ended(ov, room, now, self.config) or lt.id in self.volatile.pending_reconcile
-                or lt.id in self.volatile.pending_lifx_second  # a hand being confirmed: it lands first
-            ):
+            if not raise_has_ended(ov, room, now, self.config):
+                continue
+            if lt.id in self.volatile.pending_reconcile:
+                if self._unread(lt.id) and raise_has_ended(ov, room, now - UNREAD_LIMIT, self.config):
+                    del self.state.overrides[lt.id]
+                    self.state.last_level_cmds.pop(lt.id, None)
+                    cancel_pending(lt.id, self.volatile)
+                    self.volatile.pending_reconcile.discard(lt.id)
+                    self.state.lapsed_raises.add(lt.id)
+                continue
+            if lt.id in self.volatile.pending_lifx_second:  # a hand being confirmed: it lands first
                 continue
             last = self.state.last_level_cmds.get(lt.id)
             report = self.volatile.latest_reports.get(lt.id)
