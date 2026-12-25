@@ -164,13 +164,18 @@ def test_rt12_arrival_also_sends_arrival_trigger(monkeypatch, running):
         response = request(base, "/arrival", method="POST", token="test-arrival")
         if running:
             assert response == (200, {"ok": True, "action": "submitted"})
-            assert got == [ArrivalTriggerEvent()]
+            assert len(got) == 1
+            assert isinstance(got[0], ArrivalTriggerEvent)
+            assert got[0].only_when_away is False and got[0].reason == ""
+            assert got[0].request_id
             garage = request(
                 base, "/arrival", method="POST", token="test-arrival",
                 body={"reason": "protect-garage", "camera": "Garage"},
             )
             assert garage == (200, {"ok": True, "action": "submitted"})
-            assert got[-1] == ArrivalTriggerEvent(only_when_away=True, reason="protect-garage")
+            assert len(got) == 2
+            assert got[1].only_when_away is True and got[1].reason == "protect-garage"
+            assert got[1].request_id and got[1].request_id != got[0].request_id
         else:
             assert response == (503, {"ok": False, "error": "DLS 2 is not running"})
             assert not got

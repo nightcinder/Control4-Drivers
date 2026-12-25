@@ -220,6 +220,7 @@ def run_scenario(
                     ArrivalTriggerEvent(
                         only_when_away=bool(sev.get("only_when_away", False)),
                         reason=str(sev.get("reason", "")),
+                        request_id=str(sev.get("request_id", "")),
                     )
                 )
             elif etype == "robot":

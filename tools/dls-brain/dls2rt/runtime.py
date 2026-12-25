@@ -167,13 +167,16 @@ class Runtime:
         except Exception:
             LOG.exception("DLS2 wake alarm status failed")  # a status view never stops the lights
 
-    def _drain_arrivals(self, brain):
-        outcomes = getattr(brain, "arrival_outcomes", None)
-        if not outcomes:
-            return
-        batch = list(outcomes)
-        outcomes.clear()
-        if self._on_arrival is None:
+    def _drain_arrivals(self, brain, outcomes=None):
+        if outcomes is None:
+            pending = getattr(brain, "arrival_outcomes", None)
+            if not pending:
+                return
+            batch = list(pending)
+            pending.clear()
+        else:
+            batch = list(outcomes)
+        if not batch or self._on_arrival is None:
             return
         for outcome in batch:
             try:
@@ -372,7 +375,8 @@ class Runtime:
                     self._run_alerts.add(STEP_FAILURE_PREFIX + type(exc).__name__)
                     self._failure_at = self.clock.monotonic()
                     failures += 1
-                    logger.step(brain, now, sampled=False)
+                    arrival_outcomes = logger.step(brain, now, sampled=False)
+                    self._drain_arrivals(brain, arrival_outcomes)
                     self._publish(brain)
                     if failures >= 10:
                         self._log("runtime", "Rebuilding the brain in 30 s after ten failed steps")
@@ -386,8 +390,8 @@ class Runtime:
                     self.link.send(commands)
                     if brain.snapshot_requested:
                         self.link.request_snap()
-                    logger.step(brain, now)
-                    self._drain_arrivals(brain)
+                    arrival_outcomes = logger.step(brain, now)
+                    self._drain_arrivals(brain, arrival_outcomes)
                     self._publish_wake_alarm(brain, now)
                     self._publish(brain)
                 pending = await self._sleep_until_step(brain)

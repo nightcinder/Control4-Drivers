@@ -20,7 +20,8 @@ leaving (house HOME or in the 5-minute Away debounce) is ignored.
 
 Test: `docker logs -f tailwind-arrival` while opening and closing the garage door. An open edge
 logs `door1: close -> open` and the arrival POST result (`{"ok": true, "action": "submitted"}`;
-DLS 2 logs and records whether it forced HOME or ignored the signal). `OPEN_TRIGGER=1`
+dls-presence records `submitted` with a per-request id, and DLS 2 records a second row showing
+whether that id forced HOME or was ignored). `OPEN_TRIGGER=1`
 (default) fires on the open edge; set 0 to use only the close edge. A 20 s cooldown stops the
 open+close pair firing twice.
 

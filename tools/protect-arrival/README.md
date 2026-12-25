@@ -4,8 +4,8 @@ UniFi Protect garage-camera vehicle detection -> dls-presence `/arrival` (`reaso
 This is the local equivalent of Tailwind's auto-open: the car actually entered the garage, so a manual
 door open with no car does not force HOME. DLS 2 forces HOME for 15 minutes only when the debounced
 house state is AWAY, so a car leaving while HOME (or during the 5-minute Away debounce) is ignored.
-`/arrival` replies `{"ok": true, "action": "submitted"}` and DLS 2 records whether the signal was
-forced or ignored. It fired at 17:34:00 on 2026-11-17 (person+vehicle, score 94), 84 seconds before
+`/arrival` replies `{"ok": true, "action": "submitted"}`, logs and records `submitted` immediately with a
+per-request id, and DLS 2 records a second row showing whether that id was forced or ignored. It fired at 17:34:00 on 2026-11-17 (person+vehicle, score 94), 84 seconds before
 Life360 reported HOME.
 
 ## Setup

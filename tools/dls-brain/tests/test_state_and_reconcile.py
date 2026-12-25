@@ -447,3 +447,18 @@ def test_restart_preserves_forced_home_and_away_allows_first_garage_signal(house
     assert b3.state.house.home is True
     assert b3.state.house.forced_home_until == t_away_restart + timedelta(minutes=15)
     assert b3.arrival_outcomes[-1].forced is True
+
+
+def test_arrival_outcome_not_appended_if_update_house_presence_raises(house_config) -> None:
+    t0 = datetime(2026, 12, 2, 19, 0, tzinfo=HOME_TZ)
+    b = _arrival_brain(house_config, t0, phone_home=True)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("presence update failed")
+
+    b.occupancy.update_house_presence = boom
+    try:
+        b.step(t0 + timedelta(seconds=1), [ArrivalTriggerEvent(request_id="req-boom")])
+    except RuntimeError:
+        pass
+    assert b.arrival_outcomes == []

@@ -52,8 +52,7 @@ Env:  PROM_URL (default http://localhost:9090)  PHONE_NAME (default <phone_name>
   GET /metrics -> Prometheus gauges: dls_presence_up, dls_presence_home, dls_wake_alarm_report_age_seconds and the
                   DLS 2 sensor view (dls2_sensor_down{sensor}, dls2_sensor_alert{name}).
 """
-import csv, hashlib, hmac, json, math, os, re, smtplib, ssl, sys, threading, time, urllib.parse, urllib.request
-from collections import deque
+import csv, hashlib, hmac, json, math, os, re, smtplib, ssl, sys, threading, time, urllib.parse, urllib.request, uuid
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
@@ -93,14 +92,17 @@ EVENT_LOG = os.environ.get("EVENT_LOG", "")  # optional CSV timeline: source tra
 _fresh_lock = threading.Lock()
 FRESH_PORT = int(os.environ.get("FRESH_PORT", "8733"))  # its own port, not the legacy 8731 (spec 7.1)
 FRESH_BIND = os.environ.get("FRESH_BIND", "127.0.0.1")
-# Arrival endpoint: an external trigger (Tailwind garage door close, phone shortcut) tells DLS 2 to force household
-# Home for 15 min (OR9). The hold covers the phone's slow Wi-Fi association after Android Auto.
+# Arrival endpoint: garage signals (protect-garage, tailwind-close, tailwind-open) force household Home for 15 min
+# only when DLS 2's debounced house state is Away; other calls (phone shortcut) force Home in every state (OR9,
+# amended 2026-12-25). The hold covers the phone's slow Wi-Fi association after Android Auto.
 ARRIVAL_TOKEN = os.environ.get("ARRIVAL_TOKEN", "").strip()
 # "1" also requires ARRIVAL_TOKEN on GET /status and /status.json (household state and event log).
 STATUS_REQUIRE_TOKEN = os.environ.get("STATUS_REQUIRE_TOKEN", "").strip() == "1"
 _last_arrival = None  # epoch of the last forced /arrival, for the status view only: DLS 2 owns the forced Home
 GARAGE_ARRIVAL_REASONS = frozenset({"protect-garage", "tailwind-close", "tailwind-open"})
-_pending_arrivals = deque(maxlen=32)  # (monotonic, only_when_away, reason, client_ip, detail_json)
+PENDING_ARRIVAL_TTL_S = 60
+PENDING_ARRIVAL_MAX = 32
+_pending_arrivals = {}  # request_id -> (monotonic, client_ip, detail_json)
 ALARM_MAX_BYTES = 4096
 ALARM_MAX_AWAY_MS = 365 * 24 * 3600 * 1000  # a time further than this from now is a broken report
 ALARM_MAX_AHEAD_MS = 5 * 60 * 1000          # phone clock skew allowed on sent_at_ms
@@ -710,13 +712,46 @@ class _FreshHandler(BaseHTTPRequestHandler):
         raw_reason = body.get("reason") if isinstance(body, dict) else None
         reason = raw_reason if isinstance(raw_reason, str) else ""
         only_when_away = reason in GARAGE_ARRIVAL_REASONS
+        request_id = uuid.uuid4().hex
+        source = self.client_address[0]
+        detail_obj = {**body, "request_id": request_id} if isinstance(body, dict) else {"request_id": request_id, "body": body}
+        detail = json.dumps(detail_obj)
+        label = reason or ("garage" if only_when_away else "shortcut")
+        extra = " ".join(
+            f"{k}={body[k]}" for k in ("camera", "door", "score")
+            if isinstance(body, dict) and body.get(k) is not None
+        )
         from dls.brain import ArrivalTriggerEvent
 
+        now_mono = time.monotonic()
         with _fresh_lock:
-            _pending_arrivals.append((
-                time.monotonic(), only_when_away, reason, self.client_address[0], json.dumps(body),
-            ))
-        dls2_submit(ArrivalTriggerEvent(only_when_away=only_when_away, reason=reason))
+            dropped = _prune_pending_arrivals(now_mono)
+            while len(_pending_arrivals) >= PENDING_ARRIVAL_MAX:
+                old_id = next(iter(_pending_arrivals))
+                _, old_source, _ = _pending_arrivals.pop(old_id)
+                dropped.append((old_id, old_source))
+            _pending_arrivals[request_id] = (now_mono, source, detail)
+        _log_dropped_arrivals(dropped)
+        extra_part = f" {extra}" if extra else ""
+        print(
+            time.strftime("%F %T"),
+            f"arrival trigger: submitted ({label}, id={request_id}, source={source}){extra_part}",
+            flush=True,
+        )
+        record("trigger", source=source, value="submitted", detail=detail)
+        try:
+            dls2_submit(ArrivalTriggerEvent(only_when_away=only_when_away, reason=reason, request_id=request_id))
+        except Exception as exc:
+            with _fresh_lock:
+                _pending_arrivals.pop(request_id, None)
+            print(
+                time.strftime("%F %T"),
+                f"arrival trigger: ignored ({label}, submit_failed, id={request_id}): {type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            record("trigger", source=source, value="ignored:submit_failed", detail=detail)
+            self._json(503, {"ok": False, "error": "DLS 2 submit failed"})
+            return
         self._json(200, {"ok": True, "action": "submitted"})
 
     def log_message(self, *args):
@@ -1136,33 +1171,58 @@ def l360_report():
               f"acc_m={rec['acc']} home={_l360_home(rec)}")
 
 
+def _prune_pending_arrivals(now_mono):
+    """Drop expired pending /arrival entries; caller holds _fresh_lock and logs outside it."""
+    dropped = []
+    for req_id, (mono, source, _detail) in list(_pending_arrivals.items()):
+        if now_mono - mono > PENDING_ARRIVAL_TTL_S:
+            del _pending_arrivals[req_id]
+            dropped.append((req_id, source))
+    return dropped
+
+
+def _log_dropped_arrivals(dropped):
+    for req_id, source in dropped:
+        print(
+            time.strftime("%F %T"),
+            f"arrival trigger: no outcome received (id={req_id}, source={source})",
+            flush=True,
+        )
+
+
 def _handle_arrival_outcome(outcome):
     """Record the brain's /arrival decision so nothing claims a forced Home that did not happen."""
     global _last_arrival
     now_mono = time.monotonic()
-    source = "dls2"
-    detail = json.dumps({"reason": outcome.reason} if outcome.reason else {})
+    req_id = getattr(outcome, "request_id", "") or ""
     with _fresh_lock:
-        while _pending_arrivals and now_mono - _pending_arrivals[0][0] > 60:
-            _pending_arrivals.popleft()
-        for idx, item in enumerate(_pending_arrivals):
-            if item[1] == outcome.only_when_away and item[2] == outcome.reason:
-                source, detail = item[3], item[4]
-                del _pending_arrivals[idx]
-                break
+        dropped = _prune_pending_arrivals(now_mono)
+        matched = _pending_arrivals.pop(req_id, None) if req_id else None
+    _log_dropped_arrivals(dropped)
+    if matched is not None:
+        _, source, detail = matched
+    else:
+        source = "dls2"
+        fallback = {}
+        if outcome.reason:
+            fallback["reason"] = outcome.reason
+        if req_id:
+            fallback["request_id"] = req_id
+        detail = json.dumps(fallback)
     label = outcome.reason or ("garage" if outcome.only_when_away else "shortcut")
+    id_part = f", id={req_id}" if req_id else ""
     if outcome.forced:
         _last_arrival = time.time()
         print(
             time.strftime("%F %T"),
-            f"arrival trigger: DLS 2 forced household HOME for 15 min ({label}, {outcome.why})",
+            f"arrival trigger: DLS 2 forced household HOME for 15 min ({label}, {outcome.why}{id_part})",
             flush=True,
         )
         record("trigger", source=source, value="forced", detail=detail)
     else:
         print(
             time.strftime("%F %T"),
-            f"arrival trigger: ignored ({label}, {outcome.why})",
+            f"arrival trigger: ignored ({label}, {outcome.why}{id_part})",
             flush=True,
         )
         record("trigger", source=source, value=f"ignored:{outcome.why}", detail=detail)

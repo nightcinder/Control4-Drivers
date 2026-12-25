@@ -82,19 +82,21 @@ class BrainLog:
                 ))
             occupancy.clear()
         arrivals = getattr(brain, "arrival_outcomes", None)
+        arrivals_batch = list(arrivals) if arrivals else []
         if arrivals:
-            for outcome in list(arrivals):
-                self.emit("occupancy", outcome.time, logfmt(
-                    room="house", event="arrival", outcome=outcome.outcome, why=outcome.why,
-                    reason=outcome.reason or "none", only_when_away=int(outcome.only_when_away),
-                ))
+            arrivals.clear()
+        for outcome in arrivals_batch:
+            self.emit("occupancy", outcome.time, logfmt(
+                room="house", event="arrival", outcome=outcome.outcome, why=outcome.why,
+                reason=outcome.reason or "none", only_when_away=int(outcome.only_when_away),
+            ))
         curtains = getattr(brain, "curtains", None)
         if curtains is not None:
             for at, fields in curtains.log:
                 self.emit("curtain", at, logfmt(**fields))
             curtains.log.clear()
         if not (commands or writers or sampled):
-            return
+            return arrivals_batch
         for command in commands:
             rid = self.lights[command.light_id].room_id
             report = brain.volatile.latest_reports.get(command.light_id)
@@ -112,7 +114,7 @@ class BrainLog:
                 fields["would"] = writer.would
             self.emit("writer", writer.time, logfmt(**fields))
         if not sampled:
-            return
+            return arrivals_batch
         minute = int(now.timestamp()) // 60
         periodic = minute != self.minute
         self.minute = minute
@@ -124,6 +126,7 @@ class BrainLog:
             if periodic or changed:
                 self._decision(brain, now, rid, state, periodic)
                 self.occupancy[rid] = state.occupancy
+        return arrivals_batch
 
     def _decision(self, brain, now, rid, state, periodic):
         room = self.config.rooms[rid]

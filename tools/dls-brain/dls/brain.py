@@ -141,6 +141,7 @@ class ArrivalTriggerEvent:
 
     only_when_away: bool = False
     reason: str = ""
+    request_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -153,6 +154,7 @@ class ArrivalOutcome:
     reason: str
     outcome: str
     why: str
+    request_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -778,14 +780,18 @@ class Brain:
         any_unconditional = any(not ev.only_when_away for ev in arrival_events)
         any_garage = any(ev.only_when_away for ev in arrival_events)
         arrival_trigger = any_unconditional or (any_garage and not house_was_home)
+        home_entered, home_exited, house_events = self.occupancy.update_house_presence(
+            now, current_levels, arrival_trigger=arrival_trigger,
+        )
+        # Append outcomes only after update_house_presence succeeds so a raising step never claims a forced Home.
         for ev in arrival_events:
             if not ev.only_when_away:
                 self.arrival_outcomes.append(
-                    ArrivalOutcome(now, True, False, ev.reason, "forced", "always")
+                    ArrivalOutcome(now, True, False, ev.reason, "forced", "always", ev.request_id)
                 )
             elif not house_was_home:
                 self.arrival_outcomes.append(
-                    ArrivalOutcome(now, True, True, ev.reason, "forced", "house_away")
+                    ArrivalOutcome(now, True, True, ev.reason, "forced", "house_away", ev.request_id)
                 )
             else:
                 why = (
@@ -794,11 +800,8 @@ class Brain:
                     else ("already_forced_home" if was_forced else "house_home")
                 )
                 self.arrival_outcomes.append(
-                    ArrivalOutcome(now, False, True, ev.reason, "ignored", why)
+                    ArrivalOutcome(now, False, True, ev.reason, "ignored", why, ev.request_id)
                 )
-        home_entered, home_exited, house_events = self.occupancy.update_house_presence(
-            now, current_levels, arrival_trigger=arrival_trigger,
-        )
         new_eff = self.occupancy.effectively_home()
         # A room in fallback runs the assumed-room rules, so it sees this tick's Home/Away edge (spec 4.4).
         for step_deferred in fallback_rooms:
