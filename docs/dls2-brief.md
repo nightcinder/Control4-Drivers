@@ -792,7 +792,8 @@ while the room's occupancy is `wake`, `desired()` is `wake.level` (15%).
 
 **Superseded for sensor rooms (spec v4.4, 7.3, OR21).** The wake ramp runs
 only while the room is occupied (`people`) and never in a vacant room; it
-holds to `hold_until`; a release ends the wake light with the early-end fade.
+holds to `hold_until`; a release fades the light off at once (the early-end fade
+is not in the code yet, night spec 7.3).
 The quiet-end rule below and "occupied by `wake`" for a sensor room no longer
 apply. The assumed-room rule at the end of this section is unchanged.
 
@@ -931,7 +932,7 @@ record, feeds `home_if_occupied`, and is never commanded.
 
 - **Arrival.** On the house Away -> Home edge with the sun below the horizon,
   rooms with `arrival: true` that are not already occupied are marked `people`
-  for one off delay. Real presence takes over if it appears; otherwise the
+  for 20 minutes. Real presence takes over if it appears; otherwise the
   room fades off. Away needs 5 continuous minutes of not-home, which limits
   flapping. A room where presence arrives in the same step as the Home edge
   gets a walk-in, not an arrival (section 7).
