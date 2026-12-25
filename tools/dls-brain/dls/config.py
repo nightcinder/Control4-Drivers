@@ -777,7 +777,13 @@ def _reject_nonzero_off_delay(raw: Any, label: str) -> None:
     if not isinstance(raw, dict):
         return
     for key in ("off_delay", "off_delay_held", "off_delay_night"):
-        if key in raw and raw[key] is not None and parse_duration(raw[key]) > timedelta(0):
+        if key not in raw or raw[key] is None:
+            continue
+        try:
+            delay = parse_duration(raw[key])
+        except ConfigError:
+            continue  # the per-profile or per-room parsing refuses this value for its own item only
+        if delay > timedelta(0):
             raise ConfigError(f"{label}: {key} above 0 is not supported")
 
 

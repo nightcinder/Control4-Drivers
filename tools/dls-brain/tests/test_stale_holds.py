@@ -2470,3 +2470,46 @@ def test_config_refuses_nonzero_off_delay(key):
         load_config_dict(raw_room)
     msg = str(exc_info.value)
     assert "living_room" in msg and key in msg, msg
+
+
+@pytest.mark.parametrize("key", ["off_delay", "off_delay_held", "off_delay_night"])
+@pytest.mark.parametrize("where", ["profile", "room"])
+def test_unreadable_off_delay_refuses_only_its_item(key, where):
+    """An off delay parse_duration cannot read refuses only the profile or room that uses it; the house still loads."""
+    from pathlib import Path
+
+    import yaml
+    from dls.config import load_config_dict
+
+    house_yaml = (Path(__file__).resolve().parents[1] / "config" / "house.yaml").read_text(encoding="utf-8")
+    raw = yaml.safe_load(house_yaml)
+    if where == "profile":
+        raw["profiles"]["living"][key] = "20min"
+        refused = {"living_room"}
+    else:
+        raw["rooms"]["laundry"][key] = "20min"
+        refused = {"laundry"}
+    config = load_config_dict(raw)
+    assert refused.isdisjoint(config.rooms), sorted(config.rooms)
+    assert refused <= set(config.room_errors), sorted(config.room_errors)
+    assert set(config.rooms) >= {"downstairs_lamps", "guest_bedroom", "upstairs"} - refused
+    if where == "profile":
+        assert "living" not in config.profiles
+    else:
+        assert "laundry" in config.room_errors
+
+
+def test_readable_nonzero_off_delay_still_refused_next_to_unreadable():
+    from pathlib import Path
+
+    import yaml
+    from dls.config import ConfigError, load_config_dict
+
+    house_yaml = (Path(__file__).resolve().parents[1] / "config" / "house.yaml").read_text(encoding="utf-8")
+    raw = yaml.safe_load(house_yaml)
+    raw["profiles"]["living"]["off_delay"] = "20min"
+    raw["rooms"]["laundry"]["off_delay_held"] = "5m"
+    with pytest.raises(ConfigError) as exc_info:
+        load_config_dict(raw)
+    msg = str(exc_info.value)
+    assert "laundry" in msg and "off_delay_held" in msg, msg
