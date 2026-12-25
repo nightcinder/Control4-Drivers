@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from datetime import date, time, timedelta
 import logging
+import math
 from pathlib import Path
 import re
 from unicodedata import category
@@ -180,28 +181,43 @@ def _owner_scan(data: dict[str, Any]) -> None:
             _reject_owner(child, str(key))
 
 
+def _timedelta_or_config_error(amount: float, unit: str, raw: Any) -> timedelta:
+    """Build a timedelta, or raise ConfigError when the value is not finite or too large to hold."""
+    if not math.isfinite(amount):
+        raise ConfigError(f"Duration is not a finite number: {raw!r}")
+    try:
+        if unit == "ms":
+            return timedelta(milliseconds=amount)
+        if unit == "s":
+            return timedelta(seconds=amount)
+        if unit == "m":
+            return timedelta(minutes=amount)
+        if unit == "h":
+            return timedelta(hours=amount)
+    except OverflowError:
+        raise ConfigError(f"Duration out of range: {raw!r}") from None
+    raise ConfigError(f"Unknown duration unit: {raw!r}")
+
+
 def parse_duration(raw: Any) -> timedelta:
-    """Parse duration strings like '90s', '20m', '4h', '1000ms'."""
+    """Parse duration strings like '90s', '20m', '4h', '1000ms'.
+
+    Every value that cannot become a timedelta (nan, inf, too large) raises ConfigError.
+    """
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         if raw < 0:
             raise ConfigError(f"Negative duration: {raw}")
-        return timedelta(seconds=float(raw))
+        try:
+            amount = float(raw)
+        except OverflowError:
+            raise ConfigError(f"Duration out of range: {raw!r}") from None
+        return _timedelta_or_config_error(amount, "s", raw)
     if not isinstance(raw, str):
         raise ConfigError(f"Invalid duration: {raw!r}")
     m = _DURATION_RE.fullmatch(raw.strip())
     if not m:
         raise ConfigError(f"Invalid duration string: {raw!r}")
-    val = float(m.group(1))
-    unit = m.group(2)
-    if unit == "ms":
-        return timedelta(milliseconds=val)
-    if unit == "s":
-        return timedelta(seconds=val)
-    if unit == "m":
-        return timedelta(minutes=val)
-    if unit == "h":
-        return timedelta(hours=val)
-    raise ConfigError(f"Unknown duration unit: {raw!r}")
+    return _timedelta_or_config_error(float(m.group(1)), m.group(2), raw)
 
 
 @dataclass(frozen=True)
