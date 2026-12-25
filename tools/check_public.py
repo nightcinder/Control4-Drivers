@@ -50,8 +50,9 @@ MAC_SEPARATED = re.compile(
 # A MAC without separators. Lower-case 12-digit hex is also how short commit hashes, image ids and row ids
 # look, so it only counts on a line that names a MAC or an appliance ID, or as a whole <default> value (its
 # property name is on another line). The last group of a UUID is skipped, except in versions 1 and 6, where it
-# can be the host's MAC.
-NOT_UUID_TAIL = r"(?<![0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[02-57-9A-Fa-f][0-9A-Fa-f]{3}-[0-9A-Fa-f]{4}-)"
+# can be the host's MAC. The Bluetooth base UUID reads as version 1 but is a constant, so it is skipped too.
+NOT_UUID_TAIL = (r"(?<![0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[02-57-9A-Fa-f][0-9A-Fa-f]{3}-[0-9A-Fa-f]{4}-)"
+                 r"(?<!-0000-1000-8000-)")
 MAC_BARE_UPPER = re.compile(NOT_UUID_TAIL + r"(?<![0-9A-Za-z])(?=[0-9]*[A-F])[0-9A-F]{12}(?![0-9A-Za-z])")
 MAC_BARE_ANY = re.compile(NOT_UUID_TAIL + r"(?<![0-9A-Za-z])[0-9A-Fa-f]{12}(?![0-9A-Za-z])")
 MAC_LABEL = re.compile(
