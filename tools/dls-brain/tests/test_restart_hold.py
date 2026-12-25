@@ -1956,3 +1956,25 @@ def test_hand_on_after_arrival_timeout_while_sensor_down_wins(house_config):
     house.hand(TV, 45)
     ov = house.brain.state.overrides[TV]
     assert not ov.is_off and ov.level == 45 and house.levels[TV] == 45
+
+
+# -- Row B guard (spec 4.3): normal release after occupancy clears wake_hand -----------------------------------------
+
+
+def test_wake_hand_off_cleared_by_normal_release_relights_on_walk_in(house_config):
+    """Guard for spec 4.3: a release after the room was occupied is a normal vacancy and clears wake_hand."""
+    house = House(house_config, _at(3, 6, 10))
+    house.step(AutomationEvent(True))
+    _set_alarm(house, 6, 45)
+    house.run(_at(3, 6, 14))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    house.run(_at(3, 6, 30))
+    assert house.levels[BED] == 10
+    house.hand(BED, 0)
+    assert house.brain.state.overrides[BED].kind == "wake_hand"
+    house.step(SensorEvent(EPP, occupancy=False, pir=False))
+    house.run(_at(3, 6, 38))
+    assert _room(house).occupancy == "vacant" and BED not in house.brain.state.overrides
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    house.run(_at(3, 6, 40))
+    assert house.levels[BED] == 13 and BED not in house.brain.state.overrides

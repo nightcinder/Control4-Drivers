@@ -1267,8 +1267,10 @@ level or off.
   run out. Another level lands as a tap on an unheld light the fade had put out.
   The raise's own level, off, or a level our newer command explains leaves no
   hold and no hand, and nothing is sent: also when the first read was `-` and
-  the level came later. A restart sends none of what fell due while down (OR16),
-  so a lamp may stay at the raised level until the next hours start.
+  the level came later. A gap (restart, reconnect, or Automation off and on)
+  sends none of what fell due while down (OR16), so a lamp may stay at the
+  raised level (or a part-way step of its fade back) until the next hours
+  start.
   A light that only returns from offline loses such a raise too: it is not a
   hand, and the light falls back into line (night spec 7.5).
 - With the brain up and no gap open, a raise ends at that same time (`end_time`
