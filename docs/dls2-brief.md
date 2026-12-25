@@ -872,15 +872,9 @@ house `wake` times do not change: curves, curtains and night logic keep them.
 
 1. an alarm already fired that day: its time;
 2. a stored alarm on that day and inside `window` (both ends included): that
-   alarm, if its report is at most `max_age` old at the start of its ramp;
-3. no such alarm: **no wake**, if the last report is at most `max_age` old at
-   the start of the fixed schedule's ramp;
-4. never reported, or a report too old in 2 or 3: the fixed schedule (`days`,
-   house `wake`, `hold_until`).
-
-The age is judged at those ramp starts, not at the current time. So only a new
-report changes the wake of a day; a report cannot expire part-way through a
-morning.
+   alarm, however old its report is;
+3. otherwise **no wake**, also when the phone never reported. A room that
+   follows the alarm has no fixed schedule (owner, 2026-12-25).
 
 For an alarm (1 and 2) the light holds until the alarm plus `hold`. Sums are done in UTC,
 so they are right on DST days. The ramp and hold are expected to fall on the
@@ -973,7 +967,7 @@ time more than 1 year away, `sent_at_ms` more than 5 minutes ahead). Success is
 One event and log line per change, not per heartbeat or for an older report.
 
 `/status.json` shows `wake_alarm: {next_alarm, reported_at, rooms}`; each room
-with `follow` has `source` (`alarm`, `fired`, `schedule`, `none`) and the
+with `follow` has `source` (`alarm`, `fired`, `none`) and the
 `wake_at` and `ramp_start` of the current wake or the next within 48 hours.
 `/metrics` has `dls_wake_alarm_report_age_seconds` once a report has come.
 
@@ -1429,7 +1423,7 @@ token, people, Life360) stay in the environment as today.
 shadow: false                    # true: watch and compute every room, send nothing (section 13, step 5)
 wake: { workday: "06:45", weekend: "08:00" }
 home_if_occupied: [living_room]
-phone_alarm: { window: ["03:00", "12:00"], hold: 1h, max_age: 36h, packages: [com.google.android.deskclock] }
+phone_alarm: { window: ["03:00", "12:00"], hold: 1h, packages: [com.google.android.deskclock] }
 # outdoor_lux: { sensor: <station>, dark: <lux>, bright: <lux> }   # optional, Ecowitt (4.2)
 
 profiles:
@@ -1513,10 +1507,10 @@ sensor_night: { from: "23:00", to: "07:00", stuck: 10m }
 on_evidence: { agree_window: 5s, night_gate: 60s }
 ```
 
-- `phone_alarm` (optional, house level): all four keys are required and others
-  are refused; the window start must be before its end, `hold` and `max_age`
+- `phone_alarm` (optional, house level): all three keys are required and others
+  are refused; the window start must be before its end, `hold`
   above 0, `packages` not empty. A room's `wake` may say `follow: phone_alarm`
-  (8.3); `days` and `hold_until` stay required as the fallback schedule. Any
+  (8.3); `days` and `hold_until` stay required (used by a room without `follow`). Any
   other `follow` value, or `follow` without the house block, refuses the room.
 - Levels are percent. Values in `curve` and `daylight` are starting points to
   tune by eye. The Living Room evening values (45, then 20 by 23:30, 5 by

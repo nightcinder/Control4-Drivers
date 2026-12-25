@@ -31,6 +31,7 @@ from dls.brain import (
     SnapEvent,
 )
 from dls.config import ConfigError, HouseConfig, load_config_dict
+from tests.conftest import fixed_wake
 
 BRAIN_ROOT = Path(__file__).resolve().parents[2]
 HOUSE_YAML = BRAIN_ROOT / "config" / "house.yaml"
@@ -60,7 +61,7 @@ def house_dict() -> dict[str, Any]:
     with HOUSE_YAML.open("r", encoding="utf-8") as fh:
         data = yaml.safe_load(fh)
     ensure_test_sensors(data)
-    return data
+    return fixed_wake(data)
 
 
 def ensure_test_sensors(data: dict[str, Any]) -> None:
@@ -260,7 +261,7 @@ def judge_config_house(mutate=None, top: dict[str, Any] | None = None) -> HouseC
     The v6 room keys are already in house.yaml. No fallback: a loader that
     refuses the shipped file fails the test."""
     with HOUSE_YAML.open("r", encoding="utf-8") as fh:
-        data = yaml.safe_load(fh)
+        data = fixed_wake(yaml.safe_load(fh))
     if mutate is not None:
         mutate(data)
     data.update(top or {})

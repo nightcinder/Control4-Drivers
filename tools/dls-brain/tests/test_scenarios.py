@@ -6,11 +6,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import yaml
 
+from dls.config import load_config_dict
 from dls.curve import HOME_TZ
 from dls.state import load_state
 from sim.world import load_scenario, run_scenario
-from tests.conftest import SCENARIOS_DIR, assert_spec_invariants
+from tests.conftest import CONFIG_PATH, SCENARIOS_DIR, assert_spec_invariants, fixed_wake
 
 
 def _load_scenario(name: str) -> dict:
@@ -97,6 +99,11 @@ def _light_sequence(result, light_id: int, restart: datetime, recovery_until: da
         sequence.append((command.kind, command.value, transition))
     return sequence
 
+
+@pytest.fixture(scope="module")
+def house_config():
+    """The December scenarios have no phone report, so upstairs wakes on the fixed schedule here."""
+    return load_config_dict(fixed_wake(yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))))
 
 @pytest.fixture(scope="module")
 def december_workday(house_config):

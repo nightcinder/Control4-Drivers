@@ -1900,6 +1900,7 @@ def test_a_scene_pressed_while_a_room_waits_stays_held(house_config):
 def test_a_wake_session_starts_a_waiting_room(house_config):
     house = House(house_config, _at(3, 5))
     _restart_with_unread(house, (BED,), present="bedroom_epp")
+    house.step(PhoneAlarmEvent(_at(3, 6, 45), "com.google.android.deskclock", house.now))
     house.run(_at(3, 6, 10))
     assert _room(house, "upstairs") == "vacant"
     house.run(_at(3, 6, 20))

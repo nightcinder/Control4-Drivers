@@ -42,7 +42,6 @@ def phone_alarm_document(*, living=False, curtains=False):
     doc["phone_alarm"] = {
         "window": ["03:00", "12:00"],
         "hold": "1h",
-        "max_age": "36h",
         "packages": [PACKAGE],
     }
     doc["profiles"]["judge"].update(curve=[["00:00", 0], ["12:00", 0]], off_delay="20m")

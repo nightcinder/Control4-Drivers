@@ -89,7 +89,7 @@ _DAYLIGHT_KEYS = {"dark", "bright", "own_light"}
 _ROBOT_KEYS = {"name", "dark", "level", "own_light"}
 _AWAY_LAMP_KEYS = {"light", "level", "until"}
 _WAKE_ROOM_KEYS = {"days", "ramp", "level", "hold_until", "follow"}
-_PHONE_ALARM_KEYS = {"window", "hold", "max_age", "packages"}  # all required
+_PHONE_ALARM_KEYS = {"window", "hold", "packages"}  # all required
 _SENSOR_KEYS = {"host", "class", "presence", "pir"}
 SENSOR_CLASSES = ("xy", "nopos", "nopos-nopir")
 
@@ -278,7 +278,7 @@ class WakeRoomConfig:
     ramp: timedelta
     level: int
     hold_until: time
-    follow: str | None = None  # "phone_alarm": the phone's next alarm; `days`/`hold_until` are the fallback
+    follow: str | None = None  # "phone_alarm": the phone's next alarm; there is no fallback schedule
 
 
 @dataclass(frozen=True)
@@ -288,7 +288,6 @@ class PhoneAlarmConfig:
     window_start: time  # local wall clock, both ends inclusive
     window_end: time
     hold: timedelta  # the wake light holds this long after the alarm
-    max_age: timedelta  # an older report means the alarm is unknown
     packages: frozenset[str]
 
 
@@ -554,13 +553,12 @@ def _parse_phone_alarm(raw: Any) -> PhoneAlarmConfig:
     if start >= end:
         raise ConfigError("phone_alarm.window: the start must be before the end")
     hold = parse_duration(raw["hold"])
-    max_age = parse_duration(raw["max_age"])
-    if hold <= timedelta(0) or max_age <= timedelta(0):
-        raise ConfigError("phone_alarm: hold and max_age must be greater than 0")
+    if hold <= timedelta(0):
+        raise ConfigError("phone_alarm: hold must be greater than 0")
     packages = raw["packages"]
     if not isinstance(packages, list) or not packages or not all(isinstance(p, str) and p for p in packages):
         raise ConfigError("phone_alarm.packages must be a non-empty list of package names")
-    return PhoneAlarmConfig(start, end, hold, max_age, frozenset(packages))
+    return PhoneAlarmConfig(start, end, hold, frozenset(packages))
 
 
 def _parse_room(
