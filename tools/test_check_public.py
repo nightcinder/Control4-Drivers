@@ -229,6 +229,61 @@ class PublicDataTests(unittest.TestCase):
             with self.subTest(sample=sample):
                 self.assertEqual(kinds(sample), [])
 
+    def test_zero_padded_coarse_coordinates_pass(self):
+        # Trailing zeros are padding: a coarse value written with four decimals is not precise.
+        cases = (
+            'local LAT = "40.' + '0000"',
+            'local LON = "-75.' + '0000"',
+            "lat = 40." + "0000",
+            "lon: -75." + "0000",
+            "latlng = '40." + "0000, -75.0000'",
+            "Latitude is 40." + "0000.",
+            "lat = 40." + "120",
+        )
+        for sample in cases:
+            with self.subTest(sample=sample):
+                self.assertEqual(kinds(sample), [])
+        xml = (
+            "<property>\n"
+            "  <name>Latitude</name>\n"
+            "  <default>40." + "0000</default>\n"
+            "</property>\n"
+            "<property>\n"
+            "  <name>Longitude</name>\n"
+            "  <default>\n"
+            "    -75." + "0000\n"
+            "  </default>\n"
+            "</property>\n"
+        )
+        self.assertEqual(list(scan_text(xml)), [])
+
+    def test_precise_coordinates_with_trailing_or_middle_zeros_fail_without_value(self):
+        # A precise value stays a finding when zeros follow its last real digit or sit in the middle.
+        cases = (
+            ("lat = " + "12." + "3450", "precise coordinate"),
+            ("lon = -" + "75." + "67890", "precise coordinate"),
+            ("lat = " + "40." + "0010", "precise coordinate"),
+            ('local LAT = "' + "12." + '3450"', "precise coordinate"),
+        )
+        for sample, expected in cases:
+            with self.subTest(sample=sample):
+                results = list(scan_text(sample))
+                self.assertEqual(len(results), 1)
+                _, kind, text = results[0]
+                self.assertEqual(kind, expected)
+                self.assertEqual(text, "")
+        xml = (
+            "<property>\n"
+            "  <name>Latitude</name>\n"
+            "  <default>" + "12." + "3450</default>\n"
+            "</property>\n"
+            "<property>\n"
+            "  <name>Longitude</name>\n"
+            "  <default>-" + "75." + "67890</default>\n"
+            "</property>\n"
+        )
+        self.assertEqual(list(scan_text(xml)), [(3, "precise coordinate", ""), (7, "precise coordinate", "")])
+
     def test_multiline_xml_property_coordinates_fail_without_value(self):
         lat_val = "40." + "12345"
         lon_val = "-122." + "4194"

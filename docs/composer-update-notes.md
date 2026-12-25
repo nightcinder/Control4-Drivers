@@ -72,7 +72,7 @@ The Lua and programming-interface checks below also fail the build:
 - **L016** a driver that opens a network connection or server must call `C4:NetDisconnect` or `C4:DestroyServer`, so a reload does not leave the socket or port open.
 - **E001** every `<command>` and `<event>` `<param>` has a `<name>` and a `<type>`, the name is unique in that command/event, and the type is a known one.
 - **E002** every `<command>` name appears in the Lua (punctuation and case are ignored), so Composer cannot send a command nothing handles. Drivers using `drivers-common-public.global.handlers` are exempt.
-- **S001** no private IPv4 address, personal home path, precise coordinate (3 or more decimal places) or credential-like token in the driver folder. The repository is public.
+- **S001** no private IPv4 address, personal home path, precise coordinate (3 or more real decimal places; trailing zeros do not count) or credential-like token in the driver folder. The repository is public.
 
 `<commands>`, `<properties>` and `<actions>` may sit at the root or under `<config>`; the checks look in both layouts.
 

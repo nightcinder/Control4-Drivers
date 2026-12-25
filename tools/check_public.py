@@ -5,8 +5,8 @@ Usage:
   python3 tools/check_public.py [path ...]     (default: every git-tracked file)
 
 Fails on private IPv4 addresses (except the RFC 5737 documentation ranges, loopback and CIDR network
-ranges), personal home paths, precise coordinates (3+ decimal places on a lat/lon line or inside a
-Latitude/Longitude XML property `<default>`) and
+ranges), personal home paths, precise coordinates (3+ real decimal places, trailing zeros not counted,
+on a lat/lon line or inside a Latitude/Longitude XML property `<default>`) and
 credential-looking strings. Agent instruction files (CLAUDE.md,
 AGENTS.md and similar) also fail on private infrastructure hostnames, when a list is configured (see
 C4_PRIVATE_HOSTS below). Binary files are skipped. The exit status is 1 on any finding and 2 on
@@ -71,7 +71,8 @@ TOKEN = re.compile(
     r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|pcp_board_[A-Za-z0-9]{20,}|"
     r"sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})\b|-----BEGIN [A-Z ]*PRIVATE KEY-----"
 )
-# Precise coordinates (3+ decimal places) on a line that names latitude or longitude, or inside a
+# Precise coordinates (3+ real decimal places, trailing zeros not counted; see _is_precise) on a line that
+# names latitude or longitude, or inside a
 # Latitude/Longitude XML <property>'s <default>.
 # Word/identifier boundaries avoid matching ordinary words like "later", "plate", "long" or "clone".
 LAT_LABEL = re.compile(
@@ -115,9 +116,19 @@ def _is_cidr_network(line, match):
     return net.prefixlen < 32
 
 
+def _is_precise(value):
+    """Return True when the decimals hold 3 or more digits once trailing zeros are removed.
+
+    Trailing zeros are padding, so 40.0000 is coarse. Only zeros after the last real digit are
+    removed, so 12.3450 and 40.0010 are precise. A value with two real decimals, such as 40.120,
+    is not precise, as 40.12 is not.
+    """
+    return len(value.split(".", 1)[1].rstrip("0")) >= 3
+
+
 def _coord_matches(text, limit):
     for m in COORD_DECIMAL.finditer(text):
-        if abs(float(m.group(0))) <= limit:
+        if abs(float(m.group(0))) <= limit and _is_precise(m.group(0)):
             yield m
 
 
