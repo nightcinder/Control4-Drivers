@@ -409,6 +409,12 @@ class OccupancyManager:
     def holds_kept(self, room_id: str) -> bool:
         return room_id in self.kept_holds
 
+    def cannot_say_empty(self, room_id: str) -> bool:
+        """True when a sensor room cannot say it is empty: presence, sensors down/unseen/unknown, or not started."""
+        return room_id in self.core_room_ids and (
+            self.core.holding(room_id) or not self.core.started(room_id)
+        )
+
     def _offs_during_wake(self, room: RoomConfig, now: datetime) -> set[int]:
         """The lights switched off by hand during today's wake, while today still has a wake that could light them:
         also one whose ramp has since moved later. In a dark room (start, return from fallback, or kept holds), a

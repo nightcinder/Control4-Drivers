@@ -559,14 +559,16 @@ def apply_hand_change(
                     state.last_level_cmds.pop(lid, None)
             return
 
-    # In a dark room with presence (spec 4.3 kept holds) or in fallback (spec 4.4), an off is a hand-off hold, as
-    # in a `people` room.
-    if (
-        room.source == "sensor" and rs.occupancy == "vacant" and level == 0
-        and room.id not in volatile.kept_holds and rs.fallback_since is None
-    ):
-        state.overrides.pop(lid, None)
-        return
+    # A hand switch-off in a vacant sensor room is discarded only when the room can say it is empty.
+    # Otherwise keep it (and track the room in `kept_holds` so an empty sensor return ends it cleanly).
+    if room.source == "sensor" and rs.occupancy == "vacant" and level == 0:
+        cannot_say_empty = (
+            True if volatile.cannot_say_empty is None else volatile.cannot_say_empty(room.id)
+        )
+        if not cannot_say_empty:
+            state.overrides.pop(lid, None)
+            return
+        volatile.kept_holds.setdefault(room.id, None)
 
     kind = "hand"
     # A recorded switch-off in a sensor room (a vacant room without kept holds returned above) is saved as

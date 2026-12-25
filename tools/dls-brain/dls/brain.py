@@ -346,6 +346,7 @@ class Brain:
                 room_daylight.restart_warmup = len(room_daylight.samples) < 3
         self.occupancy = OccupancyManager(config, self.state)
         self.occupancy.kept_holds = self.volatile.kept_holds
+        self.volatile.cannot_say_empty = self.occupancy.cannot_say_empty
         self.occupancy.core.expect_fallback(self._saved_fallback)
         self.sender = Sender(config, self.state, self.volatile)
         self._last_saved_snapshot: dict | None = None

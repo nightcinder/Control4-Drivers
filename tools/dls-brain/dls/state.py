@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import json
@@ -500,6 +501,8 @@ class VolatileState:
     # Sensor rooms a start or return found dark with presence (spec 4.3), and since when the presence has been gone.
     # Not saved: every start derives it again from the holds and the live sensors.
     kept_holds: dict[str, datetime | None] = field(default_factory=dict)
+    # Wired by Brain to OccupancyManager.cannot_say_empty so feedback checks the same predicate as _settle_holds.
+    cannot_say_empty: Callable[[str], bool] | None = None
     returned_lights: set[int] = field(default_factory=set)   # offline lights that just reported a level (7.5)
     startup_off_lights: set[int] = field(default_factory=set)
     not_responding: set[int] = field(default_factory=set)
