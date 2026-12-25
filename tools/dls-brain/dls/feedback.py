@@ -26,6 +26,8 @@ from dls.wake import wake_runs
 LUTRON_TOL = 1
 LIFX_TOL = 2
 SCENE_WINDOW_SEC = 5.0
+# How far a lamp may run ahead of the straight line of our own fade before a hand moved it.
+FADE_LEAD = timedelta(seconds=10)
 
 
 def reported_target(report: LightReport) -> int | None:
@@ -44,14 +46,40 @@ def matches_kelvin(report: LightReport, kelvin: int) -> bool:
     return report.kelvin is not None and abs(report.kelvin - kelvin) <= 50
 
 
-def within_periodic_fade(report: LightReport, state: PersistedState) -> bool:
+def command_explains(
+    report: LightReport, last: LastLevelCommand, previous: LightReport | None = None, *,
+    finished: bool = False, after_end: timedelta = timedelta(0),
+) -> bool:
+    """Whether our last level command explains this reading (spec 9.3). The one echo rule: the light is at the
+    command's target, or, while the fade runs, at a level on the way that it can have reached, not back from a level
+    on the way read before it (`previous`, else the start level) and not past where the fade is `FADE_LEAD` after the
+    read. A reading may lag the fade. `finished`: the light has already reported the target, so only that is left.
+    LIFX reports its target, so no level on the way is ever a LIFX one."""
+    if matches_target(report, last.target):
+        return True
+    if finished or report.is_lifx or report.level is None:
+        return False
+    if not last.sent_time <= report.reported_at < last.fade_end + after_end:
+        return False
+    behind = last.start_level
+    if (
+        previous is not None and previous.level is not None and previous.reported_at >= last.sent_time
+        and not matches_target(previous, last.target)
+    ):
+        behind = previous.level
+    span = (last.fade_end - last.sent_time).total_seconds()
+    ahead_of = (report.reported_at + FADE_LEAD - last.sent_time).total_seconds()
+    frac = min(1.0, ahead_of / span) if span > 0 else 1.0
+    ahead = last.start_level + frac * (last.target - last.start_level)
+    low, high = sorted((behind, ahead))
+    return low - LUTRON_TOL <= report.level <= high + LUTRON_TOL
+
+
+def within_periodic_fade(report: LightReport, state: PersistedState, previous: LightReport | None = None) -> bool:
+    """A reading part-way through our own fade: ours, but not yet at the target."""
     last = state.last_level_cmds.get(report.light_id)
     return (
-        not report.is_lifx and report.level is not None and last is not None
-        and last.sent_time <= report.reported_at < last.fade_end
-        and min(last.start_level, last.target) - LUTRON_TOL <= report.level
-        <= max(last.start_level, last.target) + LUTRON_TOL
-        and not matches_target(report, last.target)
+        last is not None and not matches_target(report, last.target) and command_explains(report, last, previous)
     )
 
 
@@ -210,7 +238,7 @@ def handle_light_report(
     if level is not None and level > 0:
         volatile.judged_off.discard(lid)
     last = state.last_level_cmds.get(lid)
-    if periodic and not config.shadow and within_periodic_fade(report, state):
+    if periodic and not config.shadow and within_periodic_fade(report, state, previous):
         return
     volatile.latest_reports[lid] = report
     if level is None:
@@ -446,14 +474,11 @@ def _judge_holds_after_gap(
     room = config.rooms[light.room_id]
     rs = state.rooms[room.id]
     last = state.last_level_cmds.get(lid)
-    # Our command explains a light only if the light is where it put it, or on the way: also a fade to off. A fade to
-    # off that the light has already reported finished explains no level on the way.
+    # A fade to off that the light has already reported finished explains no level on the way.
     snap = rs.snapshot if snapshot_valid(rs.snapshot, now) else None
     seen_off = snap is not None and level > 0 and lid in snap.seen_off
     faded_off = last is not None and last.target == 0 and snap is not None and (seen_off or snap.levels.get(lid) == 0)
-    ours = last is not None and (
-        matches_target(report, last.target) or (not faded_off and within_periodic_fade(report, state))
-    )
+    ours = last is not None and command_explains(report, last, finished=faded_off)
     on_holds = lid in volatile.pending_reconcile
     raised = state.overrides.get(lid)
     if raise_has_ended(raised, room, now, config):
@@ -749,12 +774,10 @@ def reconcile_light(
             cannot_say_empty = (
                 True if volatile.cannot_say_empty is None else volatile.cannot_say_empty(room.id)
             )
-            if cannot_say_empty or room.id in volatile.kept_holds:
-                if not _is_repeated_off(
-                    room, lid, level, state.overrides.get(lid), volatile.pending_lifx_second.get(lid),
-                    config, volatile,
-                ):
-                    apply_hand_change(light, level, now, config, state, volatile, reconciled=True, from_gap=True)
+            if (cannot_say_empty or room.id in volatile.kept_holds) and not _is_repeated_off(
+                room, lid, level, state.overrides.get(lid), volatile.pending_lifx_second.get(lid), config, volatile,
+            ):
+                apply_hand_change(light, level, now, config, state, volatile, reconciled=True, from_gap=True)
             if not config.shadow:
                 volatile.judged_off.add(lid)
             return False

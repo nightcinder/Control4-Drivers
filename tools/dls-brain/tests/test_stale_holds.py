@@ -1047,10 +1047,11 @@ def test_a_level_our_newer_command_explains_keeps_the_on_hold(house_config, how,
     case = _on_hold(house_config, "assumed")
     house = case.house
     old = house.brain.state.overrides[LAMP]
-    fade = timedelta(minutes=10)
+    fade = timedelta(minutes=2)
+    sent = house.now - timedelta(minutes=1)  # the read comes about half-way: a level the lamp can show by then
     house.brain.state.last_level_cmds[LAMP] = LastLevelCommand(
-        start_level=old.level, target=old.level - 30, sent_time=house.now,
-        fade_end=house.now + (fade if state_of_fade == "mid_fade" else timedelta(0)), transition_type="drift",
+        start_level=old.level, target=old.level - 30, sent_time=sent,
+        fade_end=sent + (fade if state_of_fade == "mid_fade" else timedelta(0)), transition_type="drift",
     )
     _gap(case, how, "read", old.level - (15 if state_of_fade == "mid_fade" else 30))
     assert house.brain.state.overrides[LAMP] == old

@@ -1206,9 +1206,9 @@ for the visit (section 6).
 **A hand while a sensor room waits for its re-read.** A light that goes on or
 off before the room has started is a hand, not the start reading: it lands as a
 live one (in a `hand: full` room a switch-off is held while the room cannot say
-it is empty). The end of our own command is not a hand. A command counts as
-still landing only if the last read was taken before it was 5 s over and showed
-the light between the command's start and target. A room that then starts
+it is empty). The end of our own command is not a hand. A command counts as still landing only if the last read was taken before it was
+5 s over and the echo rule below explains that read. A dim during our running
+fade that the echo rule does not explain is a hand, as a switch-on or -off is. A room that then starts
 empty follows the rules below.
 
 **A switch-off in a sensor room.** A switch-off needs a light that was on. In
@@ -1253,9 +1253,8 @@ its power returns stays on.
   the vacancy snapshot inside its grace, and the holds a wake ramp set aside.
   No copy is left that can bring the off override back.
 - The one exception to "on means a hand": a command of ours that is newer than
-  the override put the light where it reads (its target within tolerance, or
-  between start and target while its fade runs, a fade to off included). Then
-  the override stays.
+  the override explains where the light reads (the echo rule below, a fade to off included).
+  Then the override stays.
 - A hold that ran out while the brain was down is no hold at that moment.
 - A scene override stays, also the Off scene followed by a tap on during the
   gap: the scene may never have been sent (Automation Off).
@@ -1273,8 +1272,8 @@ rules of section 6 decide what stays: normally a new hand override at that
 level or off.
 
 - A command of ours explains the level only when it is newer than the override
-  and the light reads its target within tolerance, or a value between start and
-  target while its fade runs. Night-glide and fade steps are such commands.
+  and the echo rule below explains the reading. Night-glide and fade steps are
+  such commands.
 - The override stays, with its set time, when the light reads the override's
   level or the level is explained. Scene overrides and shadow are unchanged.
 - A hold that ran out while the brain was down is no hold at that moment.
@@ -1289,8 +1288,12 @@ level or off.
 - A walk-in while the light still reads `-` restores the hold but cannot
   command the light. When the level arrives, the level the room left the light
   at is still no hand. The walk-in is not replayed.
-- While our fade to off runs, a level between its start and target is explained
-  by it, unless the light has already reported that fade finished.
+- **The echo rule** (the one test of "our command explains this level"): the
+  light reads the command's target, or, while its fade runs, a level on the way
+  that has not turned back from an earlier reading on the way (else the start
+  level) and is at most 10 s ahead of the fade's straight line; a reading may
+  lag. Once the light has reported a fade finished (and for LIFX, which reports
+  its target) only the target is explained.
 - An end-fade raise whose fade back to off is over (`end_time` + `end_fade`) has
   run out. Another level lands as a tap on an unheld light the fade had put out.
   The raise's own level, off, or a level our newer command explains leaves no

@@ -24,6 +24,7 @@ from dls.feedback import (
     _last_on_in_wake,
     active_scene,
     apply_hand_change,
+    command_explains,
     close_expired_scene_windows,
     handle_light_report,
     handle_scene_event,
@@ -1022,9 +1023,7 @@ class Brain:
                 # it). A command newer than the hold that explains the 0 means no hand.
                 ov = self.state.overrides.get(lid)
                 last = self.state.last_level_cmds.get(lid)
-                explained = last is not None and (
-                    matches_target(report, last.target) or within_periodic_fade(report, self.state)
-                )
+                explained = last is not None and command_explains(report, last)
                 if ov is None:
                     if last is None or explained:
                         continue
@@ -1102,23 +1101,30 @@ class Brain:
         if previous is None or report.reported_at < previous.reported_at:
             return
         before, after = reported_target(previous), reported_target(report)
-        if before is None or after is None or (before > 0) == (after > 0):
+        if before is None or after is None:
+            return
+        last = self.state.last_level_cmds.get(light.id)
+        switched = (before > 0) != (after > 0)
+        # A dim that our running fade does not explain is a hand too: the switch-off that may follow is judged by it.
+        dimmed = (
+            not switched and not report.is_lifx and abs(after - before) > LUTRON_TOL and last is not None
+            and report.reported_at < last.fade_end and not command_explains(report, last, previous)
+        )
+        if not switched and not dimmed:
             return
         if light.room_id in self.volatile.rooms_awaiting_lights:
-            if after > 0:
+            if switched and after > 0:
                 self._lit_in_wait(light.id)
             return
         if self.config.shadow:
             return  # shadow judges no hand, so its start reading must keep the light
-        if periodic and within_periodic_fade(report, self.state):
+        if periodic and within_periodic_fade(report, self.state, previous):
             return  # a periodic SNAP part-way through our own fade, as `handle_light_report` ignores it
-        last = self.state.last_level_cmds.get(light.id)
         if (
             last is not None and matches_target(report, last.target)
             and not returned_from_hold(report, previous, last, self.state, self.volatile)
         ):
-            low, high = sorted((last.start_level, last.target))
-            if previous.reported_at < last.fade_end + CONFIRM_TIMEOUT and low - LUTRON_TOL <= before <= high + LUTRON_TOL:
+            if command_explains(previous, last, after_end=CONFIRM_TIMEOUT):
                 return  # our own command landing, such as the end of a fade to off: it stays in the start reading
             del self.state.last_level_cmds[light.id]  # over, or the light was off its way: it did not move the light
         self.volatile.pending_reconcile.discard(light.id)

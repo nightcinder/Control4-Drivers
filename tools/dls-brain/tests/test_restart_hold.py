@@ -3384,3 +3384,110 @@ def test_a_link_drop_right_after_the_restart_keeps_the_same_hold(house_config):
     house.step(AutomationEvent(True), SnapEvent(house._reports()))
     house.wait(seconds=40)
     assert house.brain.state.overrides[BED] == first and house.levels[BED] == 0
+
+
+# -- row B: a hand during our own fade to off ------------------------------------------------------------------
+
+
+def _fading_off(config) -> tuple[House, LastLevelCommand]:
+    """The bedroom light has just been sent its 60 s vacancy fade."""
+    house = _evening_in_bed(config)
+    house.step(SensorEvent(EPP, occupancy=False, pir=False))
+    for _ in range(600):
+        last = house.brain.state.last_level_cmds[BED]
+        if last.target == 0:
+            break
+        house.wait(seconds=1)
+    assert last.target == 0 and last.fade_end - last.sent_time == timedelta(seconds=60)
+    return house, last
+
+
+def _on_the_way(last: LastLevelCommand, at: datetime) -> int:
+    frac = min(1.0, max(0.0, (at - last.sent_time) / (last.fade_end - last.sent_time)))
+    return round(last.start_level * (1 - frac))
+
+
+def _then_held_off(house: House) -> None:
+    ov = house.brain.state.overrides[BED]
+    assert ov.is_off and house.levels[BED] == 0
+    house.wait(seconds=40)
+    _pir_rise(house)
+    assert house.levels[BED] == 0 and house.brain.state.overrides[BED].is_off
+
+
+@pytest.mark.parametrize(
+    ("restart_after", "dims"), [(2, (10,)), (2, (10, 20)), (20, (24,))], ids=["low", "low_then_up", "up"],
+)
+def test_a_dim_then_off_during_our_fade_after_a_restart_stays_off(house_config, restart_after, dims):
+    house, last = _fading_off(house_config)
+    house.wait(seconds=restart_after)
+    house.levels[BED] = _on_the_way(last, house.now)
+    _restart_waiting_for_sensor(house)
+    for level in (*dims, 0):
+        house.hand(BED, level)  # 10 s apart, all before the fade ends and the sensor answers
+    assert house.now < last.fade_end
+    house.step(SensorEvent(EPP, occupancy=True, pir=False))
+    _then_held_off(house)
+
+
+@pytest.mark.parametrize("read", ["live", "periodic"])
+def test_a_dim_then_off_during_our_fade_with_the_brain_up_stays_off(house_config, read):
+    house, _ = _fading_off(house_config)
+    house.step(SensorEvent(EPP, occupancy=True, pir=False))  # someone is there again: the room cannot be empty
+    house.wait(seconds=10)
+    house.levels[BED] = 10
+    if read == "live":
+        house.step(LightReportEvent(house._report(BED)))
+    else:
+        house.step(SnapEvent(house._reports(), reconcile=False))
+    house.hand(BED, 0)
+    _then_held_off(house)
+
+
+@pytest.mark.parametrize("first", ["on_the_way", "stale", "at_target"])
+@pytest.mark.parametrize("after", [5, 30, 59])
+def test_an_untouched_fade_is_no_hand_after_a_restart(house_config, after, first):
+    house, last = _fading_off(house_config)
+    house.run(last.sent_time + timedelta(seconds=after))
+    seen = {"on_the_way": house.now, "stale": house.now - timedelta(seconds=4), "at_target": last.fade_end}[first]
+    house.levels[BED] = _on_the_way(last, seen)
+    _restart_waiting_for_sensor(house)
+    house.wait(seconds=1)
+    house.step(SensorEvent(EPP, occupancy=False, pir=False))
+    house.run(last.fade_end)
+    house.levels[BED] = 0
+    house.wait(minutes=2)
+    assert BED not in house.brain.state.overrides
+    _pir_rise(house)
+    assert house.levels[BED] > 0
+
+
+@pytest.mark.parametrize("how", ["link_drop", "periodic"])
+@pytest.mark.parametrize("after", [5, 30, 55])
+def test_an_untouched_fade_read_a_few_seconds_old_is_no_hand(house_config, how, after):
+    house, last = _fading_off(house_config)
+    if how == "link_drop":
+        house.step(LinkDownEvent())
+    house.run(last.sent_time + timedelta(seconds=after))
+    house.levels[BED] = _on_the_way(last, house.now - timedelta(seconds=4))
+    if how == "link_drop":
+        house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    else:
+        house.step(SnapEvent(house._reports(), reconcile=False))
+    house.levels[BED] = 0
+    house.wait(minutes=2)
+    assert BED not in house.brain.state.overrides
+    _pir_rise(house)
+    assert house.levels[BED] > 0
+
+
+def test_one_stray_lifx_reading_during_our_fade_is_no_hand(house_config):
+    house = House(house_config, _at(2, 18, 0))
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
+    house.wait(seconds=10)
+    house.brain.state.last_level_cmds[TV] = LastLevelCommand(
+        50, 0, house.now, house.now + timedelta(seconds=60), "vacancy",
+    )
+    house.levels[TV] = 20
+    house.step(LightReportEvent(house._report(TV, True)))
+    assert TV not in house.brain.state.overrides
