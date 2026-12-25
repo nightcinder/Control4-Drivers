@@ -1202,8 +1202,9 @@ for the visit (section 6).
 **A hand while a sensor room waits for its re-read.** A light that goes on or
 off before the room has started is a hand, not the start reading: it lands as a
 live one (in a `hand: full` room a switch-off is held while the room cannot say
-it is empty). The end of our own command is not a hand. A room that then starts
-empty follows the rules below.
+it is empty). The end of our own command is not a hand. A command counts as
+still landing only if the last read was taken before it was 5 s over. A room
+that then starts empty follows the rules below.
 
 **After a restart or reconnect** (the room has saved state):
 

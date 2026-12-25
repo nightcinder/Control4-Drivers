@@ -993,11 +993,13 @@ class Brain:
         if periodic and within_periodic_fade(report, self.state):
             return  # a periodic SNAP part-way through our own fade, as `handle_light_report` ignores it
         last = self.state.last_level_cmds.get(light.id)
-        if (  # our own command landing, such as the end of a fade to off, stays in the start reading
+        if (
             last is not None and matches_target(report, last.target)
             and not returned_from_hold(report, previous, last, self.state, self.volatile)
         ):
-            return
+            if previous.reported_at < last.fade_end + CONFIRM_TIMEOUT:
+                return  # our own command landing, such as the end of a fade to off: it stays in the start reading
+            del self.state.last_level_cmds[light.id]  # it was over before the last read, so it did not move the light
         self.volatile.pending_reconcile.discard(light.id)
         self._first_start_lights.discard(light.id)
         # The start reading would have dropped the old holds this move replaces. An empty room drops the new hold at

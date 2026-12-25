@@ -2497,8 +2497,9 @@ def test_off_and_on_again_before_the_room_starts_does_not_leave_the_light_on(hou
 def test_the_end_of_our_own_fade_before_the_room_starts_is_no_hand(house_config):
     house = _evening_in_bed(house_config)
     house.step(SensorEvent(EPP, occupancy=False, pir=False))
-    house.wait(minutes=2)
-    assert house.brain.state.last_level_cmds[BED].target == 0
+    house.wait(seconds=30)
+    cmd = house.brain.state.last_level_cmds[BED]
+    assert cmd.target == 0 and house.now < cmd.fade_end
     house.levels[BED] = 10  # the restart reads the fade to off part-way
     _restart_waiting_for_sensor(house)
     house.wait(seconds=5)
@@ -2605,5 +2606,47 @@ def test_a_periodic_snap_of_our_own_fade_before_the_room_starts_is_no_hand(house
     _restart_waiting_for_sensor(house)  # the fade to off is still running: the SNAP read 0
     house.wait(seconds=5)
     house.levels[BED] = 10
+    house.step(SnapEvent(house._reports(), reconcile=False))
+    assert BED in house.brain.volatile.pending_reconcile and BED not in house.brain.state.overrides
+
+
+@pytest.mark.parametrize("lifx", [False, True], ids=["lutron", "lifx"])
+def test_a_switch_off_before_the_room_starts_after_an_old_off_command_stays_off(house_config, lifx):
+    """A command that was over before the last read cannot be what turned the light off."""
+    house = _evening_in_bed(house_config)
+    house.step(SensorEvent(EPP, occupancy=False, pir=False))
+    house.wait(minutes=5)
+    assert house.brain.state.last_level_cmds[BED].target == 0
+    house.levels[BED] = 50  # turned on while the brain was down
+    _restart_waiting_for_sensor(house)
+    house.wait(seconds=5)
+    house.hand(BED, 0, lifx=lifx)
+    house.step(SensorEvent(EPP, occupancy=True, pir=False))
+    house.wait(seconds=40)
+    _pir_rise(house)
+    assert house.levels[BED] == 0 and house.brain.state.overrides[BED].is_off
+
+
+def test_a_switch_on_to_an_old_command_level_before_the_room_starts_is_a_hand(house_config):
+    house = _evening_in_bed(house_config)
+    level = house.brain.state.last_level_cmds[BED].target
+    house.levels[BED] = 0  # switched off while the brain was down
+    _restart_waiting_for_sensor(house)
+    house.wait(seconds=5)
+    house.hand(BED, level)
+    assert house.brain.state.overrides[BED].level == level and BED not in house.brain.volatile.pending_reconcile
+
+
+def test_the_end_of_our_fade_read_late_before_the_room_starts_is_no_hand(house_config):
+    """The last read was mid-fade, so the 0 that follows is our command, however late it is read."""
+    house = _evening_in_bed(house_config)
+    house.step(SensorEvent(EPP, occupancy=False, pir=False))
+    house.wait(seconds=50)
+    cmd = house.brain.state.last_level_cmds[BED]
+    assert cmd.target == 0 and house.now < cmd.fade_end
+    house.levels[BED] = 10
+    _restart_waiting_for_sensor(house)
+    house.now = cmd.fade_end + timedelta(seconds=10)
+    house.levels[BED] = 0
     house.step(SnapEvent(house._reports(), reconcile=False))
     assert BED in house.brain.volatile.pending_reconcile and BED not in house.brain.state.overrides
