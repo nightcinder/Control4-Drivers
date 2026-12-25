@@ -330,11 +330,7 @@ class OccupancyManager:
         rs.clearing_delay = None
         rs.arrival_end_time = None
         if robot_present:
-            # An arrival timeout never saw the room occupied: keep hand-off holds while the sensor cannot say empty.
-            if reason == "arrival_timeout":
-                self._settle_holds(room, now)
-            else:
-                clear_room_overrides(room, self.state)
+            clear_room_overrides(room, self.state)
             rs.occupancy = "robot"
             rs.since = now
             rs.walk_in_level = None
@@ -343,10 +339,7 @@ class OccupancyManager:
             rs.robot_gone_time = None
             return OccupancyTransition(room.id, old, "robot", robot_reason)
         take_vacancy_snapshot(room, now, current_levels, self.config, self.state)
-        if reason == "arrival_timeout":
-            self._settle_holds(room, now)
-        else:
-            clear_room_overrides(room, self.state)
+        clear_room_overrides(room, self.state)
         rs.occupancy = "vacant"
         rs.since = since or now
         rs.walk_in_level = None
