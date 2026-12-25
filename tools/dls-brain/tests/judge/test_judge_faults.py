@@ -382,12 +382,13 @@ def test_F22_SOL7c_fade_steps_start_from_last_command_not_report(jcfg, tmp_path)
 
 # ---------------------------------------------------------------- colour
 def test_F25a_SOL8a_colour_drift_obeys_do_not_send_blind(jcfg, tmp_path):
-    """Lamp 478 stops reporting at 16:05 (its last SET unconfirmed, then not
-    responding). Colour commands follow do-not-send-blind: no CCT after 16:06."""
+    """Lamp 478 stops reporting at 16:15 (after sunset-60 = 16:08:54 at TEST_LOCATION,
+    so its last SET is unconfirmed, then not responding). Colour commands follow
+    do-not-send-blind: no CCT after 16:16."""
     r = rig_at(jcfg, DEC2, "15:00", tmp_path)
-    r.call("16:05", lambda: r.act.drop_reports(478, 10 ** 6))
+    r.call("16:15", lambda: r.act.drop_reports(478, 10 ** 6))
     safe_run(r, "17:00")
-    ccts = r.cmds(478, "16:06", "17:00", kind="CCT")
+    ccts = r.cmds(478, "16:16", "17:00", kind="CCT")
     if ccts:
         fail(f"{len(ccts)} colour command(s) sent blind to a lamp that does not report", r, 478, "16:00", "17:00")
 

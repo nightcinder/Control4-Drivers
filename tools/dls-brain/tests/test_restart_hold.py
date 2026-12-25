@@ -2875,7 +2875,7 @@ def test_arrival_timeout_after_missed_set_and_repeated_zero_lights_lamps(house_c
     assert not set(LIVING) & house.brain.state.overrides.keys()
     assert all(house.levels[lid] > 0 for lid in LIVING), {lid: house.levels[lid] for lid in LIVING}
     if not sensor_lost:
-        assert {house.levels[lid] for lid in LIVING} == {54}
+        assert {house.levels[lid] for lid in LIVING} == {58}
 
 
 @pytest.mark.parametrize("lifx", [False, True], ids=["lutron", "lifx"])
@@ -2936,7 +2936,8 @@ def test_repeated_zero_creates_no_hold_in_clearing(house_config):
 @pytest.mark.parametrize("lifx", [False, True], ids=["lutron", "lifx"])
 def test_repeated_zero_after_missed_set_and_reconnect_creates_no_hold(house_config, lifx):
     """SET lost as link drops; queue_snapshot overwrites latest_reports; reconcile_light skips the repeated 0."""
-    house = (_LifxHouse if lifx else House)(house_config, _at(2, 18, 0))
+    # Start after sunset+60 (18:08:54 at TEST_LOCATION) so on_from_off is outside the daylight window.
+    house = (_LifxHouse if lifx else House)(house_config, _at(2, 18, 10))
     house.deaf = {TV}
     house.step(SensorEvent(BAR, occupancy=True, pir=True))
     house.wait(seconds=2)

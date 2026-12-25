@@ -273,6 +273,12 @@ def test_scenario_night_visit(house_config, tmp_path: Path) -> None:
 )
 def test_upstairs_restart_holds_until_fallback(house_config, tmp_path, name, restart) -> None:
     scenario = _load_scenario(name)
+    if name == "parents_home":
+        # Keep the house Home through sunset-60 (16:08:54 at TEST_LOCATION) so the hours ramp runs.
+        scenario["events"] = [
+            {**ev, "at": "16:20"} if ev.get("type") == "phone" and ev.get("home") is False else ev
+            for ev in scenario["events"]
+        ]
     start = datetime.fromisoformat(f"{scenario['date']}T{scenario['start']}").replace(tzinfo=HOME_TZ)
     # The Upstairs sensor never connects, so fallback is already active at restart.
     fallback_at = restart + timedelta(seconds=30)

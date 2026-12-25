@@ -117,7 +117,7 @@ def test_off_pressed_outside_hours_does_not_keep_the_lamps_off_the_next_evening(
     assert not set(LAMPS) & house.brain.state.overrides.keys()
 
 
-@pytest.mark.parametrize("press", [_at(2, 16), _at(2, 22)], ids=["16:00", "22:00"])
+@pytest.mark.parametrize("press", [_at(2, 16, 10), _at(2, 22)], ids=["16:10", "22:00"])
 def test_off_pressed_inside_hours_holds_to_hours_end_as_before(house_config, press):
     normal = _normal_evening(house_config)
     house = House(house_config, _at(2, 15))
