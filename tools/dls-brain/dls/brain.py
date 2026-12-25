@@ -716,7 +716,7 @@ class Brain:
                 else:
                     for report in ev.reports:
                         self._log_writer(report, now, periodic=True)
-                        self._note_hand_in_wait(report)
+                        self._note_hand_in_wait(report, periodic=True)
                         handle_light_report(report, now, self.config, self.state, self.volatile, periodic=True)
 
         latch_fired_alarm(self.state.house, now, self.config)
@@ -968,7 +968,7 @@ class Brain:
                 if lt.id in self.volatile.pending_reconcile or report is None or report.level is None:
                     self.volatile.restart_vacant[lt.id] = (rs.since,)
 
-    def _note_hand_in_wait(self, report: LightReport) -> None:
+    def _note_hand_in_wait(self, report: LightReport, *, periodic: bool = False) -> None:
         """A light goes on or off while its room has not started: a hand, not the start reading, so it lands as a live
         one. In the unread-light wait only a switch-on can be one, and that light does not make the room lit. In the
         sensor wait it counts like any other light, so a room with presence goes on with its lit period."""
@@ -990,6 +990,8 @@ class Brain:
             return
         if self.config.shadow:
             return  # shadow judges no hand, so its start reading must keep the light
+        if periodic and within_periodic_fade(report, self.state):
+            return  # a periodic SNAP part-way through our own fade, as `handle_light_report` ignores it
         last = self.state.last_level_cmds.get(light.id)
         if (  # our own command landing, such as the end of a fade to off, stays in the start reading
             last is not None and matches_target(report, last.target)
@@ -998,6 +1000,12 @@ class Brain:
             return
         self.volatile.pending_reconcile.discard(light.id)
         self._first_start_lights.discard(light.id)
+        # The start reading would have dropped the old holds this move replaces. An empty room drops the new hold at
+        # its start, so no stored copy may stay for a walk-in or a withdrawn wake to give back.
+        rs = self.state.rooms[light.room_id]
+        rs.wake_cleared_holds.pop(light.id, None)
+        if rs.snapshot is not None:
+            rs.snapshot.overrides.pop(light.id, None)
 
     def _note_scene_in_wait(self, scene: SceneConfig, now: datetime) -> None:
         """A scene pressed while a room waits: what it sets says nothing about how the room was before."""

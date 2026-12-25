@@ -2575,3 +2575,35 @@ def test_switch_off_in_the_sensor_wait_survives_a_following_unread_light_wait(ho
     house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
     house.wait(seconds=40)
     assert house.levels[lit] == 0 and house.brain.state.overrides[lit].is_off
+
+
+@pytest.mark.parametrize("sensor_then", [True, False], ids=["present", "empty"])
+def test_a_move_before_the_room_starts_replaces_every_stored_copy_of_the_old_hold(house_config, sensor_then):
+    house = _evening_in_bed(house_config)
+    house.hand(BED, 50)
+    house.step(SensorEvent(EPP, occupancy=False, pir=False))
+    house.wait(seconds=30)
+    rs = _room(house)
+    assert rs.snapshot.overrides[BED].level == 50
+    rs.wake_cleared_holds = {BED: rs.snapshot.overrides[BED]}
+    _restart_waiting_for_sensor(house)
+    house.hand(BED, 40)
+    house.hand(BED, 0)
+    assert BED not in _room(house).snapshot.overrides and BED not in _room(house).wake_cleared_holds
+    house.step(SensorEvent(EPP, occupancy=sensor_then, pir=False))
+    house.wait(seconds=10)
+    _pir_rise(house)
+    assert house.levels[BED] != 50
+    assert (house.levels[BED] == 0) is sensor_then
+
+
+def test_a_periodic_snap_of_our_own_fade_before_the_room_starts_is_no_hand(house_config):
+    house = _evening_in_bed(house_config)
+    house.step(SensorEvent(EPP, occupancy=False, pir=False))
+    house.wait(seconds=30)
+    assert house.brain.state.last_level_cmds[BED].target == 0
+    _restart_waiting_for_sensor(house)  # the fade to off is still running: the SNAP read 0
+    house.wait(seconds=5)
+    house.levels[BED] = 10
+    house.step(SnapEvent(house._reports(), reconcile=False))
+    assert BED in house.brain.volatile.pending_reconcile and BED not in house.brain.state.overrides
