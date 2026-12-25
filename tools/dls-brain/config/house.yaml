@@ -1,6 +1,7 @@
 # The go-live file (spec 10.2). One whole-house switch (spec 7.9): `shadow: false` here together with
 # DLS2_SHADOW_ONLY=0 in the stack environment. Without that variable the runtime refuses to start. The shadow-week
-# deployment differs only in `shadow: true`. There is no per-room owner.
+# deployment differs in `shadow: true` and the private `location` (plus real sensor hosts). Without real `location`
+# values, the runtime raises an alert and stays idle. There is no per-room owner.
 shadow: false
 # Site location (required). Replace placeholders in the private deployed copy;
 # loading this file directly fails until lat, lon, and tz are real values.

@@ -23,9 +23,12 @@ from dls.brain import (
     SnapEvent,
 )
 from dls.config import HouseConfig
-from dls.curve import HOME_TZ
+from dls.curve import HOME_TZ, LocationConfig
 from dls.sender import Command
 from sim.actuator import FakeActuator
+
+# Public placeholder location (western America/New_York, June sunset after 21:00).
+PLACEHOLDER_LOCATION = LocationConfig(lat=42.0, lon=-85.0, tz_name="America/New_York")
 
 
 @dataclass(frozen=True)

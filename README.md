@@ -43,7 +43,7 @@ Drives Lutron lights (brightness only) and LIFX lights (brightness and color tem
 - Per room: on and off times (clock or `sunset-15` style), daylight-triggered on, fade-off length, window facing and strength. Also keypad scenes, optional sunrise wake-up, an "away" lamp, and an optional `curtains` list
 - Per light: `scale` (Lutron lights only), `max_level` (this light's own cap, which overrides the room `max_level` when set), and its own windows
 - Manual changes hold per light, not per room. Changing one lamp does not delay the scheduled off of the others. Keypad scene holds stay at room level
-- `tools/dls-presence` pushes presence (Home or Away) over TCP. Arriving home or going away releases manual holds
+- The frozen deployed copy of `dls-presence` pushes presence (Home or Away) over TCP. Arriving home or going away releases manual holds. The `tools/dls-presence` code in this repository serves DLS 2 only
 - Optional curtain automation (property `Curtain Automation`, off by default) sends open, close and set-position to SwitchBot Curtain blind proxies
 - Set `Latitude` and `Longitude` after adding the driver. They are blank by default
 - Occupancy and lux fields (`occ`, `lux`) exist in the room JSON but are untested against real sensors

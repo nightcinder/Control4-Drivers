@@ -223,7 +223,8 @@ Times use one grammar: `HH:MM`, `sunrise±N`, `sunset±N` (N in minutes),
   actually moves.
 - Time zone is the container's `TZ` (America/New_York). Config times are local
   clock times. Sun times come from the `astral` library (pinned) with the
-  existing `HOME_LAT` / `HOME_LON`. The old cloud-cover lookup is dropped.
+  `location` (`lat`, `lon`, `tz`) in the private house configuration. The old
+  cloud-cover lookup is dropped.
 - `wake` resolves to `wake.workday` on Monday to Friday and `wake.weekend`
   otherwise.
 

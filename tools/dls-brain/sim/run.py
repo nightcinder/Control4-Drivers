@@ -7,8 +7,12 @@ import csv
 from pathlib import Path
 import sys
 
-from dls.config import load_config
-from sim.world import load_scenario, run_scenario
+_BRAIN_ROOT = Path(__file__).resolve().parent.parent
+if str(_BRAIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(_BRAIN_ROOT))
+
+from dls.config import load_config  # noqa: E402
+from sim.world import PLACEHOLDER_LOCATION, load_scenario, run_scenario  # noqa: E402
 
 
 def write_csv_logs(result, out_dir: Path, config) -> tuple[Path, Path]:
@@ -60,18 +64,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--config",
         type=Path,
-        default=Path(__file__).resolve().parent.parent / "config" / "house.yaml",
-        help="Path to house.yaml config",
+        default=None,
+        help="Path to house.yaml config (defaults to config/house.yaml with placeholder location)",
     )
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=Path(__file__).resolve().parent.parent / "scratch" / "logs",
+        default=_BRAIN_ROOT / "scratch" / "logs",
         help="Directory for CSV logs",
     )
     args = parser.parse_args(argv)
 
-    cfg = load_config(args.config)
+    if args.config is None:
+        config_path = _BRAIN_ROOT / "config" / "house.yaml"
+        print(
+            f"Using public placeholder location ({PLACEHOLDER_LOCATION.lat}, "
+            f"{PLACEHOLDER_LOCATION.lon}, {PLACEHOLDER_LOCATION.tz_name}) because no --config was given."
+        )
+        cfg = load_config(config_path, location=PLACEHOLDER_LOCATION)
+    else:
+        cfg = load_config(args.config)
     scen = load_scenario(args.scenario)
     res = run_scenario(cfg, scen)
     cmd_p, min_p = write_csv_logs(res, args.out_dir, cfg)

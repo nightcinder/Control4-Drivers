@@ -11,15 +11,14 @@ import yaml
 
 from dls.brain import SensorEvent, SensorLinkEvent
 from dls.config import HouseConfig, load_config_dict
-from dls.curve import HOME_TZ, LocationConfig
-from sim.world import SimulationResult
+from dls.curve import HOME_TZ
+from sim.world import PLACEHOLDER_LOCATION, SimulationResult
 from tests.legacy_room_gate import enable_legacy_room_gate_bridge
 
 BRAIN_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = BRAIN_ROOT / "config" / "house.yaml"
 SCENARIOS_DIR = BRAIN_ROOT / "scenarios"
-# Public placeholder location (western America/New_York, June sunset after 21:00).
-TEST_LOCATION = LocationConfig(lat=42.0, lon=-85.0, tz_name="America/New_York")
+TEST_LOCATION = PLACEHOLDER_LOCATION
 
 
 @pytest.fixture(scope="session")

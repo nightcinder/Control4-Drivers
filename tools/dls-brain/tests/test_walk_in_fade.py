@@ -5,10 +5,10 @@ from datetime import datetime, timedelta
 import pytest
 
 from dls.brain import Brain, LightReportEvent, PhoneEvent, SensorEvent, SnapEvent
-from dls.config import WALK_IN_FADE, ConfigError, load_config_dict
+from dls.config import WALK_IN_FADE, load_config_dict
 from dls.curve import HOME_TZ
 from dls.state import LightReport, OverrideRecord
-from tests.conftest import sensor_baseline
+from tests.conftest import TEST_LOCATION, sensor_baseline
 
 LIVING = (331, 333, 335)
 T0 = datetime(2026, 12, 2, 18, 0, tzinfo=HOME_TZ)
@@ -99,5 +99,21 @@ def test_a_resent_walk_in_keeps_the_whole_fade(house_config):
 
 
 def test_per_room_fade_is_refused():
-    with pytest.raises(ConfigError):
-        load_config_dict({"profiles": {"x": {"hand": "full", "curve": [["00:00", 5]], "fade_in": "1s"}}, "rooms": {}})
+    cfg = load_config_dict(
+        {
+            "wake": {"workday": "06:45", "weekend": "08:00"},
+            "profiles": {"x": {"hand": "full", "curve": [["00:00", 5]], "fade_in": "1s"}},
+            "rooms": {
+                "r": {
+                    "profile": "x",
+                    "source": "assumed",
+                    "hours": "00:00..23:59",
+                    "lights": [{"id": 1, "name": "L"}],
+                }
+            },
+        },
+        location=TEST_LOCATION,
+    )
+    assert "x" not in cfg.profiles
+    assert "r" not in cfg.rooms
+    assert "fade_in" in cfg.room_errors["r"]
