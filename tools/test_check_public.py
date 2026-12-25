@@ -160,6 +160,11 @@ class PublicDataTests(unittest.TestCase):
             '"applianceId": "3c5ab4' + '123456"',
             "mac 305090" + "123456",
             "Bulb MACs: 3c5ab4" + "123456",
+            '"macaddress": "3c5ab4' + '123456"',
+            "macaddr=3c5ab4" + "123456",
+            "macAddress = 3c5ab4" + "123456",
+            "uuid 2FAC1234-31F8-11B4-A222-3C5AB4" + "123456",
+            "MAC in uuid 2fac1234-31f8-11b4-a222-3c5ab4" + "123456",
             'local appId = "3c5ab4' + '123456"',
             "<default>3c5ab4" + "123456</default>",
         )

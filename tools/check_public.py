@@ -49,13 +49,14 @@ MAC_SEPARATED = re.compile(
 )
 # A MAC without separators. Lower-case 12-digit hex is also how short commit hashes, image ids and row ids
 # look, so it only counts on a line that names a MAC or an appliance ID, or as a whole <default> value (its
-# property name is on another line). The last group of a UUID is never a MAC.
-NOT_UUID_TAIL = r"(?<![0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-)"
+# property name is on another line). The last group of a UUID is skipped, except in versions 1 and 6, where it
+# can be the host's MAC.
+NOT_UUID_TAIL = r"(?<![0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[02-57-9A-Fa-f][0-9A-Fa-f]{3}-[0-9A-Fa-f]{4}-)"
 MAC_BARE_UPPER = re.compile(NOT_UUID_TAIL + r"(?<![0-9A-Za-z])(?=[0-9]*[A-F])[0-9A-F]{12}(?![0-9A-Za-z])")
 MAC_BARE_ANY = re.compile(NOT_UUID_TAIL + r"(?<![0-9A-Za-z])[0-9A-Fa-f]{12}(?![0-9A-Za-z])")
 MAC_LABEL = re.compile(
-    r"(?<![A-Za-z])(?:mac|Mac|MAC)s?(?![a-z]|OS)|[a-z]M(?:ac|AC)s?(?![a-z])|(?i:app(?:liance)?[ _-]?id)"
-    r"|<default>\s*[0-9A-Fa-f]{12}\s*</default>"
+    r"(?<![A-Za-z])(?:mac|Mac|MAC)(?:s|addr(?:ess)?(?:es)?)?(?![a-z]|OS)|[a-z]M(?:ac|AC)s?(?![a-z])"
+    r"|(?i:app(?:liance)?[ _-]?id)|<default>\s*[0-9A-Fa-f]{12}\s*</default>"
 )
 ALLOWED_USERS = {"user", "users", "example", "runner", "public"}
 # Agent instruction files must not name private infrastructure hosts.

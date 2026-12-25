@@ -70,7 +70,7 @@ Lower cavity fields are present (`lower_current_temp_f`, `lower_target_temp_f`, 
 
 Adds control of the GE Cafe vent hood light through the bridge. Nothing else is writable.
 
-- Property `Hood Appliance ID`: the hood MAC address (12 hex digits, no separators). Set it in Composer.
+- Property `Hood Appliance ID` (now `Appliance ID` on the Hood Light child): the hood MAC address (12 hex digits, no separators). Set it in Composer.
 - Proxy `Hood Light` (type `light_v2`, binding 5001): ON sends `level:"on"` (HIGH), OFF sends `level:"off"`. SET_LEVEL 1 to 50 sends `dim`, above 50 sends `on`. The light state follows the polled hood state. The notify calls (`ON`/`OFF` via `C4:SendToProxy`) are UNCONFIRMED against the Control4 light_v2 spec.
 - Programming actions: `Hood Light On`, `Hood Light Off`.
 - Variable `Hood Light` holds the bridge `light_level` string.
