@@ -3,6 +3,9 @@ Description=DLS presence reporter
 After=docker.service network-online.target
 Wants=network-online.target
 [Service]
+Environment=DLS_PRESENCE_DIR=/home/USER
+Environment=DLS_BRAIN_DIR=/home/USER/dls-brain
+Environment=PYTHONPATH=/home/USER/dls-brain
 EnvironmentFile=/etc/dls-presence.env
 ExecStart=/usr/local/bin/dls-presence-run
 Restart=always

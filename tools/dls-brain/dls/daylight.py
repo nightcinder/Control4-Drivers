@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from statistics import median
 
 from dls.config import DaylightConfig, HouseConfig, RoomConfig
-from dls.curve import DEFAULT_LOCATION, LocationConfig, sun_elevation, sun_times_for_date
+from dls.curve import LocationConfig, sun_elevation, sun_times_for_date
 from dls.state import PersistedState
 
 
@@ -39,7 +39,7 @@ def own_light_lux(table: list[tuple[float, float]], expected_level: float) -> fl
     return table[-1][1]
 
 
-def sun_elevation_factor(now: datetime, location: LocationConfig = DEFAULT_LOCATION) -> float:
+def sun_elevation_factor(now: datetime, location: LocationConfig) -> float:
     """Fallback factor: 1.0 below 0 deg, 0.0 above 20 deg, linear between (spec 4.2)."""
     elev = sun_elevation(now, location=location)
     if elev <= 0.0:

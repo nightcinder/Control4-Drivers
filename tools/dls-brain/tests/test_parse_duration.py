@@ -7,6 +7,7 @@ import pytest
 import yaml
 
 from dls.config import ConfigError, load_config_dict, parse_duration
+from tests.conftest import TEST_LOCATION
 
 HOUSE_YAML = Path(__file__).resolve().parents[1] / "config" / "house.yaml"
 
@@ -51,7 +52,7 @@ def test_unreadable_nonfinite_off_delay_refuses_only_its_item(key, bad, where):
     else:
         raw["rooms"]["laundry"][key] = bad
         refused = {"laundry"}
-    config = load_config_dict(raw)
+    config = load_config_dict(raw, location=TEST_LOCATION)
     assert refused.isdisjoint(config.rooms), sorted(config.rooms)
     assert refused <= set(config.room_errors), sorted(config.room_errors)
     assert set(config.rooms) >= {"downstairs_lamps", "guest_bedroom", "upstairs"} - refused
@@ -63,7 +64,7 @@ def test_top_level_nonfinite_duration_fails_load_with_config_error(key, bad):
     raw = _house()
     raw[key] = bad
     with pytest.raises(ConfigError):
-        load_config_dict(raw)
+        load_config_dict(raw, location=TEST_LOCATION)
 
 
 def test_readable_nonzero_off_delay_still_refused_next_to_nonfinite():
@@ -71,7 +72,7 @@ def test_readable_nonzero_off_delay_still_refused_next_to_nonfinite():
     raw["profiles"]["living"]["off_delay"] = float("nan")
     raw["profiles"]["living"]["off_delay_held"] = "20m"
     with pytest.raises(ConfigError):
-        load_config_dict(raw)
+        load_config_dict(raw, location=TEST_LOCATION)
 
 
 @pytest.mark.parametrize("text", [".nan", ".inf", "-.inf"])

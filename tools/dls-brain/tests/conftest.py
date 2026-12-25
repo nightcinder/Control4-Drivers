@@ -11,20 +11,22 @@ import yaml
 
 from dls.brain import SensorEvent, SensorLinkEvent
 from dls.config import HouseConfig, load_config_dict
-from dls.curve import HOME_TZ
+from dls.curve import HOME_TZ, LocationConfig
 from sim.world import SimulationResult
 from tests.legacy_room_gate import enable_legacy_room_gate_bridge
 
 BRAIN_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = BRAIN_ROOT / "config" / "house.yaml"
 SCENARIOS_DIR = BRAIN_ROOT / "scenarios"
+# Public placeholder location (western America/New_York, June sunset after 21:00).
+TEST_LOCATION = LocationConfig(lat=42.0, lon=-85.0, tz_name="America/New_York")
 
 
 @pytest.fixture(scope="session")
 def house_config() -> HouseConfig:
     """Load the house config for the whole-house lighting tests."""
     raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
-    return load_config_dict(raw)
+    return load_config_dict(raw, location=TEST_LOCATION)
 
 
 def fixed_wake(raw: dict) -> dict:

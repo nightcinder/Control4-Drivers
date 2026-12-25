@@ -2473,24 +2473,25 @@ def test_config_refuses_nonzero_off_delay(key):
     import yaml
 
     from dls.config import ConfigError, load_config_dict
+    from tests.conftest import TEST_LOCATION
 
     house_yaml = (Path(__file__).resolve().parents[1] / "config" / "house.yaml").read_text(encoding="utf-8")
     raw = yaml.safe_load(house_yaml)
     # Absent keys and 0s load cleanly.
-    load_config_dict(raw)
+    load_config_dict(raw, location=TEST_LOCATION)
     raw["profiles"]["living"][key] = "0s"
-    load_config_dict(raw)
+    load_config_dict(raw, location=TEST_LOCATION)
     # Any value above 0 on a profile is refused with an error naming the profile and key.
     raw["profiles"]["living"][key] = "1s"
     with pytest.raises(ConfigError) as exc_info:
-        load_config_dict(raw)
+        load_config_dict(raw, location=TEST_LOCATION)
     msg = str(exc_info.value)
     assert "living" in msg and key in msg, msg
     # Any value above 0 on a room is refused with an error naming the room and key.
     raw_room = yaml.safe_load(house_yaml)
     raw_room["rooms"]["living_room"][key] = "5m"
     with pytest.raises(ConfigError) as exc_info:
-        load_config_dict(raw_room)
+        load_config_dict(raw_room, location=TEST_LOCATION)
     msg = str(exc_info.value)
     assert "living_room" in msg and key in msg, msg
 
@@ -2503,6 +2504,7 @@ def test_unreadable_off_delay_refuses_only_its_item(key, where):
 
     import yaml
     from dls.config import load_config_dict
+    from tests.conftest import TEST_LOCATION
 
     house_yaml = (Path(__file__).resolve().parents[1] / "config" / "house.yaml").read_text(encoding="utf-8")
     raw = yaml.safe_load(house_yaml)
@@ -2512,7 +2514,7 @@ def test_unreadable_off_delay_refuses_only_its_item(key, where):
     else:
         raw["rooms"]["laundry"][key] = "20min"
         refused = {"laundry"}
-    config = load_config_dict(raw)
+    config = load_config_dict(raw, location=TEST_LOCATION)
     assert refused.isdisjoint(config.rooms), sorted(config.rooms)
     assert refused <= set(config.room_errors), sorted(config.room_errors)
     assert set(config.rooms) >= {"downstairs_lamps", "guest_bedroom", "upstairs"} - refused
@@ -2527,12 +2529,13 @@ def test_readable_nonzero_off_delay_still_refused_next_to_unreadable():
 
     import yaml
     from dls.config import ConfigError, load_config_dict
+    from tests.conftest import TEST_LOCATION
 
     house_yaml = (Path(__file__).resolve().parents[1] / "config" / "house.yaml").read_text(encoding="utf-8")
     raw = yaml.safe_load(house_yaml)
     raw["profiles"]["living"]["off_delay"] = "20min"
     raw["rooms"]["laundry"]["off_delay_held"] = "5m"
     with pytest.raises(ConfigError) as exc_info:
-        load_config_dict(raw)
+        load_config_dict(raw, location=TEST_LOCATION)
     msg = str(exc_info.value)
     assert "laundry" in msg and "off_delay_held" in msg, msg

@@ -55,7 +55,7 @@ tools/dls-brain/
   dls/state.py        the section 5 table; save and load as JSON (atomic write)
   dls/brain.py        ties the above together: step(now, events) -> commands
   sim/actuator.py     fake actuator: Lutron lights report the target once at command time; LIFX lights report target and ramp progress each second; 60 s fade ceiling; can drop or delay a report on request
-  sim/world.py        fake clock, sun times from astral for latitude 40.80, longitude -81.52, scripted sensor and house events
+  sim/world.py        fake clock, sun times from astral for configured site location, scripted sensor and house events
   sim/run.py          runs a scenario file, writes a CSV log of every command and every light level per minute
   scenarios/*.yaml    the scripted days below
   tests/              pytest

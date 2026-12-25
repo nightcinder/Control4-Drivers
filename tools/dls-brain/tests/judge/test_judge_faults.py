@@ -616,13 +616,14 @@ def test_F24_SOL7e_anchors_pushed_to_same_minute_keep_list_order():
     """Spec 4.1: three anchors written at 23:59 become 23:59, 00:00 and 00:01, and
     at 00:00 the level is the second anchor's (10), not the last one's (5)."""
     from dls.curve import evaluate_curve
+    from tests.conftest import TEST_LOCATION
     from datetime import time as _t
     curve = [("sunset-60", 50.0), ("23:59", 20.0), ("23:59", 10.0), ("23:59", 5.0)]
     wd, we = _t(6, 45), _t(8, 0)
     got = {
-        "23:59": evaluate_curve(curve, DEC2.replace(hour=23, minute=59), wd, we),
-        "00:00": evaluate_curve(curve, DEC3.replace(hour=0, minute=0), wd, we),
-        "00:01": evaluate_curve(curve, DEC3.replace(hour=0, minute=1), wd, we),
+        "23:59": evaluate_curve(curve, DEC2.replace(hour=23, minute=59), wd, we, location=TEST_LOCATION),
+        "00:00": evaluate_curve(curve, DEC3.replace(hour=0, minute=0), wd, we, location=TEST_LOCATION),
+        "00:01": evaluate_curve(curve, DEC3.replace(hour=0, minute=1), wd, we, location=TEST_LOCATION),
     }
     want = {"23:59": 20.0, "00:00": 10.0, "00:01": 5.0}
     bad = {k: v for k, v in got.items() if abs(v - want[k]) > 0.01}

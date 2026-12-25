@@ -69,3 +69,7 @@ def test_rt_public_house_yaml_hosts_are_placeholders():
     for sid, s in (raw.get("sensors") or {}).items():
         host = str(s.get("host", ""))
         assert host.startswith("<") and host.endswith(">"), f"sensor {sid} host is not a placeholder"
+    loc = raw.get("location") or {}
+    for key in ("lat", "lon", "tz"):
+        val = str(loc.get(key, ""))
+        assert val.startswith("<") and val.endswith(">"), f"location.{key} is not a placeholder"

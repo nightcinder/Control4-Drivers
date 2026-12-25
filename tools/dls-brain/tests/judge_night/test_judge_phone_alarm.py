@@ -385,7 +385,7 @@ def test_r8_curtain_times_stay_on_house_wake_time():
 
 
 def test_r8_shipped_house_follows_phone_alarm_only_upstairs():
-    config = load_config(H.HERE.parents[1] / "config" / "house.yaml")
+    config = load_config(H.HERE.parents[1] / "config" / "house.yaml", location=H.LOCATION)
     assert not config.room_errors and not config.alerts
     followers = [
         rid for rid, room in config.rooms.items()

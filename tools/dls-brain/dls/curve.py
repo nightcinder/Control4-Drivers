@@ -7,14 +7,12 @@ from datetime import date, datetime, time, timedelta
 from functools import lru_cache
 import math
 import re
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from astral import Observer
 from astral.sun import elevation as sun_elevation_deg
 from astral.sun import sun
 
-HOME_LAT = 40.80
-HOME_LON = -81.52
 HOME_TZ_NAME = "America/New_York"
 HOME_TZ = ZoneInfo(HOME_TZ_NAME)
 
@@ -29,9 +27,21 @@ class CurveError(ValueError):
 
 @dataclass(frozen=True)
 class LocationConfig:
-    lat: float = HOME_LAT
-    lon: float = HOME_LON
-    tz_name: str = HOME_TZ_NAME
+    lat: float
+    lon: float
+    tz_name: str
+
+    def __post_init__(self) -> None:
+        if isinstance(self.lat, bool) or not isinstance(self.lat, (int, float)) or not math.isfinite(self.lat) or not (-90.0 <= self.lat <= 90.0):
+            raise ValueError(f"location.lat must be a finite number in [-90, 90], got {self.lat!r}")
+        if isinstance(self.lon, bool) or not isinstance(self.lon, (int, float)) or not math.isfinite(self.lon) or not (-180.0 <= self.lon <= 180.0):
+            raise ValueError(f"location.lon must be a finite number in [-180, 180], got {self.lon!r}")
+        if not isinstance(self.tz_name, str) or not self.tz_name.strip():
+            raise ValueError(f"location.tz must be a non-empty IANA timezone name, got {self.tz_name!r}")
+        try:
+            ZoneInfo(self.tz_name)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"location.tz: unknown timezone {self.tz_name!r}") from exc
 
     @property
     def tz(self) -> ZoneInfo:
@@ -42,7 +52,12 @@ class LocationConfig:
         return Observer(latitude=self.lat, longitude=self.lon)
 
 
-DEFAULT_LOCATION = LocationConfig()
+def _require_location(location: LocationConfig | None) -> LocationConfig:
+    if location is None:
+        raise CurveError("location is required: supply a LocationConfig from private house config")
+    if not isinstance(location, LocationConfig):
+        raise CurveError(f"location must be a LocationConfig, got {type(location).__name__}")
+    return location
 
 
 def round_half_up(value: float) -> int:
@@ -88,18 +103,20 @@ def is_workday(d: date) -> bool:
 
 @lru_cache(maxsize=512)
 def sun_times_for_date(
-    d: date, location: LocationConfig = DEFAULT_LOCATION
+    d: date, location: LocationConfig
 ) -> tuple[datetime, datetime]:
     """Return local (sunrise, sunset) datetimes for date d."""
-    s = sun(location.observer, date=d, tzinfo=location.tz)
+    loc = _require_location(location)
+    s = sun(loc.observer, date=d, tzinfo=loc.tz)
     return s["sunrise"], s["sunset"]
 
 
-def sun_elevation(dt: datetime, location: LocationConfig = DEFAULT_LOCATION) -> float:
+def sun_elevation(dt: datetime, location: LocationConfig) -> float:
     """Return solar elevation in degrees at aware datetime dt."""
+    loc = _require_location(location)
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=location.tz)
-    return float(sun_elevation_deg(location.observer, dt))
+        dt = dt.replace(tzinfo=loc.tz)
+    return float(sun_elevation_deg(loc.observer, dt))
 
 
 def resolve_time_expr(
@@ -107,12 +124,13 @@ def resolve_time_expr(
     d: date,
     wake_workday: time,
     wake_weekend: time,
-    location: LocationConfig = DEFAULT_LOCATION,
+    location: LocationConfig,
     sun_cache: dict[date, tuple[datetime, datetime]] | None = None,
 ) -> datetime:
     """Resolve a time expression on local date d to a timezone-aware datetime."""
+    loc = _require_location(location)
     kind, val = parse_time_expr(expr)
-    tz = location.tz
+    tz = loc.tz
     if kind == "hhmm":
         return datetime.combine(d, time(val // 60, val % 60), tzinfo=tz)
     if kind == "wake":
@@ -121,7 +139,7 @@ def resolve_time_expr(
     if sun_cache is not None and d in sun_cache:
         sr, ss = sun_cache[d]
     else:
-        sr, ss = sun_times_for_date(d, location)
+        sr, ss = sun_times_for_date(d, loc)
         if sun_cache is not None:
             sun_cache[d] = (sr, ss)
     base = sr if kind == "sunrise" else ss
@@ -169,11 +187,12 @@ def resolve_curve_anchors(
     d: date,
     wake_workday: time,
     wake_weekend: time,
-    location: LocationConfig = DEFAULT_LOCATION,
+    location: LocationConfig,
     max_slide_minutes: int = 180,
     sun_cache: dict[date, tuple[datetime, datetime]] | None = None,
 ) -> list[ResolvedAnchor]:
     """Resolve curve anchors in list order for date d, enforcing monotonic >= 1 min spacing."""
+    loc = _require_location(location)
     if not anchors:
         raise CurveError("Curve cannot be empty")
     return list(
@@ -182,7 +201,7 @@ def resolve_curve_anchors(
             d,
             wake_workday,
             wake_weekend,
-            location,
+            loc,
             max_slide_minutes,
         )
     )
@@ -193,18 +212,19 @@ def validate_curve_year(
     wake_workday: time,
     wake_weekend: time,
     year: int = 2026,
-    location: LocationConfig = DEFAULT_LOCATION,
+    location: LocationConfig | None = None,
 ) -> None:
     """Validate curve on the 21st of every month for both workday and weekend wake times (spec 4.1)."""
+    loc = _require_location(location)
     sun_cache: dict[date, tuple[datetime, datetime]] = {}
     for month in range(1, 13):
         d = date(year, month, 21)
         # Validate with workday wake (pass both as workday & weekend to force testing both)
         resolve_curve_anchors(
-            anchors, d, wake_workday, wake_workday, location=location, sun_cache=sun_cache
+            anchors, d, wake_workday, wake_workday, location=loc, sun_cache=sun_cache
         )
         resolve_curve_anchors(
-            anchors, d, wake_weekend, wake_weekend, location=location, sun_cache=sun_cache
+            anchors, d, wake_weekend, wake_weekend, location=loc, sun_cache=sun_cache
         )
 
 
@@ -215,24 +235,25 @@ def evaluate_curve(
     wake_weekend: time,
     interp: str = "linear",
     is_cct: bool = False,
-    location: LocationConfig = DEFAULT_LOCATION,
+    location: LocationConfig | None = None,
     sun_cache: dict[date, tuple[datetime, datetime]] | None = None,
 ) -> float:
     """Evaluate a curve (level or CCT) at aware datetime now."""
+    loc = _require_location(location)
     if now.tzinfo is None:
-        now = now.replace(tzinfo=location.tz)
+        now = now.replace(tzinfo=loc.tz)
     else:
-        now = now.astimezone(location.tz)
+        now = now.astimezone(loc.tz)
     d = now.date()
     resolved = resolve_curve_anchors(
-        anchors, d, wake_workday, wake_weekend, location=location, sun_cache=sun_cache
+        anchors, d, wake_workday, wake_weekend, location=loc, sun_cache=sun_cache
     )
     explicit_wrap = anchors[0][0].strip() == "00:00"
 
     if now < resolved[0].time:
         previous = resolve_curve_anchors(
             anchors, d - timedelta(days=1), wake_workday, wake_weekend,
-            location=location, sun_cache=sun_cache,
+            location=loc, sun_cache=sun_cache,
         )
         for a0, a1 in zip(previous, previous[1:]):
             if a0.time <= now < a1.time:
@@ -261,7 +282,7 @@ def evaluate_curve(
         return last.value
 
     # Explicit wrap from last anchor today to 00:00 tomorrow (first anchor's value)
-    next_midnight = datetime.combine(d + timedelta(days=1), time(0, 0), tzinfo=location.tz)
+    next_midnight = datetime.combine(d + timedelta(days=1), time(0, 0), tzinfo=loc.tz)
     if last.time >= next_midnight:
         return last.value
     span = (next_midnight - last.time).total_seconds()

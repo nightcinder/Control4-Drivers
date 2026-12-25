@@ -9,6 +9,7 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
 
 import dls_presence as dp
 
@@ -34,6 +35,7 @@ def body(**changes):
 class AlarmCases(unittest.TestCase):
     def setUp(self):
         self.runtime, self.record, self.output = Mock(), Mock(), Mock()
+        self.runtime.config.location.tz = ZoneInfo("America/New_York")
         for patcher in (
             patch.object(dp, "_dls2", self.runtime),
             patch.object(dp, "ARRIVAL_TOKEN", TOKEN),
@@ -114,6 +116,8 @@ class AlarmCases(unittest.TestCase):
             self.refused(403, b"{", token="wrong", length="5000")
             self.refused(413, b"{", length="5000")
             self.refused(503, b"{")
+            self.refused(503, body())
+        with patch.object(self.runtime, "config", None):
             self.refused(503, body())
 
     def test_one_event_per_change_not_per_heartbeat(self):

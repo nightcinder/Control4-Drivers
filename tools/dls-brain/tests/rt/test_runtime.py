@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import yaml
 
 from dls.brain import (
     AutomationEvent, Brain, LightReportEvent, PhoneEvent, SceneEvent, SensorEvent, SensorLinkEvent, SnapEvent,
@@ -18,6 +19,15 @@ from dls2rt.runtime import Clock, Runtime, ShadowRequiredError
 from dls2rt.shadowlog import MemorySink
 
 HOUSE = Path(__file__).resolve().parents[2] / "config" / "house.yaml"
+
+
+def _write_house(tmp_path: Path, *, shadow: bool = False, name: str = "house.yaml") -> Path:
+    raw = yaml.safe_load(HOUSE.read_text(encoding="utf-8"))
+    raw["shadow"] = shadow
+    raw["location"] = {"lat": 42.0, "lon": -85.0, "tz": "America/New_York"}
+    path = tmp_path / name
+    path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    return path
 
 # Writer log lines (spec 9.5): an unknown writer that moved a light's level carries from=<old> to=<new>.
 # 331 is the Lutron "TV Lights"; 478 is the LIFX "Lounge Lamp". Levels 37 -> 82 are asymmetric on purpose.
@@ -213,8 +223,7 @@ def test_runtime_step_failure_early_wake_and_shutdown(tmp_path, monkeypatch, sha
         monkeypatch.delenv("DLS2_SHADOW_ONLY", raising=False)
     else:
         monkeypatch.setenv("DLS2_SHADOW_ONLY", "0")
-    config = tmp_path / "house.yaml"
-    config.write_text(HOUSE.read_text().replace("shadow: false", f"shadow: {str(shadow).lower()}"))
+    config = _write_house(tmp_path, shadow=shadow)
     state = tmp_path / "state.json"
     sink = MemorySink()
 
@@ -274,7 +283,7 @@ def test_pending_input_replays_link_before_sensor_state(tmp_path, monkeypatch):
                 stepped.set()
                 return result
 
-        runtime = Runtime(HOUSE, tmp_path / "state.json", brain_factory=RecordingBrain,
+        runtime = Runtime(_write_house(tmp_path, shadow=False), tmp_path / "state.json", brain_factory=RecordingBrain,
                           link_factory=Link)
         runtime.phone("phone", True)
         runtime.submit(SensorLinkEvent("bar_epp", True, None))
@@ -302,7 +311,7 @@ def test_shadow_guard_refuses_live_config_before_start(tmp_path, monkeypatch, gu
         monkeypatch.setenv("DLS2_SHADOW_ONLY", guard)
     state = tmp_path / "state.json"
     link_factory, brain_factory = Mock(), Mock()
-    runtime = Runtime(HOUSE, state, link_factory=link_factory, brain_factory=brain_factory)
+    runtime = Runtime(_write_house(tmp_path, shadow=False), state, link_factory=link_factory, brain_factory=brain_factory)
     with pytest.raises(ShadowRequiredError) as thread_error:
         runtime.start_thread()
     with pytest.raises(ShadowRequiredError) as loop_error:
@@ -321,7 +330,7 @@ def test_tick_waits_at_least_ten_milliseconds(tmp_path):
             return datetime(2026, 12, 2, 12, 0, 0, 999_999, tzinfo=UTC)
 
     async def run():
-        runtime = Runtime(HOUSE, tmp_path / "state.json", clock=NearTickClock())
+        runtime = Runtime(_write_house(tmp_path, shadow=False), tmp_path / "state.json", clock=NearTickClock())
         runtime._queue = asyncio.Queue()
         loop = asyncio.get_running_loop()
         start = loop.time()
@@ -349,9 +358,25 @@ def test_invalid_config_stays_idle_and_alerts(tmp_path):
     asyncio.run(run())
 
 
+def test_shipped_template_location_placeholder_alerts_and_stays_idle(tmp_path):
+    async def run():
+        sink = MemorySink()
+        runtime = Runtime(HOUSE, tmp_path / "state.json", sinks=sink)
+        task = asyncio.create_task(runtime.run())
+        try:
+            await asyncio.sleep(0)
+            assert runtime.config is None and runtime.link is None
+            assert any("ConfigError" in a and "location" in a for a in runtime.alerts), runtime.alerts
+            assert not runtime.health()["stale"]
+        finally:
+            await runtime.stop()
+            await asyncio.wait_for(task, 2)
+
+    asyncio.run(run())
+
+
 def test_real_shadow_brain_drains_would_commands_without_sending(tmp_path):
-    config = tmp_path / "shadow.yaml"
-    config.write_text(HOUSE.read_text().replace("shadow: false", "shadow: true"))
+    config = _write_house(tmp_path, shadow=True, name="shadow.yaml")
 
     class MiddayClock(Clock):
         @staticmethod
@@ -427,7 +452,7 @@ def test_ten_failed_steps_close_the_link_and_wait_thirty_seconds_before_rebuild(
             await release.wait()
             raise TimeoutError
 
-        runtime = Runtime(HOUSE, tmp_path / "state.json", brain_factory=FailingBrain, link_factory=make_link)
+        runtime = Runtime(_write_house(tmp_path, shadow=False), tmp_path / "state.json", brain_factory=FailingBrain, link_factory=make_link)
         monkeypatch.setattr(runtime, "_sleep_until_step", yield_step)
         monkeypatch.setattr(asyncio, "wait_for", control_cooldown)
         task = asyncio.create_task(runtime.run())
@@ -449,7 +474,7 @@ def test_ten_failed_steps_close_the_link_and_wait_thirty_seconds_before_rebuild(
 def test_wire_feedback_rate_logs_every_minute_and_resets(tmp_path, monkeypatch):
     async def run():
         sink = MemorySink()
-        runtime = Runtime(HOUSE, tmp_path / "state.json", sinks=sink)
+        runtime = Runtime(_write_house(tmp_path, shadow=False), tmp_path / "state.json", sinks=sink)
         runtime.config = SimpleNamespace(watched_light_ids=[10], shadow=True)
         link = runtime._make_link()
         link._reader = asyncio.StreamReader()

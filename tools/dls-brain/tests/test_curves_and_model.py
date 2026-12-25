@@ -7,18 +7,22 @@ import math
 
 import pytest
 
-from dls.config import ConfigError, load_config_dict
+from dls.config import ConfigError, load_config, load_config_dict
 from dls.curve import (
     HOME_TZ,
     CurveError,
+    LocationConfig,
     evaluate_curve,
     resolve_curve_anchors,
+    resolve_time_expr,
+    sun_elevation,
     sun_times_for_date,
     validate_curve_year,
 )
-from dls.daylight import DaylightTracker, own_light_lux
+from dls.daylight import DaylightTracker, own_light_lux, sun_elevation_factor
 from dls.model import desired, desired_cct
 from dls.sender import drift_step, next_drift_level, stepped_fade_next_target
+from tests.conftest import CONFIG_PATH, TEST_LOCATION
 
 
 def test_house_config_loads_cleanly(house_config) -> None:
@@ -45,7 +49,7 @@ def test_invalid_room_refused_others_run(house_config) -> None:
         "sensors": ["bar_epp"],
         "lights": [{"id": 999, "name": "Test Light"}],
     }
-    cfg = load_config_dict(raw)
+    cfg = load_config_dict(raw, location=TEST_LOCATION)
     assert "bad_room" in cfg.room_errors
     assert "bad_room" not in cfg.rooms
     assert len(cfg.rooms) == 5
@@ -56,15 +60,76 @@ def test_unknown_top_key_rejected() -> None:
         load_config_dict({"unknown_top": 1})
 
 
+def test_missing_or_placeholder_location_rejected() -> None:
+    import yaml
+
+    # Shipped template has placeholders -> fails loudly with ConfigError.
+    with pytest.raises(ConfigError, match="location"):
+        load_config(CONFIG_PATH)
+
+    raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
+    raw.pop("location", None)
+    with pytest.raises(ConfigError, match="location is required"):
+        load_config_dict(raw)
+
+    raw["location"] = {"lat": 42.0, "lon": -85.0, "tz": "America/New_York"}
+    cfg = load_config_dict(raw)
+    assert cfg.location == TEST_LOCATION
+
+
+@pytest.mark.parametrize(
+    "bad_location",
+    [
+        "not-a-mapping",
+        {"lat": 42.0, "lon": -85.0},
+        {"lat": True, "lon": -85.0, "tz": "America/New_York"},
+        {"lat": 91.0, "lon": -85.0, "tz": "America/New_York"},
+        {"lat": 42.0, "lon": -181.0, "tz": "America/New_York"},
+        {"lat": float("nan"), "lon": -85.0, "tz": "America/New_York"},
+        {"lat": 42.0, "lon": -85.0, "tz": "Mars/Olympus_Mons"},
+        {"lat": 42.0, "lon": -85.0, "tz": ""},
+        {"lat": 42.0, "lon": -85.0, "tz": "America/New_York", "extra": 1},
+    ],
+)
+def test_invalid_location_rejected(bad_location) -> None:
+    import yaml
+
+    raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
+    raw["location"] = bad_location
+    with pytest.raises(ConfigError, match="location"):
+        load_config_dict(raw)
+
+
+def test_curve_functions_require_location() -> None:
+    d = date(2026, 6, 21)
+    dt = datetime(2026, 6, 21, 12, 0, tzinfo=HOME_TZ)
+    with pytest.raises(TypeError):
+        LocationConfig()  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        sun_times_for_date(d)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        sun_elevation(dt)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        resolve_time_expr("sunrise", d, time(6, 45), time(8, 0))  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        resolve_curve_anchors([("00:00", 5)], d, time(6, 45), time(8, 0))  # type: ignore[call-arg]
+    with pytest.raises(CurveError, match="location is required"):
+        validate_curve_year([("00:00", 5)], time(6, 45), time(8, 0))
+    with pytest.raises(CurveError, match="location is required"):
+        evaluate_curve([("00:00", 5)], dt, time(6, 45), time(8, 0))
+    with pytest.raises(TypeError):
+        sun_elevation_factor(dt)  # type: ignore[call-arg]
+
+
 def test_curves_21st_of_every_month_workday_and_weekend(house_config) -> None:
     """Required check: curve resolution on the 21st of every month, workday and weekend."""
     for prof in house_config.profiles.values():
         validate_curve_year(
-            prof.curve, house_config.wake_workday, house_config.wake_weekend, year=2026
+            prof.curve, house_config.wake_workday, house_config.wake_weekend, year=2026, location=TEST_LOCATION
         )
         if prof.cct is not None:
             validate_curve_year(
-                prof.cct, house_config.wake_workday, house_config.wake_weekend, year=2026
+                prof.cct, house_config.wake_workday, house_config.wake_weekend, year=2026, location=TEST_LOCATION
             )
 
 
@@ -72,11 +137,11 @@ def test_june_order_case_sunset_slides_2100(house_config) -> None:
     """In June sunset is after 21:00, so 21:00 anchor slides to follow sunset+60 in list order."""
     living = house_config.profiles["living"]
     d = date(2026, 6, 21)
-    _, ss = sun_times_for_date(d)
+    _, ss = sun_times_for_date(d, location=TEST_LOCATION)
     assert ss > datetime(2026, 6, 21, 21, 0, tzinfo=HOME_TZ)
 
     resolved = resolve_curve_anchors(
-        living.curve, d, house_config.wake_workday, house_config.wake_weekend
+        living.curve, d, house_config.wake_workday, house_config.wake_weekend, location=TEST_LOCATION
     )
     by_expr = {a.expr: a for a in resolved}
     assert by_expr["sunset+60"].time > datetime(2026, 6, 21, 22, 0, tzinfo=HOME_TZ)
@@ -87,7 +152,7 @@ def test_june_order_case_sunset_slides_2100(house_config) -> None:
     # Also test lamps CCT where 21:00 follows sunset directly
     lamps = house_config.profiles["lamps"]
     cct_res = resolve_curve_anchors(
-        lamps.cct, d, house_config.wake_workday, house_config.wake_weekend
+        lamps.cct, d, house_config.wake_workday, house_config.wake_weekend, location=TEST_LOCATION
     )
     cct_by_expr = {a.expr: a for a in cct_res}
     assert cct_by_expr["21:00"].time == cct_by_expr["sunset"].time + timedelta(minutes=1)
@@ -96,7 +161,7 @@ def test_june_order_case_sunset_slides_2100(house_config) -> None:
 def test_curve_validator_rejects_slide_over_3_hours() -> None:
     bad_curve = [["00:00", 5], ["20:00", 50], ["16:00", 20]]
     with pytest.raises(CurveError):
-        validate_curve_year(bad_curve, time(6, 45), time(8, 0))
+        validate_curve_year(bad_curve, time(6, 45), time(8, 0), location=TEST_LOCATION)
 
 
 def test_curve_wrap_rule_explicit_vs_hold(house_config) -> None:
@@ -106,18 +171,18 @@ def test_curve_wrap_rule_explicit_vs_hold(house_config) -> None:
     # Living starts with 00:00 -> interpolates 23:30 (20) -> 24:00 (5)
     t_2345 = datetime(2026, 12, 2, 23, 45, tzinfo=HOME_TZ)
     val_living = evaluate_curve(
-        living.curve, t_2345, house_config.wake_workday, house_config.wake_weekend
+        living.curve, t_2345, house_config.wake_workday, house_config.wake_weekend, location=TEST_LOCATION
     )
     assert pytest.approx(val_living, abs=0.01) == 12.5
 
     # Lamps starts with sunset-60 (not 00:00) -> holds 35 after 23:30 and before sunset-60
     val_lamps_late = evaluate_curve(
-        lamps.curve, t_2345, house_config.wake_workday, house_config.wake_weekend
+        lamps.curve, t_2345, house_config.wake_workday, house_config.wake_weekend, location=TEST_LOCATION
     )
     assert val_lamps_late == 35.0
     t_early = datetime(2026, 12, 2, 10, 0, tzinfo=HOME_TZ)
     val_lamps_early = evaluate_curve(
-        lamps.curve, t_early, house_config.wake_workday, house_config.wake_weekend
+        lamps.curve, t_early, house_config.wake_workday, house_config.wake_weekend, location=TEST_LOCATION
     )
     assert val_lamps_early == 35.0
 
@@ -128,10 +193,10 @@ def test_utility_step_interpolation(house_config) -> None:
     t_0630 = datetime(2026, 12, 2, 6, 30, tzinfo=HOME_TZ)
     t_2059 = datetime(2026, 12, 2, 20, 59, tzinfo=HOME_TZ)
     t_2100 = datetime(2026, 12, 2, 21, 0, tzinfo=HOME_TZ)
-    assert evaluate_curve(util.curve, t_0629, time(6, 45), time(8, 0), interp=util.interp) == 20.0
-    assert evaluate_curve(util.curve, t_0630, time(6, 45), time(8, 0), interp=util.interp) == 80.0
-    assert evaluate_curve(util.curve, t_2059, time(6, 45), time(8, 0), interp=util.interp) == 80.0
-    assert evaluate_curve(util.curve, t_2100, time(6, 45), time(8, 0), interp=util.interp) == 20.0
+    assert evaluate_curve(util.curve, t_0629, time(6, 45), time(8, 0), interp=util.interp, location=TEST_LOCATION) == 20.0
+    assert evaluate_curve(util.curve, t_0630, time(6, 45), time(8, 0), interp=util.interp, location=TEST_LOCATION) == 80.0
+    assert evaluate_curve(util.curve, t_2059, time(6, 45), time(8, 0), interp=util.interp, location=TEST_LOCATION) == 80.0
+    assert evaluate_curve(util.curve, t_2100, time(6, 45), time(8, 0), interp=util.interp, location=TEST_LOCATION) == 20.0
 
 
 def test_cct_mired_interpolation_and_clamp(house_config) -> None:

@@ -15,7 +15,6 @@ import yaml
 
 from dls.curve import (
     CurveError,
-    DEFAULT_LOCATION,
     LocationConfig,
     parse_hhmm,
     parse_time_expr,
@@ -38,6 +37,7 @@ _DAY_NAMES = {
 
 _TOP_KEYS = {
     "shadow",
+    "location",
     "wake",
     "home_if_occupied",
     "profiles",
@@ -49,6 +49,7 @@ _TOP_KEYS = {
     "vacation_jitter",
     "phone_alarm",
 }
+_LOCATION_KEYS = {"lat", "lon", "tz"}
 
 _PROFILE_KEYS = {
     "hand",
@@ -358,9 +359,9 @@ class HouseConfig:
     rooms: dict[str, RoomConfig]
     scenes: dict[str, dict[str, SceneConfig]]
     sensors: dict[str, SensorConfig]
+    location: LocationConfig
     room_errors: dict[str, str] = field(default_factory=dict)
     alerts: list[str] = field(default_factory=list)
-    location: LocationConfig = DEFAULT_LOCATION
     shadow: bool = False
     outdoor_estimate: OutdoorEstimateConfig | None = None
     curtains: dict[str, CurtainConfig] = field(default_factory=dict)
@@ -801,9 +802,22 @@ def _reject_nonzero_off_delay(raw: Any, label: str) -> None:
             raise ConfigError(f"{label}: {key} above 0 is not supported")
 
 
+def _parse_location(raw: Any) -> LocationConfig:
+    if not isinstance(raw, dict):
+        raise ConfigError("location must be a mapping with lat, lon, and tz")
+    _check_keys(raw, _LOCATION_KEYS, "location")
+    missing = sorted(_LOCATION_KEYS - set(raw))
+    if missing:
+        raise ConfigError(f"location: missing required key(s) {missing}")
+    try:
+        return LocationConfig(lat=raw["lat"], lon=raw["lon"], tz_name=raw["tz"])
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
 def load_config_dict(
     data: dict[str, Any],
-    location: LocationConfig = DEFAULT_LOCATION,
+    location: LocationConfig | None = None,
 ) -> HouseConfig:
     """Validate and load configuration from a parsed YAML dictionary."""
     if not isinstance(data, dict):
@@ -822,6 +836,15 @@ def load_config_dict(
         _reject_removed(praw, _REMOVED_BLOCKS, f"profile {pid}")
         _reject_nonzero_off_delay(praw, f"profile {pid}")
     _check_keys(data, _TOP_KEYS, "root")
+    if location is not None:
+        if not isinstance(location, LocationConfig):
+            raise ConfigError(f"location must be a LocationConfig, got {type(location).__name__}")
+        resolved_location = location
+    elif "location" in data and data["location"] is not None:
+        resolved_location = _parse_location(data["location"])
+    else:
+        raise ConfigError("location is required: set top-level 'location: { lat, lon, tz }' in house config")
+    location = resolved_location
     if data.get("curtains") is not None and not isinstance(data["curtains"], dict):
         raise ConfigError("curtains must be a mapping")
     for cname, craw in (data.get("curtains") or {}).items():
@@ -988,7 +1011,7 @@ def load_config_dict(
 
 def load_config(
     path: str | Path,
-    location: LocationConfig = DEFAULT_LOCATION,
+    location: LocationConfig | None = None,
 ) -> HouseConfig:
     """Load and validate house configuration from a YAML file."""
     p = Path(path)

@@ -663,11 +663,15 @@ class _FreshHandler(BaseHTTPRequestHandler):
             self._json(400, {"ok": False, "error": str(exc)})
             return
         from dls.brain import PhoneAlarmEvent
-        from dls.curve import DEFAULT_LOCATION
 
+        config = getattr(_dls2, "config", None)
+        tz = config.location.tz if config is not None else None
+        if tz is None:
+            self._json(503, {"ok": False, "error": "DLS 2 config is not loaded"})
+            return
         alarm_at = _utc_from_ms(next_ms) if next_ms is not None else None
         dls2_submit(PhoneAlarmEvent(alarm_at, package, _utc_from_ms(sent_ms)))
-        local = alarm_at.astimezone(DEFAULT_LOCATION.tz).isoformat() if alarm_at is not None else None
+        local = alarm_at.astimezone(tz).isoformat() if alarm_at is not None else None
         with _alarm_lock:
             newest = _last_alarm_sent is None or sent_ms >= _last_alarm_sent
             changed = newest and (next_ms, package) != _last_alarm

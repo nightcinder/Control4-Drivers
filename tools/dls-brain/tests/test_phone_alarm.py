@@ -19,7 +19,7 @@ from dls.config import load_config_dict
 from dls.curve import HOME_TZ
 from dls.state import LightReport, PersistedState
 from dls.wake import apply_alarm_report, latch_fired_alarm, wake_time
-from tests.conftest import CONFIG_PATH, sensor_baseline
+from tests.conftest import CONFIG_PATH, TEST_LOCATION, sensor_baseline
 
 BED = "upstairs"
 LIGHT = 337
@@ -44,7 +44,7 @@ def raw_house() -> dict:
 @pytest.fixture(scope="module")
 def house_config():
     """The shipped file as it is: upstairs follows the phone alarm."""
-    return load_config_dict(raw_house())
+    return load_config_dict(raw_house(), location=TEST_LOCATION)
 
 
 def assumed_house():
@@ -53,7 +53,7 @@ def assumed_house():
     room = raw["rooms"][BED]
     room["source"] = "assumed"
     del room["sensors"], room["daylight"]
-    return load_config_dict(raw)
+    return load_config_dict(raw, location=TEST_LOCATION)
 
 
 class Rig:
@@ -159,7 +159,7 @@ def test_a_bad_phone_alarm_block_is_refused(change):
         else:
             raw["phone_alarm"][key] = value
     with pytest.raises(ValueError):
-        load_config_dict(raw)
+        load_config_dict(raw, location=TEST_LOCATION)
 
 
 @pytest.mark.parametrize("mutate", [
@@ -172,7 +172,7 @@ def test_a_bad_phone_alarm_block_is_refused(change):
 def test_a_bad_follow_refuses_the_room(mutate):
     raw = raw_house()
     mutate(raw)
-    config = load_config_dict(raw)
+    config = load_config_dict(raw, location=TEST_LOCATION)
     assert BED not in config.rooms and BED in config.room_errors
 
 
@@ -243,7 +243,7 @@ def test_no_alarm_set_means_no_wake(house_config):
 def test_a_room_without_follow_ignores_the_alarm():
     raw = raw_house()
     del raw["rooms"][BED]["wake"]["follow"]
-    config = load_config_dict(raw)
+    config = load_config_dict(raw, location=TEST_LOCATION)
     state = _reported(config, at(MONDAY, 5), at(MONDAY, 0))
     assert _wake(config, state, MONDAY).source == "schedule"
 
@@ -636,7 +636,7 @@ def test_a_keypad_off_at_bedtime_does_not_block_the_ramp(follow):
     raw = raw_house()
     if not follow:
         del raw["rooms"][BED]["wake"]["follow"]
-    rig = asleep(load_config_dict(raw), MONDAY)
+    rig = asleep(load_config_dict(raw, location=TEST_LOCATION), MONDAY)
     if follow:
         rig.alarm(at(MONDAY, 6, 45))
     since = rig.t

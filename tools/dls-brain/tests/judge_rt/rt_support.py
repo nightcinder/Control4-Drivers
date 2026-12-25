@@ -97,6 +97,7 @@ def write_config(tmp_path: Path, *, shadow: bool = False,
                  mutate: Callable[[dict], None] | None = None, name: str = "house.yaml") -> Path:
     raw = yaml.safe_load(HOUSE_YAML.read_text(encoding="utf-8"))
     raw["shadow"] = shadow
+    raw["location"] = {"lat": 42.0, "lon": -85.0, "tz": "America/New_York"}
     if mutate is not None:
         mutate(raw)
     p = tmp_path / name

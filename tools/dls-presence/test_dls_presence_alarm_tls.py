@@ -21,6 +21,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -91,6 +92,7 @@ class Base(unittest.TestCase):
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
         module._dls2 = Mock(adapter=None)
+        module._dls2.config.location.tz = ZoneInfo("America/New_York")
         module._dls2.wake_alarm_status.return_value = None
         module._dls2.health.return_value = {}
         patcher = patch("builtins.print")

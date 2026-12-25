@@ -100,9 +100,17 @@ def test_j36_whole_house_switch_runs_every_enabled_room(tmp_path, monkeypatch, s
 
 
 def test_j39_shipped_house_yaml_runs_one_live_step(tmp_path, monkeypatch):
+    # Shipped template must refuse direct load until private location values are filled in.
+    with pytest.raises(ConfigError, match="location"):
+        load_config(SHIPPED)
+    raw = yaml.safe_load(SHIPPED.read_text(encoding="utf-8"))
+    raw["location"] = {"lat": H.LOCATION.lat, "lon": H.LOCATION.lon, "tz": H.LOCATION.tz_name}
+    private_copy = tmp_path / "private-house.yaml"
+    private_copy.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+
     async def scenario():
-        # Runtime must read the actual file. No house fixture or loader override is used here.
-        script = RuntimeScript(tmp_path, monkeypatch, config_path=SHIPPED, initial_weather=False, at=H.clock(18))
+        # Runtime must read the file directly through load_config with its YAML location block.
+        script = RuntimeScript(tmp_path, monkeypatch, config_path=private_copy, initial_weather=False, at=H.clock(18))
         peer = script.peer()
         script.runtime.prepare()
         assert script.runtime.config is not None, script.runtime.alerts
@@ -118,7 +126,7 @@ def test_j39_shipped_house_yaml_runs_one_live_step(tmp_path, monkeypatch):
                 ("493", "CLOSE"), ("499", "CLOSE"),
             }, peer.lines
 
-    cfg = load_config(SHIPPED)
+    cfg = load_config(private_copy)
     assert not cfg.shadow and not cfg.alerts and not cfg.room_errors
     asyncio.run(asyncio.wait_for(scenario(), 15))
 
@@ -148,6 +156,8 @@ def test_j39_shipped_house_yaml_contains_go_live_values():
     assert raw["vacation_jitter"] == "15m"
     assert raw["outdoor_estimate"] == {"dark": 5000, "bright": 17000}
     assert all(sensor["host"].startswith("<") and sensor["host"].endswith(">") for sensor in raw["sensors"].values())
+    assert all(isinstance(raw["location"][k], str) and raw["location"][k].startswith("<") and raw["location"][k].endswith(">")
+               for k in ("lat", "lon", "tz"))
     assert raw["profiles"]["bedroom"].get("daylight") is True
     curtain_schedule = {"open_at": "sunrise+5", "close_at": "sunset+10", "glare_threshold": 0.35, "glare_position": 25}
     assert raw["curtains"] == {

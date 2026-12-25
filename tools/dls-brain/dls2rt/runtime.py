@@ -14,7 +14,7 @@ from dls.brain import (
     Brain, OutdoorEstimateEvent, PhoneAlarmEvent, PhoneEvent, RobotEvent, SensorEvent, SensorLinkEvent,
     SensorLostEvent, SensorUnknownEvent,
 )
-from dls.config import load_config
+from dls.config import ConfigError, load_config
 
 from .adapter import FP300Source, RobotAdapter, SensorAdapter, sensor_hosts_from_env
 from .alerts import KumaPush, Mailrise, push_alerts
@@ -99,7 +99,11 @@ class Runtime:
             config = load_config(self.config_path)
         except Exception as exc:
             self._prepared = True
-            self.set_alert(f"DLS2 config could not load ({type(exc).__name__})", True)
+            if isinstance(exc, ConfigError):
+                LOG.error("DLS2 config could not load: %s", exc)
+                self.set_alert(f"DLS2 config could not load ({type(exc).__name__}): {exc}", True)
+            else:
+                self.set_alert(f"DLS2 config could not load ({type(exc).__name__})", True)
             return
         if not config.shadow and os.environ.get("DLS2_SHADOW_ONLY") != "0":
             # One whole-house switch (spec 7.9): live needs `shadow: false` and `DLS2_SHADOW_ONLY=0` together.

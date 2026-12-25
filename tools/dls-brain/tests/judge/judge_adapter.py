@@ -31,7 +31,8 @@ from dls.brain import (
     SnapEvent,
 )
 from dls.config import ConfigError, HouseConfig, load_config_dict
-from tests.conftest import fixed_wake
+from dls.curve import LocationConfig
+from tests.conftest import TEST_LOCATION, fixed_wake
 
 BRAIN_ROOT = Path(__file__).resolve().parents[2]
 HOUSE_YAML = BRAIN_ROOT / "config" / "house.yaml"
@@ -53,7 +54,7 @@ def _load_fixture(data: dict[str, Any]) -> HouseConfig:
             for light in room["lights"]:
                 if isinstance(light, dict):
                     light.pop("name", None)
-    return load_config_dict(data)
+    return load_config_dict(data, location=TEST_LOCATION)
 
 
 # --------------------------------------------------------------------- config

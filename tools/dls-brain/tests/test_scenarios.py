@@ -12,7 +12,7 @@ from dls.config import load_config_dict
 from dls.curve import HOME_TZ
 from dls.state import load_state
 from sim.world import load_scenario, run_scenario
-from tests.conftest import CONFIG_PATH, SCENARIOS_DIR, assert_spec_invariants, fixed_wake
+from tests.conftest import CONFIG_PATH, SCENARIOS_DIR, TEST_LOCATION, assert_spec_invariants, fixed_wake
 
 
 def _load_scenario(name: str) -> dict:
@@ -103,7 +103,7 @@ def _light_sequence(result, light_id: int, restart: datetime, recovery_until: da
 @pytest.fixture(scope="module")
 def house_config():
     """The December scenarios have no phone report, so upstairs wakes on the fixed schedule here."""
-    return load_config_dict(fixed_wake(yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))))
+    return load_config_dict(fixed_wake(yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))), location=TEST_LOCATION)
 
 @pytest.fixture(scope="module")
 def december_workday(house_config):
@@ -205,14 +205,14 @@ def test_scenario_june_saturday(house_config, tmp_path: Path) -> None:
         house_config,
         "june_saturday",
         [
-            datetime(2026, 6, 20, 20, 5, tzinfo=HOME_TZ),
+            datetime(2026, 6, 20, 20, 21, tzinfo=HOME_TZ),
             datetime(2026, 6, 20, 22, 10, tzinfo=HOME_TZ),
             datetime(2026, 6, 21, 1, 1, tzinfo=HOME_TZ),  # mid-clearing (v6: 01:00-01:03)
         ],
         tmp_path,
         base_1=res,
         ignore_daylight_lights=frozenset({331, 333, 335}),
-        wake_or_hours_recovery_until=datetime(2026, 6, 20, 20, 11, tzinfo=HOME_TZ),
+        wake_or_hours_recovery_until=datetime(2026, 6, 20, 20, 29, tzinfo=HOME_TZ),
         tag="all3",
     )
     _assert_restart_equivalence(
@@ -266,8 +266,8 @@ def test_scenario_night_visit(house_config, tmp_path: Path) -> None:
     ("name", "restart"),
     [
         ("december_workday", datetime(2026, 12, 2, 6, 25, tzinfo=HOME_TZ)),
-        ("june_saturday", datetime(2026, 6, 20, 20, 5, tzinfo=HOME_TZ)),
-        ("parents_home", datetime(2026, 12, 2, 16, 1, tzinfo=HOME_TZ)),
+        ("june_saturday", datetime(2026, 6, 20, 20, 21, tzinfo=HOME_TZ)),
+        ("parents_home", datetime(2026, 12, 2, 16, 11, tzinfo=HOME_TZ)),
     ],
     ids=["wake-ramp", "june-hours-ramp", "december-hours-ramp"],
 )
@@ -321,16 +321,16 @@ def test_scenario_parents_home(house_config, tmp_path: Path) -> None:
     assert min_2305.levels[482] == 0
     assert min_2305.levels[478] > 0
 
-    # Inject 3 restarts: mid-ramp (16:01 hours_start), mid-drift (17:15), mid-clearing (20:10)
+    # Inject 3 restarts: mid-ramp (16:11 hours_start for 42.0,-85.0), mid-drift (17:15), mid-clearing (20:10)
     _assert_restart_equivalence(
         house_config,
         "parents_home",
         [
-            datetime(2026, 12, 2, 16, 1, tzinfo=HOME_TZ),
+            datetime(2026, 12, 2, 16, 11, tzinfo=HOME_TZ),
             datetime(2026, 12, 2, 17, 15, tzinfo=HOME_TZ),
             datetime(2026, 12, 2, 20, 10, tzinfo=HOME_TZ),
         ],
         tmp_path,
         base_1=res,
-        wake_or_hours_recovery_until=datetime(2026, 12, 2, 16, 9, tzinfo=HOME_TZ),
+        wake_or_hours_recovery_until=datetime(2026, 12, 2, 16, 19, tzinfo=HOME_TZ),
     )

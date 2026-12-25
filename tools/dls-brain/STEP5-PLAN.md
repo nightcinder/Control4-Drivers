@@ -11,7 +11,7 @@ link to the actuator, a runtime loop, and a shadow logger. The old DLS feed
 keeps working, unchanged. The phase ends with one shadow week.
 
 Placeholders used below: `<stack-dir>` is the automation-pollers folder on
-liesa, `<ea1>` is the controller address, `<alloy>` is the Alloy push
+`<host>`, `<ea1>` is the controller address, `<alloy>` is the Alloy push
 endpoint, `<kuma-push-url>` is the Uptime Kuma push URL. Real values never go
 in this repo.
 
@@ -323,7 +323,7 @@ recreate outside the stack; hold it if another worker is mid-job on a
 service of that stack):
 
 - `dls-presence` image: `python:3.12-slim` plus a `pip install` at every
-  start becomes the local build `dls-presence:2.0.0`, built on liesa from a
+  start becomes the local build `dls-presence:2.0.0`, built on `<host>` from a
   checkout of this repo at the step-5 commit (`docker build -f
   dls-presence/Dockerfile -t dls-presence:2.0.0 tools`). Keep the
   `diun.enable` label; pin the tag. The code bind mount of `<stack-dir>/
@@ -495,7 +495,7 @@ the dls-presence tests, and records the commit and results in
 ## 11. Open questions for the owner or the spec
 
 - **Q1** Sensor hosts: `DLS2_SENSOR_HOSTS` in 1Password (proposed), or a
-  private copy of `house.yaml` on liesa with real hosts?
+  private copy of `house.yaml` on `<host>` with real hosts?
 - **Q2** Lux entity: spec 10 has no `lux:` sensor key. Proposed rule: the one
   `lx` sensor entity of the device. Write it into the spec.
 - **Q3** Spec 13 step 3 says the YAML replaces `rooms.json` "at this step";

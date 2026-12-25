@@ -5,7 +5,10 @@ import io
 import os
 from pathlib import Path
 import signal
+import shutil
+import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
@@ -61,18 +64,27 @@ class RuntimeCases(unittest.TestCase):
         self.assertIsNone(dp._dls2)
 
     def test_live_config_rejection_exits_before_starting_service(self):
-        with (
-            patch.dict(os.environ, {"DLS2_CONFIG": str(BRAIN_DIR / "config" / "house.yaml")}, clear=True),
-            patch.object(dp, "NOTIFY_TO", ""),
-            patch.object(Runtime, "start_thread") as start_thread,
-            patch.object(dp, "start_freshness") as freshness,
-            patch.object(dp, "start_sensors") as sensors,
-            patch.object(dp, "household_loop") as household,
-            patch.object(sys, "argv", ["dls_presence.py"]),
-            patch("builtins.print") as output,
-        ):
-            with self.assertRaisesRegex(SystemExit, "DLS 2 did not start"):
-                dp.main()
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "house.yaml"
+            cfg.write_text(
+                (BRAIN_DIR / "config" / "house.yaml")
+                .read_text(encoding="utf-8")
+                .replace("lat: <home_lat>, lon: <home_lon>, tz: <home_tz>",
+                         "lat: 42.0, lon: -85.0, tz: America/New_York"),
+                encoding="utf-8",
+            )
+            with (
+                patch.dict(os.environ, {"DLS2_CONFIG": str(cfg)}, clear=True),
+                patch.object(dp, "NOTIFY_TO", ""),
+                patch.object(Runtime, "start_thread") as start_thread,
+                patch.object(dp, "start_freshness") as freshness,
+                patch.object(dp, "start_sensors") as sensors,
+                patch.object(dp, "household_loop") as household,
+                patch.object(sys, "argv", ["dls_presence.py"]),
+                patch("builtins.print") as output,
+            ):
+                with self.assertRaisesRegex(SystemExit, "DLS 2 did not start"):
+                    dp.main()
         start_thread.assert_not_called()
         freshness.assert_not_called()
         sensors.assert_not_called()
@@ -223,3 +235,41 @@ class PackagingCases(unittest.TestCase):
         dockerfile = (directory / "Dockerfile").read_text().splitlines()
         self.assertTrue(dockerfile[0].startswith("# Unused by the live deploy"))
         self.assertIn("FROM python:3.12-slim", dockerfile)
+
+    def test_wrapper_finds_brain_packages_from_install_layout(self):
+        presence_dir = Path(__file__).resolve().parent
+        wrapper = presence_dir / "dls-presence-run"
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "app"
+            app_dir.mkdir()
+            shutil.copy2(presence_dir / "dls_presence.py", app_dir / "dls_presence.py")
+            brain_copy = app_dir / "dls-brain"
+            brain_copy.mkdir()
+            shutil.copytree(BRAIN_DIR / "dls", brain_copy / "dls")
+            shutil.copytree(BRAIN_DIR / "dls2rt", brain_copy / "dls2rt")
+            cfg = Path(tmp) / "house.yaml"
+            cfg.write_text(
+                (BRAIN_DIR / "config" / "house.yaml")
+                .read_text(encoding="utf-8")
+                .replace("lat: <home_lat>, lon: <home_lon>, tz: <home_tz>",
+                         "lat: 42.0, lon: -85.0, tz: America/New_York"),
+                encoding="utf-8",
+            )
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "DLS_PRESENCE_DIR": str(app_dir),
+                "DLS_BRAIN_DIR": str(brain_copy),
+                "DLS_PRESENCE_PYTHON": sys.executable,
+                "PROM_URL": "http://127.0.0.1:9090",
+                "DLS2_CONFIG": str(cfg),
+            }
+            # Expect the live-mode guard failure (past import + config load), never ModuleNotFoundError.
+            res = subprocess.run([str(wrapper)], env=env, capture_output=True, text=True, timeout=15)
+            self.assertNotIn("ModuleNotFoundError", res.stdout + res.stderr)
+            self.assertIn("DLS2_SHADOW_ONLY=0", res.stdout + res.stderr)
+
+            # Missing brain directory fails loudly with an actionable error.
+            bad_env = dict(env, DLS_BRAIN_DIR=str(Path(tmp) / "missing"))
+            bad = subprocess.run([str(wrapper)], env=bad_env, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("missing dls/dls2rt packages", bad.stderr)

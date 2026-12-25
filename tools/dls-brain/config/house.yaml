@@ -2,6 +2,9 @@
 # DLS2_SHADOW_ONLY=0 in the stack environment. Without that variable the runtime refuses to start. The shadow-week
 # deployment differs only in `shadow: true`. There is no per-room owner.
 shadow: false
+# Site location (required). Replace placeholders in the private deployed copy;
+# loading this file directly fails until lat, lon, and tz are real values.
+location: { lat: <home_lat>, lon: <home_lon>, tz: <home_tz> }
 # Vacation Pattern jitter (spec 7.8): the On/Off switch is the actuator's "Vacation Pattern" property (live: Off).
 vacation_jitter: 15m
 wake: { workday: "06:45", weekend: "08:00" }
