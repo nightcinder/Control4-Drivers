@@ -159,6 +159,9 @@ class PublicDataTests(unittest.TestCase):
             '["Appliance ID"] = "3c5ab4' + '123456"',
             '"applianceId": "3c5ab4' + '123456"',
             "mac 305090" + "123456",
+            "Bulb MACs: 3c5ab4" + "123456",
+            'local appId = "3c5ab4' + '123456"',
+            "<default>3c5ab4" + "123456</default>",
         )
         for sample in cases:
             with self.subTest(sample=sample):
@@ -178,6 +181,9 @@ class PublicDataTests(unittest.TestCase):
             "commit 3c5ab4" + "123456",
             "machine image 3c5ab4" + "123456",
             "stamp 202612251155",
+            "macOS image 3c5ab4" + "123456",
+            "GUID 258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+            "appliance id 258eafa5-e914-47da-95ca-c5ab0dc85b11",
             "sha256 " + "3C5AB4" + "123456" + "3C5AB4",
             "fingerprint 3C:5A:B4:12:34:56:78:9A:BC:DE",
         )

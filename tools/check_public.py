@@ -6,7 +6,8 @@ Usage:
 
 Fails on private IPv4 addresses (except the RFC 5737 documentation ranges, loopback and CIDR network
 ranges), personal home paths and credential-looking strings. Also fails on device MAC addresses, except
-placeholders (see _is_placeholder_mac). Agent instruction files (CLAUDE.md,
+placeholders (see _is_placeholder_mac). A lower-case or all-digit MAC without separators only fails where
+the line names a MAC or appliance ID, or where it is a whole <default> value. Agent instruction files (CLAUDE.md,
 AGENTS.md and similar) also fail on private infrastructure hostnames, when a list is configured (see
 C4_PRIVATE_HOSTS below). Binary files are skipped. The exit status is 1 on any finding and 2 on
 scanner/git error.
@@ -45,10 +46,15 @@ MAC_SEPARATED = re.compile(
     r"(?![0-9A-Za-z]|[:-][0-9A-Fa-f]{2}\b)"
 )
 # A MAC without separators. Lower-case 12-digit hex is also how short commit hashes, image ids and row ids
-# look, so it only counts on a line that names a MAC or an appliance ID.
-MAC_BARE_UPPER = re.compile(r"(?<![0-9A-Za-z])(?=[0-9]*[A-F])[0-9A-F]{12}(?![0-9A-Za-z])")
-MAC_BARE_ANY = re.compile(r"(?<![0-9A-Za-z])[0-9A-Fa-f]{12}(?![0-9A-Za-z])")
-MAC_LABEL = re.compile(r"(?<![A-Za-z])mac(?![a-z])|[a-z]M(?:ac|AC)(?![a-z])|(?i:appliance[ _-]?id)|(?<![A-Za-z])M(?:AC|ac)(?![a-z])")
+# look, so it only counts on a line that names a MAC or an appliance ID, or as a whole <default> value (its
+# property name is on another line). The last group of a UUID is never a MAC.
+NOT_UUID_TAIL = r"(?<![0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-)"
+MAC_BARE_UPPER = re.compile(NOT_UUID_TAIL + r"(?<![0-9A-Za-z])(?=[0-9]*[A-F])[0-9A-F]{12}(?![0-9A-Za-z])")
+MAC_BARE_ANY = re.compile(NOT_UUID_TAIL + r"(?<![0-9A-Za-z])[0-9A-Fa-f]{12}(?![0-9A-Za-z])")
+MAC_LABEL = re.compile(
+    r"(?<![A-Za-z])(?:mac|Mac|MAC)s?(?![a-z]|OS)|[a-z]M(?:ac|AC)s?(?![a-z])|(?i:app(?:liance)?[ _-]?id)"
+    r"|<default>\s*[0-9A-Fa-f]{12}\s*</default>"
+)
 ALLOWED_USERS = {"user", "users", "example", "runner", "public"}
 # Agent instruction files must not name private infrastructure hosts.
 AGENT_FILE = re.compile(

@@ -269,6 +269,17 @@ local function loadHood()
   })
 end
 
+t.test("smarthq hood light: blank default Appliance ID asks for one and does not register", function()
+  local ok = sim.load_driver(HOOD_LUA, {
+    xml = HOOD_XML, deviceId = 202,
+    before = function(s) s.bind(202, 1, 100) end,
+  })
+  t.ok(ok, "loaded: " .. tostring(sim.errors[1]))
+  t.eq(sim.Properties["Appliance ID"] or "", "", "Appliance ID default is blank")
+  t.eq(sim._store["Status"], "Set the Appliance ID", "Status asks for the ID")
+  t.ok(sim.last_sent("SH_REGISTER") == nil, "no SH_REGISTER without an ID")
+end)
+
 t.test("hood vars: AddVariable once per name with right type and default", function()
   local sp = hoodSpy()
   local ok = loadHood()
