@@ -731,10 +731,9 @@ someone watching TV. In DLS 2 a stuck trip makes the room `uncertain`:
   for a dark room becoming lit (`vacant` to `people`). The cats are kept out
   by the evidence policy (EPP tracking does not see them) and by ignoring
   night PIR where a sensor is marked so;
-- a sensor that reports clear moves the room to `clearing`, with the off
-  delay chosen as above;
+- a sensor that reports clear makes the room `vacant` at once;
 - after `uncertain_off` (default 60 min) in `uncertain` with no evidence, the
-  room becomes `vacant` directly and fades off; no further off delay runs.
+  room becomes `vacant` directly and fades off.
 - The stuck time (`sensor_night.stuck`, 10 minutes) applies inside the sensor
   night window and 240 minutes outside it, counted from the moment evidence
   stopped being fresh.
@@ -1688,10 +1687,8 @@ brain against its own state. These rules apply to every test below.
   the scripted end condition, except the night glide and vacancy that section
   6 allows. A colour command or a retry counts as a command. The check covers
   overrides adopted during the step, and the night hours. In a sensor room the
-  scripted end is the room becoming vacant after the off delay chosen as
-  section 6 says (night window first, then held on, then normal; an off
-  override is not held), so a brain that fades a held room after 20 minutes
-  instead of 60 is caught.
+  scripted end is the room becoming `vacant`, as soon as it is reported
+  clear.
 - **S5.** Two replays in two separate processes give identical commands,
   priorities and fade times.
 - **S6.** Every scenario is repeated with restarts at random minutes chosen
@@ -1910,7 +1907,7 @@ Rulings on the round-2 judge's ten questions (2026-12-03) are written into the s
 11. **Upstairs has no sensor.** Its lights end at 22:30 with the room's hours, even if someone goes up later. A hand-on after 22:30 stays on until turned off by hand (section 6). A sensor upstairs removes this.
 12. **Guests after midnight get the night level** (about 5% in the Living Room) unless someone presses a scene. The scene is then held and joins the night glide from the time it was pressed.
 13. **A scene-held lamp keeps its colour.** No colour command reaches a held lamp (section 6), so a lamp held from Dinner at 18:30 keeps its 18:30 colour until the room empties or the hours end.
-14. **Night off delay is short.** At night the Living Room fades 3 minutes after the sensors clear. A person who steps into the unsensed kitchen at 23:45 for longer than that comes back to a dark room and a walk-in at the night level, which at night comes after the 60 s gate.
+14. **No off delay.** The Living Room fades off as soon as the sensors clear, so a person who steps into the unsensed kitchen comes back to a dark room. At 23:45 that means a walk-in at the night level, which at night comes after the 60 s gate.
 15. **A minute of darkness at night** (owner decision 5). Walking into a dark room inside the sensor night window, the light comes after 60 s of presence. That is the price of keeping the cats out; a grace restore is not gated.
 16. **Two signals to light a room.** A person who enters so slowly that the PIR does not fire, or stands outside the PIR's view, gets no walk-in until the PIR sees them. How often that happens is not measured; shadow mode logs every presence that came without a PIR.
 17. **FP300 rooms have only PIR as motion evidence.** With `night_pir: ignore` they would have none at night and a still person would go dark after 70 minutes (risk 9). The default is to keep their PIR at night; the cats can then hold such a room lit, and could light it too if the FP300's presence sees them (no tracking to tell them apart). A cat test on the first FP300 decides.
