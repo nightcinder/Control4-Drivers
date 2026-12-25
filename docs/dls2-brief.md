@@ -791,10 +791,11 @@ last one ends at 06:45 and the light reaches 15% at the wake time, not a minute
 before. It is fifteen small steps, not one continuous glide. From `wake` onward,
 while the room's occupancy is `wake`, `desired()` is `wake.level` (15%).
 
-**Superseded for sensor rooms (spec v4.4, 7.3, OR21).** The wake ramp runs
-only while the room is occupied (`people`) and never in a vacant room; it
-holds to `hold_until`; a release fades the light off at once (the early-end fade
-is not in the code yet, night spec 7.3).
+**Superseded for sensor rooms (spec v4.4, 7.3, OR21; amended 2026-12-25).**
+The wake ramp runs only while the room is occupied (`people`) and never in a
+vacant room; it holds to `hold_until`; a release fades the light off at once
+with the normal 60 s vacancy fade (the 5 min early-end fade stays for house
+Away and a removed or moved alarm, night spec 7.3).
 The quiet-end rule below and "occupied by `wake`" for a sensor room no longer
 apply. The assumed-room rule at the end of this section is unchanged.
 
