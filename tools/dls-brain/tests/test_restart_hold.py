@@ -1700,8 +1700,7 @@ def test_an_old_state_file_without_last_on_wake_day_loads_as_plain_hand(house_co
     assert loaded.last_on_wake_day == {}
     house.brain.state.last_on_wake_day.clear()
     _gap_with_off(house, how)
-    hold = house.brain.state.overrides[BED]
-    assert hold.is_off and hold.kind == "hand"
+    _assert_not_wake_hand(house, how)
     _set_alarm(house, 8, 0)
     house.run(_at(3, 7, 55))
     assert house.levels[BED] >= 13 and BED not in house.brain.state.overrides
@@ -3358,3 +3357,30 @@ def test_ramp_started_before_crash_without_on_report_lets_wake_run(house_config)
     _restart(house, occupancy=True)
     house.run(_at(3, 6, 40))
     assert house.levels[BED] > 0 and BED not in house.brain.state.overrides
+
+
+@pytest.mark.parametrize("commanded", [True, False], ids=["after_a_command", "keypad_only"])
+def test_a_scene_lit_light_switched_off_while_down_stays_off(house_config, commanded):
+    house = _evening_in_bed(house_config)
+    house.hand(BED, 50)
+    house.brain.state.overrides[BED] = replace(house.brain.state.overrides[BED], kind="scene")
+    if not commanded:
+        del house.brain.state.last_level_cmds[BED]
+    house.levels[BED] = 0
+    _restart(house, occupancy=True)
+    assert house.brain.state.overrides[BED].kind == "hand" and house.brain.state.overrides[BED].is_off
+    house.wait(seconds=40)
+    _pir_rise(house)
+    assert house.levels[BED] == 0
+
+
+def test_a_link_drop_right_after_the_restart_keeps_the_same_hold(house_config):
+    house = _evening_in_bed(house_config)
+    house.levels[BED] = 0
+    _restart(house, occupancy=True)
+    first = house.brain.state.overrides[BED]
+    house.step(LinkDownEvent())
+    house.wait(seconds=5)
+    house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    house.wait(seconds=40)
+    assert house.brain.state.overrides[BED] == first and house.levels[BED] == 0

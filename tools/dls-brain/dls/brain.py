@@ -1006,8 +1006,8 @@ class Brain:
         room records nothing and marks the light judged off."""
         if self.config.shadow or not self.volatile.pending_reconcile:
             return
-        holding = self.occupancy.core.holding(room.id)
-        hand_full = self.config.profiles[room.profile].hand == "full"
+        if not self.occupancy.core.holding(room.id) or self.config.profiles[room.profile].hand != "full":
+            return  # an empty room, or a `hand: level` one: the reconcile judges the read after the start
         rs = self.state.rooms[room.id]
         today = self._local_now(now).date().isoformat()
         for lt in room.lights:
@@ -1017,29 +1017,28 @@ class Brain:
             report = self.volatile.latest_reports.get(lid)
             if report is None or reported_target(report) != 0:
                 continue
-            if holding and hand_full:
-                if resolve_holds_after_gap(report, now, self.config, self.state, self.volatile):
-                    self.volatile.pending_reconcile.discard(lid)
-                    self.volatile.judged_off.add(lid)
-                    self._clear_pre_wake_restart_off(room, lt, rs, today, now)
-                    continue
+            if not resolve_holds_after_gap(report, now, self.config, self.state, self.volatile):
+                # Still to judge: a light with no hold, or with a scene hold above 0 (the room start would drop
+                # it). A command newer than the hold that explains the 0 means no hand.
                 ov = self.state.overrides.get(lid)
                 last = self.state.last_level_cmds.get(lid)
-                if ov is None and last is not None and not matches_target(report, last.target):
-                    if not (
-                        lid in self.volatile.judged_off
-                        and self.volatile.pending_lifx_second.get(lid) is None
-                    ):
-                        apply_hand_change(
-                            lt, 0, now, self.config, self.state, self.volatile,
-                            reconciled=True, from_gap=True,
-                        )
-                    self.volatile.pending_reconcile.discard(lid)
-                    self.volatile.judged_off.add(lid)
-                    self._clear_pre_wake_restart_off(room, lt, rs, today, now)
-            else:
-                self.volatile.pending_reconcile.discard(lid)
-                self.volatile.judged_off.add(lid)
+                explained = last is not None and (
+                    matches_target(report, last.target) or within_periodic_fade(report, self.state)
+                )
+                if ov is None:
+                    if last is None or explained:
+                        continue
+                elif ov.kind != "scene" or ov.is_off or (explained and last.sent_time > ov.set_time):
+                    continue
+                if ov is not None or not (
+                    lid in self.volatile.judged_off and self.volatile.pending_lifx_second.get(lid) is None
+                ):
+                    apply_hand_change(
+                        lt, 0, now, self.config, self.state, self.volatile, reconciled=True, from_gap=True,
+                    )
+            self.volatile.pending_reconcile.discard(lid)
+            self.volatile.judged_off.add(lid)
+            self._clear_pre_wake_restart_off(room, lt, rs, today, now)
 
     def _clear_pre_wake_restart_off(
         self, room: RoomConfig, light: LightConfig, rs: RoomPersistedState, today: str, now: datetime,

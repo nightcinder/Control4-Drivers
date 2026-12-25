@@ -1310,11 +1310,12 @@ level or off.
 - A sensor room that a restart judges `vacant` records nothing when the
   sensors report the room empty (marking a read `0` judged off so a later
   periodic `SNAP` does not invent a switch-off), except a saved switch-off made
-  during the running wake. When the room's lights are all read `0` and the
-  sensors report presence or cannot say (not answered yet, down or unknown), a
-  readable `0` against a saved on override or a last command above `0` (not
-  explained by a newer command of ours) is judged before the room start settles
-  its holds: it becomes a hand-off hold at that first read, kept until an up
+  during the running wake. When no light of the room is read on and the sensors
+  report presence or cannot say (not answered yet, down or unknown), a readable
+  `0` against a saved on override (a scene override included) or a last command
+  above `0` (not explained by a newer command of ours) is judged before the room
+  start settles its holds: in a `hand: full` room it becomes a hand-off hold at
+  that first read, kept until an up
   sensor reports empty. A switch-off read after a gap during a wake blocks the
   wake ramp only if the light was last seen on during that same wake; if it was
   last seen on before the ramp start, the switch-off counts as made before it
