@@ -486,6 +486,8 @@ class VolatileState:
     """All non-persisted state from Section 5."""
 
     latest_reports: dict[int, LightReport] = field(default_factory=dict)
+    # Lights whose last judged read was 0 (cleared by any read above 0; never set by a queued/unjudged 0).
+    judged_off: set[int] = field(default_factory=set)
     boot_id: str | None = None
     event_number: int = 0
     cmd_seq: int = 0

@@ -677,6 +677,9 @@ class Brain:
                         self.volatile.latest_reports[ev.report.light_id] = ev.report
                         note_light_on(ev.report, now, self.config, self.state)
                         self._note_seen_off(ev.report, now)
+                        lvl = reported_target(ev.report)
+                        if lvl is not None and lvl > 0:
+                            self.volatile.judged_off.discard(ev.report.light_id)
                 else:
                     handle_light_report(
                         ev.report, now, self.config, self.state, self.volatile,

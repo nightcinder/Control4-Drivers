@@ -1138,6 +1138,14 @@ new glide baseline (section 6).
   A repeat of the light's previous report while it is held (the periodic `SNAP`)
   is not a new hand, whatever level it shows: it does not renew or re-kind the
   hold, so a lost Off or Max command keeps its hold, pending confirm and alert.
+  In a `hand: full` sensor room (any occupancy state, fallback included), a `0`
+  report with no hold and no LIFX change under way that repeats a read already
+  judged `0` is no switch-off (live, periodic, or first read after a reconnect):
+  it creates no hold, and outside `vacant` it does not cancel the pending command
+  so a missed SET retry still goes out. Any read above `0` clears that fact
+  (including a mid-fade `SNAP` ignored by the fade check); an unjudged `0`
+  (queued before reconcile or room start) never sets it. `hand: level` rooms
+  keep their existing rules.
   After a restart or reconnect 9.3 decides. A first report outside it (of a
   light with no report yet) is skipped only when it agrees with the hold's
   on/off and level. Any other report is a
@@ -1207,10 +1215,20 @@ still landing only if the last read was taken before it was 5 s over and showed
 the light between the command's start and target. A room that then starts
 empty follows the rules below.
 
-**A switch-off in a vacant sensor room.** It needs a light that was on: a 0
-that is the first reading of a light, or repeats an earlier 0, holds nothing
-(the 60 s `SNAP` of a lamp a command never reached). A switch-off is held when
-the room cannot say it is empty, or still keeps hand-off holds.
+**A switch-off in a sensor room.** A switch-off needs a light that was on. In
+a `hand: full` sensor room, in any occupancy state (fallback included), a `0`
+with no hold and no LIFX change under way that repeats a read already judged
+`0` holds nothing (the `SNAP` of a lamp a command never reached, including the
+first read after a reconnect). Outside `vacant`, such a repeated `0` does not
+cancel the pending command, so a missed SET retry still goes out; in `vacant`,
+the pending command is cancelled. Any read above `0` clears the judged-off
+state (including a mid-fade `SNAP` ignored by the fade check), and a queued,
+unjudged `0` never sets it. A first ever `0` holds nothing only in a `vacant`
+room; elsewhere it still holds. A switch-off in a `vacant` room is held when
+the room cannot say it is empty, or still keeps hand-off holds. A real
+switch-off is lost only when DLS never read the light on, which looks identical
+to a missed SET. The judged-off state is not saved, so after a restart an
+unjudged `0` does not suppress a later `0`.
 
 **After a restart or reconnect** (the room has saved state):
 

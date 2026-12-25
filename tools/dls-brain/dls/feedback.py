@@ -163,6 +163,30 @@ def _last_on_in_wake(lid: int, now: datetime, config: HouseConfig, state: Persis
     return state.last_on_wake_day.get(lid) == now.astimezone(config.location.tz).date().isoformat()
 
 
+def _is_repeated_off(
+    room: RoomConfig,
+    light_id: int,
+    level: int,
+    ov: OverrideRecord | None,
+    pending: PendingLifxReport | None,
+    config: HouseConfig,
+    volatile: VolatileState,
+) -> bool:
+    """True when a 0 repeats a read DLS already judged off, in a `hand: full` sensor room."""
+    return (
+        level == 0 and ov is None and pending is None
+        and room.source == "sensor" and config.profiles[room.profile].hand == "full"
+        and light_id in volatile.judged_off
+    )
+
+
+def _note_judged_level(lid: int, level: int, volatile: VolatileState) -> None:
+    if level == 0:
+        volatile.judged_off.add(lid)
+    else:
+        volatile.judged_off.discard(lid)
+
+
 def handle_light_report(
     report: LightReport,
     now: datetime,
@@ -182,11 +206,13 @@ def handle_light_report(
     if previous is not None and report.reported_at < previous.reported_at:
         return
     note_light_on(report, now, config, state)
+    level = reported_target(report)
+    if level is not None and level > 0:
+        volatile.judged_off.discard(lid)
     last = state.last_level_cmds.get(lid)
     if periodic and not config.shadow and within_periodic_fade(report, state):
         return
     volatile.latest_reports[lid] = report
-    level = reported_target(report)
     if level is None:
         return
     if light.room_id in volatile.rooms_awaiting_lights and lid not in volatile.lit_in_wait:
@@ -210,6 +236,8 @@ def handle_light_report(
         else:
             volatile.returned_lights.add(lid)
         volatile.pending_reconcile.discard(lid)
+        if level == 0 and not config.shadow:
+            volatile.judged_off.add(lid)
         return
     colour_pending = volatile.pending_colour_confirms.get(lid)
     confirm_report(report, volatile)
@@ -228,6 +256,8 @@ def handle_light_report(
         if last is None or not matches_target(report, last.target):
             cancel_pending(lid, volatile)
             record_override(light, level, "scene", scene[1], config, state)
+        if level == 0 and not config.shadow:
+            volatile.judged_off.add(lid)
         return
 
     if config.shadow:
@@ -256,6 +286,8 @@ def handle_light_report(
         and not returned_from_hold(report, previous, last, state, volatile)
     ):
         volatile.pending_lifx_second.pop(lid, None)
+        if level == 0:
+            volatile.judged_off.add(lid)
         return
 
     # A repeat of the previous report (the 60 s SNAP of a held light) is not a new hand, whatever level it shows, so
@@ -270,6 +302,8 @@ def handle_light_report(
         and (pending is None or pending.target != level)
     ):
         volatile.pending_lifx_second.pop(lid, None)
+        if level == 0 and ov.is_off:
+            volatile.judged_off.add(lid)
         return
 
     # Reports from a parked light do not turn it into a hand override. The
@@ -284,16 +318,22 @@ def handle_light_report(
     if report.is_lifx and colour_changed and previous_level == level and lid not in volatile.pending_lifx_second:
         return
 
-    # A switch-off needs a light that was on. In a vacant sensor room a 0 with no hold and no LIFX change under way,
-    # which is the first reading or repeats a 0, is none: it can be the 60 s SNAP of a lamp our SET never reached.
-    # Our command for it is dropped, as for an off the room discards.
+    # A switch-off needs a light that was on. In a `hand: full` sensor room, in any occupancy state, a 0 with no
+    # hold and no LIFX change under way that repeats a read already judged 0 is no switch-off (it can be a stale
+    # SNAP of a lamp our SET never reached). Outside vacant, do not cancel pending so the missed SET retry still
+    # goes out. A first ever 0 is skipped only while vacant (spec 9.3).
     room = config.rooms[light.room_id]
-    if (
-        level == 0 and ov is None and pending is None and (previous is None or repeat)
+    repeated_off = _is_repeated_off(room, lid, level, ov, pending, config, volatile)
+    first_vacant_off = (
+        level == 0 and ov is None and pending is None and previous is None
         and room.source == "sensor" and state.rooms[room.id].occupancy == "vacant"
-    ):
-        cancel_pending(lid, volatile)
-        volatile.pending_re_on.pop(lid, None)
+    )
+    if repeated_off or first_vacant_off:
+        if state.rooms[room.id].occupancy == "vacant":
+            cancel_pending(lid, volatile)
+            volatile.pending_re_on.pop(lid, None)
+        if room.source == "sensor" and config.profiles[room.profile].hand == "full":
+            volatile.judged_off.add(lid)
         return
 
     if report.is_lifx:
@@ -512,6 +552,7 @@ def apply_hand_change(
     lid = light.id
     cancel_pending(lid, volatile)
     volatile.pending_re_on.pop(lid, None)
+    _note_judged_level(lid, level, volatile)
     room = config.rooms[light.room_id]
     profile = config.profiles[room.profile]
     rs = state.rooms[room.id]
@@ -611,6 +652,10 @@ def queue_snapshot(
         if lid in watched:
             confirm_report(report, volatile)
             cancel_pending(lid, volatile)
+            previous = volatile.latest_reports.get(lid)
+            lvl = reported_target(report)
+            if lvl is not None and lvl > 0 and (previous is None or report.reported_at >= previous.reported_at):
+                volatile.judged_off.discard(lid)
             volatile.latest_reports[lid] = report
             volatile.pending_reconcile.add(lid)
 
@@ -632,9 +677,15 @@ def reconcile_light(
     level = reported_target(report)
     if level is None:
         return False
+    if level > 0:
+        volatile.judged_off.discard(lid)
     # A hand ends the reconcile of this light, also when it leaves no hold behind.
     if resolve_holds_after_gap(report, now, config, state, volatile) or lid in state.overrides:
         volatile.pending_reconcile.discard(lid)
+        if level == 0 and not config.shadow:
+            ov = state.overrides.get(lid)
+            if ov is None or ov.is_off:
+                volatile.judged_off.add(lid)
         return False
     room = config.rooms[light.room_id]
     rs = state.rooms[room.id]
@@ -653,6 +704,8 @@ def reconcile_light(
                 if room.source == "sensor" and rs.occupancy != "vacant" and config.profiles[room.profile].hand == "full":
                     # The startup re-read is neither a walk-in nor a dusk edge.
                     volatile.startup_off_lights.add(lid)
+                if not config.shadow:
+                    volatile.judged_off.add(lid)
                 return False
             if (
                 rs.occupancy != "vacant"
@@ -675,6 +728,8 @@ def reconcile_light(
                 return False
         if level > 0:
             volatile.unadopted_lights.add(lid)
+        elif not config.shadow:
+            volatile.judged_off.add(lid)
         return False
     grace = rs.snapshot
     if matches_target(report, last.target) or (
@@ -682,13 +737,21 @@ def reconcile_light(
         and last.sent_time <= grace.time
     ):
         volatile.pending_reconcile.discard(lid)
+        if level == 0 and not config.shadow:
+            volatile.judged_off.add(lid)
         return False
     if room.source == "sensor" and not occupancy_known and rs.occupancy == "vacant":
         return False
     volatile.pending_reconcile.discard(lid)
     if room.source == "sensor" and rs.occupancy == "vacant":
+        # A 0 skipped only because the room read vacant was not judged against a non-zero last command
+        # (a wake restart can claim the room right after, and the next periodic SNAP still holds it).
         return level > 0
     # A level mid-way through our own running fade is not a hand, as for a periodic SNAP (spec 9.2).
     if not within_periodic_fade(report, state):
+        if _is_repeated_off(
+            room, lid, level, state.overrides.get(lid), volatile.pending_lifx_second.get(lid), config, volatile,
+        ):
+            return False
         apply_hand_change(light, level, now, config, state, volatile, reconciled=True, from_gap=True)
     return False
