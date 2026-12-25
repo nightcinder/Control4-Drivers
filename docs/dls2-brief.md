@@ -1207,6 +1207,11 @@ still landing only if the last read was taken before it was 5 s over and showed
 the light between the command's start and target. A room that then starts
 empty follows the rules below.
 
+**A switch-off in a vacant sensor room.** It needs a light that was on: a 0
+that is the first reading of a light, or repeats an earlier 0, holds nothing
+(the 60 s `SNAP` of a lamp a command never reached). A switch-off is held when
+the room cannot say it is empty, or still keeps hand-off holds.
+
 **After a restart or reconnect** (the room has saved state):
 
 | Light | Then |

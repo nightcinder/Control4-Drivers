@@ -22,7 +22,8 @@ from dls.brain import (
     SensorUnknownEvent,
     SnapEvent,
 )
-from dls.state import OverrideRecord, PersistedState, load_state
+from dls.feedback import adopt_lifx_timeouts, handle_light_report
+from dls.state import LastLevelCommand, LightReport, OverrideRecord, PersistedState, VolatileState, load_state
 from dls.wake import wake_runs
 from tests.conftest import sensor_baseline, sensor_link
 from tests.test_stale_holds import LIVING, House, _at, _off_copies
@@ -2667,3 +2668,182 @@ def test_a_dim_and_switch_off_during_our_own_fade_before_the_room_starts_stays_o
     house.wait(seconds=40)
     _pir_rise(house)
     assert house.levels[BED] == 0 and house.brain.state.overrides[BED].is_off
+
+
+# -- a 0 that repeats a 0 is no switch-off; a kept room keeps every switch-off --------------------------------
+
+BAR, FIRE = "bar_epp", 333
+
+
+class _LifxHouse(House):
+    """Every lamp reports as LIFX."""
+
+    def _report(self, lid: int, lifx: bool = False) -> LightReport:
+        return super()._report(lid, True)
+
+
+def _unreached_walk_in(config, *, lifx: bool = False) -> House:
+    """A walk-in SET never reaches the living room lamps, then its sensor is lost: vacant, in fallback."""
+    house = (_LifxHouse if lifx else House)(config, _at(2, 23, 40))
+    house.deaf = set(LIVING)
+    house.step(SensorEvent(BAR, occupancy=True, pir=True))
+    house.wait(seconds=10)
+    house.step(SensorEvent(BAR, occupancy=False, pir=False))
+    house.wait(seconds=20)
+    house.step(SensorLostEvent(BAR))
+    house.wait(minutes=5)
+    assert house.brain.state.rooms["living_room"].occupancy == "vacant"
+    assert house.brain.occupancy.core.mode("living_room") == "fallback"
+    assert all(house.brain.state.last_level_cmds[lid].target > 0 for lid in LIVING)
+    return house
+
+
+def _no_living_hold(house: House) -> None:
+    assert not set(LIVING) & house.brain.state.overrides.keys()
+    assert "living_room" not in house.brain.volatile.kept_holds
+
+
+@pytest.mark.parametrize("lifx", [False, True], ids=["lutron", "lifx"])
+def test_a_repeated_zero_of_a_lamp_the_walk_in_never_reached_is_no_switch_off(house_config, lifx):
+    house = _unreached_walk_in(house_config, lifx=lifx)
+    _no_living_hold(house)  # the 60 s SNAPs
+    house.step(*[LightReportEvent(house._report(lid)) for lid in LIVING])  # the same repeat as a live report
+    house.wait(seconds=3)
+    _no_living_hold(house)
+    house.deaf = set()
+    house.step(sensor_link(BAR), SensorEvent(BAR, occupancy=True, pir=False))
+    house.step(SensorEvent(BAR, pir=True))
+    house.wait(minutes=2)
+    assert all(house.levels[lid] > 0 for lid in LIVING)
+    _no_living_hold(house)
+
+
+def test_a_repeated_zero_in_a_kept_room_is_no_switch_off(house_config):
+    house = _unreached_walk_in(house_config)
+    house.hand(FIRE, 50)
+    house.hand(FIRE, 0)
+    assert "living_room" in house.brain.volatile.kept_holds
+    house.wait(minutes=3)
+    assert set(LIVING) & house.brain.state.overrides.keys() == {FIRE}
+    assert house.brain.state.overrides[FIRE].is_off
+
+
+@pytest.mark.parametrize("sent", [False, True], ids=["no_command", "sent_on"])
+@pytest.mark.parametrize("lifx", [False, True], ids=["lutron", "lifx"])
+def test_a_first_report_of_zero_is_no_switch_off(house_config, lifx, sent):
+    state = PersistedState()
+    state.rooms["upstairs"] = Brain(house_config).state.rooms["upstairs"]
+    now = _at(2, 23, 40)
+    if sent:
+        state.last_level_cmds[BED] = LastLevelCommand(0, 30, now - timedelta(minutes=1), now, "walk_in")
+    volatile = VolatileState()
+    report = LightReport(BED, 0, 0 if lifx else None, None, None, lifx, now)
+    handle_light_report(report, now, house_config, state, volatile)
+    adopt_lifx_timeouts(now + timedelta(seconds=3), house_config, state, volatile)
+    assert BED not in state.overrides and "upstairs" not in volatile.kept_holds
+
+
+@pytest.mark.parametrize("on_before", [False, True], ids=["zero_before", "on_before"])
+def test_a_zero_after_a_link_gap_is_a_switch_off_only_if_the_light_was_on(house_config, on_before):
+    house = House(house_config, _at(2, 23, 40))
+    house.deaf = {BED}
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    house.wait(seconds=10)
+    house.step(SensorEvent(EPP, occupancy=False, pir=False))
+    house.wait(seconds=20)
+    house.step(SensorLostEvent(EPP))
+    house.wait(minutes=5)
+    assert _room(house).occupancy == "vacant" and BED not in house.brain.state.overrides
+    if on_before:
+        house.hand(BED, 20)
+    house.step(LinkDownEvent())
+    house.now += timedelta(seconds=20)
+    house.levels[BED] = 0
+    house.step(LightReportEvent(house._report(BED)))  # ahead of the SNAP that follows a reconnect
+    house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    house.wait(minutes=2)
+    if on_before:
+        assert house.brain.state.overrides[BED].is_off
+    else:
+        assert BED not in house.brain.state.overrides and "upstairs" not in house.brain.volatile.kept_holds
+
+
+def _sensor_dropped(config) -> House:
+    house = House(config, _at(2, 20, 0))
+    house.step(AutomationEvent(True), SensorEvent(EPP, occupancy=False, pir=False))
+    house.wait(seconds=10)
+    house.step(SensorLostEvent(EPP))
+    house.wait(seconds=30)
+    return house
+
+
+def test_a_lifx_on_and_off_inside_the_confirm_time_is_a_switch_off(house_config):
+    house = _sensor_dropped(house_config)
+    for level in (50, 0):
+        house.now += timedelta(milliseconds=500)
+        house.levels[BED] = level
+        house.step(LightReportEvent(house._report(BED, True)))
+    house.wait(seconds=5)
+    assert house.brain.state.overrides[BED].is_off
+
+
+def test_a_switch_off_seen_only_by_a_periodic_read_is_held(house_config):
+    house = _sensor_dropped(house_config)
+    house.hand(BED, 50)
+    house.levels[BED] = 0
+    house.wait(seconds=70)
+    assert house.brain.state.overrides[BED].is_off
+
+
+def test_a_switch_off_in_a_room_that_says_empty_is_discarded(house_config):
+    house = _empty_bedroom_evening(house_config)
+    house.hand(BED, 50)
+    house.hand(BED, 0)
+    assert BED not in house.brain.state.overrides and "upstairs" not in house.brain.volatile.kept_holds
+
+
+def test_a_kept_room_keeps_a_switch_off_inside_its_off_delay(house_config):
+    profile = replace(house_config.profiles["bedroom"], off_delay=timedelta(minutes=5))
+    house = House(replace(house_config, profiles={**house_config.profiles, "bedroom": profile}), _at(2, 20, 0))
+    house.step(AutomationEvent(True), SensorEvent(EPP, occupancy=False, pir=False))
+    house.wait(seconds=10)
+    house.step(SensorUnknownEvent(EPP, ("occupancy", "pir")))
+    house.wait(seconds=30)
+    house.hand(BED, 50)
+    house.hand(BED, 0)
+    house.step(SensorEvent(EPP, occupancy=False, pir=False))
+    assert not house.brain.occupancy.cannot_say_empty("upstairs")
+    assert "upstairs" in house.brain.volatile.kept_holds
+    house.hand(BED, 50)
+    house.hand(BED, 0)
+    assert house.brain.state.overrides[BED].is_off
+    house.wait(minutes=6)
+    assert BED not in house.brain.state.overrides and "upstairs" not in house.brain.volatile.kept_holds
+
+
+def _two_lamp_bedroom(config):
+    """The Fireplace lamp moved into the bedroom."""
+    living, bedroom = config.rooms["living_room"], config.rooms["upstairs"]
+    fire = replace(config.lights_by_id[FIRE], room_id="upstairs")
+    return replace(config, rooms={
+        **config.rooms,
+        "living_room": replace(living, lights=tuple(lt for lt in living.lights if lt.id != FIRE)),
+        "upstairs": replace(bedroom, lights=(*bedroom.lights, fire)),
+    })
+
+
+@pytest.mark.parametrize("lifx", [False, True], ids=["lutron", "lifx"])
+def test_a_second_lamp_switched_off_in_an_empty_room_kept_for_the_wake_stays_off(house_config, lifx):
+    house = _off_in_a_sensor_wake(_two_lamp_bedroom(house_config))
+    _restart(house, occupancy=False)
+    house.wait(minutes=1)
+    assert "upstairs" in house.brain.volatile.kept_holds
+    assert not house.brain.occupancy.cannot_say_empty("upstairs")
+    house.hand(FIRE, 20, lifx=lifx)
+    house.wait(seconds=3)
+    house.hand(FIRE, 0, lifx=lifx)
+    house.wait(seconds=3)
+    assert house.brain.state.overrides[FIRE].is_off
+    _sleeper_seen(house)
+    house.run(_at(3, 7, 0))
+    assert house.levels[FIRE] == 0 and house.levels[BED] == 0

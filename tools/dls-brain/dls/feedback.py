@@ -283,6 +283,19 @@ def handle_light_report(
     previous_level = reported_target(previous) if previous is not None else None
     if report.is_lifx and colour_changed and previous_level == level and lid not in volatile.pending_lifx_second:
         return
+
+    # A switch-off needs a light that was on. In a vacant sensor room a 0 with no hold and no LIFX change under way,
+    # which is the first reading or repeats a 0, is none: it can be the 60 s SNAP of a lamp our SET never reached.
+    # Our command for it is dropped, as for an off the room discards.
+    room = config.rooms[light.room_id]
+    if (
+        level == 0 and ov is None and pending is None and (previous is None or repeat)
+        and room.source == "sensor" and state.rooms[room.id].occupancy == "vacant"
+    ):
+        cancel_pending(lid, volatile)
+        volatile.pending_re_on.pop(lid, None)
+        return
+
     if report.is_lifx:
         pending = volatile.pending_lifx_second.get(lid)
         prior = pending.previous_target if pending is not None else previous_level
@@ -559,19 +572,20 @@ def apply_hand_change(
                     state.last_level_cmds.pop(lid, None)
             return
 
-    # A hand switch-off in a vacant sensor room is discarded only when the room can say it is empty.
-    # Otherwise keep it (and track the room in `kept_holds` so an empty sensor return ends it cleanly).
+    # A hand switch-off in a vacant sensor room is discarded only when the room can say it is empty and keeps no
+    # holds (a room found empty during its wake is still kept). Otherwise keep it, and track the room in
+    # `kept_holds` so that the empty room ends it cleanly.
     if room.source == "sensor" and rs.occupancy == "vacant" and level == 0:
         cannot_say_empty = (
             True if volatile.cannot_say_empty is None else volatile.cannot_say_empty(room.id)
         )
-        if not cannot_say_empty:
+        if not cannot_say_empty and room.id not in volatile.kept_holds:
             state.overrides.pop(lid, None)
             return
         volatile.kept_holds.setdefault(room.id, None)
 
     kind = "hand"
-    # A recorded switch-off in a sensor room (a vacant room without kept holds returned above) is saved as
+    # A recorded switch-off in a sensor room (a vacant room whose off is discarded returned above) is saved as
     # `wake_hand` when live during a running wake, or after a gap only if DLS last heard the light on in today's wake.
     if room.source == "sensor" and level == 0:
         live = not from_gap and previous_level is not None and previous_level > 0

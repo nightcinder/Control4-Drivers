@@ -41,7 +41,6 @@ from dls.feedback import (
 from dls.model import away_lamp_active, desired, desired_cct
 from dls.occupancy import OccupancyEvent, OccupancyManager, OccupancyTransition, _is_hand_off
 from dls.override import (
-    clear_room_overrides,
     end_fade_window,
     night_glide_target,
     record_override,

@@ -498,10 +498,13 @@ class VolatileState:
     unadopted_lights: set[int] = field(default_factory=set)
     # Lights not yet read in a room a restart judged vacant, with that vacancy's start (night spec 4.3).
     restart_vacant: dict[int, tuple[datetime | None]] = field(default_factory=dict)
-    # Sensor rooms a start or return found dark with presence (spec 4.3), and since when the presence has been gone.
-    # Not saved: every start derives it again from the holds and the live sensors.
+    # Sensor rooms that keep hand-off holds with no lit period to release, and since when the sensors have said
+    # nobody (None while they have not): a start, return from fallback or arrival timeout that kept holds (spec 4.3),
+    # or a switch-off in a vacant room that could not say it was empty. Not saved: a start derives it again from the
+    # holds and the live sensors.
     kept_holds: dict[str, datetime | None] = field(default_factory=dict)
-    # Wired by Brain to OccupancyManager.cannot_say_empty so feedback checks the same predicate as _settle_holds.
+    # Wired by Brain to OccupancyManager.cannot_say_empty: presence held by the sensors, or the room not started.
+    # Unset, feedback keeps the switch-off.
     cannot_say_empty: Callable[[str], bool] | None = None
     returned_lights: set[int] = field(default_factory=set)   # offline lights that just reported a level (7.5)
     startup_off_lights: set[int] = field(default_factory=set)
