@@ -34,6 +34,7 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 | `unifi-outlet` | UniFi Outlet (child relay) | 10 (1.0.7) | `UniFi_Outlet.c4z` | One per outlet, untested |
 | `room-light-helper` | Room Light Helper | 15 (1.4.1) | `room-light-helper.c4z` | One per room, lux-based light control |
 | `litter-robot` | Litter-Robot 4 (LAN bridge) | 11 (1.0.8) | `litter-robot.c4z` | Cat visit counter, untested; uses `tools/litter-bridge` |
+| `dls-actuator` | DLS Actuator | 8 (0.4.2) | `dls-actuator.c4z` | Actuator driver for DLS 2 (`tools/dls-brain`) |
 
 ### Daylight Lighting Scheduler
 
@@ -173,7 +174,7 @@ The driver fires `Cat Visit Detected` when the visit count rises. It fires `Visi
 - `tools/check_public.py`: scans the repo for private data such as IP addresses, home paths and credential-looking strings
 - `tools/c4sim/`: logic-only simulator for driver Lua. Run `smoke`, `commands`, `props` and the test suite. See `docs/c4sim.md`
 - `tools/rooms-json-editor/`: plain-language editor for the scheduler Rooms JSON (single HTML file, works offline), plus `rooms.json`, the saved configuration
-- `tools/dls-presence/`: Home/Away reporter and per-room occupancy feed for the scheduler (Python). It reads a phone's Wi-Fi presence from UniFi Poller metrics in Prometheus and, optionally, Life360. It reads room occupancy from ESPHome sensors and the Roborock bridge. It runs as a systemd service on the home server. The unit file and its wrapper are in the folder. See the docstring at the top of `dls_presence.py` for settings
+- `tools/dls-presence/`: the DLS 2 presence service (Python). Reads a phone's Wi-Fi presence from UniFi Poller metrics in Prometheus and, optionally, Life360, takes the `/arrival` trigger and the robot input, and connects the ESPHome room sensors for DLS 2. It has no DLS 1 path; the deployed copy that feeds the DLS 1 driver is a separate, frozen instance. See the docstring at the top of `dls_presence.py` for settings
 - `tools/protect-arrival/`, `tools/tailwind-arrival/`, `tools/tailwind-cloud/`: arrival triggers for `tools/dls-presence`. They read UniFi Protect and Tailwind garage doors. The cloud probe is dormant
 - `tools/moen-bridge/`: HomeKit-to-TCP bridge for the web view Moen driver (Python, systemd). See its README
 - `tools/c4-bridge/`: Control4 Director REST and websocket bridge over pyControl4 (read-first; writes need `C4_BRIDGE_WRITE=1`). See its docstring

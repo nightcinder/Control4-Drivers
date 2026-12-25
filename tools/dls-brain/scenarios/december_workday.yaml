@@ -1,0 +1,32 @@
+name: december_workday
+date: "2026-12-02"
+start: "00:00"
+duration_hours: 25
+initial_phone_home: true
+initial_sensors:
+  tv_epp: { occupancy: false, pir: false, track: false }
+  bar_epp: { occupancy: false, pir: false, track: false, lux: 0.5 }
+  laundry_ep1: { occupancy: false, pir: false, lux: 1.0 }
+events:
+  # Wake ramp upstairs starts automatically at 06:15 (06:45 - 30m)
+  - { at: "07:30", type: phone, home: false }
+  # House goes Away at 07:35 (5m debounce), cutting wake short with 5m fade
+  - { at: "10:00", type: robot, room_id: laundry, active: true }
+  - { at: "10:20", type: robot, room_id: laundry, active: false }
+  - { at: "17:30", type: phone, home: true }
+  - { at: "17:31", type: sensor, sensor_id: tv_epp, occupancy: true, pir: true, track: true }
+  - { at: "17:31", type: sensor, sensor_id: bar_epp, occupancy: true, pir: true, track: true, lux: 0.5 }
+  - at: "18:30"
+    type: scene
+    room_key: Downstairs
+    scene_name: Dinner
+    lutron_moves: { 331: 60, 333: 60, 335: 60 }
+  - { at: "18:32", type: sensor, sensor_id: tv_epp, occupancy: false, pir: false, track: false }
+  - { at: "18:32", type: sensor, sensor_id: bar_epp, occupancy: false, pir: false, track: false }
+  - { at: "19:00", type: sensor, sensor_id: tv_epp, occupancy: true, pir: true, track: true }
+  - { at: "19:00", type: sensor, sensor_id: bar_epp, occupancy: true, pir: true, track: true }
+  # 22:50 to 23:45: presence with no motion evidence -> uncertain at 23:00
+  - { at: "22:50", type: sensor, sensor_id: tv_epp, occupancy: true, pir: false, track: false }
+  - { at: "22:50", type: sensor, sensor_id: bar_epp, occupancy: true, pir: false, track: false }
+  - { at: "23:45", type: sensor, sensor_id: tv_epp, occupancy: false, pir: false, track: false }
+  - { at: "23:45", type: sensor, sensor_id: bar_epp, occupancy: false, pir: false, track: false }

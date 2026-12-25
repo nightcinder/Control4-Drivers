@@ -50,11 +50,8 @@ class ConnectedSourceFreshness(unittest.TestCase):
         health = patch.object(dp, "_extra_health", {})
         health.start()
         self.addCleanup(health.stop)
-        # The repo watcher is room-keyed: one room holding the one device under test.
-        self.watcher = dp.EsphomeWatcher(
-            {"den": [{"host": HOST, "entity": "occupancy", "pir": "pir"}]},
-            log=lambda *_: None,
-        )
+        self.watcher = dp.EsphomeWatcher(log=lambda *_: None)
+        self.watcher.add_device(HOST)
 
     def test_connected_source_stays_fresh_past_three_poll_intervals(self):
         clock = [START]
