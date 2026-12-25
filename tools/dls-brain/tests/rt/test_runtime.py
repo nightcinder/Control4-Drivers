@@ -11,7 +11,8 @@ import pytest
 import yaml
 
 from dls.brain import (
-    AutomationEvent, Brain, LightReportEvent, PhoneEvent, SceneEvent, SensorEvent, SensorLinkEvent, SnapEvent,
+    ArrivalOutcome, ArrivalTriggerEvent, AutomationEvent, Brain, LightReportEvent, PhoneEvent, SceneEvent,
+    SensorEvent, SensorLinkEvent, SnapEvent,
 )
 from dls.state import LastColourCommand, LastLevelCommand, LightReport
 from dls2rt.introspect import BrainLog
@@ -503,5 +504,210 @@ def test_wire_feedback_rate_logs_every_minute_and_resets(tmp_path, monkeypatch):
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_brain_log_clears_arrival_outcomes_and_emits_once(house_config):
+    rows = []
+    log = BrainLog(house_config, lambda stream, at, line: rows.append((stream, at, line)))
+    at = datetime(2026, 12, 2, 19, tzinfo=UTC)
+    outcome = ArrivalOutcome(at, True, True, "protect-garage", "forced", "house_away", request_id="req-1")
+    brain = Brain(house_config)
+    brain.arrival_outcomes.append(outcome)
+
+    drained1 = log.step(brain, at, sampled=False)
+    drained2 = log.step(brain, at, sampled=False)
+
+    assert drained1 == [outcome]
+    assert drained2 == []
+    assert brain.arrival_outcomes == []
+    arrival_rows = [line for stream, _, line in rows if stream == "occupancy" and "event=arrival" in line]
+    assert len(arrival_rows) == 1
+    assert (
+        arrival_rows[0]
+        == "room=house event=arrival outcome=forced why=house_away reason=protect-garage only_when_away=1"
+    )
+
+
+def test_runtime_drains_arrivals_and_logs_event(tmp_path):
+    config = _write_house(tmp_path, shadow=True, name="arrival.yaml")
+
+    async def run():
+        seen = []
+        done = asyncio.Event()
+        sink = MemorySink()
+
+        def on_arrival(outcome):
+            seen.append(outcome)
+            done.set()
+
+        runtime = Runtime(config, tmp_path / "state.json", sinks=sink, link_factory=Link, on_arrival=on_arrival)
+        task = asyncio.create_task(runtime.run())
+        try:
+            await asyncio.sleep(0)
+            runtime.submit(ArrivalTriggerEvent(only_when_away=False, reason="phone-shortcut", request_id="req-abc"))
+            await asyncio.wait_for(done.wait(), 2)
+            assert len(seen) == 1
+            assert seen[0].request_id == "req-abc"
+            assert seen[0].forced is True
+            assert seen[0].outcome == "forced"
+            assert seen[0].why == "always"
+            arrival_logs = [
+                row["line"] for row in sink.records
+                if row["labels"]["stream"] == "occupancy" and "event=arrival" in row["line"]
+            ]
+            assert arrival_logs == [
+                "room=house event=arrival outcome=forced why=always reason=phone-shortcut only_when_away=0"
+            ]
+        finally:
+            await runtime.stop()
+            await asyncio.wait_for(task, 2)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failing", ["send", "request_snap", "log"])
+def test_runtime_delivers_arrival_outcome_when_work_after_the_brain_step_fails(tmp_path, failing):
+    config = _write_house(tmp_path, shadow=True, name="arrival-after.yaml")
+
+    async def run():
+        seen = []
+        armed = []
+        delivered = asyncio.Event()
+
+        def on_arrival(outcome):
+            seen.append(outcome)
+            delivered.set()
+
+        class ArmingBrain(Brain):
+            def step(self, now, events):
+                commands = super().step(now, events)
+                if any(isinstance(ev, ArrivalTriggerEvent) for ev in events):
+                    armed.append(True)
+                    self.snapshot_requested = failing == "request_snap"
+                return commands
+
+        class FailingLink(Link):
+            def send(self, commands):
+                if failing == "send" and armed:
+                    raise RuntimeError("send failed")
+                super().send(commands)
+
+            def request_snap(self):
+                if failing == "request_snap" and armed:
+                    raise RuntimeError("snapshot request failed")
+                super().request_snap()
+
+        class FailingSink(MemorySink):
+            def emit(self, labels, at, line):
+                if failing == "log" and "event=arrival" in line:
+                    raise RuntimeError("sink failed")
+                super().emit(labels, at, line)
+
+        runtime = Runtime(
+            config, tmp_path / "state.json", sinks=FailingSink(), brain_factory=ArmingBrain,
+            link_factory=FailingLink, on_arrival=on_arrival,
+        )
+        task = asyncio.create_task(runtime.run())
+        try:
+            await asyncio.sleep(0)
+            runtime.submit(ArrivalTriggerEvent(only_when_away=False, reason="phone-shortcut", request_id="req-after"))
+            await asyncio.wait_for(delivered.wait(), 3)
+            assert [outcome.request_id for outcome in seen] == ["req-after"]
+        finally:
+            await runtime.stop()
+            await asyncio.wait_for(task, 2)
+
+    asyncio.run(run())
+
+
+def test_runtime_step_exception_with_arrival_outcome(tmp_path):
+    # Wait until the step that actually carries the ArrivalTriggerEvent, then raise after super().step.
+    config = _write_house(tmp_path, shadow=True, name="arrival-err.yaml")
+
+    async def run():
+        seen = []
+        failed = False
+        second_done = asyncio.Event()
+        brains = []
+        sink = MemorySink()
+
+        class RaiseOnceAfterArrivalBrain(Brain):
+            def step(self, now, events):
+                nonlocal failed
+                cmds = super().step(now, events)
+                if not failed and any(isinstance(ev, ArrivalTriggerEvent) for ev in events):
+                    failed = True
+                    raise RuntimeError("boom after arrival")
+                if failed:
+                    second_done.set()
+                return cmds
+
+        def brain_factory(cfg, *, state_path):
+            brain = RaiseOnceAfterArrivalBrain(cfg, state_path=state_path)
+            brains.append(brain)
+            return brain
+
+        runtime = Runtime(
+            config, tmp_path / "state.json", sinks=sink, brain_factory=brain_factory,
+            link_factory=Link, on_arrival=seen.append,
+        )
+        task = asyncio.create_task(runtime.run())
+        try:
+            await asyncio.sleep(0)
+            runtime.submit(ArrivalTriggerEvent(only_when_away=False, reason="phone-shortcut", request_id="req-err"))
+            await asyncio.wait_for(second_done.wait(), 3)
+            assert brains[0].arrival_outcomes == []
+            assert len(seen) == 1
+            assert seen[0].request_id == "req-err"
+            arrival_logs = [
+                row["line"] for row in sink.records
+                if row["labels"]["stream"] == "occupancy" and "event=arrival" in row["line"]
+            ]
+            assert len(arrival_logs) == 1
+        finally:
+            await runtime.stop()
+            await asyncio.wait_for(task, 2)
+
+    asyncio.run(run())
+
+
+def test_runtime_step_exception_before_arrival_block_emits_no_outcome(tmp_path):
+    config = _write_house(tmp_path, shadow=True, name="arrival-pre-err.yaml")
+
+    async def run():
+        seen = []
+        failed = False
+        second_done = asyncio.Event()
+        sink = MemorySink()
+
+        class RaiseBeforeArrivalBrain(Brain):
+            def step(self, now, events):
+                nonlocal failed
+                if not failed and any(isinstance(ev, ArrivalTriggerEvent) for ev in events):
+                    failed = True
+                    raise RuntimeError("boom before arrival")
+                if failed:
+                    second_done.set()
+                return super().step(now, events)
+
+        runtime = Runtime(
+            config, tmp_path / "state.json", sinks=sink, brain_factory=RaiseBeforeArrivalBrain,
+            link_factory=Link, on_arrival=seen.append,
+        )
+        task = asyncio.create_task(runtime.run())
+        try:
+            await asyncio.sleep(0)
+            runtime.submit(ArrivalTriggerEvent(only_when_away=False, reason="phone-shortcut", request_id="req-pre"))
+            await asyncio.wait_for(second_done.wait(), 3)
+            assert seen == []
+            assert not any(
+                row["labels"]["stream"] == "occupancy" and "event=arrival" in row["line"]
+                for row in sink.records
+            )
+        finally:
+            await runtime.stop()
+            await asyncio.wait_for(task, 2)
 
     asyncio.run(run())

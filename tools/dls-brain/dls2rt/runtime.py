@@ -1,6 +1,7 @@
 """Single-owner brain loop and the thread boundary used by dls-presence."""
 
 import asyncio
+from contextlib import contextmanager
 from datetime import UTC, datetime
 import logging
 import os
@@ -49,13 +50,14 @@ class Runtime:
     """The injected link factory receives watch_ids, on_event and shadow by keyword."""
 
     def __init__(self, config_path, state_path, *, link_factory=None, sinks=(), clock=None,
-                 brain_factory=Brain, sensor_hosts=None, kuma=None, notify=None):
+                 brain_factory=Brain, sensor_hosts=None, kuma=None, notify=None, on_arrival=None):
         self.config_path, self.state_path = config_path, Path(state_path)
         self.link_factory, self.clock, self.brain_factory = link_factory, clock or Clock(), brain_factory
         self.sinks = tuple(sinks) if isinstance(sinks, (list, tuple)) else (sinks,)
         self.sensor_hosts = sensor_hosts
         self.kuma = kuma
         self.mail = Mailrise(notify, monotonic=self.clock.monotonic) if notify else None
+        self._on_arrival = on_arrival
         self.config = self.adapter = self.robot = self.link = None
         self.alerts = set()
         self._source_alerts = set()
@@ -74,7 +76,7 @@ class Runtime:
         self._wake_alarm = None
 
     @classmethod
-    def from_env(cls, notify):
+    def from_env(cls, notify, *, on_arrival=None):
         level = os.environ.get("DLS2_LOG_LEVEL", "INFO").upper()
         logging.basicConfig(level=getattr(logging, level, logging.INFO), stream=sys.stdout)
         for name in REMOVED_ENV:
@@ -87,6 +89,7 @@ class Runtime:
             sensor_hosts=os.environ.get("DLS2_SENSOR_HOSTS", ""),
             kuma=KumaPush(os.environ.get("DLS2_KUMA_PUSH_URL")),
             notify=notify,
+            on_arrival=on_arrival,
         )
 
     def prepare(self):
@@ -164,6 +167,32 @@ class Runtime:
             self._wake_alarm = build(now)  # one reference swap
         except Exception:
             LOG.exception("DLS2 wake alarm status failed")  # a status view never stops the lights
+
+    @contextmanager
+    def _delivering_arrivals(self, brain):
+        """Deliver this step's /arrival outcomes even if the block fails: the brain has already decided."""
+        outcomes = list(getattr(brain, "arrival_outcomes", ()))  # taken now, before BrainLog clears the list
+        try:
+            yield
+        finally:
+            self._drain_arrivals(brain, outcomes)
+
+    def _drain_arrivals(self, brain, outcomes=None):
+        if outcomes is None:
+            pending = getattr(brain, "arrival_outcomes", None)
+            if not pending:
+                return
+            batch = list(pending)
+            pending.clear()
+        else:
+            batch = list(outcomes)
+        if not batch or self._on_arrival is None:
+            return
+        for outcome in batch:
+            try:
+                self._on_arrival(outcome)
+            except Exception:
+                LOG.exception("DLS2 arrival outcome callback failed")  # logging never stops the lights
 
     def _enqueue(self, item):
         if self._loop is not None:
@@ -356,7 +385,8 @@ class Runtime:
                     self._run_alerts.add(STEP_FAILURE_PREFIX + type(exc).__name__)
                     self._failure_at = self.clock.monotonic()
                     failures += 1
-                    logger.step(brain, now, sampled=False)
+                    with self._delivering_arrivals(brain):
+                        logger.step(brain, now, sampled=False)
                     self._publish(brain)
                     if failures >= 10:
                         self._log("runtime", "Rebuilding the brain in 30 s after ten failed steps")
@@ -367,10 +397,11 @@ class Runtime:
                     self._run_alerts.discard("DLS2 runtime crashed")
                     if self._last_step - self._failure_at >= 600:
                         self._run_alerts = {a for a in self._run_alerts if not a.startswith(STEP_FAILURE_PREFIX)}
-                    self.link.send(commands)
-                    if brain.snapshot_requested:
-                        self.link.request_snap()
-                    logger.step(brain, now)
+                    with self._delivering_arrivals(brain):
+                        self.link.send(commands)
+                        if brain.snapshot_requested:
+                            self.link.request_snap()
+                        logger.step(brain, now)
                     self._publish_wake_alarm(brain, now)
                     self._publish(brain)
                 pending = await self._sleep_until_step(brain)

@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from dls.brain import (
+    ArrivalTriggerEvent,
     AutomationEvent,
     Brain,
     LightReportEvent,
@@ -278,3 +279,186 @@ def test_hand_outside_hours_persists_through_hours_start_and_end(house_config) -
     b.step(t_off, [LightReportEvent(_lifx_rep(482, 30, 0, 2700, t_off))])
     b.step(t_off + timedelta(seconds=1), [LightReportEvent(_lifx_rep(482, 0, 0, 2700, t_off + timedelta(seconds=1)))])
     assert 482 not in b.state.overrides
+
+
+def _arrival_brain(house_config, now: datetime, *, phone_home: bool = True, state_path: Path | None = None) -> Brain:
+    b = Brain(house_config, state_path=state_path)
+    b.step(
+        now,
+        [
+            SnapEvent([_lutron_rep(lid, 0, now) for lid in house_config.watched_light_ids]),
+            PhoneEvent("p1", phone_home),
+            PhoneEvent("p2", phone_home),
+            *sensor_baseline("bar_epp"),
+        ],
+    )
+    return b
+
+
+def test_garage_signal_ignored_while_home_and_away_follows_normally(house_config) -> None:
+    t0 = datetime(2026, 12, 2, 19, 0, tzinfo=HOME_TZ)
+    b = _arrival_brain(house_config, t0, phone_home=True)
+    b.step(t0 + timedelta(seconds=1), [ArrivalTriggerEvent(only_when_away=True, reason="protect-garage")])
+    assert b.state.house.home is True
+    assert b.state.house.forced_home_until is None
+    assert len(b.arrival_outcomes) == 1
+    assert b.arrival_outcomes[0].forced is False
+    assert b.arrival_outcomes[0].outcome == "ignored"
+    assert b.arrival_outcomes[0].why == "house_home"
+
+    # Both phones leave: Away follows normally after the 5-minute debounce
+    t_leave = t0 + timedelta(seconds=10)
+    b.step(t_leave, [PhoneEvent("p1", False), PhoneEvent("p2", False)])
+    assert b.state.house.home is True
+    assert b.state.house.away_since == t_leave
+    b.step(t_leave + timedelta(minutes=5))
+    assert b.state.house.home is False
+
+
+def test_garage_signal_during_away_debounce_preserves_away_since(house_config) -> None:
+    t0 = datetime(2026, 12, 2, 19, 0, tzinfo=HOME_TZ)
+    b = _arrival_brain(house_config, t0, phone_home=True)
+    t_leave = t0 + timedelta(seconds=10)
+    b.step(t_leave, [PhoneEvent("p1", False), PhoneEvent("p2", False)])
+    assert b.state.house.home is True
+    assert b.state.house.away_since == t_leave
+
+    # 10 s into debounce, garage door closes on departure
+    b.arrival_outcomes.clear()
+    b.step(t_leave + timedelta(seconds=10), [ArrivalTriggerEvent(only_when_away=True, reason="tailwind-close")])
+    assert b.state.house.home is True
+    assert b.state.house.forced_home_until is None
+    assert b.state.house.away_since == t_leave
+    assert len(b.arrival_outcomes) == 1
+    assert b.arrival_outcomes[0].forced is False
+    assert b.arrival_outcomes[0].outcome == "ignored"
+    assert b.arrival_outcomes[0].why == "away_debounce"
+
+    # House still goes Away right on time at 5 min
+    b.step(t_leave + timedelta(minutes=5))
+    assert b.state.house.home is False
+
+
+def test_garage_signal_while_away_after_dark_forces_home_and_arrival_lighting(house_config) -> None:
+    t0 = datetime(2026, 12, 2, 19, 0, tzinfo=HOME_TZ)
+    b = _arrival_brain(house_config, t0, phone_home=False)
+    b.step(t0 + timedelta(minutes=6))
+    assert b.state.house.home is False
+
+    t_arr = t0 + timedelta(minutes=7)
+    cmds = b.step(t_arr, [ArrivalTriggerEvent(only_when_away=True, reason="protect-garage")])
+    assert b.state.house.home is True
+    assert b.state.house.forced_home_until == t_arr + timedelta(minutes=15)
+    assert any(c.light_id in (331, 335, 333) and c.transition == "arrival" and c.value > 0 for c in cmds)
+    assert len(b.arrival_outcomes) == 1
+    assert b.arrival_outcomes[0].forced is True
+    assert b.arrival_outcomes[0].outcome == "forced"
+    assert b.arrival_outcomes[0].why == "house_away"
+
+    # Second garage signal inside forced 15 min does not extend forced_home_until
+    b.arrival_outcomes.clear()
+    b.step(t_arr + timedelta(minutes=5), [ArrivalTriggerEvent(only_when_away=True, reason="tailwind-close")])
+    assert b.state.house.forced_home_until == t_arr + timedelta(minutes=15)
+    assert len(b.arrival_outcomes) == 1
+    assert b.arrival_outcomes[0].forced is False
+    assert b.arrival_outcomes[0].outcome == "ignored"
+    assert b.arrival_outcomes[0].why == "already_forced_home"
+
+
+def test_garage_signal_while_away_with_presence_latch_forces_home(house_config) -> None:
+    t0 = datetime(2026, 12, 2, 19, 0, tzinfo=HOME_TZ)
+    b = _arrival_brain(house_config, t0, phone_home=False)
+    b.step(t0 + timedelta(minutes=6))
+    assert b.state.house.home is False
+    # Someone is in living_room -> sets presence_latch so effectively_home() is True while house.home is False
+    b.step(t0 + timedelta(minutes=6, seconds=10), [SensorEvent("bar_epp", occupancy=True, pir=True)])
+    assert b.state.house.home is False
+    assert b.occupancy.effectively_home() is True
+
+    t_arr = t0 + timedelta(minutes=7)
+    b.step(t_arr, [ArrivalTriggerEvent(only_when_away=True, reason="protect-garage")])
+    assert b.state.house.home is True
+    assert b.state.house.forced_home_until == t_arr + timedelta(minutes=15)
+    assert b.arrival_outcomes[-1].forced is True
+
+
+def test_garage_and_phone_shortcut_same_step_both_orders_force_home(house_config) -> None:
+    t0 = datetime(2026, 12, 2, 19, 0, tzinfo=HOME_TZ)
+    for events in (
+        [ArrivalTriggerEvent(only_when_away=True, reason="protect-garage"), ArrivalTriggerEvent()],
+        [ArrivalTriggerEvent(), ArrivalTriggerEvent(only_when_away=True, reason="protect-garage")],
+    ):
+        b = _arrival_brain(house_config, t0, phone_home=True)
+        t_arr = t0 + timedelta(seconds=5)
+        b.step(t_arr, events)
+        assert b.state.house.home is True
+        assert b.state.house.forced_home_until == t_arr + timedelta(minutes=15)
+        assert any(o.forced for o in b.arrival_outcomes)
+
+
+def test_phone_shortcut_while_home_still_forces_home(house_config) -> None:
+    t0 = datetime(2026, 12, 2, 19, 0, tzinfo=HOME_TZ)
+    b = _arrival_brain(house_config, t0, phone_home=True)
+    t_arr = t0 + timedelta(seconds=5)
+    b.step(t_arr, [ArrivalTriggerEvent()])
+    assert b.state.house.home is True
+    assert b.state.house.forced_home_until == t_arr + timedelta(minutes=15)
+    assert len(b.arrival_outcomes) == 1
+    assert b.arrival_outcomes[0].forced is True
+    assert b.arrival_outcomes[0].why == "always"
+
+
+def test_restart_preserves_forced_home_and_away_allows_first_garage_signal(house_config, tmp_path: Path) -> None:
+    t0 = datetime(2026, 12, 2, 19, 0, tzinfo=HOME_TZ)
+    p = tmp_path / "state.json"
+
+    # Case 1: restart during forced Home (and state saved in current format)
+    b = _arrival_brain(house_config, t0, phone_home=False, state_path=p)
+    b.step(t0 + timedelta(minutes=6))
+    t_arr = t0 + timedelta(minutes=7)
+    b.step(t_arr, [ArrivalTriggerEvent(only_when_away=True, reason="protect-garage")])
+    assert b.state.house.forced_home_until == t_arr + timedelta(minutes=15)
+    b.save()
+
+    t_restart = t_arr + timedelta(minutes=3)
+    b2 = Brain.from_state_file(house_config, p, restarted_at=t_restart)
+    assert b2.state.house.home is True
+    assert b2.state.house.forced_home_until == t_arr + timedelta(minutes=15)
+    b2.step(t_restart, [PhoneEvent("p1", False), PhoneEvent("p2", False)])
+    assert b2.state.house.home is True
+    assert b2.state.house.forced_home_until == t_arr + timedelta(minutes=15)
+
+    # Case 2: restart with saved state Away -> first garage signal forces Home
+    p_away = tmp_path / "state_away.json"
+    st = PersistedState()
+    st.house.home = False
+    save_state(p_away, st)
+    t_away_restart = t0 + timedelta(minutes=20)
+    b3 = Brain.from_state_file(house_config, p_away, restarted_at=t_away_restart)
+    b3.step(
+        t_away_restart,
+        [
+            SnapEvent([_lutron_rep(lid, 0, t_away_restart) for lid in house_config.watched_light_ids]),
+            PhoneEvent("p1", False),
+            *sensor_baseline("bar_epp"),
+            ArrivalTriggerEvent(only_when_away=True, reason="tailwind-open"),
+        ],
+    )
+    assert b3.state.house.home is True
+    assert b3.state.house.forced_home_until == t_away_restart + timedelta(minutes=15)
+    assert b3.arrival_outcomes[-1].forced is True
+
+
+def test_arrival_outcome_not_appended_if_update_house_presence_raises(house_config) -> None:
+    t0 = datetime(2026, 12, 2, 19, 0, tzinfo=HOME_TZ)
+    b = _arrival_brain(house_config, t0, phone_home=True)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("presence update failed")
+
+    b.occupancy.update_house_presence = boom
+    try:
+        b.step(t0 + timedelta(seconds=1), [ArrivalTriggerEvent(request_id="req-boom")])
+    except RuntimeError:
+        pass
+    assert b.arrival_outcomes == []

@@ -18,7 +18,7 @@ Where an item below names DLS 1, rooms.json or "both consumers", v4.1 replaces i
 6. Dropped sensor: after 3 min the room runs its schedule, as a room without a sensor does. This replaces the lit holds on `link_down` / `unknown` and the 2 h degraded timeouts in both consumers (OR8, 4.4).
 7. A list of what may turn a light on (OR3, 4.1).
 8. A PIR return during the off delay fades the lights up gradually. No instant jump and no redundant command (OR10, 4.2).
-9. The `/arrival` endpoint forces household Home for 15 min in both consumers. Arrival lighting stays (OR9, 7.3).
+9. The `/arrival` endpoint forces household Home for 15 min in both consumers (amended 2026-12-25: garage signals `protect-garage`, `tailwind-close` and `tailwind-open` force Home only when the debounced house state is Away; other `/arrival` calls still force Home in every state). Arrival lighting stays (OR9, 7.3).
 10. A broken or offline light is never disabled in config. It is unavailable while offline and falls back into line when it returns. The Living Room Lamp goes back under DLS 2 (OR11, 7.5).
 11. dls-presence no longer replays radar numbers or presses the static Apply buttons on connect (OR12).
 12. Lux comes from each room's own sensor; no lux entity in config. An Open-Meteo outdoor estimate replaces the outdoor station and the sun-angle fallback before go-live (OR13, 7.4).
@@ -30,7 +30,7 @@ Where an item below names DLS 1, rooms.json or "both consumers", v4.1 replaces i
 
 ## Changes in v4.1
 
-1. DLS 1 is out of scope. Every requirement on the legacy OCC consumer is removed: its room rules, rooms.json classes, alerts, `0 schedule`, fault clocks and DLS 1/DLS 2 parity. dls-presence stays only where DLS 2 depends on it: household Home/Away, `/arrival` (forced Home 15 min) and the robot input (OA1, 7.1).
+1. DLS 1 is out of scope. Every requirement on the legacy OCC consumer is removed: its room rules, rooms.json classes, alerts, `0 schedule`, fault clocks and DLS 1/DLS 2 parity. dls-presence stays only where DLS 2 depends on it: household Home/Away, `/arrival` (forced Home 15 min; amended 2026-12-25: garage signals only when Away) and the robot input (OA1, 7.1).
 2. OR6 now covers house.yaml only. The rooms.json `sensors` block is dropped (OA1, OA8).
 3. Fallback schedules: Laundry has none; while its sensor is down DLS 2 does nothing automatic there. Living Room falls back to its DLS 1 schedule hours, copied into house.yaml at port time. The loader no longer requires `hours` on a sensor room; a sensor room without `hours` has no fallback (OA2, 4.4, 5).
 4. (Superseded 2026-12-21, see 0.2a.) General rule: lights coming back for a returning person always fade gradually, with the 30 s drift fade. This covers the off-delay return and the v8 grace restore (no 1 s jump) (OA3, OA4, 4.2).
@@ -97,7 +97,7 @@ Where v4.4 and an earlier version differ, v4.4 wins. Source: the owner rulings o
 | OR6 | Every sensor declares its class. Unclassed rooms and sensors are refused in house.yaml. (The rooms.json half is dropped by OA1.) |
 | OR7 | At startup, restart and power recovery there is no saved lit flag and no guessing. DLS reads the real light levels and the real sensor presence. Lights on and presence: the lit period continues. Otherwise the room is not lit and needs a normal start. After a late start, the house comes up in the state that is right for the current time. A missed wake fade is never replayed. |
 | OR8 | A dropped sensor gets a 3 min grace. Then its room runs its scheduled lighting, as a room without a sensor does. When the sensor returns, the room goes straight back to sensor rules. |
-| OR9 | Keep the `/arrival` endpoint (Tailwind garage close, phone shortcut). It forces household Home for 15 min. Keep arrival lighting. A phone takes minutes to join the house Wi-Fi; a BLE proxy may replace this later. |
+| OR9 | Keep the `/arrival` endpoint (Tailwind garage close, Protect garage camera, phone shortcut). Amended 2026-12-25: garage signals (`protect-garage`, `tailwind-close`, `tailwind-open`) force household Home for 15 min only when the debounced house state (`house.home`) is Away; while Home or during the 5 min Away debounce they are ignored without changing `forced_home_until` or `away_since`. Any other `/arrival` call (phone shortcut, missing or unknown `reason`) forces household Home for 15 min in every state. Keep arrival lighting. A phone takes minutes to join the house Wi-Fi; a BLE proxy may replace this later. |
 | OR10 | (Superseded 2026-12-21, see 0.2a.) A PIR return during the off delay fades the lights back up gradually to target. No instant jump. |
 | OR11 | DLS never disables a light for being broken. An offline light is unavailable and falls back into line when it returns. No per-light `enabled: false` for this. |
 | OR12 | The EPP radar keeps its range and sensitivity across a reboot (tested 2026-12-04). dls-presence stops the `numbers` replay and `applyStatic` on connect. |
@@ -119,7 +119,7 @@ One walk-in fade for the whole house: 3 s, on the priority lane, straight to the
 
 | ID | Answer |
 |----|--------|
-| OA1 | DLS 1 is out of scope entirely. No requirement on the legacy OCC consumer. Presence-service work is kept only where DLS 2 depends on it: household Home/Away, `/arrival` forced Home 15 min, and the robot input (in the new DLS 2 instance, OA9). |
+| OA1 | DLS 1 is out of scope entirely. No requirement on the legacy OCC consumer. Presence-service work is kept only where DLS 2 depends on it: household Home/Away, `/arrival` (forced Home 15 min; amended 2026-12-25: garage signals only when Away), and the robot input (in the new DLS 2 instance, OA9). |
 | OA2 | Laundry has no fallback schedule. While its sensor is down DLS 2 does nothing automatic there: no on, lights left as they are; keypads still work. Living Room falls back to its old (DLS 1) schedule. A sensor room without `hours` simply has no fallback. |
 | OA3 | (Superseded 2026-12-21, see 0.2a.) Lights coming back for a returning person always fade gradually. This includes the v8 grace restore (return within 120 s of vacancy). No 1 s jump on any presence return. |
 | OA4 | (Superseded 2026-12-21, see 0.2a.) The return fade is the 30 s drift fade. |
@@ -560,7 +560,7 @@ There are two presence services during the cutover (10.1). This work changes onl
 **DLS 2 instance (new).** A separate instance built from the new code. It has no legacy or DLS 1 code path:
 
 - delete from the new code: the OCC output to DLS 1, the room tracker and its fallback tracker, rooms.json handling, the legacy ESPHome watcher with its `numbers` replay and Apply presses, and every legacy fault clock. Do not keep them for compatibility;
-- keep and own: household Home/Away polling (UniFi, Life360), the `/arrival` endpoint forcing household Home for 15 min (OR9), and the robot input if DLS 2 receives it through this service at port time;
+- keep and own: household Home/Away polling (UniFi, Life360), the `/arrival` endpoint forcing household Home for 15 min (OR9, amended 2026-12-25: garage signals `protect-garage`, `tailwind-close` and `tailwind-open` force Home only when the debounced house state is Away; HTTP replies `submitted`, the service records a `submitted` trace with a per-request id at once, and the brain supplies the matching `forced` or `ignored` outcome, or after 60 s without one the service records `no_outcome`), and the robot input if DLS 2 receives it through this service at port time;
 - defaults in the committed source are placeholders (Fable MINOR 7; the repo is public): no phone model as the default phone name, no first names in the people example, no host name. Real values come from the environment or the stack config. The new instance listens on its own port, not the legacy instance's default;
 - room sensors reach DLS 2 through `dls2rt/adapter.py` (7.2), which connects to the ESPHome sensors as its own API client.
 
@@ -599,7 +599,7 @@ The rewrite changes how a sensor room becomes and stops being occupied. It keeps
 - **Hand overrides (v8 6)**, colour holds and the `hand: level` re-on.
 - **Robot rules (v8 8.5)**, with lux from the room's own sensor (7.4).
 - **Household Away and Home (v8 8.2, 8.5)**, with room occupancy outranking house Away.
-- **Arrival (OR9).** `/arrival` forces household Home for 15 min in DLS 2 (not a single pulse). Away debounce does not run during those 15 min. The Away to Home edge after dark gives arrival lighting by v8 8.5.
+- **Arrival (OR9, amended 2026-12-25).** `/arrival` forces household Home for 15 min in DLS 2 (not a single pulse). Away debounce does not run during those 15 min. Garage signals (`protect-garage`, `tailwind-close`, `tailwind-open`) force Home only when the debounced house state (`house.home`) is Away just before the step; while Home or during the 5 min Away debounce they change nothing (they do not start, extend or clear `forced_home_until` and do not reset `away_since`). Any other `/arrival` call (phone shortcut, missing or unknown `reason`) forces Home for 15 min in every state. The Away to Home edge after dark gives arrival lighting by v8 8.5.
 
 ### 7.4 Lux and daylight (OR13, OA5)
 
@@ -860,7 +860,7 @@ Replay fixtures: trimmed, secret-free extracts of `greatroom-capture.csv` (12-02
 | J16 (v4.1) | `startup_reads_real_state` | DLS 2 starts with no state file (4.3): (a) lights on, `occupancy` True; (b) lights on, presence False; (c) lights off, `occupancy` True; (d) sensor never connects; (e), (f) replaced in v4.4 by J32 (h)-(i); (g) start at 09:00 | (a) lit continues; (b) vacancy fade; (c) dark until a PIR rise; (d) down at start, fallback after 3 min; (g) normal present-time state |
 | J17 (v4) | `offline_light_back_in_line` | a light reports `-` during an occupied period, then returns at full | no command while unavailable; no override on return; moved to target |
 | J18 (v4.1) | `daylight_chain` | room lux present; room lux missing with fresh Open-Meteo values; room lux missing and Open-Meteo missing or older than 6 h | factor from room lux; then from the estimate (× 110); then from the sun-position curve; no station path exists |
-| J19 (v4) | `arrival_forces_home_15m` | `/arrival` while all phones read Away | household Home for 15 min, then the phone state; arrival lighting after dark |
+| J19 (v4, amended 2026-12-25) | `arrival_forces_home_15m` | `/arrival` while all phones read Away; garage signal while Home or during the 5 min Away debounce, then while Away | household Home for 15 min, then the phone state; arrival lighting after dark; garage signal ignored while Home or during the 5 min Away debounce, and forces Home when Away |
 | J20 | `wake_quiet_end` | withdrawn in v4.4 (OR21: no quiet end, no wake in a vacant room); replaced by J32 | n/a |
 | J21 (v4.3) | `restart_recover_fast_forward` | DLS 2 restarts with a state file: (a) December workday, 18:45, Living Room lights on in the Dinner scene, sensor clear, a 60 min `off_delay_held` running since 18:30; (b) the same, but the saved off delay ended while DLS 2 was down; (c) lights off now, no presence, saved state lit with a hand hold; (d) lights on, presence now, a saved hand hold; (e) saved fallback mode, sensor still down at the 30 s ceiling; (f) an unreadable state file; (g) shadow: a process restart, and separately a brain rebuild in the same process; (h) shadow: a walk-in (virtual 60, real 0), then a Control4 link drop and reconnect `SNAP` | (a) the Dinner scene holds until 19:30, then the vacancy fade, with no command before that; (b) vacancy fade at once, holds cleared; (c) not lit, hold cleared, no command (with presence a hand-off hold is kept instead, 4.3); (d) lit, hold kept; (e) fallback at once, no new grace; (f) the v4.2 rules; (g) a fresh start after the process restart, in-memory state kept across the rebuild; (h) no hand hold is recorded and later shadow decisions for that room are not muted. No missed command is replayed in any case. |
 | J22 (v4.3) | `curtain_schedule` | a curtain with `open_at` `sunrise+15` and `close_at` `sunset+30`; a full day, Home and Away; Curtain Automation Off, then On; Automation switch off | closed before `open_at` and from `close_at`, open between (no glare); the same while Away; nothing sent while either switch is off |

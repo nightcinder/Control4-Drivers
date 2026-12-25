@@ -81,8 +81,14 @@ def service_http(dp):
             worker.join(1)
 
 
-def request(base, path, *, method="GET", token=""):
-    req = Request(base + path, method=method, headers={"X-Arrival-Token": token})
+def request(base, path, *, method="GET", token="", body=None):
+    headers = {"X-Arrival-Token": token}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(data))
+    req = Request(base + path, data=data, method=method, headers=headers)
     try:
         response = urlopen(req, timeout=2)
     except HTTPError as exc:
@@ -157,8 +163,19 @@ def test_rt12_arrival_also_sends_arrival_trigger(monkeypatch, running):
         assert not got
         response = request(base, "/arrival", method="POST", token="test-arrival")
         if running:
-            assert response == (200, {"ok": True, "action": "forced"})
-            assert got == [ArrivalTriggerEvent()]
+            assert response == (200, {"ok": True, "action": "submitted"})
+            assert len(got) == 1
+            assert isinstance(got[0], ArrivalTriggerEvent)
+            assert got[0].only_when_away is False and got[0].reason == ""
+            assert got[0].request_id
+            garage = request(
+                base, "/arrival", method="POST", token="test-arrival",
+                body={"reason": "protect-garage", "camera": "Garage"},
+            )
+            assert garage == (200, {"ok": True, "action": "submitted"})
+            assert len(got) == 2
+            assert got[1].only_when_away is True and got[1].reason == "protect-garage"
+            assert got[1].request_id and got[1].request_id != got[0].request_id
         else:
             assert response == (503, {"ok": False, "error": "DLS 2 is not running"})
             assert not got
