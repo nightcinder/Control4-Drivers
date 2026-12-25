@@ -446,6 +446,9 @@ def _parse_profile(
     off_delay_held = (
         parse_duration(raw["off_delay_held"]) if "off_delay_held" in raw else None
     )
+    off_delay_night = (
+        parse_duration(raw["off_delay_night"]) if "off_delay_night" in raw else None
+    )
     start_fade = parse_duration(raw.get("start_fade", "10m"))
     end_fade = parse_duration(raw.get("end_fade", "5m"))
     hold = parse_duration(raw.get("hold", "4h"))
@@ -464,9 +467,7 @@ def _parse_profile(
         daylight=bool(raw.get("daylight", False)),
         off_delay=off_delay,
         off_delay_held=off_delay_held,
-        off_delay_night=(
-            parse_duration(raw["off_delay_night"]) if "off_delay_night" in raw else None
-        ),
+        off_delay_night=off_delay_night,
         night_glide_from=ng_time,
         fixed_while_occupied=bool(raw.get("fixed_while_occupied", False)),
         interp=interp,
@@ -772,6 +773,14 @@ def _parse_curtain(name: str, raw: Any, wake_workday: time, wake_weekend: time, 
                          device_id)
 
 
+def _reject_nonzero_off_delay(raw: Any, label: str) -> None:
+    if not isinstance(raw, dict):
+        return
+    for key in ("off_delay", "off_delay_held", "off_delay_night"):
+        if key in raw and raw[key] is not None and parse_duration(raw[key]) > timedelta(0):
+            raise ConfigError(f"{label}: {key} above 0 is not supported")
+
+
 def load_config_dict(
     data: dict[str, Any],
     location: LocationConfig = DEFAULT_LOCATION,
@@ -788,8 +797,10 @@ def load_config_dict(
         _reject_removed(sraw, _REMOVED_SENSOR, f"sensor {sid}")
     for rid, rraw in (data.get("rooms") or {}).items():
         _reject_removed(rraw, _REMOVED_BLOCKS, f"room {rid}")
+        _reject_nonzero_off_delay(rraw, f"room {rid}")
     for pid, praw in (data.get("profiles") or {}).items():
         _reject_removed(praw, _REMOVED_BLOCKS, f"profile {pid}")
+        _reject_nonzero_off_delay(praw, f"profile {pid}")
     _check_keys(data, _TOP_KEYS, "root")
     if data.get("curtains") is not None and not isinstance(data["curtains"], dict):
         raise ConfigError("curtains must be a mapping")

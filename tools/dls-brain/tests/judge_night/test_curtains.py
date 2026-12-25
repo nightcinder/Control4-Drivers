@@ -9,7 +9,7 @@ import pytest
 
 import judge_night_harness as H
 from dls import brain as api
-from dls.config import ConfigError, load_config_dict
+from dls.config import ConfigError
 from dls2rt.introspect import BrainLog
 from judge_rt.rt_support import logfmt
 
@@ -33,13 +33,13 @@ def _house(**settings):
 
 def _config(doc):
     try:
-        config = load_config_dict(doc, location=H.LOCATION)
+        config = H.load_fixture(doc, location=H.LOCATION)
         # The round-3 loader rejects the amended wire field. Keep exercising its module.
         if (f"Refused curtain {CURTAIN}: Unknown key(s) in curtain {CURTAIN}: ['id']"
                 in config.alerts):
             old_doc = deepcopy(doc)
             del old_doc["curtains"][CURTAIN]["id"]
-            config = load_config_dict(old_doc, location=H.LOCATION)
+            config = H.load_fixture(old_doc, location=H.LOCATION)
         assert CURTAIN in config.curtains, config.alerts
         return config
     except ConfigError as exc:
@@ -381,7 +381,7 @@ def test_j27_curtain_commands_persist_only_after_send(tmp_path):
 
 def test_j27_curtain_commands_reject_open_level():
     with pytest.raises(ConfigError, match="open_level"):
-        load_config_dict(_house(open_level=80), location=H.LOCATION)
+        H.load_fixture(_house(open_level=80), location=H.LOCATION)
 
 
 def test_j33_curtain_no_weather_runs_solar_schedule():

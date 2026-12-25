@@ -226,8 +226,11 @@ class PresenceCore:
             self._refresh_down_since(at)
             for rid in self._sensor_rooms[sid]:
                 room = self._rooms[rid]
-                if room.mode == "sensor" and room.started:
-                    edges.extend(self._maybe_release(room, t))
+                if room.mode == "sensor":
+                    if room.started:
+                        edges.extend(self._maybe_release(room, t))
+                    elif room.pending_on is not None and self._present(room) is None:
+                        room.pending_on = None
         return edges
 
     def start(self, rooms_lit: dict[str, bool], t: float) -> list[Edge]:
@@ -291,6 +294,8 @@ class PresenceCore:
                     room.pending_on = role
             if room.started:
                 edges.extend(self._maybe_release(room, t))
+            elif room.pending_on is not None and self._present(room) is None:
+                room.pending_on = None
         return edges
 
     def on_link(self, sensor: str, up: bool, entities: set[str] | frozenset[str] | None, t: float) -> list[Edge]:
@@ -337,6 +342,8 @@ class PresenceCore:
                 edges.extend(self._maybe_return(room, t))
             elif room.started:
                 edges.extend(self._maybe_release(room, t))
+            elif room.pending_on is not None and self._present(room) is None:
+                room.pending_on = None
         return edges
 
     def tick(self, t: float, *, grace: bool = True) -> list[Edge]:

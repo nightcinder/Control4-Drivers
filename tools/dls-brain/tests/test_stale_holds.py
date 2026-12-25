@@ -1767,31 +1767,6 @@ def test_an_unread_light_is_judged_like_a_readable_one_at_room_start(house_confi
     assert seen[0] == seen[1] and seen[0][1] == level, seen
 
 
-@pytest.mark.parametrize("again", [False, True], ids=["one_restart", "second_restart"])
-@pytest.mark.parametrize("level", [0, 20], ids=["off", "on"])
-def test_an_unread_light_does_not_end_or_restart_a_running_off_delay(house_config, level, again):
-    """A restart in the off delay with nobody there: `-` first, then the level, is the same as reading it at once."""
-    seen = []
-    for unread in ((), (TV,)):
-        house = _living_evening(house_config, off_delay=timedelta(minutes=30))
-        house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
-        house.wait(seconds=30)
-        assert _room(house, "living_room") == "clearing"
-        for lid in LIVING:
-            house.levels[lid] = level if lid == TV else 0
-        _restart_with_unread(house, unread, present=None)
-        house.wait(seconds=30)
-        if unread:
-            if again:
-                _restart_with_unread(house, unread, present=None)
-                house.wait(seconds=30)
-            assert _room(house, "living_room") == "clearing"
-            _read(house, TV)
-        house.wait(seconds=30)
-        seen.append((_room(house, "living_room"), house.levels[TV]))
-    assert seen[0] == seen[1] and seen[0][0] == ("clearing" if level else "vacant"), seen
-
-
 def test_a_light_switched_on_in_a_gap_and_read_late_is_not_faded_off(house_config):
     """Its last command was 0. Counted from that, the room starts vacant and the late read is faded away."""
     house = House(house_config, _at(2, 18))
@@ -2093,52 +2068,20 @@ def test_a_hand_before_an_unread_light_reads_off_turns_nothing_on(house_config, 
     assert house.levels[TV] == 0 and not [c for c in _sent(house, TV) if c.value]
 
 
-@pytest.mark.parametrize("read_after", [1, 40], ids=["in_delay", "after_delay"])
-def test_a_tap_in_a_running_off_delay_before_the_read(house_config, read_after):
-    """Nobody there, the off delay running at the restart: the tap, then the read, ends like reading at once."""
-    seen = []
-    for unread in ((), (TV,)):
-        house = _living_evening(house_config, off_delay=timedelta(minutes=30))
-        house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
-        house.wait(seconds=30)
-        house.levels[LEFT_LAMP] = house.levels[RIGHT_LAMP] = 0
-        _restart_with_unread(house, unread, present=None)
-        house.wait(seconds=30)
-        house.hand(LEFT_LAMP, 40)
-        house.wait(minutes=read_after)
-        if unread:
-            _read(house, TV)
-        house.wait(minutes=2)
-        early = _living_result(house)
-        house.wait(minutes=62)
-        seen.append((early, _living_result(house)))
-    if read_after > 30:  # the delay ran out with the TV light unread: it is faded off when read, as a vacant room's
-        assert seen[0][1] == seen[1][1], seen
-    else:
-        assert seen[0] == seen[1], seen
-    assert not any(seen[1][1][0].values()), seen
-
-
 @pytest.mark.parametrize("again", [False, True], ids=["one_restart", "second_restart"])
 @pytest.mark.parametrize("blips", [1, 2])
-@pytest.mark.parametrize("off_delay", [0, 10], ids=["no_delay", "delay"])
-def test_a_dropout_during_the_wait_keeps_the_hold_of_the_unread_light(house_config, off_delay, blips, again):
-    utility = replace(house_config.profiles["utility"], off_delay=timedelta(minutes=off_delay))
-    config = replace(house_config, profiles={**house_config.profiles, "utility": utility})
+def test_a_dropout_during_the_wait_keeps_the_hold_of_the_unread_light(house_config, blips, again):
     seen = []
     for unread in ((), (LAUNDRY,)):
-        house = _laundry(config)
+        house = _laundry(house_config)
         _restart_with_unread(house, unread, present="laundry_ep1")
         house.wait(seconds=30)
         for _ in range(blips):
             house.step(SensorEvent("laundry_ep1", occupancy=False, pir=False))
             house.wait(seconds=20)
-            if again and off_delay:
-                _restart_with_unread(house, unread, present=None)
-                house.wait(seconds=10)
             house.step(SensorEvent("laundry_ep1", occupancy=True, pir=True))
             house.wait(seconds=30)
-            if again and not off_delay:
+            if again:
                 _restart_with_unread(house, unread, present="laundry_ep1")
                 house.wait(seconds=30)
         if unread:
@@ -2148,24 +2091,19 @@ def test_a_dropout_during_the_wait_keeps_the_hold_of_the_unread_light(house_conf
     assert seen[0] == seen[1] == (("hand", 55), 55, "people"), seen
 
 
-@pytest.mark.parametrize("gone", [2, 20], ids=["in_delay", "past_delay"])
-def test_an_unread_light_read_after_a_dropout_is_judged_like_a_readable_one(house_config, gone):
-    utility = replace(house_config.profiles["utility"], off_delay=timedelta(minutes=10))
-    config = replace(house_config, profiles={**house_config.profiles, "utility": utility})
+def test_an_unread_light_read_after_a_dropout_is_judged_like_a_readable_one(house_config):
     seen = []
     for unread in ((), (LAUNDRY,)):
-        house = _laundry(config)
+        house = _laundry(house_config)
         _restart_with_unread(house, unread, present="laundry_ep1")
         house.wait(seconds=30)
         house.step(SensorEvent("laundry_ep1", occupancy=False, pir=False))
-        house.wait(minutes=gone)
+        house.wait(minutes=2)
         if unread:
             _read(house, LAUNDRY)
         house.wait(minutes=2)
-        during = (_hold(house, LAUNDRY), house.levels[LAUNDRY], _room(house, "laundry"))
-        house.wait(minutes=20)
-        seen.append((during, _hold(house, LAUNDRY), house.levels[LAUNDRY], _room(house, "laundry")))
-    assert seen[0] == seen[1] and seen[0][2] == 0, seen
+        seen.append((_hold(house, LAUNDRY), house.levels[LAUNDRY], _room(house, "laundry")))
+    assert seen[0] == seen[1] == (None, 0, "vacant"), seen
 
 
 def _blip(house: House, sensor: str, seconds: int) -> None:
@@ -2175,12 +2113,11 @@ def _blip(house: House, sensor: str, seconds: int) -> None:
     house.wait(seconds=30)
 
 
-@pytest.mark.parametrize("off_delay", [0, 10], ids=["no_delay", "delay"])
-def test_a_return_to_a_waiting_room_that_reads_dark_is_a_walk_in(house_config, off_delay):
+def test_a_return_to_a_waiting_room_that_reads_dark_is_a_walk_in(house_config):
     """Everything off. Presence drops and returns during the wait: once the light reads off, as a readable read."""
     seen = []
     for unread in ((), (TV,)):
-        house = _living_evening(house_config, off_delay=timedelta(minutes=off_delay))
+        house = _living_evening(house_config)
         for lid in LIVING:
             house.levels[lid] = 0
         _restart_with_unread(house, unread, present="bar_epp")
@@ -2347,9 +2284,7 @@ def test_a_raise_that_stays_has_no_end(house_config):
     assert _hold(house, LAMP) == ("end_fade_raise", 90)
 
 
-# -- a return inside an off delay waits for the read, for a limited time ----------------------------------------
-
-LONG_DELAY = timedelta(minutes=30)
+# -- pending sensor rise dropped on presence loss / sensor down; no waiting-room off delay ----------------------
 
 
 def _sensed_gone(house: House, seconds: int = 30) -> None:
@@ -2361,127 +2296,177 @@ def _sensed_again(house: House) -> None:
     house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
 
 
-def _away_with_lamps_switched_off(config, unread: tuple[int, ...]) -> House:
-    """Nobody there, the off delay running; two lamps switched off by hand, then a restart."""
-    house = _living_evening(config, off_delay=LONG_DELAY)
-    _sensed_gone(house)
-    house.levels[LEFT_LAMP] = house.levels[RIGHT_LAMP] = 0
-    _restart_with_unread(house, unread, present=None)
+def _restart_before_snap(house: House, unread: tuple[int, ...]) -> None:
+    """Restart with sensors baselined clear, before the first snapshot arrives (room not started yet)."""
+    saved = PersistedState.from_dict(house.brain.state.to_dict())
+    house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+    house.unread = set(unread)
+    house.sent.clear()
+    house.step(PhoneEvent("p", True), *(e for sid in SENSORS for e in sensor_baseline(sid)))
+
+
+def test_a_dropped_rise_does_not_walk_in_on_presence_only(house_config):
+    """Review reproduction: a pending rise is dropped when presence is lost, so a later presence-only reading on
+    an xy sensor with TV unread does not turn switched-off lamps back on."""
+    house = _living_evening(house_config)
+    house.hand(LEFT_LAMP, 0)
+    house.hand(RIGHT_LAMP, 0)
+    _restart_before_snap(house, (TV,))
+    _sensed_again(house)
+    assert house.brain.occupancy.core.rise_pending("living_room")
+    house.now += timedelta(seconds=30)
+    house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
+    house.now += timedelta(seconds=300)
+    house.step()
+    assert not house.brain.occupancy.core.rise_pending("living_room")
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=False))
+    house.step(SnapEvent(house._reports()))
     house.wait(seconds=30)
-    return house
+    assert house.levels[LEFT_LAMP] == house.levels[RIGHT_LAMP] == 0
+    assert _hold(house, LEFT_LAMP) == _hold(house, RIGHT_LAMP) == ("hand", 0)
+    assert not _sent(house, LEFT_LAMP, RIGHT_LAMP)
 
 
-@pytest.mark.parametrize("off_delay", [10, 30])
-def test_a_lamp_that_never_reads_does_not_keep_a_returned_room_dark(house_config, off_delay):
-    house = _living_evening(house_config, off_delay=timedelta(minutes=off_delay))
+def test_a_dropped_rise_does_not_walk_in_on_reconnect_baseline(house_config):
+    """Same as above, with a sensor link drop and an occupied reconnect baseline instead of a presence-only reading."""
+    house = _living_evening(house_config)
+    house.hand(LEFT_LAMP, 0)
+    house.hand(RIGHT_LAMP, 0)
+    _restart_before_snap(house, (TV,))
+    _sensed_again(house)
+    house.now += timedelta(seconds=30)
+    house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
+    house.now += timedelta(seconds=300)
+    house.step(SensorLinkEvent("bar_epp", False))
+    house.now += timedelta(seconds=10)
+    house.step(*sensor_baseline("bar_epp", occupied=True))
+    house.step(SnapEvent(house._reports()))
+    house.wait(seconds=30)
+    assert not house.brain.occupancy.core.rise_pending("living_room")
+    assert house.levels[LEFT_LAMP] == house.levels[RIGHT_LAMP] == 0
+    assert _hold(house, LEFT_LAMP) == _hold(house, RIGHT_LAMP) == ("hand", 0)
+    assert not _sent(house, LEFT_LAMP, RIGHT_LAMP)
+
+
+def test_a_sensor_down_drops_a_pending_rise(house_config):
+    """A sensor going down (no information) with no other up sensor reporting presence counts as presence lost for a
+    pending rise: a later occupied reconnect baseline does not turn switched-off lamps on."""
+    house = _living_evening(house_config)
+    house.hand(LEFT_LAMP, 0)
+    house.hand(RIGHT_LAMP, 0)
+    _restart_before_snap(house, (TV,))
+    _sensed_again(house)
+    assert house.brain.occupancy.core.rise_pending("living_room")
+    house.step(SensorLinkEvent("bar_epp", False))
+    assert not house.brain.occupancy.core.rise_pending("living_room")
+    house.wait(seconds=10)
+    house.step(*sensor_baseline("bar_epp", occupied=True))
+    assert not house.brain.occupancy.core.rise_pending("living_room")
+    house.step(SnapEvent(house._reports()))
+    house.wait(seconds=30)
+    assert house.levels[LEFT_LAMP] == house.levels[RIGHT_LAMP] == 0
+    assert _hold(house, LEFT_LAMP) == _hold(house, RIGHT_LAMP) == ("hand", 0)
+    assert not _sent(house, LEFT_LAMP, RIGHT_LAMP)
+
+
+def test_a_rise_with_unread_light_starts_readable_lights(house_config):
+    """Rise, presence stays, unread light never read: rise_pending starts the room immediately as a walk-in;
+    readable lights turn on and the unread light gets no command."""
+    house = _living_evening(house_config)
     for lid in LIVING:
         house.levels[lid] = 0
     _restart_with_unread(house, (TV,), present="bar_epp")
     house.wait(seconds=30)
-    _sensed_gone(house, 300)
+    _sensed_gone(house, 30)
     _sensed_again(house)
-    house.wait(seconds=90)
-    assert not any(house.levels[lid] for lid in LIVING) and not _sent(house, *LIVING)
-    house.wait(minutes=60)
-    house.step(SensorEvent("bar_epp", pir=False))
-    house.step(SensorEvent("bar_epp", pir=True))
+    house.wait(seconds=5)
     assert all(house.levels[lid] == 45 for lid in (LEFT_LAMP, RIGHT_LAMP)), house.levels
     assert not _sent(house, TV)
 
 
-def test_the_walk_in_runs_at_the_limit_without_a_new_rise(house_config):
-    house = _away_with_lamps_switched_off(house_config, (TV,))
-    _sensed_again(house)
-    house.wait(seconds=90)
-    assert not _sent(house, *LIVING)
+def test_a_lamp_that_reads_on_after_an_unread_walk_in_is_never_switched_off(house_config):
+    house = _living_evening(house_config)
+    house.levels[LEFT_LAMP] = house.levels[RIGHT_LAMP] = 0
+    _restart_with_unread(house, (TV,), present="bar_epp")
     house.wait(seconds=30)
-    assert all(house.levels[lid] > 0 for lid in (LEFT_LAMP, RIGHT_LAMP)), house.levels
-
-
-@pytest.mark.parametrize("when", ["waiting", "return_before_the_wait", "second_restart"])
-def test_a_return_inside_a_saved_off_delay_is_judged_like_a_readable_read(house_config, when):
-    seen = []
-    for unread in ((), (TV,)):
-        if when == "second_restart":
-            house = _living_evening(house_config, off_delay=LONG_DELAY)
-            house.levels[LEFT_LAMP] = house.levels[RIGHT_LAMP] = 0
-            _restart_with_unread(house, unread, present="bar_epp")
-            _sensed_gone(house)
-            _restart_with_unread(house, unread, present=None)
-            house.wait(seconds=30)
-        elif when == "waiting":
-            house = _away_with_lamps_switched_off(house_config, unread)
-        else:
-            house = _living_evening(house_config, off_delay=LONG_DELAY)
-            _sensed_gone(house)
-            house.levels[LEFT_LAMP] = house.levels[RIGHT_LAMP] = 0
-            saved = PersistedState.from_dict(house.brain.state.to_dict())
-            house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
-            house.unread = set(unread)
-            house.sent.clear()
-            house.step(PhoneEvent("p", True), *(e for sid in SENSORS for e in sensor_baseline(sid)))
-            _sensed_again(house)
-            house.step(SnapEvent(house._reports()))
-        if when != "return_before_the_wait":
-            _sensed_again(house)
-        house.wait(seconds=30)
-        if unread:
-            _read(house, TV)
-        house.wait(minutes=3)
-        seen.append(_living_result(house))
-    assert seen[0] == seen[1], seen
-    assert seen[0][0][LEFT_LAMP] == seen[0][0][RIGHT_LAMP] == 0 and seen[0][0][TV] > 0, seen
-    assert seen[0][1][LEFT_LAMP] == seen[0][1][RIGHT_LAMP] == ("hand", 0), seen
-
-
-def test_a_lamp_that_reads_on_after_the_limit_is_never_switched_off(house_config):
-    house = _away_with_lamps_switched_off(house_config, (TV,))
-    _sensed_again(house)
-    house.wait(minutes=4)
+    house.step(SensorEvent("bar_epp", pir=True))
+    house.wait(seconds=10)
     _read(house, TV)
     house.wait(minutes=5)
     assert house.levels[TV] > 0 and not [c for c in _sent(house, TV) if not c.value]
 
 
-def test_a_second_return_does_not_extend_the_limit(house_config):
-    house = _away_with_lamps_switched_off(house_config, (TV,))
-    _sensed_again(house)
-    house.wait(seconds=30)
-    _sensed_gone(house)
-    _sensed_again(house)
-    house.wait(seconds=30)
-    assert not _sent(house, *LIVING)
-    house.wait(seconds=30)  # 2 min after the first return
-    assert house.levels[LEFT_LAMP] > 0
-
-
-@pytest.mark.parametrize("unread", [(), (TV,)], ids=["read", "unread"])
-def test_a_sensor_link_drop_in_an_off_delay_is_not_a_return(house_config, unread):
-    house = _away_with_lamps_switched_off(house_config, unread)
-    since = house.brain.state.rooms["living_room"].since
-    house.step(SensorLinkEvent("bar_epp", False))
-    house.wait(seconds=60)
-    assert _room(house, "living_room") == "clearing" and house.brain.state.rooms["living_room"].since == since
-    if unread:
-        assert house.brain._saved_clearing["living_room"][0] == since
-        assert house.brain.volatile.rooms_awaiting_lights["living_room"][2] is None
-
-
-def test_saved_hand_off_holds_outlast_the_limit(house_config):
-    house = _living_evening(house_config, off_delay=LONG_DELAY)
+def test_saved_hand_off_holds_outlast_an_unread_walk_in(house_config):
+    house = _living_evening(house_config)
     house.hand(LEFT_LAMP, 0)
-    _sensed_gone(house)
-    _restart_with_unread(house, (TV,), present=None)
+    house.levels[RIGHT_LAMP] = 0
+    _restart_with_unread(house, (TV,), present="bar_epp")
     house.wait(seconds=30)
-    _sensed_again(house)
-    house.wait(minutes=4)
+    house.step(SensorEvent("bar_epp", pir=True))
+    house.wait(seconds=10)
     assert _hold(house, LEFT_LAMP) == ("hand", 0) and house.levels[LEFT_LAMP] == 0
     assert house.levels[RIGHT_LAMP] > 0 and _room(house, "living_room") == "people"
 
 
-def test_leaving_again_after_a_return_ends_the_wait_as_vacant(house_config):
-    house = _away_with_lamps_switched_off(house_config, (TV,))
-    _sensed_again(house)
+def test_leaving_a_waiting_room_ends_the_wait_as_vacant(house_config):
+    house = _living_evening(house_config)
+    house.levels[LEFT_LAMP] = house.levels[RIGHT_LAMP] = 0
+    _restart_with_unread(house, (TV,), present="bar_epp")
     house.wait(seconds=30)
-    _sensed_gone(house, 31 * 60)
-    assert _room(house, "living_room") == "vacant" and not _sent(house, LEFT_LAMP, RIGHT_LAMP)
+    _sensed_gone(house, 30)
+    assert _room(house, "living_room") == "vacant" and not _sent(house, LEFT_LAMP, RIGHT_LAMP, TV)
+
+
+@pytest.mark.parametrize("unread", [(), (TV,)], ids=["read", "unread"])
+def test_saved_nonzero_off_delay_loads_and_keeps_hand_off_lamps_off(house_config, unread):
+    """Saved state written with a nonzero off delay by older code loads cleanly and does not turn hand-off lamps on."""
+    house = _living_evening(house_config)
+    house.hand(LEFT_LAMP, 0)
+    house.hand(RIGHT_LAMP, 0)
+    saved_dict = house.brain.state.to_dict()
+    saved_dict["rooms"]["living_room"]["occupancy"] = "clearing"
+    saved_dict["rooms"]["living_room"]["since"] = house.now.isoformat()
+    saved_dict["rooms"]["living_room"]["clearing_delay"] = 1800.0
+    saved = PersistedState.from_dict(saved_dict)
+    house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+    house.unread = set(unread)
+    house.sent.clear()
+    house.step(
+        PhoneEvent("p", True),
+        *(e for sid in SENSORS for e in sensor_baseline(sid, occupied=False)),
+        SnapEvent(house._reports()),
+    )
+    house.wait(seconds=30)
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=False))
+    house.wait(seconds=30)
+    assert house.levels[LEFT_LAMP] == house.levels[RIGHT_LAMP] == 0
+    assert not _sent(house, LEFT_LAMP, RIGHT_LAMP)
+
+
+@pytest.mark.parametrize("key", ["off_delay", "off_delay_held", "off_delay_night"])
+def test_config_refuses_nonzero_off_delay(key):
+    from pathlib import Path
+
+    import yaml
+
+    from dls.config import ConfigError, load_config_dict
+
+    house_yaml = (Path(__file__).resolve().parents[1] / "config" / "house.yaml").read_text(encoding="utf-8")
+    raw = yaml.safe_load(house_yaml)
+    # Absent keys and 0s load cleanly.
+    load_config_dict(raw)
+    raw["profiles"]["living"][key] = "0s"
+    load_config_dict(raw)
+    # Any value above 0 on a profile is refused with an error naming the profile and key.
+    raw["profiles"]["living"][key] = "1s"
+    with pytest.raises(ConfigError) as exc_info:
+        load_config_dict(raw)
+    msg = str(exc_info.value)
+    assert "living" in msg and key in msg, msg
+    # Any value above 0 on a room is refused with an error naming the room and key.
+    raw_room = yaml.safe_load(house_yaml)
+    raw_room["rooms"]["living_room"][key] = "5m"
+    with pytest.raises(ConfigError) as exc_info:
+        load_config_dict(raw_room)
+    msg = str(exc_info.value)
+    assert "living_room" in msg and key in msg, msg

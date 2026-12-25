@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
 
 import judge_adapter as A
+from dls.config import parse_duration
 from dls.curve import HOME_TZ
 from judge_harness import Rig
 
@@ -16,13 +18,16 @@ UPSTAIRS_LIGHT = 337
 
 def bedroom(tmp_path, *, off_delay="10m"):
     def configure(document):
-        document["profiles"]["bedroom"]["off_delay"] = off_delay
         room = document["rooms"]["upstairs"]
         room.update(source="sensor", sensors=["bedroom_epp"])
         room.pop("hours", None)
         room.pop("end_fade_raise", None)
 
     config = A.judge_config_house(configure)
+    if off_delay is not None:
+        config.profiles["bedroom"] = replace(
+            config.profiles["bedroom"], off_delay=parse_duration(off_delay),
+        )
     assert "upstairs" in config.rooms, config.alerts
     return Rig(config, WORKDAY, tmp_path)
 
