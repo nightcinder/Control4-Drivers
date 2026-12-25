@@ -133,26 +133,7 @@ class PhoneEvent:
 
 @dataclass(frozen=True)
 class ArrivalTriggerEvent:
-    """The `/arrival` endpoint: forces household Home for 15 min (OR9, amended 2026-12-25).
-
-    When `only_when_away` is True (garage signals), it forces Home only when the
-    debounced house state (`house.home`) is False just before this step.
-    """
-
-    only_when_away: bool = False
-    reason: str = ""
-
-
-@dataclass(frozen=True)
-class ArrivalOutcome:
-    """Result of one `ArrivalTriggerEvent` evaluated by the brain."""
-
-    time: datetime
-    forced: bool
-    only_when_away: bool
-    reason: str
-    outcome: str
-    why: str
+    """The `/arrival` endpoint: household Home is forced for 15 min (OR9)."""
 
 
 @dataclass(frozen=True)
@@ -311,7 +292,6 @@ class Brain:
         }
         self.shadow_log: list[Command] = []
         self.writer_log: list[WriterEntry] = []
-        self.arrival_outcomes: list[ArrivalOutcome] = []
         self._unknown_writes: set[int] = set()
         self.snapshot_requested = False
         self._automation_walk_in: set[str] = set()
@@ -590,7 +570,7 @@ class Brain:
         if now - self._started_at >= timedelta(seconds=30):
             self.volatile.rooms_awaiting_sensor_reread.clear()
 
-        arrival_events: list[ArrivalTriggerEvent] = []
+        arrival_trigger = False
         scene_commands: list[tuple[int, int]] = []
         for ev in events:
             if isinstance(ev, AutomationEvent):
@@ -634,7 +614,7 @@ class Brain:
             elif isinstance(ev, PhoneEvent):
                 self.occupancy.phone_states[ev.phone_id] = ev.home
             elif isinstance(ev, ArrivalTriggerEvent):
-                arrival_events.append(ev)
+                arrival_trigger = True
             elif isinstance(ev, PhoneAlarmEvent):
                 apply_alarm_report(
                     self.state.house, ev.alarm_at, ev.package, ev.reported_at, now, self.config,
@@ -769,33 +749,6 @@ class Brain:
             )
 
         old_eff = self.occupancy.effectively_home()
-        house_was_home = self.state.house.home
-        was_debouncing = self.state.house.away_since is not None
-        was_forced = (
-            self.state.house.forced_home_until is not None
-            and now < self.state.house.forced_home_until
-        )
-        any_unconditional = any(not ev.only_when_away for ev in arrival_events)
-        any_garage = any(ev.only_when_away for ev in arrival_events)
-        arrival_trigger = any_unconditional or (any_garage and not house_was_home)
-        for ev in arrival_events:
-            if not ev.only_when_away:
-                self.arrival_outcomes.append(
-                    ArrivalOutcome(now, True, False, ev.reason, "forced", "always")
-                )
-            elif not house_was_home:
-                self.arrival_outcomes.append(
-                    ArrivalOutcome(now, True, True, ev.reason, "forced", "house_away")
-                )
-            else:
-                why = (
-                    "away_debounce"
-                    if was_debouncing
-                    else ("already_forced_home" if was_forced else "house_home")
-                )
-                self.arrival_outcomes.append(
-                    ArrivalOutcome(now, False, True, ev.reason, "ignored", why)
-                )
         home_entered, home_exited, house_events = self.occupancy.update_house_presence(
             now, current_levels, arrival_trigger=arrival_trigger,
         )
