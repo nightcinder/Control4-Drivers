@@ -101,9 +101,9 @@ STATUS_REQUIRE_TOKEN = os.environ.get("STATUS_REQUIRE_TOKEN", "").strip() == "1"
 _last_arrival = None  # epoch of the last forced /arrival, for the status view only: DLS 2 owns the forced Home
 GARAGE_ARRIVAL_REASONS = frozenset({"protect-garage", "tailwind-close", "tailwind-open"})
 PENDING_ARRIVAL_TTL_S = 60
-# request_id -> (client_ip, detail_json, expiry timer). No size cap: each entry ends with its outcome or its timer,
-# and closing one early would give a request the brain still answers a second row.
-_pending_arrivals = {}
+# Bounds the timer threads while the brain answers nothing; far above what the senders' cooldowns can reach.
+PENDING_ARRIVAL_MAX = 256
+_pending_arrivals = {}  # request_id -> (client_ip, detail_json, expiry timer)
 ALARM_MAX_BYTES = 4096
 ALARM_MAX_AWAY_MS = 365 * 24 * 3600 * 1000  # a time further than this from now is a broken report
 ALARM_MAX_AHEAD_MS = 5 * 60 * 1000          # phone clock skew allowed on sent_at_ms
@@ -125,7 +125,8 @@ _extra_health = {}  # name -> {"last_ok", "ok", "poll_s"}: ESPHome devices and t
 def warn_once(key, msg):
     if key not in _warned:
         _warned.add(key)
-        print(msg, flush=True)
+        with suppress(OSError, ValueError):  # record() promises never to raise
+            print(msg, flush=True)
 
 
 def record(kind, person="", source="", value="", detail=""):
@@ -725,26 +726,19 @@ class _FreshHandler(BaseHTTPRequestHandler):
         from dls.brain import ArrivalTriggerEvent
 
         extra_part = f" {extra}" if extra else ""
-        print(
-            time.strftime("%F %T"),
-            f"arrival trigger: submitted ({label}, id={request_id}, source={source}){extra_part}",
-            flush=True,
-        )
+        _say_arrival(f"submitted ({label}, id={request_id}, source={source}){extra_part}")
         record("trigger", source=source, value="submitted", detail=detail)
         try:
             timer = threading.Timer(PENDING_ARRIVAL_TTL_S, _expire_arrival, (request_id,))
             timer.daemon = True
             with _fresh_lock:
                 _pending_arrivals[request_id] = (source, detail, timer)
+            _close_overflowing_arrivals()
             timer.start()  # before the submit: the outcome may claim the entry at once
             dls2_submit(ArrivalTriggerEvent(only_when_away=only_when_away, reason=reason, request_id=request_id))
         except Exception as exc:
             _claim_arrival(request_id)
-            print(
-                time.strftime("%F %T"),
-                f"arrival trigger: ignored ({label}, submit_failed, id={request_id}): {type(exc).__name__}: {exc}",
-                flush=True,
-            )
+            _say_arrival(f"ignored ({label}, submit_failed, id={request_id}): {type(exc).__name__}: {exc}")
             record("trigger", source=source, value="ignored:submit_failed", detail=detail)
             self._json(503, {"ok": False, "error": "DLS 2 submit failed"})
             return
@@ -1167,6 +1161,13 @@ def l360_report():
               f"acc_m={rec['acc']} home={_l360_home(rec)}")
 
 
+def _say_arrival(text):
+    """One service-log line for /arrival. Never raises: a broken stdout must not cost the arrival or its row."""
+    line = "".join(c for c in text if c.isprintable())  # the request's own text stays on this line
+    with suppress(OSError, ValueError):
+        print(time.strftime("%F %T"), f"arrival trigger: {line}", flush=True)
+
+
 def _claim_arrival(request_id):
     """Take a pending /arrival off the list and stop its timer. Only one caller gets the entry."""
     with _fresh_lock:
@@ -1176,18 +1177,24 @@ def _claim_arrival(request_id):
     return entry
 
 
+def _close_overflowing_arrivals():
+    """Over the cap, close the oldest requests now, each with its no_outcome row."""
+    while True:
+        with _fresh_lock:
+            if len(_pending_arrivals) <= PENDING_ARRIVAL_MAX:
+                return
+            oldest = next(iter(_pending_arrivals))
+        _expire_arrival(oldest)
+
+
 def _expire_arrival(request_id):
-    """Timer thread: no outcome arrived for this request in time, so close it and say so."""
+    """No outcome arrived for this request (timer, or a full list): close it and say so."""
     entry = _claim_arrival(request_id)
     if entry is None:
         return
     source, detail, _ = entry
-    record("trigger", source=source, value="no_outcome", detail=detail)  # the row first: print may raise
-    print(
-        time.strftime("%F %T"),
-        f"arrival trigger: no outcome received (id={request_id}, source={source})",
-        flush=True,
-    )
+    record("trigger", source=source, value="no_outcome", detail=detail)
+    _say_arrival(f"no outcome received (id={request_id}, source={source})")
 
 
 def _handle_arrival_outcome(outcome):
@@ -1209,18 +1216,10 @@ def _handle_arrival_outcome(outcome):
     id_part = f", id={req_id}" if req_id else ""
     if outcome.forced:
         _last_arrival = time.time()
-        print(
-            time.strftime("%F %T"),
-            f"arrival trigger: DLS 2 forced household HOME for 15 min ({label}, {outcome.why}{id_part})",
-            flush=True,
-        )
+        _say_arrival(f"DLS 2 forced household HOME for 15 min ({label}, {outcome.why}{id_part})")
         record("trigger", source=source, value="forced", detail=detail)
     else:
-        print(
-            time.strftime("%F %T"),
-            f"arrival trigger: ignored ({label}, {outcome.why}{id_part})",
-            flush=True,
-        )
+        _say_arrival(f"ignored ({label}, {outcome.why}{id_part})")
         record("trigger", source=source, value=f"ignored:{outcome.why}", detail=detail)
 
 

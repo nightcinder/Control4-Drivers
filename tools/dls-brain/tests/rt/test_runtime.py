@@ -567,6 +567,61 @@ def test_runtime_drains_arrivals_and_logs_event(tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("failing", ["send", "request_snap", "log"])
+def test_runtime_delivers_arrival_outcome_when_work_after_the_brain_step_fails(tmp_path, failing):
+    config = _write_house(tmp_path, shadow=True, name="arrival-after.yaml")
+
+    async def run():
+        seen = []
+        armed = []
+        delivered = asyncio.Event()
+
+        def on_arrival(outcome):
+            seen.append(outcome)
+            delivered.set()
+
+        class ArmingBrain(Brain):
+            def step(self, now, events):
+                commands = super().step(now, events)
+                if any(isinstance(ev, ArrivalTriggerEvent) for ev in events):
+                    armed.append(True)
+                    self.snapshot_requested = failing == "request_snap"
+                return commands
+
+        class FailingLink(Link):
+            def send(self, commands):
+                if failing == "send" and armed:
+                    raise RuntimeError("send failed")
+                super().send(commands)
+
+            def request_snap(self):
+                if failing == "request_snap" and armed:
+                    raise RuntimeError("snapshot request failed")
+                super().request_snap()
+
+        class FailingSink(MemorySink):
+            def emit(self, labels, at, line):
+                if failing == "log" and "event=arrival" in line:
+                    raise RuntimeError("sink failed")
+                super().emit(labels, at, line)
+
+        runtime = Runtime(
+            config, tmp_path / "state.json", sinks=FailingSink(), brain_factory=ArmingBrain,
+            link_factory=FailingLink, on_arrival=on_arrival,
+        )
+        task = asyncio.create_task(runtime.run())
+        try:
+            await asyncio.sleep(0)
+            runtime.submit(ArrivalTriggerEvent(only_when_away=False, reason="phone-shortcut", request_id="req-after"))
+            await asyncio.wait_for(delivered.wait(), 3)
+            assert [outcome.request_id for outcome in seen] == ["req-after"]
+        finally:
+            await runtime.stop()
+            await asyncio.wait_for(task, 2)
+
+    asyncio.run(run())
+
+
 def test_runtime_step_exception_with_arrival_outcome(tmp_path):
     # Wait until the step that actually carries the ArrivalTriggerEvent, then raise after super().step.
     config = _write_house(tmp_path, shadow=True, name="arrival-err.yaml")

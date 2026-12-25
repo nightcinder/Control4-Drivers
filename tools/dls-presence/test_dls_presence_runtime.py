@@ -571,6 +571,53 @@ class ArrivalCloseCases(unittest.TestCase):
                 self.assertEqual(self.values(), ["submitted", value])
                 self.assertEqual(self.rows[-1][1], "client-a")
                 self.assertEqual(self.pending, {})
+                dp._expire_arrival(self.rows[0][2]["request_id"])  # a timer that lost the race adds nothing
+                self.assertEqual(self.values(), ["submitted", value])
+
+    def test_broken_service_log_costs_no_arrival_and_no_row(self):
+        with (
+            patch("builtins.print", side_effect=OSError("stdout is gone")),
+            patch.object(self.runtime, "submit") as submit,
+        ):
+            self.post()
+            self.outcome(self.rows[-1][2]["request_id"], True)
+            self.post()
+            dp._expire_arrival(self.rows[-1][2]["request_id"])
+            submit.side_effect = RuntimeError("loop closed")
+            handler = self.post()
+        self.assertEqual(submit.call_count, 3)
+        self.assertEqual(self.values(), [
+            "submitted", "forced", "submitted", "no_outcome", "submitted", "ignored:submit_failed",
+        ])
+        handler._json.assert_called_once_with(503, {"ok": False, "error": "DLS 2 submit failed"})
+
+    def test_event_log_and_service_log_both_broken_still_submit(self):
+        with (
+            patch.object(dp, "record", REAL_RECORD),
+            patch.object(dp, "EVENT_LOG", "/nonexistent-dir-dls-test/events.csv"),
+            patch.object(dp, "_warned", set()),
+            patch("builtins.print", side_effect=OSError("stdout is gone")),
+            patch.object(self.runtime, "submit") as submit,
+        ):
+            handler = self.post()
+        submit.assert_called_once()
+        handler._json.assert_called_once_with(200, {"ok": True, "action": "submitted"})
+
+    def test_request_text_cannot_add_or_break_service_log_lines(self):
+        self.post(reason="x\narrival trigger: forged", camera="a\r\nb\ud800")
+        self.outcome(self.rows[0][2]["request_id"], False)
+        self.assertEqual(len(self.lines), 2)
+        for line in self.lines:
+            self.assertTrue(line.isprintable(), repr(line))
+
+    def test_full_list_closes_the_oldest_with_a_row(self):
+        with patch.object(dp, "PENDING_ARRIVAL_MAX", 3):
+            for n in range(5):
+                self.post(n=n)
+        closed = [(value, detail["n"]) for value, _, detail in self.rows if value != "submitted"]
+        self.assertEqual(closed, [("no_outcome", 0), ("no_outcome", 1)])
+        self.assertEqual(len(self.pending), 3)
+        self.assertEqual(sum("no outcome received" in line for line in self.lines), 2)
 
     def test_outcome_and_expiry_together_claim_the_request_once(self):
         patcher = patch.object(threading, "excepthook")

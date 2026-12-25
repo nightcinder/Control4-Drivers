@@ -28,11 +28,13 @@ then gives the result:
 
 - `forced`: DLS 2 forced HOME.
 - `ignored:<why>`: the request changed nothing.
-- `no_outcome`: dls-presence got no decision from DLS 2 within 60 s, so it does not claim a forced HOME.
+- `no_outcome`: dls-presence got no decision from DLS 2 within 60 s (sooner if 256 newer requests were
+  waiting). It claims no forced HOME, and does not prove HOME was not forced.
 
 A decision that arrives too late is still recorded as `forced` or `ignored:<why>` (source `dls2`, same
-id) beside `no_outcome`, and is the one that counts. A `submitted` row with no second row also means no outcome:
-dls-presence stopped within those 60 s.
+id) beside `no_outcome`, and is the one that counts. A `submitted` row with no second row has no outcome
+in the event log: dls-presence stopped within those 60 s, or could not write the row (look for the id in
+the service log).
 
 The dls-presence side: `POST /arrival` with `X-Arrival-Token`; `GET /state` returns the current
 household state and `last_arrival` (the last forced `/arrival`). The endpoint is on the freshness

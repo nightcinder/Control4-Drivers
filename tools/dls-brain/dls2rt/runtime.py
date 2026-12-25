@@ -1,6 +1,7 @@
 """Single-owner brain loop and the thread boundary used by dls-presence."""
 
 import asyncio
+from contextlib import contextmanager
 from datetime import UTC, datetime
 import logging
 import os
@@ -166,6 +167,15 @@ class Runtime:
             self._wake_alarm = build(now)  # one reference swap
         except Exception:
             LOG.exception("DLS2 wake alarm status failed")  # a status view never stops the lights
+
+    @contextmanager
+    def _delivering_arrivals(self, brain):
+        """Deliver this step's /arrival outcomes even if the block fails: the brain has already decided."""
+        outcomes = list(getattr(brain, "arrival_outcomes", ()))  # taken now, before BrainLog clears the list
+        try:
+            yield
+        finally:
+            self._drain_arrivals(brain, outcomes)
 
     def _drain_arrivals(self, brain, outcomes=None):
         if outcomes is None:
@@ -375,8 +385,8 @@ class Runtime:
                     self._run_alerts.add(STEP_FAILURE_PREFIX + type(exc).__name__)
                     self._failure_at = self.clock.monotonic()
                     failures += 1
-                    arrival_outcomes = logger.step(brain, now, sampled=False)
-                    self._drain_arrivals(brain, arrival_outcomes)
+                    with self._delivering_arrivals(brain):
+                        logger.step(brain, now, sampled=False)
                     self._publish(brain)
                     if failures >= 10:
                         self._log("runtime", "Rebuilding the brain in 30 s after ten failed steps")
@@ -387,11 +397,11 @@ class Runtime:
                     self._run_alerts.discard("DLS2 runtime crashed")
                     if self._last_step - self._failure_at >= 600:
                         self._run_alerts = {a for a in self._run_alerts if not a.startswith(STEP_FAILURE_PREFIX)}
-                    self.link.send(commands)
-                    if brain.snapshot_requested:
-                        self.link.request_snap()
-                    arrival_outcomes = logger.step(brain, now)
-                    self._drain_arrivals(brain, arrival_outcomes)
+                    with self._delivering_arrivals(brain):
+                        self.link.send(commands)
+                        if brain.snapshot_requested:
+                            self.link.request_snap()
+                        logger.step(brain, now)
                     self._publish_wake_alarm(brain, now)
                     self._publish(brain)
                 pending = await self._sleep_until_step(brain)
