@@ -1199,6 +1199,12 @@ for the visit (section 6).
 | off (level 0) | Ours at 0, as if the brain had sent 0: every rule applies from there, so a walk-in lights it. |
 | reports `-` | Nothing until a real level arrives; then this table applies. |
 
+**A hand while a sensor room waits for its re-read.** A light that goes on or
+off before the room has started is a hand, not the start reading: it lands as a
+live one (in a `hand: full` room a switch-off is held while the room cannot say
+it is empty). The end of our own command is not a hand. A room that then starts
+empty follows the rules below.
+
 **After a restart or reconnect** (the room has saved state):
 
 | Light | Then |

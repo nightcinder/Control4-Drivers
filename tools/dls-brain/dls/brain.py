@@ -34,6 +34,7 @@ from dls.feedback import (
     raise_has_ended,
     reconcile_light,
     reported_target,
+    returned_from_hold,
     within_periodic_fade,
 )
 from dls.model import away_lamp_active, desired, desired_cct
@@ -968,17 +969,35 @@ class Brain:
                     self.volatile.restart_vacant[lt.id] = (rs.since,)
 
     def _note_hand_in_wait(self, report: LightReport) -> None:
-        """A light read off goes on while its room waits: a hand, not the start reading. The room goes on waiting, the
-        hand lands as a live one, and this light does not make the room lit."""
+        """A light goes on or off while its room has not started: a hand, not the start reading, so it lands as a live
+        one. In the unread-light wait only a switch-on can be one, and that light does not make the room lit. In the
+        sensor wait it counts like any other light, so a room with presence goes on with its lit period."""
         light = self.config.lights_by_id.get(report.light_id)
-        previous = self.volatile.latest_reports.get(report.light_id)
         if (
-            light is not None and light.room_id in self.volatile.rooms_awaiting_lights
-            and self._has_snapshot and not self._reconcile_next_snapshot
-            and previous is not None and reported_target(previous) == 0
-            and report.reported_at >= previous.reported_at and reported_target(report)
+            light is None or light.room_id not in self.sensor_rooms or light.room_id in self._started_rooms
+            or not self._has_snapshot or self._reconcile_next_snapshot
         ):
-            self._lit_in_wait(light.id)
+            return
+        previous = self.volatile.latest_reports.get(light.id)
+        if previous is None or report.reported_at < previous.reported_at:
+            return
+        before, after = reported_target(previous), reported_target(report)
+        if before is None or after is None or (before > 0) == (after > 0):
+            return
+        if light.room_id in self.volatile.rooms_awaiting_lights:
+            if after > 0:
+                self._lit_in_wait(light.id)
+            return
+        if self.config.shadow:
+            return  # shadow judges no hand, so its start reading must keep the light
+        last = self.state.last_level_cmds.get(light.id)
+        if (  # our own command landing, such as the end of a fade to off, stays in the start reading
+            last is not None and matches_target(report, last.target)
+            and not returned_from_hold(report, previous, last, self.state, self.volatile)
+        ):
+            return
+        self.volatile.pending_reconcile.discard(light.id)
+        self._first_start_lights.discard(light.id)
 
     def _note_scene_in_wait(self, scene: SceneConfig, now: datetime) -> None:
         """A scene pressed while a room waits: what it sets says nothing about how the room was before."""
