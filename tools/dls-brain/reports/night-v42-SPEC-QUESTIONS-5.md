@@ -1,0 +1,17 @@
+# Night v4.2 fix round 5: spec questions (v4.4)
+
+Where v4.4 left a choice open, the build took the safer one (no light on and no curtain move it was not told to).
+
+1. **Wake "occupied" at the ramp start (OR20, OR21, 7.3).** A room whose lights are off at start-up with presence is "not lit" by 4.3, so its occupancy is `vacant`. Built: when the wake session opens (ramp start, process start or return from fallback inside the session), a sensor room whose up sensors report presence is made `people` with no on-edge and no command of its own; the wake ramp then sends the light. After a release, a presence re-rise without PIR does not re-claim the room (O3); a PIR return does.
+2. **Early-end fade shape (7.3 W3).** The 5 min early-end fade is one-point steps from the level at the release edge to 0. The first step goes out at the release edge (J32 (c), (j)), each step ends on its mark, fades are at most 60 s. A level under 5 therefore reaches 0 before the 5 min mark.
+3. **Early-end in an occupied room.** Away ends the session while the sleeper is still `people`. The early-end fade then sends 0 to a `people` room (the `wake` transition may now send 0 in `people` / `clearing`); curve drift and on-from-off wait until the fade is done. After it the room follows its curve again.
+4. **Off holds cleared at the ramp start (W1).** Any hold at level 0 (hand or keypad scene `Off`) on a light of the wake room is cleared once per day at the ramp start. Holds above 0 are kept, including the first-start hand hold of v8 9.3 (see FIX5 report, J32 (f)).
+5. **Hand move after a `-` report (7.6).** The first valid report after a process start is the baseline (never a hand move). After a `-` the previous report is reset, and the next exact 0 / 100 that differs from the target (outside the guard) is a hand move, as J25 (k) requires.
+6. **A curtain report that is not at the target** is logged (`event=report level=.. target=..`) and nothing else (OR23).
+7. **Curtain without `id`.** Logged once per process on the `curtain` stream (`event=unwired`), never alerted; in live mode no command is queued for it. Shadow still logs its would-be commands.
+8. **WATCH feedback before the reconcile SNAP.** `L` lines for a light with no saved command that arrive after `WATCH` and before the first (or a reconnect's) reconcile `SNAP` only update the latest report. Before this a first-start `L 0` in an assumed room inside its hours became a hand-off hold and the live house stayed dark (J36 live). The SNAP reconcile decides on them (4.3).
+9. **Sensor not ready 30 s after link-up (4.4).** It raises `presence_sensor_down{sensor}` and keeps the room in fallback; it does not by itself start a new 3 min grace for a room in sensor mode.
+10. **Would-be command log.** `would` lines keep `light=<id>` (a would-be wire command; J18 reads it) and add `name=<Control4 name>`. Every other log and alert names the light only.
+11. **Vacation Pattern switch state** lives on the house state in memory and is not saved: the actuator reports it in a `V` line after every AUTH; until then it is Off.
+12. **Vacation offset date.** The offset is taken for the local date of the moment evaluated (7.8 text), also when an `hours` end of the previous day is checked after midnight.
+13. **Presence service default port.** The new instance defaults to `FRESH_PORT=8733` (the legacy instance keeps 8731). Any free port works; the stack sets the real one.

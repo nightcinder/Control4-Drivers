@@ -48,6 +48,7 @@ COMMON_FILES = [
 # Some drivers were first installed in Composer under a different .c4z name than their folder. Composer matches an
 # update to the installed driver by package name (and the XML icon paths use it), so build those under the original name.
 PACKAGE_NAMES = {
+    "dls-actuator": "dls-actuator",
     "haiku-senseme-fan": "Haiku_SenseME_Fan",
     "haiku-senseme-light": "Haiku_SenseME_Light",
     "intellifire": "IntelliFire_driver",
@@ -182,6 +183,8 @@ def c4sim_check(path, changes):
             with open(os.path.join(staged_driver, rel), "wb") as fh:
                 fh.write(data)
         shutil.copytree(C4SIM, os.path.join(root, "tools", "c4sim"))
+        fixtures = os.path.join(ROOT, "tools", "dls-brain", "tests", "judge_night", "fixtures")
+        shutil.copytree(fixtures, os.path.join(root, "tools", "dls-brain", "tests", "judge_night", "fixtures"))
         return run_c4sim(root, name, lua)
 
 
