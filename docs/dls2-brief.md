@@ -883,13 +883,12 @@ alarm's own date (keep the window later than `ramp`).
 **Reports** arrive at `POST /alarm` (8.6). A report older than the last one is
 dropped. The phone reports only its earliest alarm. So an alarm from an app not
 in `packages` leaves a later stored alarm in place, and means that a stored
-alarm due before it is gone (removed or past). Either way the report counts as
-fresh.
+alarm due before it is gone (removed or past). Either way the report is recorded as the last one.
 
 **Fired.** From 2 minutes before a stored in-window alarm it has fired: a
 cancel or a move changes nothing. The first fired alarm of a day wins, so a
 snooze or a second alarm does nothing. An alarm with no later report (phone
-offline) is kept as fired too, unless its report was too old at the ramp start.
+offline)  is kept as fired too.
 
 **A change during a wake:**
 
@@ -1510,7 +1509,9 @@ on_evidence: { agree_window: 5s, night_gate: 60s }
 - `phone_alarm` (optional, house level): all three keys are required and others
   are refused; the window start must be before its end, `hold`
   above 0, `packages` not empty. A room's `wake` may say `follow: phone_alarm`
-  (8.3); `days` and `hold_until` stay required (used by a room without `follow`). Any
+  (8.3); `days` and `hold_until` stay required: `days`
+  applies only to a room without `follow`, while `hold_until` also ends the
+  wake holds of a `follow` room on a day with no alarm. Any
   other `follow` value, or `follow` without the house block, refuses the room.
 - Levels are percent. Values in `curve` and `daylight` are starting points to
   tune by eye. The Living Room evening values (45, then 20 by 23:30, 5 by
