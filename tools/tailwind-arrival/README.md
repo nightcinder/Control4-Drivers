@@ -19,11 +19,20 @@ leaving (house HOME or in the 5-minute Away debounce) is ignored.
    container restart.
 
 Test: `docker logs -f tailwind-arrival` while opening and closing the garage door. An open edge
-logs `door1: close -> open` and the arrival POST result (`{"ok": true, "action": "submitted"}`;
-dls-presence records `submitted` with a per-request id, and DLS 2 records a second row showing
-whether that id forced HOME or was ignored). `OPEN_TRIGGER=1`
-(default) fires on the open edge; set 0 to use only the close edge. A 20 s cooldown stops the
-open+close pair firing twice.
+logs `door1: close -> open` and the arrival POST result (`{"ok": true, "action": "submitted"}`).
+`OPEN_TRIGGER=1` (default) fires on the open edge; set 0 to use only the close edge. A 20 s cooldown
+stops the open+close pair firing twice.
+
+dls-presence records `submitted` with a per-request id at once. A second event-log row with the same id
+then gives the result:
+
+- `forced`: DLS 2 forced HOME.
+- `ignored:<why>`: the request changed nothing.
+- `no_outcome`: dls-presence got no decision from DLS 2 within 60 s, so it does not claim a forced HOME.
+
+A decision that arrives too late is still recorded as `forced` or `ignored:<why>` (source `dls2`, same
+id) beside `no_outcome`, and is the one that counts. A `submitted` row with no second row also means no outcome:
+dls-presence stopped within those 60 s.
 
 The dls-presence side: `POST /arrival` with `X-Arrival-Token`; `GET /state` returns the current
 household state and `last_arrival` (the last forced `/arrival`). The endpoint is on the freshness

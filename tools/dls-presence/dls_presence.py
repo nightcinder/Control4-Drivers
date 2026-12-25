@@ -101,8 +101,9 @@ STATUS_REQUIRE_TOKEN = os.environ.get("STATUS_REQUIRE_TOKEN", "").strip() == "1"
 _last_arrival = None  # epoch of the last forced /arrival, for the status view only: DLS 2 owns the forced Home
 GARAGE_ARRIVAL_REASONS = frozenset({"protect-garage", "tailwind-close", "tailwind-open"})
 PENDING_ARRIVAL_TTL_S = 60
-PENDING_ARRIVAL_MAX = 32
-_pending_arrivals = {}  # request_id -> (monotonic, client_ip, detail_json)
+# request_id -> (client_ip, detail_json, expiry timer). No size cap: each entry ends with its outcome or its timer,
+# and closing one early would give a request the brain still answers a second row.
+_pending_arrivals = {}
 ALARM_MAX_BYTES = 4096
 ALARM_MAX_AWAY_MS = 365 * 24 * 3600 * 1000  # a time further than this from now is a broken report
 ALARM_MAX_AHEAD_MS = 5 * 60 * 1000          # phone clock skew allowed on sent_at_ms
@@ -723,15 +724,6 @@ class _FreshHandler(BaseHTTPRequestHandler):
         )
         from dls.brain import ArrivalTriggerEvent
 
-        now_mono = time.monotonic()
-        with _fresh_lock:
-            dropped = _prune_pending_arrivals(now_mono)
-            while len(_pending_arrivals) >= PENDING_ARRIVAL_MAX:
-                old_id = next(iter(_pending_arrivals))
-                _, old_source, _ = _pending_arrivals.pop(old_id)
-                dropped.append((old_id, old_source))
-            _pending_arrivals[request_id] = (now_mono, source, detail)
-        _log_dropped_arrivals(dropped)
         extra_part = f" {extra}" if extra else ""
         print(
             time.strftime("%F %T"),
@@ -740,10 +732,14 @@ class _FreshHandler(BaseHTTPRequestHandler):
         )
         record("trigger", source=source, value="submitted", detail=detail)
         try:
+            timer = threading.Timer(PENDING_ARRIVAL_TTL_S, _expire_arrival, (request_id,))
+            timer.daemon = True
+            with _fresh_lock:
+                _pending_arrivals[request_id] = (source, detail, timer)
+            timer.start()  # before the submit: the outcome may claim the entry at once
             dls2_submit(ArrivalTriggerEvent(only_when_away=only_when_away, reason=reason, request_id=request_id))
         except Exception as exc:
-            with _fresh_lock:
-                _pending_arrivals.pop(request_id, None)
+            _claim_arrival(request_id)
             print(
                 time.strftime("%F %T"),
                 f"arrival trigger: ignored ({label}, submit_failed, id={request_id}): {type(exc).__name__}: {exc}",
@@ -1171,36 +1167,36 @@ def l360_report():
               f"acc_m={rec['acc']} home={_l360_home(rec)}")
 
 
-def _prune_pending_arrivals(now_mono):
-    """Drop expired pending /arrival entries; caller holds _fresh_lock and logs outside it."""
-    dropped = []
-    for req_id, (mono, source, _detail) in list(_pending_arrivals.items()):
-        if now_mono - mono > PENDING_ARRIVAL_TTL_S:
-            del _pending_arrivals[req_id]
-            dropped.append((req_id, source))
-    return dropped
+def _claim_arrival(request_id):
+    """Take a pending /arrival off the list and stop its timer. Only one caller gets the entry."""
+    with _fresh_lock:
+        entry = _pending_arrivals.pop(request_id, None)
+    if entry is not None:
+        entry[2].cancel()
+    return entry
 
 
-def _log_dropped_arrivals(dropped):
-    for req_id, source in dropped:
-        print(
-            time.strftime("%F %T"),
-            f"arrival trigger: no outcome received (id={req_id}, source={source})",
-            flush=True,
-        )
+def _expire_arrival(request_id):
+    """Timer thread: no outcome arrived for this request in time, so close it and say so."""
+    entry = _claim_arrival(request_id)
+    if entry is None:
+        return
+    source, detail, _ = entry
+    record("trigger", source=source, value="no_outcome", detail=detail)  # the row first: print may raise
+    print(
+        time.strftime("%F %T"),
+        f"arrival trigger: no outcome received (id={request_id}, source={source})",
+        flush=True,
+    )
 
 
 def _handle_arrival_outcome(outcome):
     """Record the brain's /arrival decision so nothing claims a forced Home that did not happen."""
     global _last_arrival
-    now_mono = time.monotonic()
     req_id = getattr(outcome, "request_id", "") or ""
-    with _fresh_lock:
-        dropped = _prune_pending_arrivals(now_mono)
-        matched = _pending_arrivals.pop(req_id, None) if req_id else None
-    _log_dropped_arrivals(dropped)
+    matched = _claim_arrival(req_id)
     if matched is not None:
-        _, source, detail = matched
+        source, detail, _ = matched
     else:
         source = "dls2"
         fallback = {}

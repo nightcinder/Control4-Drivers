@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
@@ -22,6 +24,17 @@ sys.path.insert(0, str(BRAIN_DIR))
 from dls.brain import ArrivalTriggerEvent, RobotEvent
 from dls2rt.adapter import RobotAdapter
 from dls2rt.runtime import Runtime
+
+REAL_RECORD = dp.record
+
+
+def cancel_arrival_timers(pending):
+    """Stop the timers a test left pending, so none of them records into a later test."""
+    for entry in list(pending.values()):
+        timer = entry[-1]
+        if isinstance(timer, threading.Timer):
+            timer.cancel()
+            timer.join(timeout=2)
 
 
 class RuntimeCases(unittest.TestCase):
@@ -157,7 +170,11 @@ class RuntimeCases(unittest.TestCase):
 
 class EndpointCases(unittest.TestCase):
     def setUp(self):
-        dp._pending_arrivals.clear()
+        self.pending = {}
+        patcher = patch.object(dp, "_pending_arrivals", self.pending)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(cancel_arrival_timers, self.pending)  # runs before the patch is undone
         self.handler = object.__new__(dp._FreshHandler)
         self.handler._json = Mock()
         self.handler.path = "/arrival"
@@ -205,7 +222,6 @@ class EndpointCases(unittest.TestCase):
             patch.object(dp, "_dls2", runtime),
             patch.object(dp, "_last_state", "HOME"),
             patch.object(dp, "_last_arrival", None),
-            patch.object(dp, "_pending_arrivals", {}),
             patch.object(dp, "ARRIVAL_TOKEN", "test-arrival"),
             patch.object(dp, "record") as record,
             patch("builtins.print") as printed,
@@ -257,7 +273,6 @@ class EndpointCases(unittest.TestCase):
                 with (
                     patch.object(dp, "_dls2", runtime),
                     patch.object(dp, "_last_arrival", None),
-                    patch.object(dp, "_pending_arrivals", {}),
                     patch.object(dp, "ARRIVAL_TOKEN", "test-arrival"),
                     patch.object(dp, "record") as record,
                     patch("builtins.print"),
@@ -284,7 +299,6 @@ class EndpointCases(unittest.TestCase):
         with (
             patch.object(dp, "_dls2", runtime),
             patch.object(dp, "_last_arrival", None),
-            patch.object(dp, "_pending_arrivals", {}),
             patch.object(dp, "ARRIVAL_TOKEN", "test-arrival"),
             patch.object(dp, "record") as record,
             patch("builtins.print") as printed,
@@ -312,13 +326,12 @@ class EndpointCases(unittest.TestCase):
 
         now = datetime(2026, 12, 2, 19, 0, tzinfo=UTC)
         runtime = Mock()
-        pending = {}
+        pending = self.pending
         raw1 = b'{"reason": "protect-garage", "camera": "CamOld", "score": 40}'
         raw2 = b'{"reason": "protect-garage", "camera": "CamNew", "score": 95}'
         with (
             patch.object(dp, "_dls2", runtime),
             patch.object(dp, "_last_arrival", None),
-            patch.object(dp, "_pending_arrivals", pending),
             patch.object(dp, "ARRIVAL_TOKEN", "test-arrival"),
             patch.object(dp, "record") as record,
             patch("builtins.print"),
@@ -351,64 +364,16 @@ class EndpointCases(unittest.TestCase):
             self.assertIn(ev1.request_id, pending)
             self.assertNotIn(ev2.request_id, pending)
 
-    def test_arrival_expired_or_unmatched_outcome_falls_back_cleanly(self):
-        from datetime import UTC, datetime
-
-        from dls.brain import ArrivalOutcome
-
-        now = datetime(2026, 12, 2, 19, 0, tzinfo=UTC)
-        pending = {
-            "old-id": (10.0, "old-ip", '{"reason": "protect-garage", "camera": "Old", "request_id": "old-id"}'),
-            "live-id": (100.0, "live-ip", '{"reason": "protect-garage", "camera": "Live", "request_id": "live-id"}'),
-        }
-        with (
-            patch.object(dp, "_pending_arrivals", pending),
-            patch.object(dp, "_last_arrival", None),
-            patch.object(dp, "record") as record,
-            patch("dls_presence.time.monotonic", return_value=100.0),
-            patch("builtins.print") as printed,
-        ):
-            dp._handle_arrival_outcome(ArrivalOutcome(
-                time=now, forced=False, only_when_away=True, reason="protect-garage",
-                outcome="ignored", why="house_home", request_id="missing-id",
-            ))
-        self.assertNotIn("old-id", pending)
-        self.assertIn("live-id", pending)
-        self.assertEqual(record.call_args.kwargs["source"], "dls2")
-        self.assertEqual(record.call_args.kwargs["value"], "ignored:house_home")
-        self.assertEqual(
-            json.loads(record.call_args.kwargs["detail"]),
-            {"reason": "protect-garage", "request_id": "missing-id"},
-        )
-        self.assertTrue(any("old-id" in str(c) and "no outcome" in str(c) for c in printed.call_args_list))
-
-        # Pending queue cap evicts oldest without crashing
-        runtime = Mock()
-        capped = {}
-        with (
-            patch.object(dp, "_dls2", runtime),
-            patch.object(dp, "_pending_arrivals", capped),
-            patch.object(dp, "ARRIVAL_TOKEN", "test-arrival"),
-            patch.object(dp, "record"),
-            patch("builtins.print"),
-        ):
-            for _ in range(35):
-                self.handler.headers = {"X-Arrival-Token": "test-arrival", "Content-Length": "0"}
-                self.handler.rfile = io.BytesIO(b"")
-                self.handler.do_POST()
-        self.assertEqual(len(capped), 32)
-
     def test_arrival_submit_failure_cleans_up_and_reports_503(self):
         runtime = Mock()
         runtime.submit.side_effect = RuntimeError("queue closed")
-        pending = {}
+        pending = self.pending
         raw = b'{"reason": "protect-garage", "camera": "Garage"}'
         self.handler.headers = {"X-Arrival-Token": "test-arrival", "Content-Length": str(len(raw))}
         self.handler.rfile = io.BytesIO(raw)
         with (
             patch.object(dp, "_dls2", runtime),
             patch.object(dp, "_last_arrival", None),
-            patch.object(dp, "_pending_arrivals", pending),
             patch.object(dp, "ARRIVAL_TOKEN", "test-arrival"),
             patch.object(dp, "record") as record,
             patch("builtins.print") as printed,
@@ -433,7 +398,6 @@ class EndpointCases(unittest.TestCase):
         with (
             patch.object(dp, "_dls2", runtime),
             patch.object(dp, "_last_arrival", None),
-            patch.object(dp, "_pending_arrivals", {}),
             patch.object(dp, "ARRIVAL_TOKEN", "test-arrival"),
             patch.object(dp, "record") as record,
             patch("builtins.print") as printed,
@@ -475,7 +439,6 @@ class EndpointCases(unittest.TestCase):
         self.handler.rfile = io.BytesIO(raw_garage)
         with (
             patch.object(dp, "_dls2", runtime),
-            patch.object(dp, "_pending_arrivals", {}),
             patch.object(dp, "ARRIVAL_TOKEN", "test-arrival"),
             patch.object(dp, "EVENT_LOG", "/nonexistent-dir-dls-test/events.csv"),
             patch.object(dp, "_warned", set()),
@@ -515,6 +478,203 @@ class EndpointCases(unittest.TestCase):
             self.handler.do_POST()
         self.handler._json.assert_called_once_with(503, {"ok": False, "error": "DLS 2 is not running"})
         record.assert_not_called()
+
+
+class ArrivalCloseCases(unittest.TestCase):
+    """Every accepted /arrival is closed by one of forced, ignored:<why> or no_outcome."""
+
+    def setUp(self):
+        self.pending = {}
+        self.rows = []  # (value, source, detail)
+        self.lines = []
+        self.expired = threading.Event()
+
+        def printed(*args, **_kwargs):
+            line = " ".join(str(a) for a in args)
+            self.lines.append(line)
+            if "no outcome received" in line:
+                self.expired.set()
+
+        # A real runtime with no brain loop: the accepted event goes nowhere, as with a lost queue.
+        self.runtime = Runtime("unused.yaml", "unused.json", on_arrival=dp._handle_arrival_outcome)
+        for patcher in (
+            patch.object(dp, "_dls2", self.runtime),
+            patch.object(dp, "_pending_arrivals", self.pending),
+            patch.object(dp, "_last_arrival", None),
+            patch.object(dp, "ARRIVAL_TOKEN", "test-arrival"),
+            patch.object(dp, "record", self._record),
+            patch("builtins.print", printed),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.ttl(30)
+        self.addCleanup(cancel_arrival_timers, self.pending)
+
+    def ttl(self, seconds):
+        patcher = patch.object(dp, "PENDING_ARRIVAL_TTL_S", seconds)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _record(self, _kind, person="", source="", value="", detail=""):
+        self.rows.append((value, source, json.loads(detail)))
+
+    def post(self, source="client-a", **body):
+        handler = object.__new__(dp._FreshHandler)
+        handler._json = Mock()
+        handler.path = "/arrival"
+        raw = json.dumps({"reason": "protect-garage", **body}).encode()
+        handler.headers = {"X-Arrival-Token": "test-arrival", "Content-Length": str(len(raw))}
+        handler.rfile = io.BytesIO(raw)
+        handler.client_address = (source, 1)
+        handler.do_POST()
+        return handler
+
+    def outcome(self, request_id, forced):
+        from datetime import UTC, datetime
+
+        from dls.brain import ArrivalOutcome
+
+        dp._handle_arrival_outcome(ArrivalOutcome(
+            time=datetime(2026, 12, 2, 19, 0, tzinfo=UTC), forced=forced, only_when_away=True,
+            reason="protect-garage", outcome="forced" if forced else "ignored",
+            why="house_away" if forced else "house_home", request_id=request_id,
+        ))
+
+    def values(self):
+        return [value for value, _, _ in self.rows]
+
+    def test_lost_request_is_closed_on_time_without_further_traffic(self):
+        self.ttl(0.05)
+        self.post(camera="Garage", score=94)
+        self.assertTrue(self.expired.wait(5), f"never closed: {self.values()}")
+        self.assertEqual(self.values(), ["submitted", "no_outcome"])
+        _, source, detail = self.rows[-1]
+        self.assertEqual(source, "client-a")
+        self.assertEqual(detail, self.rows[0][2])
+        self.assertEqual((detail["camera"], detail["score"]), ("Garage", 94))
+        self.assertIn(f"id={detail['request_id']}, source=client-a", self.lines[-1])
+        self.assertEqual(self.pending, {})
+        self.assertIsNone(dp._last_arrival)
+
+    def test_outcome_before_ttl_stops_the_timer(self):
+        for forced, value in ((True, "forced"), (False, "ignored:house_home")):
+            with self.subTest(value=value):
+                self.rows.clear()
+                self.post()
+                (entry,) = self.pending.values()
+                timer = entry[-1]
+                self.assertIsInstance(timer, threading.Timer)
+                self.assertTrue(timer.daemon)
+                self.outcome(self.rows[0][2]["request_id"], forced)
+                timer.join(timeout=2)  # cancelled, so it ends long before its 30 s
+                self.assertFalse(timer.is_alive())
+                self.assertEqual(self.values(), ["submitted", value])
+                self.assertEqual(self.rows[-1][1], "client-a")
+                self.assertEqual(self.pending, {})
+
+    def test_outcome_and_expiry_together_claim_the_request_once(self):
+        patcher = patch.object(threading, "excepthook")
+        crashed = patcher.start()
+        self.addCleanup(patcher.stop)
+        for _ in range(200):
+            self.rows.clear()
+            self.post()
+            request_id = self.rows[0][2]["request_id"]
+            barrier = threading.Barrier(2)
+
+            def race(action, barrier=barrier):
+                barrier.wait()
+                action()
+
+            threads = [
+                threading.Thread(target=race, args=(lambda rid=request_id: dp._expire_arrival(rid),)),
+                threading.Thread(target=race, args=(lambda rid=request_id: self.outcome(rid, True),)),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+            claimed = [value for value, source, _ in self.rows[1:] if source == "client-a"]
+            self.assertIn(claimed, (["forced"], ["no_outcome"]))
+            # The loser of the race takes nothing: an outcome that lost is still recorded, as an unknown one.
+            late = [value for value, source, _ in self.rows[1:] if source == "dls2"]
+            self.assertEqual(late, ["forced"] if claimed == ["no_outcome"] else [])
+            crashed.assert_not_called()
+
+    def test_late_outcome_is_recorded_and_takes_no_other_request_detail(self):
+        self.ttl(0.05)
+        self.post(camera="Lost")
+        self.assertTrue(self.expired.wait(5), f"never closed: {self.values()}")
+        first_id = self.rows[0][2]["request_id"]
+        self.ttl(30)
+        self.post(source="client-b", camera="Waiting")
+        second_id = self.rows[-1][2]["request_id"]
+
+        self.outcome(first_id, False)
+        self.assertEqual(self.rows[-1], (
+            "ignored:house_home", "dls2", {"reason": "protect-garage", "request_id": first_id},
+        ))
+        self.assertIsNone(dp._last_arrival)
+        self.outcome(first_id, True)
+        self.assertEqual(self.rows[-1][:2], ("forced", "dls2"))
+        self.assertIsNotNone(dp._last_arrival)
+        self.assertEqual(list(self.pending), [second_id])
+
+    def test_submit_failure_leaves_no_later_terminal_row(self):
+        self.ttl(0.05)
+        with patch.object(self.runtime, "submit", side_effect=RuntimeError("loop closed")):
+            handler = self.post()
+        time.sleep(0.2)
+        self.assertEqual(self.values(), ["submitted", "ignored:submit_failed"])
+        self.assertEqual(self.pending, {})
+        handler._json.assert_called_once_with(503, {"ok": False, "error": "DLS 2 submit failed"})
+
+    def test_timer_that_cannot_start_is_a_failed_submit(self):
+        with (
+            patch.object(threading.Timer, "start", side_effect=RuntimeError("can't start new thread")),
+            patch.object(self.runtime, "submit") as submit,
+        ):
+            handler = self.post()
+        submit.assert_not_called()
+        self.assertEqual(self.values(), ["submitted", "ignored:submit_failed"])
+        self.assertEqual(self.pending, {})
+        handler._json.assert_called_once_with(503, {"ok": False, "error": "DLS 2 submit failed"})
+
+    def test_event_log_failure_in_the_timer_warns_and_carries_on(self):
+        self.ttl(0.05)
+        with (
+            patch.object(dp, "record", REAL_RECORD),
+            patch.object(dp, "EVENT_LOG", "/nonexistent-dir-dls-test/events.csv"),
+            patch.object(dp, "_warned", set()),
+            patch.object(threading, "excepthook") as crashed,
+        ):
+            for _ in range(2):
+                self.expired.clear()
+                self.post()
+                self.assertTrue(self.expired.wait(5))
+        crashed.assert_not_called()
+        self.assertEqual(sum("event log write failed" in line for line in self.lines), 1)
+        self.assertEqual(sum("no outcome received" in line for line in self.lines), 2)
+
+    def test_many_requests_at_once_are_each_closed_once(self):
+        self.ttl(2)
+        posters = [threading.Thread(target=self.post, kwargs={"n": n}) for n in range(40)]
+        for thread in posters:
+            thread.start()
+        for thread in posters:
+            thread.join(timeout=5)
+        ids = {detail["n"]: detail["request_id"] for value, _, detail in self.rows if value == "submitted"}
+        for n in range(0, 40, 2):
+            self.outcome(ids[n], False)
+        deadline = time.monotonic() + 10
+        while self.values().count("no_outcome") < 20 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        closed = {}
+        for value, _, detail in self.rows:
+            if value != "submitted":
+                closed.setdefault(detail["n"], []).append(value)
+        self.assertEqual(closed, {n: ["no_outcome" if n % 2 else "ignored:house_home"] for n in range(40)})
+        self.assertEqual(self.pending, {})
 
 
 class PackagingCases(unittest.TestCase):
