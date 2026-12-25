@@ -40,6 +40,7 @@ class OverrideRecord:
     end_time: datetime | None = None
     # Set on a hold a walk-in restored for a light not yet read after a gap: the level the light was left at (9.3).
     left_at: int | None = None
+    in_wake: bool = False  # a scene switch-off made during a running wake (4.3); a hand's is the kind `wake_hand`
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -47,6 +48,7 @@ class OverrideRecord:
             "level": self.level,
             "is_off": self.is_off,
             "kind": self.kind,
+            "in_wake": self.in_wake,
             "set_time": _dt_to_iso(self.set_time),
             "glide_baseline": self.glide_baseline,
             "end_time": _dt_to_iso(self.end_time),
@@ -64,6 +66,7 @@ class OverrideRecord:
             glide_baseline=float(d.get("glide_baseline", 1.0)),
             end_time=_iso_to_dt(d.get("end_time")),
             left_at=None if d.get("left_at") is None else int(d["left_at"]),
+            in_wake=bool(d.get("in_wake", False)),
         )
 
 
@@ -361,6 +364,8 @@ class PersistedState:
     house: HousePersistedState = field(default_factory=HousePersistedState)
     colour_holds: dict[int, ColourHold] = field(default_factory=dict)
     curtains: dict[str, CurtainPersistedState] = field(default_factory=dict)
+    # Per light: local date (ISO) of the running wake when DLS last heard the light on (spec 4.3).
+    last_on_wake_day: dict[int, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -378,13 +383,17 @@ class PersistedState:
                 for lid, hold in self.colour_holds.items()
             },
             "curtains": {name: curtain.to_dict() for name, curtain in self.curtains.items()},
+            "last_on_wake_day": {str(k): v for k, v in self.last_on_wake_day.items()},
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> PersistedState:
         if not isinstance(d, dict):
             raise ValueError("state must be a mapping")
-        for key in ("overrides", "last_level_cmds", "last_colour_cmds", "rooms", "house", "colour_holds", "curtains"):
+        for key in (
+            "overrides", "last_level_cmds", "last_colour_cmds", "rooms", "house", "colour_holds", "curtains",
+            "last_on_wake_day",
+        ):
             if key in d and not isinstance(d[key], dict):
                 raise ValueError(f"state {key} must be a mapping")
         return cls(
@@ -412,6 +421,9 @@ class PersistedState:
             curtains={
                 str(name): CurtainPersistedState.from_dict(v) for name, v in (d.get("curtains") or {}).items()
             },
+            last_on_wake_day={
+                int(k): str(v) for k, v in (d.get("last_on_wake_day") or {}).items()
+            },
         )
 
     def prune_unowned(self, owned_rooms: set[str], owned_lights: set[int]) -> None:
@@ -425,6 +437,7 @@ class PersistedState:
             k: v for k, v in self.last_colour_cmds.items() if k in owned_lights
         }
         self.colour_holds = {k: v for k, v in self.colour_holds.items() if k in owned_lights}
+        self.last_on_wake_day = {k: v for k, v in self.last_on_wake_day.items() if k in owned_lights}
 
 
 @dataclass
@@ -464,6 +477,7 @@ class PendingLifxReport:
     target: int
     first_seen: datetime
     previous_target: int | None = None
+    from_gap: bool = False
 
 
 @dataclass

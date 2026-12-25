@@ -27,6 +27,7 @@ from dls.feedback import (
     adopt_lifx_timeouts,
     matches_kelvin,
     matches_target,
+    note_light_on,
     note_seen_off,
     queue_snapshot,
     reconcile_light,
@@ -57,6 +58,7 @@ from dls.wake import (
     WakeAlarmStatus,
     apply_alarm_report,
     latch_fired_alarm,
+    made_in_wake,
     wake_alarm_status,
     wake_hold_end,
     wake_time,
@@ -355,7 +357,8 @@ class Brain:
         ))
         house = self.state.house
         alarm = (house.alarm_at, house.alarm_reported_at, house.alarm_ever_reported, house.alarm_fired_at)
-        return rooms, holds, alarm
+        last_on_wake = tuple(sorted(self.state.last_on_wake_day.items()))
+        return rooms, holds, alarm, last_on_wake
 
     def _note_seen_off(self, report: LightReport, now: datetime) -> None:
         if report.light_id in self.watched_lights:
@@ -658,6 +661,7 @@ class Brain:
                         previous is None or ev.report.reported_at >= previous.reported_at
                     ):
                         self.volatile.latest_reports[ev.report.light_id] = ev.report
+                        note_light_on(ev.report, now, self.config, self.state)
                         self._note_seen_off(ev.report, now)
                 else:
                     handle_light_report(
@@ -682,6 +686,9 @@ class Brain:
                             self._automation_walk_in.discard(rid)
                     for report in ev.reports:
                         self._log_writer(report, now)
+                        previous = self.volatile.latest_reports.get(report.light_id)
+                        if previous is None or report.reported_at >= previous.reported_at:
+                            note_light_on(report, now, self.config, self.state)
                     queue_snapshot(ev.reports, self.volatile, self.watched_lights)
                     for report in ev.reports:
                         self._note_seen_off(report, now)  # a later read can replace this one before it is judged
@@ -1361,11 +1368,15 @@ class Brain:
                 rs.wake_cleared_holds = {}
                 rs.wake_drove = False
             # The ramp start: a hand-off hold (light switched off at bedtime) is cleared so the ramp can run. A hold
-            # above 0 is kept (W1). The sleeper seen now makes the room occupied (OR20).
+            # above 0 is kept (W1). The sleeper seen now makes the room occupied (OR20). A switch-off saved as made
+            # during today's wake stays: also in fallback before this step, or before the alarm moved the ramp.
             rs.wake_session_day = today
             for lt in room.lights:
                 ov = self.state.overrides.get(lt.id)
-                if ov is not None and (ov.is_off or ov.level <= 0):
+                if (
+                    ov is not None and (ov.is_off or ov.level <= 0)
+                    and not made_in_wake(ov, local_now.date(), self.config)
+                ):
                     if room.wake.follow is not None:
                         rs.wake_cleared_holds[lt.id] = ov
                         # As `clear_room_overrides` does: a command older than the hand would fail the blind check of

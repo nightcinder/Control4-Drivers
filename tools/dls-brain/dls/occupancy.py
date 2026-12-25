@@ -26,7 +26,7 @@ from dls.override import (
 )
 from dls.presence_core import Edge, PresenceCore, RoomSpec, SensorSpec
 from dls.state import OverrideRecord, PersistedState
-from dls.wake import wake_time, wake_withdrawn
+from dls.wake import made_in_wake, wake_time, wake_withdrawn
 
 LOGGER = logging.getLogger("dls.presence")
 
@@ -286,7 +286,7 @@ class OccupancyManager:
                     # Not started: nobody has been read yet. The start-up rule settles its holds (4.3).
                     and not (rid in self.core_room_ids and not self.core.started(rid))
                 ):
-                    clear_room_overrides(room, self.state)
+                    self._settle_holds(room, now)
 
         # Arrival lighting (spec 8.5): Home edge after dark, arrival: true, not occupied
         if home_entered and sun_elevation(local_now, location=loc) < 0.0:
@@ -393,22 +393,43 @@ class OccupancyManager:
                 rs.since = now
                 rs.walk_in_level = None
             # A room judged vacant clears its holds; the vacancy fade then follows (spec 4.3). Hand-off holds stay
-            # while a sensor still reports presence: the lights are off then, and no release edge will come.
-            self._settle_holds(room)
+            # until a sensor has reported no presence: the lights are off then, and no release edge will come.
+            self._settle_holds(room, now)
             self._publish(room.id, now, rs.occupancy, "vacant")
 
     def holds_kept(self, room_id: str) -> bool:
         return room_id in self.kept_holds
 
-    def _settle_holds(self, room: RoomConfig) -> None:
-        present = self.core.present(room.id)
+    def _offs_during_wake(self, room: RoomConfig, now: datetime) -> set[int]:
+        """The lights switched off by hand during today's wake, while today still has a wake that could light them:
+        also one whose ramp has since moved later. A sensor that reports nobody does not end these holds. They end
+        with `hold_until`, with the alarm removed, and by Away: an ended day, or Away while no wake runs."""
+        active, _, hold_end = self.wake_window(room, now)
+        day = now.astimezone(self.config.location.tz).date()
+        if (
+            hold_end is None or now >= hold_end or not (active or self.effectively_home())
+            or self.state.rooms[room.id].wake_ended_day == day.isoformat()
+        ):
+            return set()
+        return {
+            lt.id for lt in room.lights
+            if (ov := self.state.overrides.get(lt.id)) is not None and _is_hand_off(ov)
+            and made_in_wake(ov, day, self.config)
+        }
+
+    def _settle_holds(self, room: RoomConfig, now: datetime) -> None:
+        """Clear the holds of a room that is not lit. Hand-off holds stay while the sensors report presence or cannot
+        say (not reported yet, down or unknown): neither is an empty room. A switch-off made during the running wake
+        stays also in an empty room."""
+        holding = self.core.holding(room.id)
+        during_wake = self._offs_during_wake(room, now)
         # A hold the wake ramp set aside is a saved hand-off hold too: a withdrawn wake gives it back.
-        keep = present and bool(self.state.rooms[room.id].wake_cleared_holds)
+        keep = holding and bool(self.state.rooms[room.id].wake_cleared_holds)
         for lt in room.lights:
             ov = self.state.overrides.get(lt.id)
             if ov is None:
                 continue
-            if present and _is_hand_off(ov):
+            if (holding and _is_hand_off(ov)) or lt.id in during_wake:
                 keep = True
             else:
                 del self.state.overrides[lt.id]
@@ -429,21 +450,30 @@ class OccupancyManager:
                 self.state.last_level_cmds.pop(lt.id, None)
 
     def _end_kept_holds_for_wake(self, room: RoomConfig, now: datetime) -> None:
-        """A wake in fallback ends the kept holds as the sensor-room ramp start does (W1). Once today's ramp has
-        started, a later switch-off is a hand during the wake and stays."""
-        today = now.astimezone(self.config.location.tz).date().isoformat()
-        if self.state.rooms[room.id].wake_session_day != today:
-            self._end_kept_holds(room)
+        """A wake in fallback ends a sensor room's hand-off holds as the sensor-room ramp start does (W1), also one
+        that no start or return marked as kept. A switch-off saved as made during today's wake stays."""
+        rs = self.state.rooms[room.id]
+        day = now.astimezone(self.config.location.tz).date()
+        if room.source != "sensor" or rs.wake_session_day == day.isoformat():
+            return
+        if self.kept_holds.pop(room.id, False) is not False:
+            rs.wake_cleared_holds = {}
+        for lt in room.lights:
+            ov = self.state.overrides.get(lt.id)
+            if ov is not None and _is_hand_off(ov) and not made_in_wake(ov, day, self.config):
+                del self.state.overrides[lt.id]
+                self.state.last_level_cmds.pop(lt.id, None)
 
     def _step_kept_holds(self, room: RoomConfig, now: datetime, current_levels: dict[int, int]) -> None:
         """The vacancy of a room that has no lit period to release: presence gone for the off delay ends the
-        hand-off holds, with the usual snapshot so that a quick return finds them again."""
+        hand-off holds, with the usual snapshot so that a quick return finds them again. A switch-off made during the
+        running wake holds that back until the wake ends."""
         if room.id not in self.kept_holds:
             return
         if self.core.is_lit(room.id) or self.state.rooms[room.id].occupancy not in ("vacant", "robot"):
             del self.kept_holds[room.id]  # the room is lit again: the normal rules take over
             return
-        if self.core.holding(room.id):
+        if self.core.holding(room.id) or self._offs_during_wake(room, now):
             self.kept_holds[room.id] = None
             return
         gone = self.kept_holds[room.id] or now
@@ -477,7 +507,7 @@ class OccupancyManager:
         rs = self.state.rooms[room.id]
         rs.clearing_delay = None
         rs.arrival_end_time = None
-        # Kept hand-off holds stay through fallback: a down sensor cannot say that the person has gone. The return
+        # Hand-off holds stay through fallback: a down sensor cannot say that the person has gone. The return
         # applies the start-up rule again, which drops them if nobody is present.
         if room.hours is None:
             rs.occupancy = "vacant"
@@ -501,14 +531,8 @@ class OccupancyManager:
             rs.last_people_time = now
         elif target == "wake":
             self._end_kept_holds_for_wake(room, now)
-        elif self.holds_kept(room.id):
-            for lt in room.lights:
-                ov = self.state.overrides.get(lt.id)
-                if ov is not None and not _is_hand_off(ov):
-                    del self.state.overrides[lt.id]
-                    self.state.last_level_cmds.pop(lt.id, None)
         else:
-            clear_room_overrides(room, self.state)
+            self._settle_holds(room, now)
         return [OccupancyTransition(room.id, old, target, "fallback")]
 
     def publish_mode_edge(self, room_id: str, state: str, edge: Edge) -> None:
@@ -661,7 +685,7 @@ class OccupancyManager:
 
         if target_occ != old_occ:
             if target_occ == "wake":
-                self._end_kept_holds_for_wake(room, now)  # only a sensor room in fallback has kept holds
+                self._end_kept_holds_for_wake(room, now)  # acts only on a sensor room, which is in fallback here
             rs.occupancy = target_occ
             rs.since = now
             if target_occ == "people":
