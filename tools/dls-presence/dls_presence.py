@@ -9,8 +9,10 @@ What it does:
   household - phone present in UniFi Poller metrics in Prometheus (stdlib only) and/or a Life360 member at home
               (needs the `life360` + `aiohttp` packages; the API is unofficial). A person is home if ANY source says so.
               Each reading goes to DLS 2 as a phone event; DLS 2 owns the Away debounce.
-  /arrival  - POST with the arrival token (Tailwind garage close, phone shortcut). DLS 2 forces household Home for
-              15 min (OR9); arrival lighting follows by its own rules.
+  /arrival  - POST with the arrival token (Protect garage camera, Tailwind garage door, phone shortcut). Garage signals
+              (`protect-garage`, `tailwind-close`, `tailwind-open`) force household Home for 15 min only when DLS 2's
+              debounced house state is Away; other calls force Home in every state (OR9, amended 2026-12-25). Arrival
+              lighting follows by its own rules.
   /alarm    - POST with the arrival token: the phone's next alarm, {"next_alarm_ms": int|null, "package": str|null,
               "sent_at_ms": int}. A wake with `follow: phone_alarm` follows it. With ALARM_TOKEN set it takes that token
               instead. ALARM_TLS_PORT adds a TLS port that serves POST /alarm and nothing else.
@@ -51,6 +53,7 @@ Env:  PROM_URL (default http://localhost:9090)  PHONE_NAME (default <phone_name>
                   DLS 2 sensor view (dls2_sensor_down{sensor}, dls2_sensor_alert{name}).
 """
 import csv, hashlib, hmac, json, math, os, re, smtplib, ssl, sys, threading, time, urllib.parse, urllib.request
+from collections import deque
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
@@ -95,7 +98,9 @@ FRESH_BIND = os.environ.get("FRESH_BIND", "127.0.0.1")
 ARRIVAL_TOKEN = os.environ.get("ARRIVAL_TOKEN", "").strip()
 # "1" also requires ARRIVAL_TOKEN on GET /status and /status.json (household state and event log).
 STATUS_REQUIRE_TOKEN = os.environ.get("STATUS_REQUIRE_TOKEN", "").strip() == "1"
-_last_arrival = None  # epoch of the last accepted /arrival, for the status view only: DLS 2 owns the forced Home
+_last_arrival = None  # epoch of the last forced /arrival, for the status view only: DLS 2 owns the forced Home
+GARAGE_ARRIVAL_REASONS = frozenset({"protect-garage", "tailwind-close", "tailwind-open"})
+_pending_arrivals = deque(maxlen=32)  # (monotonic, only_when_away, reason, client_ip, detail_json)
 ALARM_MAX_BYTES = 4096
 ALARM_MAX_AWAY_MS = 365 * 24 * 3600 * 1000  # a time further than this from now is a broken report
 ALARM_MAX_AHEAD_MS = 5 * 60 * 1000          # phone clock skew allowed on sent_at_ms
@@ -684,7 +689,6 @@ class _FreshHandler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "next_alarm": local})
 
     def do_POST(self):
-        global _last_arrival
         if self.path.split("?")[0] == "/alarm":
             self._post_alarm()
             return
@@ -696,19 +700,24 @@ class _FreshHandler(BaseHTTPRequestHandler):
             return
         try:
             n = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+            raw = self.rfile.read(n) if n > 0 else b""
+            body = json.loads(raw) if raw else {}
         except Exception:
             body = {}
         if _dls2 is None:
             self._json(503, {"ok": False, "error": "DLS 2 is not running"})
             return
+        raw_reason = body.get("reason") if isinstance(body, dict) else None
+        reason = raw_reason if isinstance(raw_reason, str) else ""
+        only_when_away = reason in GARAGE_ARRIVAL_REASONS
         from dls.brain import ArrivalTriggerEvent
 
-        dls2_submit(ArrivalTriggerEvent())
-        _last_arrival = time.time()
-        print(time.strftime("%F %T"), "arrival trigger: DLS 2 forces household HOME for 15 min", flush=True)
-        record("trigger", source=self.client_address[0], value="forced", detail=json.dumps(body))
-        self._json(200, {"ok": True, "action": "forced"})
+        with _fresh_lock:
+            _pending_arrivals.append((
+                time.monotonic(), only_when_away, reason, self.client_address[0], json.dumps(body),
+            ))
+        dls2_submit(ArrivalTriggerEvent(only_when_away=only_when_away, reason=reason))
+        self._json(200, {"ok": True, "action": "submitted"})
 
     def log_message(self, *args):
         pass
@@ -1127,6 +1136,38 @@ def l360_report():
               f"acc_m={rec['acc']} home={_l360_home(rec)}")
 
 
+def _handle_arrival_outcome(outcome):
+    """Record the brain's /arrival decision so nothing claims a forced Home that did not happen."""
+    global _last_arrival
+    now_mono = time.monotonic()
+    source = "dls2"
+    detail = json.dumps({"reason": outcome.reason} if outcome.reason else {})
+    with _fresh_lock:
+        while _pending_arrivals and now_mono - _pending_arrivals[0][0] > 60:
+            _pending_arrivals.popleft()
+        for idx, item in enumerate(_pending_arrivals):
+            if item[1] == outcome.only_when_away and item[2] == outcome.reason:
+                source, detail = item[3], item[4]
+                del _pending_arrivals[idx]
+                break
+    label = outcome.reason or ("garage" if outcome.only_when_away else "shortcut")
+    if outcome.forced:
+        _last_arrival = time.time()
+        print(
+            time.strftime("%F %T"),
+            f"arrival trigger: DLS 2 forced household HOME for 15 min ({label}, {outcome.why})",
+            flush=True,
+        )
+        record("trigger", source=source, value="forced", detail=detail)
+    else:
+        print(
+            time.strftime("%F %T"),
+            f"arrival trigger: ignored ({label}, {outcome.why})",
+            flush=True,
+        )
+        record("trigger", source=source, value=f"ignored:{outcome.why}", detail=detail)
+
+
 def dls2_submit(event):
     runtime = _dls2
     if runtime is not None:
@@ -1161,7 +1202,7 @@ def start_dls2():
     try:
         from dls2rt.runtime import Runtime, ShadowRequiredError
 
-        runtime = Runtime.from_env(notify if NOTIFY_TO else None)
+        runtime = Runtime.from_env(notify if NOTIFY_TO else None, on_arrival=_handle_arrival_outcome)
         try:
             runtime.prepare()
         except ShadowRequiredError as exc:

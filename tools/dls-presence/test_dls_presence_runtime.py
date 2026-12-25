@@ -156,6 +156,7 @@ class RuntimeCases(unittest.TestCase):
 
 class EndpointCases(unittest.TestCase):
     def setUp(self):
+        dp._pending_arrivals.clear()
         self.handler = object.__new__(dp._FreshHandler)
         self.handler._json = Mock()
         self.handler.path = "/arrival"
@@ -202,11 +203,110 @@ class EndpointCases(unittest.TestCase):
             self.handler._json.assert_called_once_with(403, {"ok": False, "error": "forbidden"})
             self.handler.headers["X-Arrival-Token"] = "test-arrival"
             self.handler.do_POST()
-            self.assertIsNotNone(dp._last_arrival)
+            # Service does not claim forced before the brain decides.
+            self.assertIsNone(dp._last_arrival)
 
         runtime.submit.assert_called_once_with(ArrivalTriggerEvent())
-        self.handler._json.assert_called_with(200, {"ok": True, "action": "forced"})
-        record.assert_called_once_with("trigger", source="localhost", value="forced", detail="{}")
+        self.handler._json.assert_called_with(200, {"ok": True, "action": "submitted"})
+        record.assert_not_called()
+
+    def test_arrival_classifies_garage_and_malformed_bodies(self):
+        cases = [
+            (b'{"reason": "protect-garage", "camera": "Garage"}', ArrivalTriggerEvent(only_when_away=True, reason="protect-garage")),
+            (b'{"reason": "tailwind-close", "door": "door1"}', ArrivalTriggerEvent(only_when_away=True, reason="tailwind-close")),
+            (b'{"reason": "tailwind-open", "door": "door1"}', ArrivalTriggerEvent(only_when_away=True, reason="tailwind-open")),
+            (b'{"reason": "phone-shortcut"}', ArrivalTriggerEvent(only_when_away=False, reason="phone-shortcut")),
+            (b'{"reason": 123}', ArrivalTriggerEvent(only_when_away=False, reason="")),
+            (b'{"reason": ["protect-garage"]}', ArrivalTriggerEvent(only_when_away=False, reason="")),
+            (b'{"reason": null}', ArrivalTriggerEvent(only_when_away=False, reason="")),
+            (b"[]", ArrivalTriggerEvent(only_when_away=False, reason="")),
+            (b'"x"', ArrivalTriggerEvent(only_when_away=False, reason="")),
+            (b"null", ArrivalTriggerEvent(only_when_away=False, reason="")),
+            (b"{not-json", ArrivalTriggerEvent(only_when_away=False, reason="")),
+            (b"", ArrivalTriggerEvent(only_when_away=False, reason="")),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                runtime = Mock()
+                self.handler._json.reset_mock()
+                self.handler.headers = {"X-Arrival-Token": "test-arrival", "Content-Length": str(len(raw))}
+                self.handler.rfile = io.BytesIO(raw)
+                with (
+                    patch.object(dp, "_dls2", runtime),
+                    patch.object(dp, "_last_arrival", None),
+                    patch.object(dp, "ARRIVAL_TOKEN", "test-arrival"),
+                    patch.object(dp, "record") as record,
+                    patch("builtins.print"),
+                ):
+                    self.handler.do_POST()
+                    self.assertIsNone(dp._last_arrival)
+                runtime.submit.assert_called_once_with(expected)
+                self.handler._json.assert_called_once_with(200, {"ok": True, "action": "submitted"})
+                record.assert_not_called()
+
+    def test_arrival_outcome_updates_state_log_and_handles_event_log_failure(self):
+        from datetime import UTC, datetime
+
+        from dls.brain import ArrivalOutcome
+
+        now = datetime(2026, 12, 2, 19, 0, tzinfo=UTC)
+        runtime = Mock()
+        raw_garage = b'{"reason": "protect-garage"}'
+        self.handler.headers = {"X-Arrival-Token": "test-arrival", "Content-Length": str(len(raw_garage))}
+        self.handler.rfile = io.BytesIO(raw_garage)
+        with (
+            patch.object(dp, "_dls2", runtime),
+            patch.object(dp, "_last_arrival", None),
+            patch.object(dp, "ARRIVAL_TOKEN", "test-arrival"),
+            patch.object(dp, "record") as record,
+            patch("builtins.print") as printed,
+        ):
+            self.handler.do_POST()
+            # Ignored garage signal leaves _last_arrival untouched and records ignored + why
+            dp._handle_arrival_outcome(ArrivalOutcome(
+                time=now, forced=False, only_when_away=True, reason="protect-garage",
+                outcome="ignored", why="house_home",
+            ))
+            self.assertIsNone(dp._last_arrival)
+            record.assert_called_once_with(
+                "trigger", source="localhost", value="ignored:house_home", detail='{"reason": "protect-garage"}',
+            )
+            self.assertTrue(any("ignored" in str(c) and "house_home" in str(c) for c in printed.call_args_list))
+
+            # Forced signal sets _last_arrival and records forced
+            self.handler.rfile = io.BytesIO(raw_garage)
+            self.handler.do_POST()
+            dp._handle_arrival_outcome(ArrivalOutcome(
+                time=now, forced=True, only_when_away=True, reason="protect-garage",
+                outcome="forced", why="house_away",
+            ))
+            self.assertIsNotNone(dp._last_arrival)
+            self.assertEqual(
+                record.call_args_list[-1],
+                call("trigger", source="localhost", value="forced", detail='{"reason": "protect-garage"}'),
+            )
+
+        # Event-log write failure warns once and never raises
+        with (
+            patch.object(dp, "EVENT_LOG", "/nonexistent-dir-dls-test/events.csv"),
+            patch.object(dp, "_warned", set()),
+            patch("builtins.print") as printed,
+        ):
+            dp._handle_arrival_outcome(ArrivalOutcome(
+                time=now, forced=False, only_when_away=True, reason="tailwind-close",
+                outcome="ignored", why="away_debounce",
+            ))
+            self.assertTrue(any("event log write failed" in str(c) for c in printed.call_args_list))
+
+        # Runtime._drain_arrivals isolates callback exceptions and still clears outcomes
+        outcome = ArrivalOutcome(
+            time=now, forced=False, only_when_away=True, reason="protect-garage",
+            outcome="ignored", why="house_home",
+        )
+        fake_brain = SimpleNamespace(arrival_outcomes=[outcome])
+        rt = Runtime("unused.yaml", "unused.json", on_arrival=Mock(side_effect=RuntimeError("boom")))
+        rt._drain_arrivals(fake_brain)
+        self.assertEqual(fake_brain.arrival_outcomes, [])
 
     def test_arrival_returns_unavailable_without_importing_runtime(self):
         self.handler.headers["X-Arrival-Token"] = "test-arrival"
