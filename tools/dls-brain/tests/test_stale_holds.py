@@ -1842,7 +1842,8 @@ def test_a_light_that_never_becomes_readable_is_sent_nothing_and_a_hand_still_wo
 
 
 def test_a_walk_in_lights_a_waiting_room_as_it_lights_a_dark_one(house_config):
-    """Two lamps switched off in the gap, the third unread: a sensor rise starts the room with a walk-in."""
+    """Two lamps switched off in the gap with presence held, the third unread: both become hand-off holds once
+    the room starts, so a sensor rise leaves them off."""
     seen = []
     for unread in ((), (TV,)):
         house = _living_evening(house_config)
@@ -1852,9 +1853,8 @@ def test_a_walk_in_lights_a_waiting_room_as_it_lights_a_dark_one(house_config):
         house.wait(seconds=30)
         assert not _sent(house, *LIVING)
         house.step(SensorEvent("bar_epp", pir=True))
-        seen.append({c.light_id: (c.value, c.transition) for c in _sent(house, LEFT_LAMP, RIGHT_LAMP)})
-    assert seen[0] == seen[1] and set(seen[0]) == {LEFT_LAMP, RIGHT_LAMP}, seen
-    assert all(transition == "walk_in" for _, transition in seen[0].values()), seen
+        seen.append({lid: _hold(house, lid) for lid in (LEFT_LAMP, RIGHT_LAMP)})
+    assert seen[0] == seen[1] == {LEFT_LAMP: ("hand", 0), RIGHT_LAMP: ("hand", 0)}, seen
 
 
 @pytest.mark.parametrize("unread", [(), (LEFT_LAMP, RIGHT_LAMP)], ids=["read", "unread"])
@@ -2137,7 +2137,8 @@ def _blip(house: House, sensor: str, seconds: int) -> None:
 
 
 def test_a_return_to_a_waiting_room_that_reads_dark_is_a_walk_in(house_config):
-    """Everything off. Presence drops and returns during the wait: once the light reads off, as a readable read."""
+    """Everything off with presence held: when all lights are read at restart they become hand-off holds that a
+    short blip restores; while a light is unread, losing presence ends the wait empty so the return lights them."""
     seen = []
     for unread in ((), (TV,)):
         house = _living_evening(house_config)
@@ -2150,7 +2151,8 @@ def test_a_return_to_a_waiting_room_that_reads_dark_is_a_walk_in(house_config):
             _read(house, TV)
         house.wait(minutes=2)
         seen.append(_living_result(house))
-    assert seen[0] == seen[1] and seen[0][0][LEFT_LAMP] > 0, seen
+    assert all(v == 0 for v in seen[0][0].values()) and seen[0][1][LEFT_LAMP] == ("hand", 0), seen
+    assert all(v > 0 for v in seen[1][0].values()) and seen[1][1][LEFT_LAMP] is None, seen
 
 
 def test_a_lamp_lit_by_hand_in_a_waiting_room_fades_off_when_presence_leaves(house_config):
@@ -2428,7 +2430,8 @@ def test_saved_hand_off_holds_outlast_an_unread_walk_in(house_config):
     house.step(SensorEvent("bar_epp", pir=True))
     house.wait(seconds=10)
     assert _hold(house, LEFT_LAMP) == ("hand", 0) and house.levels[LEFT_LAMP] == 0
-    assert house.levels[RIGHT_LAMP] > 0 and _room(house, "living_room") == "people"
+    assert _hold(house, RIGHT_LAMP) == ("hand", 0) and house.levels[RIGHT_LAMP] == 0
+    assert _room(house, "living_room") == "people"
 
 
 def test_leaving_a_waiting_room_ends_the_wait_as_vacant(house_config):

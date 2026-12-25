@@ -21,7 +21,9 @@ from dls.curve import resolve_time_expr, round_half_up
 from dls.daylight import DaylightTracker, own_light_lux
 from dls.feedback import (
     LUTRON_TOL,
+    _last_on_in_wake,
     active_scene,
+    apply_hand_change,
     close_expired_scene_windows,
     handle_light_report,
     handle_scene_event,
@@ -35,6 +37,7 @@ from dls.feedback import (
     raise_has_ended,
     reconcile_light,
     reported_target,
+    resolve_holds_after_gap,
     returned_from_hold,
     within_periodic_fade,
 )
@@ -74,6 +77,7 @@ from dls.wake import (
     wake_alarm_status,
     wake_hold_end,
     wake_time,
+    wake_runs,
     wake_withdrawn,
 )
 
@@ -996,6 +1000,65 @@ class Brain:
                 continue
             self._start_room(room, lights_on, now, commands)
 
+    def _judge_restart_offs(self, room: RoomConfig, now: datetime) -> None:
+        """Judge readable 0 reports against saved on holds and last commands before a dark room start clears
+        them (spec 9.3). A room with presence, or whose sensors cannot say, records a hand-off hold; an empty
+        room records nothing and marks the light judged off."""
+        if self.config.shadow or not self.volatile.pending_reconcile:
+            return
+        holding = self.occupancy.core.holding(room.id)
+        hand_full = self.config.profiles[room.profile].hand == "full"
+        rs = self.state.rooms[room.id]
+        today = self._local_now(now).date().isoformat()
+        for lt in room.lights:
+            lid = lt.id
+            if lid not in self.volatile.pending_reconcile or lid in self._first_start_lights:
+                continue
+            report = self.volatile.latest_reports.get(lid)
+            if report is None or reported_target(report) != 0:
+                continue
+            if holding and hand_full:
+                if resolve_holds_after_gap(report, now, self.config, self.state, self.volatile):
+                    self.volatile.pending_reconcile.discard(lid)
+                    self.volatile.judged_off.add(lid)
+                    self._clear_pre_wake_restart_off(room, lt, rs, today, now)
+                    continue
+                ov = self.state.overrides.get(lid)
+                last = self.state.last_level_cmds.get(lid)
+                if ov is None and last is not None and not matches_target(report, last.target):
+                    if not (
+                        lid in self.volatile.judged_off
+                        and self.volatile.pending_lifx_second.get(lid) is None
+                    ):
+                        apply_hand_change(
+                            lt, 0, now, self.config, self.state, self.volatile,
+                            reconciled=True, from_gap=True,
+                        )
+                    self.volatile.pending_reconcile.discard(lid)
+                    self.volatile.judged_off.add(lid)
+                    self._clear_pre_wake_restart_off(room, lt, rs, today, now)
+            else:
+                self.volatile.pending_reconcile.discard(lid)
+                self.volatile.judged_off.add(lid)
+
+    def _clear_pre_wake_restart_off(
+        self, room: RoomConfig, light: LightConfig, rs: RoomPersistedState, today: str, now: datetime,
+    ) -> None:
+        """If today's wake already ran its ramp start before a restart, a switch-off read now whose light was last
+        seen on before the ramp start still counts as made before the wake (W1)."""
+        ov = self.state.overrides.get(light.id)
+        if (
+            ov is None or not ov.is_off or ov.kind != "hand"
+            or room.wake is None or rs.wake_session_day != today
+            or not wake_runs(room, now, self.config, self.state)
+            or _last_on_in_wake(light.id, now, self.config, self.state)
+        ):
+            return
+        if room.wake.follow is not None:
+            rs.wake_cleared_holds[light.id] = ov
+            self.state.last_level_cmds.pop(light.id, None)
+        del self.state.overrides[light.id]
+
     def _start_room(self, room: RoomConfig, lights_on: bool, now: datetime, commands: list[Command]) -> None:
         rid = room.id
         waited = self.volatile.rooms_awaiting_lights.get(rid)
@@ -1003,6 +1066,8 @@ class Brain:
         self._wake_check_rooms.add(rid)
         self.state.rooms[rid].fallback_since = None  # a room starts in sensor mode; the core re-enters fallback
         self._hold_for_scene_in_wait(room, now)
+        if not lights_on:
+            self._judge_restart_offs(room, now)
         if not lights_on and (waited or self._has_unread(room)):
             self._start_dark_with_unread(room, now, waited, commands)
         else:
@@ -1015,7 +1080,10 @@ class Brain:
         ):
             self._unlit_at_start.add(rid)  # lights on and nothing holds the room: vacancy fade (4.3)
         rs = self.state.rooms[rid]
-        if self._restarted and rs.occupancy == "vacant" and not self.occupancy.holds_kept(rid):
+        if (
+            self._restarted and rs.occupancy == "vacant"
+            and not self.occupancy.holds_kept(rid) and not self.occupancy.core.holding(rid)
+        ):
             for lt in room.lights:
                 report = self.volatile.latest_reports.get(lt.id)
                 if lt.id in self.volatile.pending_reconcile or report is None or report.level is None:

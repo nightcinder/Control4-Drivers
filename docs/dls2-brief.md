@@ -1307,8 +1307,18 @@ level or off.
   being confirmed lands first. A lamp that does not show the last command loses
   that command too, so the next hours drive it from what it reads. A light unread
   since a gap keeps the raise until it is read, for the rule above.
-- A sensor room that a restart judges `vacant` records nothing, as for an off
-  override.
+- A sensor room that a restart judges `vacant` records nothing when the
+  sensors report the room empty (marking a read `0` judged off so a later
+  periodic `SNAP` does not invent a switch-off), except a saved switch-off made
+  during the running wake. When the room's lights are all read `0` and the
+  sensors report presence or cannot say (not answered yet, down or unknown), a
+  readable `0` against a saved on override or a last command above `0` (not
+  explained by a newer command of ours) is judged before the room start settles
+  its holds: it becomes a hand-off hold at that first read, kept until an up
+  sensor reports empty. A switch-off read after a gap during a wake blocks the
+  wake ramp only if the light was last seen on during that same wake; if it was
+  last seen on before the ramp start, the switch-off counts as made before it
+  and is cleared as at ramp start (W1).
 - A light that only returns from offline, with no restart or reconnect, keeps
   its on override (night spec 7.5).
 

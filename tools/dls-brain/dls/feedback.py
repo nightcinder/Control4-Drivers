@@ -744,9 +744,21 @@ def reconcile_light(
         return False
     volatile.pending_reconcile.discard(lid)
     if room.source == "sensor" and rs.occupancy == "vacant":
-        # A 0 skipped only because the room read vacant was not judged against a non-zero last command
-        # (a wake restart can claim the room right after, and the next periodic SNAP still holds it).
-        return level > 0
+        # A 0 skipped only because the room read vacant was not judged against a non-zero last command.
+        if level == 0:
+            cannot_say_empty = (
+                True if volatile.cannot_say_empty is None else volatile.cannot_say_empty(room.id)
+            )
+            if cannot_say_empty or room.id in volatile.kept_holds:
+                if not _is_repeated_off(
+                    room, lid, level, state.overrides.get(lid), volatile.pending_lifx_second.get(lid),
+                    config, volatile,
+                ):
+                    apply_hand_change(light, level, now, config, state, volatile, reconciled=True, from_gap=True)
+            if not config.shadow:
+                volatile.judged_off.add(lid)
+            return False
+        return True
     # A level mid-way through our own running fade is not a hand, as for a periodic SNAP (spec 9.2).
     if not within_periodic_fade(report, state):
         if _is_repeated_off(
