@@ -1141,8 +1141,9 @@ new glide baseline (section 6).
   In a `hand: full` sensor room (any occupancy state, fallback included), a `0`
   report with no hold and no LIFX change under way that repeats a read already
   judged `0` is no switch-off (live, periodic, or first read after a reconnect):
-  it creates no hold, and outside `vacant` it does not cancel the pending command
-  so a missed SET retry still goes out. Any read above `0` clears that fact
+  it creates no hold. Outside `vacant`, a live or periodic repeated `0` does not
+  cancel the pending command, so a missed SET retry still goes out; a reconnect
+  `SNAP` cancels it. Any read above `0` clears that fact
   (including a mid-fade `SNAP` ignored by the fade check); an unjudged `0`
   (queued before reconcile or room start) never sets it. `hand: level` rooms
   keep their existing rules.
@@ -1219,9 +1220,10 @@ empty follows the rules below.
 a `hand: full` sensor room, in any occupancy state (fallback included), a `0`
 with no hold and no LIFX change under way that repeats a read already judged
 `0` holds nothing (the `SNAP` of a lamp a command never reached, including the
-first read after a reconnect). Outside `vacant`, such a repeated `0` does not
-cancel the pending command, so a missed SET retry still goes out; in `vacant`,
-the pending command is cancelled. Any read above `0` clears the judged-off
+first read after a reconnect). Outside `vacant`, a live or periodic repeated `0`
+does not cancel the pending command, so a missed SET retry still goes out; a
+reconnect `SNAP` cancels it. In `vacant`, the pending command is cancelled. Any
+read above `0` clears the judged-off
 state (including a mid-fade `SNAP` ignored by the fade check), and a queued,
 unjudged `0` never sets it. A first ever `0` holds nothing only in a `vacant`
 room; elsewhere it still holds. A switch-off in a `vacant` room is held when
