@@ -138,6 +138,31 @@ def close_expired_scene_windows(
         volatile.scene_windows.pop(rid, None)
 
 
+def note_light_on(
+    report: LightReport, now: datetime, config: HouseConfig, state: PersistedState,
+) -> None:
+    """Save whether today's wake was running when DLS last heard a light on (spec 4.3).
+
+    Only an on report (`level > 0`, or LIFX target > 0) updates the mark: an off or unreadable report leaves the
+    earlier evidence so a switch-off read after a gap (also at a later periodic SNAP) is judged by it."""
+    if config.shadow or report.light_id not in config.watched_light_ids:
+        return
+    level = reported_target(report)
+    if level is None or level <= 0:
+        return
+    room = config.rooms[config.lights_by_id[report.light_id].room_id]
+    if room.source != "sensor" or room.wake is None:
+        return
+    if wake_runs(room, now, config, state):
+        state.last_on_wake_day[report.light_id] = now.astimezone(config.location.tz).date().isoformat()
+    else:
+        state.last_on_wake_day.pop(report.light_id, None)
+
+
+def _last_on_in_wake(lid: int, now: datetime, config: HouseConfig, state: PersistedState) -> bool:
+    return state.last_on_wake_day.get(lid) == now.astimezone(config.location.tz).date().isoformat()
+
+
 def handle_light_report(
     report: LightReport,
     now: datetime,
@@ -156,6 +181,7 @@ def handle_light_report(
     previous = volatile.latest_reports.get(lid)
     if previous is not None and report.reported_at < previous.reported_at:
         return
+    note_light_on(report, now, config, state)
     last = state.last_level_cmds.get(lid)
     if periodic and not config.shadow and within_periodic_fade(report, state):
         return
@@ -255,10 +281,13 @@ def handle_light_report(
         pending = volatile.pending_lifx_second.get(lid)
         prior = pending.previous_target if pending is not None else previous_level
         if pending is None or pending.target != level:
-            volatile.pending_lifx_second[lid] = PendingLifxReport(level, now, prior)
+            volatile.pending_lifx_second[lid] = PendingLifxReport(level, now, prior, from_gap=before_snapshot)
             return
         previous_level = prior
-    apply_hand_change(light, level, now, config, state, volatile, previous_level)
+        from_gap = pending.from_gap
+    else:
+        from_gap = before_snapshot
+    apply_hand_change(light, level, now, config, state, volatile, previous_level, from_gap=from_gap)
 
 
 def returned_from_hold(
@@ -376,7 +405,7 @@ def _judge_holds_after_gap(
         if unchanged:
             state.last_level_cmds.pop(lid, None)  # as when a hold expires: nothing is sent until the next hours
         else:
-            apply_hand_change(light, level, now, config, state, volatile, previous_level=0)
+            apply_hand_change(light, level, now, config, state, volatile, previous_level=0, from_gap=True)
         return True
     # The stores a hold can come back from, the one in force first: a walk-in restores the vacancy snapshot inside
     # its grace, and a withdrawn wake restores the holds its ramp start set aside.
@@ -412,7 +441,9 @@ def _judge_holds_after_gap(
         # A hold that ran out while the brain was down shapes nothing: the tap lands as it would now.
         previous = 0 if contradicted[0][1].is_off else contradicted[0][1].level
         expire_assumed_overrides(replace(room, lights=(light,)), now, config, state)
-        apply_hand_change(light, level, now, config, state, volatile, previous_level=previous, reconciled=False)
+        apply_hand_change(
+            light, level, now, config, state, volatile, previous_level=previous, reconciled=False, from_gap=True,
+        )
     for store, ov in contradicted:
         if store.get(lid) is ov:
             del store[lid]
@@ -443,6 +474,7 @@ def adopt_lifx_timeouts(
         if now - pending.first_seen >= timedelta(seconds=2):
             apply_hand_change(
                 config.lights_by_id[lid], pending.target, now, config, state, volatile, pending.previous_target,
+                from_gap=pending.from_gap,
             )
 
 
@@ -456,6 +488,7 @@ def apply_hand_change(
     previous_level: int | None = None,
     *,
     reconciled: bool = False,
+    from_gap: bool = False,
 ) -> None:
     lid = light.id
     cancel_pending(lid, volatile)
@@ -526,8 +559,13 @@ def apply_hand_change(
         return
 
     kind = "hand"
-    # A sensor room's switch-off while today's wake runs is saved as made during the wake, in any room state.
-    if rs.occupancy == "wake" or (level == 0 and room.source == "sensor" and wake_runs(room, now, config, state)):
+    # A recorded switch-off in a sensor room (a vacant room without kept holds returned above) is saved as
+    # `wake_hand` when live during a running wake, or after a gap only if DLS last heard the light on in today's wake.
+    if room.source == "sensor" and level == 0:
+        live = not from_gap and previous_level is not None and previous_level > 0
+        if (rs.occupancy == "wake" or wake_runs(room, now, config, state)) if live else _last_on_in_wake(lid, now, config, state):
+            kind = "wake_hand"
+    elif rs.occupancy == "wake":
         kind = "wake_hand"
     elif room.source == "assumed" and not is_in_hours(room, now, config, state):
         was_off = last is None or last.target == 0
@@ -626,5 +664,5 @@ def reconcile_light(
         return level > 0
     # A level mid-way through our own running fade is not a hand, as for a periodic SNAP (spec 9.2).
     if not within_periodic_fade(report, state):
-        apply_hand_change(light, level, now, config, state, volatile, reconciled=True)
+        apply_hand_change(light, level, now, config, state, volatile, reconciled=True, from_gap=True)
     return False

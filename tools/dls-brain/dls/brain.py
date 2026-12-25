@@ -27,6 +27,7 @@ from dls.feedback import (
     adopt_lifx_timeouts,
     matches_kelvin,
     matches_target,
+    note_light_on,
     note_seen_off,
     queue_snapshot,
     reconcile_light,
@@ -356,7 +357,8 @@ class Brain:
         ))
         house = self.state.house
         alarm = (house.alarm_at, house.alarm_reported_at, house.alarm_ever_reported, house.alarm_fired_at)
-        return rooms, holds, alarm
+        last_on_wake = tuple(sorted(self.state.last_on_wake_day.items()))
+        return rooms, holds, alarm, last_on_wake
 
     def _note_seen_off(self, report: LightReport, now: datetime) -> None:
         if report.light_id in self.watched_lights:
@@ -659,6 +661,7 @@ class Brain:
                         previous is None or ev.report.reported_at >= previous.reported_at
                     ):
                         self.volatile.latest_reports[ev.report.light_id] = ev.report
+                        note_light_on(ev.report, now, self.config, self.state)
                         self._note_seen_off(ev.report, now)
                 else:
                     handle_light_report(
@@ -683,6 +686,9 @@ class Brain:
                             self._automation_walk_in.discard(rid)
                     for report in ev.reports:
                         self._log_writer(report, now)
+                        previous = self.volatile.latest_reports.get(report.light_id)
+                        if previous is None or report.reported_at >= previous.reported_at:
+                            note_light_on(report, now, self.config, self.state)
                     queue_snapshot(ev.reports, self.volatile, self.watched_lights)
                     for report in ev.reports:
                         self._note_seen_off(report, now)  # a later read can replace this one before it is judged

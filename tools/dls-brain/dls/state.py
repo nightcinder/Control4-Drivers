@@ -364,6 +364,8 @@ class PersistedState:
     house: HousePersistedState = field(default_factory=HousePersistedState)
     colour_holds: dict[int, ColourHold] = field(default_factory=dict)
     curtains: dict[str, CurtainPersistedState] = field(default_factory=dict)
+    # Per light: local date (ISO) of the running wake when DLS last heard the light on (spec 4.3).
+    last_on_wake_day: dict[int, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -381,13 +383,17 @@ class PersistedState:
                 for lid, hold in self.colour_holds.items()
             },
             "curtains": {name: curtain.to_dict() for name, curtain in self.curtains.items()},
+            "last_on_wake_day": {str(k): v for k, v in self.last_on_wake_day.items()},
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> PersistedState:
         if not isinstance(d, dict):
             raise ValueError("state must be a mapping")
-        for key in ("overrides", "last_level_cmds", "last_colour_cmds", "rooms", "house", "colour_holds", "curtains"):
+        for key in (
+            "overrides", "last_level_cmds", "last_colour_cmds", "rooms", "house", "colour_holds", "curtains",
+            "last_on_wake_day",
+        ):
             if key in d and not isinstance(d[key], dict):
                 raise ValueError(f"state {key} must be a mapping")
         return cls(
@@ -415,6 +421,9 @@ class PersistedState:
             curtains={
                 str(name): CurtainPersistedState.from_dict(v) for name, v in (d.get("curtains") or {}).items()
             },
+            last_on_wake_day={
+                int(k): str(v) for k, v in (d.get("last_on_wake_day") or {}).items()
+            },
         )
 
     def prune_unowned(self, owned_rooms: set[str], owned_lights: set[int]) -> None:
@@ -428,6 +437,7 @@ class PersistedState:
             k: v for k, v in self.last_colour_cmds.items() if k in owned_lights
         }
         self.colour_holds = {k: v for k, v in self.colour_holds.items() if k in owned_lights}
+        self.last_on_wake_day = {k: v for k, v in self.last_on_wake_day.items() if k in owned_lights}
 
 
 @dataclass
@@ -467,6 +477,7 @@ class PendingLifxReport:
     target: int
     first_seen: datetime
     previous_target: int | None = None
+    from_gap: bool = False
 
 
 @dataclass

@@ -1403,3 +1403,361 @@ def test_a_walk_in_before_the_light_is_read_gives_back_the_wake_switch_off_and_i
     assert house.brain.state.overrides[BED] == hold  # read now, so no left-at level stays on it
     house.run(_at(3, 7, 20))
     _assert_still_off(house, hold)
+
+
+# -- wake mark for a switch-off read after a gap uses the last heard-on evidence (spec 4.3) --------------------------
+
+
+def _start_gap(house: House, how: str) -> None:
+    if how == "link_drop":
+        house.step(LinkDownEvent())
+    elif how == "automation_off_on":
+        house.step(AutomationEvent(False))
+
+
+def _end_gap(house: House, how: str, *, extra_events=(), snap=None) -> None:
+    reports = snap if snap is not None else house._reports()
+    if how == "restart":
+        saved = PersistedState.from_dict(house.brain.state.to_dict())
+        house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+        house.step(
+            PhoneEvent("p", True), *sensor_baseline("bar_epp"), *sensor_baseline("laundry_ep1"),
+            sensor_link(EPP), SensorEvent(EPP, occupancy=True, pir=False), *extra_events, SnapEvent(reports),
+        )
+    else:
+        house.step(*extra_events, AutomationEvent(True), SnapEvent(reports))
+
+
+def _gap_with_off(house: House, how: str, *, read_at: datetime | None = None, extra_events=()) -> None:
+    _start_gap(house, how)
+    house.levels[BED] = 0
+    if read_at is not None:
+        house.now = read_at
+    _end_gap(house, how, extra_events=extra_events)
+    house.wait(minutes=2)
+
+
+def _assert_not_wake_hand(house: House, how: str) -> None:
+    """Assert the gap-read switch-off was saved as plain `hand` (either still held, or already cleared by the wake)."""
+    ov = house.brain.state.overrides.get(BED)
+    if ov is not None:
+        assert ov.is_off and ov.kind == "hand"
+    else:
+        cleared = _room(house).wake_cleared_holds.get(BED)
+        assert how == "link_drop" and cleared is not None and cleared.is_off and cleared.kind == "hand"
+
+
+@_HOW
+def test_a_bedtime_switch_off_read_during_the_wake_ramps_after_a_moved_alarm(house_config, how):
+    house = House(house_config, _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    _set_alarm(house, 6, 45)
+    house.wait(minutes=5)
+    assert house.levels[BED] > 0 and BED not in house.brain.state.last_on_wake_day
+    _gap_with_off(house, how, read_at=_at(3, 6, 20))
+    _assert_not_wake_hand(house, how)
+    _set_alarm(house, 8, 0)
+    house.run(_at(3, 7, 55))
+    assert house.levels[BED] >= 13 and BED not in house.brain.state.overrides
+
+
+@_HOW
+def test_an_off_after_being_heard_on_before_the_ramp_ramps_after_a_moved_alarm(house_config, how):
+    house = House(house_config, _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    _set_alarm(house, 6, 45)
+    house.run(_at(3, 6, 10))
+    assert house.levels[BED] > 0 and BED not in house.brain.state.last_on_wake_day
+    _gap_with_off(house, how, read_at=_at(3, 6, 20))
+    _assert_not_wake_hand(house, how)
+    _set_alarm(house, 8, 0)
+    house.run(_at(3, 7, 55))
+    assert house.levels[BED] >= 13 and BED not in house.brain.state.overrides
+
+
+@pytest.mark.parametrize("how", ["restart", "link_drop", "automation_off_on"])
+def test_heard_on_in_wake_then_off_in_gap_stays_off_after_alarm_moves(house_config, how):
+    house = _in_a_sensor_wake(house_config, _at(3, 6, 25))
+    assert house.levels[BED] > 0 and house.brain.state.last_on_wake_day[BED] == "2026-12-03"
+    house.wait(seconds=10)
+    _gap_with_off(house, how)
+    hold = house.brain.state.overrides[BED]
+    assert hold.is_off and hold.kind == "wake_hand"
+    _alarm_moves_and_it_stays_off(house, hold)
+
+
+@_HOW
+def test_light_above_ramp_heard_on_in_wake_stays_off_after_gap_and_moved_alarm(house_config, how):
+    house = House(house_config, _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    _set_alarm(house, 6, 45)
+    house.run(_at(3, 6, 25))
+    # The bedroom curve (10) is already above the ramp level at 06:25 (5): no hand hold and no wake command sent.
+    assert house.levels[BED] == 10 and BED not in house.brain.state.overrides
+    assert house.brain.state.last_level_cmds[BED].transition_type != "wake"
+    assert house.brain.state.last_on_wake_day[BED] == "2026-12-03"
+    house.wait(seconds=10)
+    _gap_with_off(house, how)
+    hold = house.brain.state.overrides[BED]
+    assert hold.is_off and hold.kind == "wake_hand"
+    _alarm_moves_and_it_stays_off(house, hold)
+
+
+def test_a_periodic_read_mid_fade_saves_the_wake_on_evidence(house_config):
+    house = House(house_config, _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    _set_alarm(house, 6, 45)
+    house.run(_at(3, 6, 15))
+    # Clear any earlier mark so only the mid-fade periodic SNAP (early return path) can save it.
+    house.brain.state.last_on_wake_day.pop(BED, None)
+    assert BED not in house.brain.state.last_on_wake_day
+    last = house.brain.state.last_level_cmds[BED]
+    house.brain.state.last_level_cmds[BED] = replace(
+        last, start_level=0.0, target=15, sent_time=house.now, fade_end=house.now + timedelta(seconds=60),
+    )
+    house.now += timedelta(seconds=10)
+    house.levels[BED] = 5
+    house.step(SnapEvent(house._reports(), reconcile=False))
+    assert house.brain.state.last_on_wake_day[BED] == "2026-12-03"
+
+
+def test_a_reconcile_snap_on_during_wake_saves_the_wake_on_evidence(house_config):
+    house = House(house_config, _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    _set_alarm(house, 6, 45)
+    house.run(_at(3, 6, 10))
+    assert BED not in house.brain.state.last_on_wake_day
+    _start_gap(house, "link_drop")
+    house.now = _at(3, 6, 20)
+    _end_gap(house, "link_drop")  # still on at 06:20 during the wake
+    assert house.brain.state.last_on_wake_day[BED] == "2026-12-03"
+    _gap_with_off(house, "link_drop", read_at=_at(3, 6, 25))
+    hold = house.brain.state.overrides[BED]
+    assert hold.is_off and hold.kind == "wake_hand"
+    _alarm_moves_and_it_stays_off(house, hold)
+
+
+def test_an_on_hold_from_before_the_wake_switched_off_in_a_link_drop_ramps(house_config):
+    house = House(house_config, _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    _set_alarm(house, 6, 45)
+    house.run(_at(3, 6, 10))
+    house.hand(BED, 20)
+    assert not house.brain.state.overrides[BED].is_off and BED not in house.brain.state.last_on_wake_day
+    _gap_with_off(house, "link_drop", read_at=_at(3, 6, 20))
+    _assert_not_wake_hand(house, "link_drop")
+    _set_alarm(house, 8, 0)
+    house.run(_at(3, 7, 55))
+    assert house.levels[BED] >= 13 and BED not in house.brain.state.overrides
+
+
+@_HOW
+def test_heard_on_with_no_alarm_then_alarm_set_before_gap_read_is_plain_hand(house_config, how):
+    house = House(house_config, _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    house.step(PhoneAlarmEvent(None, None, house.now))
+    house.run(_at(3, 6, 16))
+    assert house.levels[BED] > 0 and BED not in house.brain.state.last_on_wake_day
+    _gap_with_off(
+        house, how, read_at=_at(3, 6, 20),
+        extra_events=(PhoneAlarmEvent(_at(3, 6, 45), _CLOCK, _at(3, 6, 20)),),
+    )
+    _assert_not_wake_hand(house, how)
+    _set_alarm(house, 8, 0)
+    house.run(_at(3, 7, 55))
+    assert house.levels[BED] >= 13 and BED not in house.brain.state.overrides
+
+
+def test_a_pre_snapshot_off_report_uses_last_on_evidence(house_config):
+    house = House(house_config, _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    _set_alarm(house, 6, 45)
+    house.run(_at(3, 6, 10))
+    assert house.levels[BED] > 0 and BED not in house.brain.state.last_on_wake_day
+    house.step(LinkDownEvent())
+    house.now = _at(3, 6, 20)
+    house.levels[BED] = 0
+    # Light report arrives after LinkDownEvent and before the reconcile SNAP.
+    house.step(LightReportEvent(house._report(BED)))
+    _assert_not_wake_hand(house, "link_drop")
+    # Same path with a LIFX light heard on before the wake (uses PendingLifxReport.from_gap via adopt_lifx_timeouts).
+    house = House(house_config, _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    _set_alarm(house, 6, 45)
+    house.run(_at(3, 6, 10))
+    assert house.levels[BED] > 0 and BED not in house.brain.state.last_on_wake_day
+    house.step(LinkDownEvent())
+    house.now = _at(3, 6, 20)
+    house.levels[BED] = 0
+    house.step(LightReportEvent(house._report(BED, lifx=True)))
+    house.now += timedelta(seconds=3)
+    house.step()
+    _assert_not_wake_hand(house, "link_drop")
+    # Pre-snapshot on report with no last_level_cmds still saves wake-on evidence.
+    house = House(house_config, _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    _set_alarm(house, 6, 45)
+    house.run(_at(3, 6, 20))
+    house.brain.state.last_level_cmds.pop(BED, None)
+    house.brain.state.last_on_wake_day.pop(BED, None)
+    house.step(LinkDownEvent())
+    house.now += timedelta(seconds=5)
+    house.levels[BED] = 10
+    house.step(LightReportEvent(house._report(BED)))
+    assert house.brain.state.last_on_wake_day[BED] == "2026-12-03"
+
+
+def test_a_bedtime_off_read_during_fallback_wake_is_plain_hand(house_config):
+    house = House(house_config, _at(2, 19))
+    _set_alarm(house, 6, 45)
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    house.wait(minutes=5)
+    assert house.levels[BED] > 0 and BED not in house.brain.state.last_on_wake_day
+    house.step(SensorLostEvent(EPP))
+    house.step(LinkDownEvent())
+    house.levels[BED] = 0
+    house.now = _at(3, 6, 20)
+    house.step(AutomationEvent(True))
+    house.wait(minutes=1)
+    assert _room(house).occupancy == "wake"
+    house.step(SnapEvent(house._reports()))
+    house.wait(minutes=1)
+    hold = house.brain.state.overrides[BED]
+    assert hold.is_off and hold.kind == "hand"
+    _set_alarm(house, 8, 0)
+    house.run(_at(3, 7, 55))
+    assert house.levels[BED] >= 13 and BED not in house.brain.state.overrides
+
+
+def test_an_on_report_outside_wake_clears_earlier_wake_evidence(house_config):
+    house = _in_a_sensor_wake(house_config, _at(3, 6, 25))
+    assert house.brain.state.last_on_wake_day[BED] == "2026-12-03"
+    _set_alarm(house, 8, 0)
+    house.wait(seconds=10)
+    house.levels[BED] = 20
+    house.step(LightReportEvent(house._report(BED)))
+    assert BED not in house.brain.state.last_on_wake_day
+    _gap_with_off(house, "link_drop", read_at=_at(3, 7, 35))
+    _assert_not_wake_hand(house, "link_drop")
+    _set_alarm(house, 8, 5)
+    house.run(_at(3, 8, 0))
+    assert house.levels[BED] >= 13 and BED not in house.brain.state.overrides
+
+
+@_HOW
+def test_a_second_gap_follows_the_last_on_evidence(house_config, how):
+    # Heard on in wake, still on after gap 1, off in gap 2 -> wake_hand.
+    house = _in_a_sensor_wake(house_config, _at(3, 6, 25))
+    _start_gap(house, how)
+    house.wait(seconds=10)
+    _end_gap(house, how)
+    assert house.brain.state.last_on_wake_day[BED] == "2026-12-03"
+    house.wait(seconds=10)
+    _gap_with_off(house, how)
+    hold = house.brain.state.overrides[BED]
+    assert hold.is_off and hold.kind == "wake_hand"
+    _alarm_moves_and_it_stays_off(house, hold)
+
+    # Heard on before wake, off in gap 1 -> hand, still not wake_hand after gap 2.
+    house = House(house_config, _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    _set_alarm(house, 6, 45)
+    house.run(_at(3, 6, 10))
+    _gap_with_off(house, how, read_at=_at(3, 6, 20))
+    _assert_not_wake_hand(house, how)
+    _start_gap(house, how)
+    house.wait(seconds=10)
+    _end_gap(house, how)
+    house.wait(minutes=2)
+    _assert_not_wake_hand(house, how)
+    _set_alarm(house, 8, 0)
+    house.run(_at(3, 7, 55))
+    assert house.levels[BED] >= 13 and BED not in house.brain.state.overrides
+
+
+def test_yesterdays_last_on_wake_day_does_not_mark_todays_off(house_config):
+    house = House(house_config, _at(2, 22))
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    _set_alarm(house, 6, 45)
+    house.run(_at(3, 6, 10))
+    house.brain.state.last_on_wake_day[BED] = "2026-12-02"
+    _gap_with_off(house, "restart", read_at=_at(3, 6, 20))
+    assert house.brain.state.overrides[BED].kind == "hand"
+
+
+@_HOW
+def test_an_old_state_file_without_last_on_wake_day_loads_as_plain_hand(house_config, how):
+    house = _in_a_sensor_wake(house_config, _at(3, 6, 25))
+    raw = house.brain.state.to_dict()
+    raw.pop("last_on_wake_day", None)
+    loaded = PersistedState.from_dict(raw)
+    assert loaded.last_on_wake_day == {}
+    house.brain.state.last_on_wake_day.clear()
+    _gap_with_off(house, how)
+    hold = house.brain.state.overrides[BED]
+    assert hold.is_off and hold.kind == "hand"
+    _set_alarm(house, 8, 0)
+    house.run(_at(3, 7, 55))
+    assert house.levels[BED] >= 13 and BED not in house.brain.state.overrides
+
+
+def test_last_on_wake_day_is_saved_at_once_and_lost_write_reads_as_hand(house_config, tmp_path, monkeypatch):
+    path = tmp_path / "state.json"
+    house = House(house_config, _at(2, 22))
+    house.brain.state_path = path
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    _set_alarm(house, 6, 45)
+    house.run(_at(3, 6, 16))
+    house.brain.state.last_on_wake_day.pop(BED, None)
+    house.brain.save()
+    house.brain._last_save_marks = house.brain._save_marks()
+    assert BED not in load_state(path).last_on_wake_day
+    # Force an immediate save baseline right before the wake-on report so only _save_marks can flush within 5 s.
+    house.brain._last_save_check = house.now
+    house.now += timedelta(seconds=5)
+    house.step(LightReportEvent(house._report(BED)))
+    assert load_state(path).last_on_wake_day[BED] == "2026-12-03"
+
+    # Simulate a failed state write before restart: disk lacks the new evidence, alert fires, gap off is plain `hand`.
+    path2 = tmp_path / "state2.json"
+    house2 = House(house_config, _at(2, 22))
+    house2.brain.state_path = path2
+    house2.step(SensorEvent(EPP, occupancy=True, pir=True))
+    _set_alarm(house2, 6, 45)
+    house2.run(_at(3, 6, 14))
+    old_disk = PersistedState.from_dict(load_state(path2).to_dict())
+
+    def boom(_path, _state):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("dls.brain.save_state", boom)
+    house2.run(_at(3, 6, 16))
+    assert any("state file write failed" in a for a in house2.brain.alerts)
+    assert BED not in old_disk.last_on_wake_day
+    house2.brain = Brain(house2.brain.config, state=old_disk, restarted_at=house2.now)
+    house2.levels[BED] = 0
+    house2.step(
+        PhoneEvent("p", True), *sensor_baseline("bar_epp"), *sensor_baseline("laundry_ep1"),
+        sensor_link(EPP), SensorEvent(EPP, occupancy=True, pir=False), SnapEvent(house2._reports()),
+    )
+    house2.wait(minutes=2)
+    assert house2.brain.state.overrides[BED].kind == "hand"
+
+
+def test_stale_on_report_does_not_overwrite_wake_evidence(house_config):
+    house = _in_a_sensor_wake(house_config, _at(3, 6, 25))
+    assert house.brain.state.last_on_wake_day[BED] == "2026-12-03"
+    stale = replace(house._report(BED), level=20, reported_at=_at(3, 6, 10))
+    _start_gap(house, "link_drop")
+    house.now = _at(3, 6, 26)
+    house.step(AutomationEvent(True), SnapEvent([stale]))
+    assert house.brain.state.last_on_wake_day[BED] == "2026-12-03"
+    stale_after = replace(house._report(BED), level=20, reported_at=_at(3, 6, 10))
+    house.step(LightReportEvent(stale_after))
+    assert house.brain.state.last_on_wake_day[BED] == "2026-12-03"
+
+
+def test_last_on_wake_day_prunes_unowned_lights():
+    state = PersistedState(last_on_wake_day={337: "2026-12-03", 999: "2026-12-03"})
+    state.prune_unowned({"upstairs"}, {337})
+    assert state.last_on_wake_day == {337: "2026-12-03"}
