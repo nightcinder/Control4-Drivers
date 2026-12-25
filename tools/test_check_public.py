@@ -7,6 +7,7 @@ import io
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -148,6 +149,75 @@ class PublicDataTests(unittest.TestCase):
 
     def test_normal_text_passes(self):
         self.assertEqual(kinds("The bridge listens on port 8788 and returns JSON."), [])
+
+    def test_precise_coordinates_fail_without_value(self):
+        # Split literals so this test file does not itself trip the repo scan.
+        lat_val = "40." + "12345"
+        lon_val = "-75." + "67890"
+        cases = (
+            'local LAT = "' + lat_val + '"',
+            'local LON = "' + lon_val + '"',
+            '["Latitude"] = "' + lat_val + '"',
+            '["Longitude"] = "' + lon_val + '"',
+            "lat = " + lat_val,
+            "lon: " + lon_val,
+            "lng: " + lon_val,
+            "HOME_LAT=" + lat_val,
+            "homeLon = " + lon_val,
+            "latitude=" + lat_val + "&longitude=" + lon_val,
+            "lat = -0." + "123",
+            "lon = -122." + "4194",
+        )
+        for sample in cases:
+            with self.subTest(sample=sample):
+                results = list(scan_text(sample))
+                self.assertTrue(results)
+                for _, kind, text in results:
+                    self.assertEqual(kind, "precise coordinate")
+                    self.assertEqual(text, "")
+                    self.assertNotIn(lat_val, text)
+                    self.assertNotIn(lon_val, text)
+
+    def test_precise_coordinate_cli_omits_value(self):
+        lat_val = "40." + "123456"
+        with tempfile.NamedTemporaryFile("w", suffix=".lua", delete=False, encoding="utf-8") as fh:
+            fh.write('local LAT = "' + lat_val + '"\n')
+            tmp_path = fh.name
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = check_public.main([tmp_path])
+            self.assertEqual(rc, 1)
+            output = out.getvalue()
+            self.assertIn(f"{tmp_path}:1", output)
+            self.assertIn("precise coordinate", output)
+            self.assertNotIn(lat_val, output)
+        finally:
+            os.unlink(tmp_path)
+
+    def test_coarse_coordinates_and_non_coordinates_pass(self):
+        cases = (
+            'local LAT = "40"',
+            'local LAT = "40.0"',
+            'local LAT = "40.8"',
+            'local LAT = "40.88"',
+            'local LON = "-75.0"',
+            'local LON = "-81.52"',
+            "local L = (280.460 + 0.9856474 * n) % 360",
+            "local gmst = (18.697374558 + 24.06570982441908 * n) % 24",
+            "local SUN_HORIZON = -0.833",
+            "local eps = rad(23.439 - 0.0000004 * n)",
+            "local later = 40.12345",
+            "local standalone = -75.12345",
+            "local plate = 12.3456",
+            "local OnDriverLateInit = 40.12345",
+            "local lat = 91.234",
+            "local lon = -181.234",
+            "local Latitude = 1.17.123",
+        )
+        for sample in cases:
+            with self.subTest(sample=sample):
+                self.assertEqual(kinds(sample), [])
 
     def test_git_files_fails_closed_on_error_and_empty(self):
         failed = subprocess.CompletedProcess(
