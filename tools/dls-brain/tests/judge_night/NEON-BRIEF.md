@@ -12,7 +12,7 @@ You write tests only. You do not write or read any implementation of the new cor
 ## Read first
 1. `docs/presence-night-rewrite-spec.md` (v3). Sections 3, 4, 5, 6, 7, 9 and Appendix A. Section 9 is your task list: J1 to J16, each with a scenario and an expected result. Section 9.0 are the rules for every test.
 2. `tools/dls-brain/tests/judge/INTERFACE.md`, `judge_harness.py`, `conftest.py`: the conventions of the previous judge round (injected clocks, scripted ground truth, no private fields).
-3. `tools/dls-brain/tests/judge_night/fixtures/greatroom-presence-replay.csv`: columns `ts,sensor,entity,value`, local time, only changes, sensors `bar` and `bedroom`, entities `motion` (the PIR), `occupancy`, `static_presence`, `tracking_presence`; 2026-12-02 20:14 to 2026-12-04 08:04. Use it for the replay tests (J3, J5, J7, J8, J15). Find the exact spans named in section 9 in this file yourself; do not invent timestamps.
+3. `tools/dls-brain/tests/judge_night/fixtures/synthetic-presence-replay.csv.fixture`: synthetic replacement for the removed home recording; columns `ts,sensor,entity,value`, local time, only changes, sensors `bar` and `bedroom`, entities `motion` (the PIR), `occupancy`, `static_presence`, `tracking_presence`. Used by the replay tests (J3, J5, J7, J8).
 4. `tools/dls-brain/tests/judge_night/legacy_ref/dls_presence_current.py`: the CURRENT legacy poller, frozen as reference. Use it only to produce J13 golden outputs. Do not edit it.
 
 ## Deliverables (all under `tools/dls-brain/tests/judge_night/`; edit nothing outside it)

@@ -56,8 +56,8 @@ class ReplayRow:
 
 
 def replay(start, end, sensor=SENSOR):
-    """Return real carry-in state and changes, preserving the CSV order at ties."""
-    path = HERE / "fixtures" / "greatroom-presence-replay.csv"
+    """Return synthetic carry-in state and changes, preserving the CSV order at ties."""
+    path = HERE / "fixtures" / "synthetic-presence-replay.csv.fixture"
     alias = {SENSOR: "bar", "bedroom_epp": "bedroom"}[sensor]
     carried, span = {}, []
     with path.open(encoding="utf-8", newline="") as stream:

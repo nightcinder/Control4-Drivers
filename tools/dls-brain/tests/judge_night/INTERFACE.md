@@ -102,7 +102,7 @@ The fixture `switchbot-actuator-trace.csv.fixture` stores `scenario,elapsed_ms,l
 
 ## Replay and baseline
 
-`fixtures/greatroom-presence-replay.csv` records changes as `ts,sensor,entity,value`. Timestamps without an offset are local Eastern time. The harness takes carry-in values from earlier rows and holds each value until its next row. Recorded events retain their timestamps and order.
+`fixtures/synthetic-presence-replay.csv.fixture` holds invented synthetic state changes as `ts,sensor,entity,value` (replacing the removed home recording). Timestamps without an offset are local Eastern time. The harness takes carry-in values from earlier rows and holds each value until its next row. Events retain their timestamps and order.
 
 On `ce217d0`, the standalone core, public occupancy edge stream and weather event are absent. The harness uses the existing DLS 2 API as the baseline for both pytest labels, with a v8-compatible input document. The baseline rig reads published runtime decision logs and delivered commands. It supplies no synthetic core edges, reasons or weather data. On a tree with `dls.presence_core`, the `core` label runs the pure implementation and the `dls2` label uses the v4.2 inputs directly.
 
