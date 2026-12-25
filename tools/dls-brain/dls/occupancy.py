@@ -266,6 +266,8 @@ class OccupancyManager:
         # Presence latch: set if any home_if_occupied room is people while no phone Home
         if not house.presence_latch and not self.any_phone_home():
             for rid in self.config.home_if_occupied:
+                if rid in self.core_room_ids and not self.core.started(rid):
+                    continue  # not started: the saved `people` does not say anyone is there
                 rs = self.state.rooms.get(rid)
                 if rs is not None and rs.occupancy == "people" and rs.arrival_end_time is None:
                     house.presence_latch = True

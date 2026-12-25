@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from importlib.util import find_spec
 from pathlib import Path
@@ -15,7 +15,7 @@ from dls.brain import (
     AckEvent, ArrivalTriggerEvent, AutomationEvent, Brain, LightReportEvent,
     PhoneEvent, RangeEvent, RobotEvent, SceneEvent, SnapEvent,
 )
-from dls.config import LightConfig, load_config_dict
+from dls.config import LightConfig, load_config_dict, parse_duration
 from dls.curve import LocationConfig
 from dls2rt.adapter import SensorAdapter
 from judge_actuator import FakeActuator
@@ -125,7 +125,23 @@ def fixture_document(document):
 
 
 def load_fixture(document, *, location=LOCATION):
-    return load_config_dict(fixture_document(document), location=location)
+    doc = copy.deepcopy(fixture_document(document))
+    # Legacy v4.4 judge fixtures specify off delays; the config loader refuses > 0, so apply them after load.
+    delays: dict[str, dict[str, timedelta]] = {}
+    if isinstance(doc.get("profiles"), dict):
+        for name, prof in doc["profiles"].items():
+            if isinstance(prof, dict):
+                saved = {}
+                for key in ("off_delay", "off_delay_held", "off_delay_night"):
+                    if key in prof:
+                        saved[key] = parse_duration(prof.pop(key))
+                if saved:
+                    delays[name] = saved
+    cfg = load_config_dict(doc, location=location)
+    for name, saved in delays.items():
+        if name in cfg.profiles:
+            cfg.profiles[name] = replace(cfg.profiles[name], **saved)
+    return cfg
 
 
 def house(*, room=ROOM, sensors=None, hours=None, wake=False, lifx=False):

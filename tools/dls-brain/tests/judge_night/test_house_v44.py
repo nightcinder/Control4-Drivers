@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 from dls import brain as api
-from dls.config import ConfigError, load_config, load_config_dict
+from dls.config import ConfigError, load_config
 from dls2rt.introspect import BrainLog
 from dls2rt import runtime as rt
 import judge_night_harness as H
@@ -204,7 +204,7 @@ def test_j40_names_in_light_config_diagnostics():
     doc = H.house()
     doc["rooms"][H.ROOM]["lights"][0]["min_on"] = 101
     try:
-        cfg = load_config_dict(doc, location=H.LOCATION)
+        cfg = H.load_fixture(doc, location=H.LOCATION)
     except ConfigError as exc:
         messages = [str(exc)]
     else:
@@ -218,7 +218,7 @@ def test_j40_config_requires_a_light_name(entry):
     doc = H.house()
     doc["rooms"][H.ROOM]["lights"] = [entry]
     try:
-        cfg = load_config_dict(doc, location=H.LOCATION)
+        cfg = H.load_fixture(doc, location=H.LOCATION)
     except ConfigError as exc:
         detail = str(exc)
     else:

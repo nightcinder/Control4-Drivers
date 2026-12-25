@@ -511,6 +511,10 @@ class VolatileState:
     pending_lifx_second: dict[int, PendingLifxReport] = field(default_factory=dict)
     automation_enabled: bool = False
     rooms_awaiting_sensor_reread: set[str] = field(default_factory=set)
+    # Sensor rooms not started because the result depends on a light not read yet (spec 9.3): since when. Not saved.
+    rooms_awaiting_lights: dict[str, datetime] = field(default_factory=dict)
+    scenes_in_wait: dict[str, datetime] = field(default_factory=dict)  # a scene pressed while the room waited
+    lit_in_wait: set[int] = field(default_factory=set)  # lit by a hand or a scene while their room waited
 
 
 def save_state(path: str | Path, state: PersistedState) -> None:

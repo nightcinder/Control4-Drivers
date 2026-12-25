@@ -455,23 +455,12 @@ or an earlier target (9.2).
   raises keep their own rules below.
 
 - **The night window** runs from the profile's `night_glide_from` until `wake`
-  the next morning (23:30 to 06:45 on a workday). It governs three things:
-  the night off delay (8.1), `off_delay_held` (below) and the night glide.
+  the next morning (23:30 to 06:45 on a workday). It governs the night glide.
   After midnight the window is the one that began the previous evening. A
   profile without `night_glide_from` has no night window.
-- **A held room waits longer before it empties.** While a light in a sensor
-  room is held **on** by a level override and the time is outside the night
-  window, the room's off delay is `off_delay_held` (living: 60 min) instead of
-  `off_delay`. Dinner scene, 25 minutes in the unsensed kitchen, back to the
-  same scene. Off overrides use the normal `off_delay`, so pressing Off and
-  leaving does not keep the room "held". Inside the night window every room
-  uses `off_delay_night`, held or not, so a late-night scene does not burn
-  after bed. The delay is chosen once, when the room enters `clearing`, in
-  this order: inside the night window `off_delay_night`; else, if a light is
-  held on by a level override, `off_delay_held`; else `off_delay`. An off
-  override does not count as held. An override in a sensor room therefore
-  ends when the room becomes `vacant` after that chosen delay, and S4 is
-  judged to that moment (section 14).
+- **No off delay.** `off_delay`, `off_delay_held` and `off_delay_night` above `0s` are refused at config load; a room reported clear becomes `vacant` and fades off at once.
+  A held light does not delay this, so an override in a sensor room ends
+  when the room becomes `vacant`, and S4 is judged to that moment (section 14).
 - **Held lights join the night glide.** Owner decision of 2026-11-26. Each
   override has a baseline time `b`: the time it was set if that is inside a
   night window, otherwise the start of the next night window. An override set
@@ -557,8 +546,8 @@ walk-in, not an arrival.
 | scene | keypad scene | 2 s for the lights the brain moves |
 | arrival | house Home edge after dark, room not already occupied | 3 s |
 | robot on / off | robot arrives in a dark room / robot gone 90 s | 2 s / 30 s |
-| people to robot | last person leaves, robot still in the room, off delay over | 30 s to `robot.level` |
-| vacancy | room becomes `vacant` (off delay over, `uncertain_off` over, degraded timed out), and a lit vacant sensor room found at reconcile after its sensors are re-read | 30 s. Sent when a degraded room times out, although a degraded room otherwise gets no on or off (8.4) |
+| people to robot | last person leaves, robot still in the room | 30 s to `robot.level` |
+| vacancy | room becomes `vacant` (sensors clear, `uncertain_off` over, degraded timed out), and a lit vacant sensor room found at reconcile after its sensors are re-read | 30 s. Sent when a degraded room times out, although a degraded room otherwise gets no on or off (8.4) |
 | wake | section 8.3 | defined there; ends early with its own 5-minute fade if the house goes Away |
 | hours start | an `assumed` room's hours begin while effectively Home | `start_fade` (default 10 min), stepped |
 | hours end | an `assumed` room's hours end | `end_fade` (lamps 30 min, bedroom 5 min), stepped |
@@ -694,9 +683,8 @@ moment, so the walk-in leaves within S1's 300 ms of the gate end.
 
 **Keeping the lights on: either signal.** Once a room is `people`, any PIR
 that counts (not a `night_pir: ignore` PIR at night) or any trusted presence
-or tracking from its sensors keeps it `people`. The room enters `clearing`
-only when every sensor of the room reports neither, and becomes `vacant`
-after the off delay below.
+or tracking from its sensors keeps it `people`. The room becomes `vacant`
+at once when every sensor of the room reports neither.
 
 **Stuck-static guard.** A sensor whose presence input has stayed true with no
 PIR and no tracking from that same sensor for `static_trust` (default: the
@@ -719,22 +707,8 @@ their PIR at night unless a cat test shows they must not.
 **Mapping.** Which sensor belongs to which room, and any zones, live in the
 adapter (section 3), never in the decision core.
 
-A room that the tracker reports clear becomes `clearing`: lights, overrides
-and S2 are all unchanged, exactly as if still occupied. The off delay is
-chosen when the room enters `clearing`:
-
-- inside the profile's night window (`night_glide_from` until `wake`, section
-  6): `off_delay_night` (living: 3 min). Owner rule: at night the lights go off
-  a few minutes after someone leaves. A profile without `off_delay_night`
-  uses `off_delay`;
-- otherwise, while a light is held on by a level override: `off_delay_held`
-  (living: 60 min);
-- otherwise `off_delay` (20 min living, 60 s utility).
-
-After that delay in `clearing` the room becomes `vacant` and fades off. Any
-presence during `clearing` returns it to `people`. `desired()` is 0 only for
-`vacant`. A restart during `clearing` resumes the same countdown from the
-saved time with the saved delay. Room occupancy outranks house Away.
+No off delay: `off_delay`, `off_delay_held` and `off_delay_night` above `0s` are refused at config load; a room reported clear becomes `vacant` and fades off at once.
+`desired()` is 0 only for `vacant`. Room occupancy outranks house Away.
 
 **Motion evidence** is level-based, not edge-based. While any input that the
 sensor's evidence policy counts (above: tracking on an EPP, PIR on a sensor
@@ -756,10 +730,9 @@ someone watching TV. In DLS 2 a stuck trip makes the room `uncertain`:
   for a dark room becoming lit (`vacant` to `people`). The cats are kept out
   by the evidence policy (EPP tracking does not see them) and by ignoring
   night PIR where a sensor is marked so;
-- a sensor that reports clear moves the room to `clearing`, with the off
-  delay chosen as above;
+- a sensor that reports clear makes the room `vacant` at once;
 - after `uncertain_off` (default 60 min) in `uncertain` with no evidence, the
-  room becomes `vacant` directly and fades off; no further off delay runs.
+  room becomes `vacant` directly and fades off.
 - The stuck time (`sensor_night.stuck`, 10 minutes) applies inside the sensor
   night window and 240 minutes outside it, counted from the moment evidence
   stopped being fresh.
@@ -819,7 +792,8 @@ while the room's occupancy is `wake`, `desired()` is `wake.level` (15%).
 
 **Superseded for sensor rooms (spec v4.4, 7.3, OR21).** The wake ramp runs
 only while the room is occupied (`people`) and never in a vacant room; it
-holds to `hold_until`; a release ends the wake light with the early-end fade.
+holds to `hold_until`; a release fades the light off at once (the early-end fade
+is not in the code yet, night spec 7.3).
 The quiet-end rule below and "occupied by `wake`" for a sensor room no longer
 apply. The assumed-room rule at the end of this section is unchanged.
 
@@ -831,9 +805,8 @@ after the room goes **quiet**:
 - **Definition of quiet.** Using the existing occupancy states of section 8 (no
   new sensors), the room is **quiet** when its sensor occupancy is `vacant` —
   that is, none of `people`, `clearing`, `uncertain` (or `robot`) is active, so
-  the room's occupancy state is `wake` alone. Neither `clearing` (during
-  `off_delay`) nor `uncertain` (during `uncertain_off`) is quiet; S2 continues
-  to protect those states.
+  the room's occupancy state is `wake` alone. `uncertain` (during
+  `uncertain_off`) is not quiet; S2 continues to protect that state.
 - **When the 15-minute wait runs.** The 15-minute quiet countdown runs only from
   `wake` (the end of the ramp, e.g. 06:45) onward, never during the ramp. If the
   room is already quiet at `wake`, the 15-minute wait starts at `wake`. If the
@@ -959,7 +932,7 @@ record, feeds `home_if_occupied`, and is never commanded.
 
 - **Arrival.** On the house Away -> Home edge with the sun below the horizon,
   rooms with `arrival: true` that are not already occupied are marked `people`
-  for one off delay. Real presence takes over if it appears; otherwise the
+  for 20 minutes. Real presence takes over if it appears; otherwise the
   room fades off. Away needs 5 continuous minutes of not-home, which limits
   flapping. A room where presence arrives in the same step as the Home edge
   gets a walk-in, not an arrival (section 7).
@@ -1298,18 +1271,58 @@ level or off.
   so a lamp may stay at the raised level until the next hours start.
   A light that only returns from offline loses such a raise too: it is not a
   hand, and the light falls back into line (night spec 7.5).
+- With the brain up and no gap open, a raise ends at that same time (`end_time`
+  + `end_fade`) even if its fade never reached the lamp: no hold, no hand, and
+  nothing more is sent, unconfirmed off retries included. A LIFX change still
+  being confirmed lands first. A lamp that does not show the last command loses
+  that command too, so the next hours drive it from what it reads. A light unread
+  since a gap keeps the raise until it is read, for the rule above.
 - A sensor room that a restart judges `vacant` records nothing, as for an off
   override.
 - A light that only returns from offline, with no restart or reconnect, keeps
   its on override (night spec 7.5).
 
-**Accepted limits of a `-` first read (decided; row
-440145eff9f581748353ec4a3478dd7c).** In these two cases a `-` first read does
-not give the same result as a readable one. They are not defects to fix under
-the rules above.
+**A room start and a light that reads `-`.** An unread light is never counted
+as lit from its last command. A sensor room with no light read on, and with a
+light unread, is not started while the result depends on that light: its
+sensors hold it (presence, or they cannot say). While it waits, no light is
+judged by the room and DLS sends its lights nothing of its own. Hands and
+scenes record their holds, as below. A second restart waits the same way. A
+waiting room does not set the house Home latch. Off delays above `0s`
+(`off_delay`, `off_delay_held`, `off_delay_night`) are refused at config load,
+and the waiting room has no off-delay or return handling.
+
+- When the level arrives while the room waits, it is judged by the tables above,
+  as a readable first read is.
+- The wait also ends, with the unread light counted as not lit, when a sensor
+  rises (a walk-in at once; limit 1 below), a wake session is open, nobody
+  holds the room, or the 3 min sensor grace is over. While the room is still
+  held, the holds of an unread light are kept and judged when it is read. A
+  pending sensor rise is dropped when the room loses presence (including when
+  its sensors go down with no up sensor reporting presence), so a later
+  presence-only reading or reconnect baseline does not start a walk-in.
+- A hand or a scene does not end the wait. It lands as a live one: the hand is
+  recorded, a pressed scene is sent. A lamp it lit does not make the room lit,
+  so DLS turns on no other light. An unread light that a scene names counts as
+  it then reads. A lamp first read after the scene's window,
+  and by the time the room starts, gets the scene hold at the level it then
+  shows.
+- When presence is lost while the room waits, the room is vacant at once: the
+  vacancy snapshot keeps its holds for a quick return, lamps read as on fade
+  off, and an unread light is sent nothing.
+- A light that never becomes readable gets nothing while its room waits, and
+  does not keep the other lights from a walk-in or a vacancy. A hand can still
+  switch it. No alert names such a light. Only the actuator-reboot check reports
+  unread levels (`DLS2 actuator levels did not stabilize after reboot`).
+
+**Accepted limit of a `-` first read (decided; row
+440145eff9f581748353ec4a3478dd7c).** In this case a `-` first read does not
+give the same result as a readable one. It is not a defect to fix under the
+rules above.
 
 1. A walk-in while the light still reads `-`. The hold is restored, the light
-   cannot be commanded, and the walk-in is not replayed.
+   cannot be commanded, and the walk-in is not replayed. Lamps switched off in
+   the gap and not yet recorded as hand off come on.
    - Untouched light, after a restart: the lamp stays at the level the room
      left it at, where a readable first read brings it to the held level.
    - Light switched off in the gap: it is read in an occupied room, so it is
@@ -1317,10 +1330,14 @@ the rules above.
      walk-in, which then lights it.
    - Light dimmed in the gap, after a restart: it is recorded as a hand at that
      level. A readable first read in a room judged `vacant` records nothing.
-2. A restart, a `hand: level` room, the light switched off in the gap and
-   someone present. Room start counts an unread light as lit from its last
-   command, so the room starts as `people`. A readable first read leaves the
-   light off; a `-` first read turns it back on at the held level.
+
+**Two other cases still differ (open, not decided).**
+
+- A room that another, read light starts as lit does not wait. A light read
+  after that is put back in line (night spec 7.5), so one switched off in the
+  gap comes on again, where a readable first read records a hand off.
+- At the return from fallback, a light still unread counts from its last
+  command.
 
 A brain that restarts at 06:25 in the middle of the wake ramp finds light 337
 at the 5 it last commanded and continues to 6, 7, 8. Version 2 compared with
@@ -1417,16 +1434,12 @@ profiles:
   living:
     hand: full
     daylight: true
-    off_delay: 20m
-    off_delay_held: 60m
-    off_delay_night: 3m
     uncertain_off: 60m
     night_glide_from: "23:30"
     curve: [["00:00", 5], ["wake-30", 5], ["wake", 30], ["sunrise+120", 70],
             ["sunset", 70], ["sunset+60", 45], ["21:00", 45], ["23:30", 20]]
   utility:
     hand: level
-    off_delay: 60s
     fixed_while_occupied: true
     interp: step
     curve: [["00:00", 20], ["06:30", 80], ["21:00", 20]]
@@ -1514,8 +1527,7 @@ on_evidence: { agree_window: 5s, night_gate: 60s }
   scene lists only the lamps; the brain sets those, and the ceiling reports that
   follow within 5 s are adopted as part of the scene. Every enabled light in the listed rooms is held at the level it shows 5 s after the scene, whether or not it moved.
 - A light with `enabled: false` is never watched or commanded and is skipped in scenes. A room whose lights are all disabled is valid (8.4).
-- Optional keys not shown above: profile `hold` (default 4h), `max` and
-  `off_delay_night` (default: `off_delay`); light `min_on` (default 1) and
+- Optional keys not shown above: profile `hold` (default 4h) and `max`; light `min_on` (default 1) and
   `max`. There is no kelvin range key: ranges come from the lamps (9.1).
 - Each room has `owner: dls` or `owner: brain` (default `dls`, section 13).
   The brain sends no command of any kind, scenes included, to a light in a
@@ -1674,10 +1686,8 @@ brain against its own state. These rules apply to every test below.
   the scripted end condition, except the night glide and vacancy that section
   6 allows. A colour command or a retry counts as a command. The check covers
   overrides adopted during the step, and the night hours. In a sensor room the
-  scripted end is the room becoming vacant after the off delay chosen as
-  section 6 says (night window first, then held on, then normal; an off
-  override is not held), so a brain that fades a held room after 20 minutes
-  instead of 60 is caught.
+  scripted end is the room becoming `vacant`, as soon as it is reported
+  clear.
 - **S5.** Two replays in two separate processes give identical commands,
   priorities and fade times.
 - **S6.** Every scenario is repeated with restarts at random minutes chosen
@@ -1896,7 +1906,7 @@ Rulings on the round-2 judge's ten questions (2026-12-03) are written into the s
 11. **Upstairs has no sensor.** Its lights end at 22:30 with the room's hours, even if someone goes up later. A hand-on after 22:30 stays on until turned off by hand (section 6). A sensor upstairs removes this.
 12. **Guests after midnight get the night level** (about 5% in the Living Room) unless someone presses a scene. The scene is then held and joins the night glide from the time it was pressed.
 13. **A scene-held lamp keeps its colour.** No colour command reaches a held lamp (section 6), so a lamp held from Dinner at 18:30 keeps its 18:30 colour until the room empties or the hours end.
-14. **Night off delay is short.** At night the Living Room fades 3 minutes after the sensors clear. A person who steps into the unsensed kitchen at 23:45 for longer than that comes back to a dark room and a walk-in at the night level, which at night comes after the 60 s gate.
+14. **No off delay.** The Living Room fades off as soon as the sensors clear, so a person who steps into the unsensed kitchen comes back to a dark room. At 23:45 that means a walk-in at the night level, which at night comes after the 60 s gate.
 15. **A minute of darkness at night** (owner decision 5). Walking into a dark room inside the sensor night window, the light comes after 60 s of presence. That is the price of keeping the cats out; a grace restore is not gated.
 16. **Two signals to light a room.** A person who enters so slowly that the PIR does not fire, or stands outside the PIR's view, gets no walk-in until the PIR sees them. How often that happens is not measured; shadow mode logs every presence that came without a PIR.
 17. **FP300 rooms have only PIR as motion evidence.** With `night_pir: ignore` they would have none at night and a still person would go dark after 70 minutes (risk 9). The default is to keep their PIR at night; the cats can then hold such a room lit, and could light it too if the FP300's presence sees them (no tracking to tell them apart). A cat test on the first FP300 decides.

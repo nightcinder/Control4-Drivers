@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from datetime import date, time, timedelta
 import logging
+import math
 from pathlib import Path
 import re
 from unicodedata import category
@@ -180,28 +181,43 @@ def _owner_scan(data: dict[str, Any]) -> None:
             _reject_owner(child, str(key))
 
 
+def _timedelta_or_config_error(amount: float, unit: str, raw: Any) -> timedelta:
+    """Build a timedelta, or raise ConfigError when the value is not finite or too large to hold."""
+    if not math.isfinite(amount):
+        raise ConfigError(f"Duration is not a finite number or is out of range: {raw!r}")
+    try:
+        if unit == "ms":
+            return timedelta(milliseconds=amount)
+        if unit == "s":
+            return timedelta(seconds=amount)
+        if unit == "m":
+            return timedelta(minutes=amount)
+        if unit == "h":
+            return timedelta(hours=amount)
+    except OverflowError:
+        raise ConfigError(f"Duration out of range: {raw!r}") from None
+    raise ConfigError(f"Unknown duration unit: {raw!r}")
+
+
 def parse_duration(raw: Any) -> timedelta:
-    """Parse duration strings like '90s', '20m', '4h', '1000ms'."""
+    """Parse duration strings like '90s', '20m', '4h', '1000ms'.
+
+    Every value that cannot become a timedelta (nan, inf, too large) raises ConfigError.
+    """
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         if raw < 0:
             raise ConfigError(f"Negative duration: {raw}")
-        return timedelta(seconds=float(raw))
+        try:
+            amount = float(raw)
+        except OverflowError:
+            raise ConfigError(f"Duration out of range: {raw!r}") from None
+        return _timedelta_or_config_error(amount, "s", raw)
     if not isinstance(raw, str):
         raise ConfigError(f"Invalid duration: {raw!r}")
     m = _DURATION_RE.fullmatch(raw.strip())
     if not m:
         raise ConfigError(f"Invalid duration string: {raw!r}")
-    val = float(m.group(1))
-    unit = m.group(2)
-    if unit == "ms":
-        return timedelta(milliseconds=val)
-    if unit == "s":
-        return timedelta(seconds=val)
-    if unit == "m":
-        return timedelta(minutes=val)
-    if unit == "h":
-        return timedelta(hours=val)
-    raise ConfigError(f"Unknown duration unit: {raw!r}")
+    return _timedelta_or_config_error(float(m.group(1)), m.group(2), raw)
 
 
 @dataclass(frozen=True)
@@ -446,6 +462,9 @@ def _parse_profile(
     off_delay_held = (
         parse_duration(raw["off_delay_held"]) if "off_delay_held" in raw else None
     )
+    off_delay_night = (
+        parse_duration(raw["off_delay_night"]) if "off_delay_night" in raw else None
+    )
     start_fade = parse_duration(raw.get("start_fade", "10m"))
     end_fade = parse_duration(raw.get("end_fade", "5m"))
     hold = parse_duration(raw.get("hold", "4h"))
@@ -464,9 +483,7 @@ def _parse_profile(
         daylight=bool(raw.get("daylight", False)),
         off_delay=off_delay,
         off_delay_held=off_delay_held,
-        off_delay_night=(
-            parse_duration(raw["off_delay_night"]) if "off_delay_night" in raw else None
-        ),
+        off_delay_night=off_delay_night,
         night_glide_from=ng_time,
         fixed_while_occupied=bool(raw.get("fixed_while_occupied", False)),
         interp=interp,
@@ -772,6 +789,20 @@ def _parse_curtain(name: str, raw: Any, wake_workday: time, wake_weekend: time, 
                          device_id)
 
 
+def _reject_nonzero_off_delay(raw: Any, label: str) -> None:
+    if not isinstance(raw, dict):
+        return
+    for key in ("off_delay", "off_delay_held", "off_delay_night"):
+        if key not in raw or raw[key] is None:
+            continue
+        try:
+            delay = parse_duration(raw[key])
+        except ConfigError:
+            continue  # the per-profile or per-room parsing refuses this value for its own item only
+        if delay > timedelta(0):
+            raise ConfigError(f"{label}: {key} above 0 is not supported")
+
+
 def load_config_dict(
     data: dict[str, Any],
     location: LocationConfig = DEFAULT_LOCATION,
@@ -788,8 +819,10 @@ def load_config_dict(
         _reject_removed(sraw, _REMOVED_SENSOR, f"sensor {sid}")
     for rid, rraw in (data.get("rooms") or {}).items():
         _reject_removed(rraw, _REMOVED_BLOCKS, f"room {rid}")
+        _reject_nonzero_off_delay(rraw, f"room {rid}")
     for pid, praw in (data.get("profiles") or {}).items():
         _reject_removed(praw, _REMOVED_BLOCKS, f"profile {pid}")
+        _reject_nonzero_off_delay(praw, f"profile {pid}")
     _check_keys(data, _TOP_KEYS, "root")
     if data.get("curtains") is not None and not isinstance(data["curtains"], dict):
         raise ConfigError("curtains must be a mapping")
