@@ -20,6 +20,7 @@ from dls.curtains import (
 from dls.curve import resolve_time_expr, round_half_up
 from dls.daylight import DaylightTracker, own_light_lux
 from dls.feedback import (
+    LUTRON_TOL,
     active_scene,
     close_expired_scene_windows,
     handle_light_report,
@@ -997,9 +998,10 @@ class Brain:
             last is not None and matches_target(report, last.target)
             and not returned_from_hold(report, previous, last, self.state, self.volatile)
         ):
-            if previous.reported_at < last.fade_end + CONFIRM_TIMEOUT:
+            low, high = sorted((last.start_level, last.target))
+            if previous.reported_at < last.fade_end + CONFIRM_TIMEOUT and low - LUTRON_TOL <= before <= high + LUTRON_TOL:
                 return  # our own command landing, such as the end of a fade to off: it stays in the start reading
-            del self.state.last_level_cmds[light.id]  # it was over before the last read, so it did not move the light
+            del self.state.last_level_cmds[light.id]  # over, or the light was off its way: it did not move the light
         self.volatile.pending_reconcile.discard(light.id)
         self._first_start_lights.discard(light.id)
         # The start reading would have dropped the old holds this move replaces. An empty room drops the new hold at
