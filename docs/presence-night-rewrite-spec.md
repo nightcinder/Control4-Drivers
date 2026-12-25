@@ -324,7 +324,7 @@ curtains:
 - **No `owner` key (OR25).** A room with `owner` is refused (3.4); the whole house is live or shadow by one switch (7.9).
 - Curtain `id` is the Control4 proxy id (wire only, 7.7); the key is the curtain's Control4 name.
 - **Upstairs daylight (OR29).** The `bedroom` profile has `daylight: true`. The `upstairs` `daylight` block starts at the Living Room values (`dark: 2`, `bright: 12`; both rooms use EPP lux, which reads low until the EPP gain fix) and is tuned from shadow data. Its `own_light` table is the 2026-12-02 22:45 measurement of the Ceiling Lights on the Bedroom EPP (raw lux minus the 1.9 lx baseline: 25 % 3.2, 50 % 12.6, 75 % 24.8, 100 % 31.3).
-- The core has no tunable values. Off delays stay in DLS 2 (profile `off_delay` / `off_delay_night` / `off_delay_held`).
+- The core has no tunable values. `off_delay`, `off_delay_held` and `off_delay_night` above `0s` are refused at config load; a room reported clear becomes `vacant` and fades off at once.
 
 ### 3.4 Removed keys and mechanisms
 

@@ -455,23 +455,12 @@ or an earlier target (9.2).
   raises keep their own rules below.
 
 - **The night window** runs from the profile's `night_glide_from` until `wake`
-  the next morning (23:30 to 06:45 on a workday). It governs three things:
-  the night off delay (8.1), `off_delay_held` (below) and the night glide.
+  the next morning (23:30 to 06:45 on a workday). It governs the night glide.
   After midnight the window is the one that began the previous evening. A
   profile without `night_glide_from` has no night window.
-- **A held room waits longer before it empties.** While a light in a sensor
-  room is held **on** by a level override and the time is outside the night
-  window, the room's off delay is `off_delay_held` (living: 60 min) instead of
-  `off_delay`. Dinner scene, 25 minutes in the unsensed kitchen, back to the
-  same scene. Off overrides use the normal `off_delay`, so pressing Off and
-  leaving does not keep the room "held". Inside the night window every room
-  uses `off_delay_night`, held or not, so a late-night scene does not burn
-  after bed. The delay is chosen once, when the room enters `clearing`, in
-  this order: inside the night window `off_delay_night`; else, if a light is
-  held on by a level override, `off_delay_held`; else `off_delay`. An off
-  override does not count as held. An override in a sensor room therefore
-  ends when the room becomes `vacant` after that chosen delay, and S4 is
-  judged to that moment (section 14).
+- **No off delay.** `off_delay`, `off_delay_held` and `off_delay_night` above `0s` are refused at config load; a room reported clear becomes `vacant` and fades off at once.
+  A held light does not delay this, so an override in a sensor room ends
+  when the room becomes `vacant`, and S4 is judged to that moment (section 14).
 - **Held lights join the night glide.** Owner decision of 2026-11-26. Each
   override has a baseline time `b`: the time it was set if that is inside a
   night window, otherwise the start of the next night window. An override set
@@ -719,22 +708,8 @@ their PIR at night unless a cat test shows they must not.
 **Mapping.** Which sensor belongs to which room, and any zones, live in the
 adapter (section 3), never in the decision core.
 
-A room that the tracker reports clear becomes `clearing`: lights, overrides
-and S2 are all unchanged, exactly as if still occupied. The off delay is
-chosen when the room enters `clearing`:
-
-- inside the profile's night window (`night_glide_from` until `wake`, section
-  6): `off_delay_night` (living: 3 min). Owner rule: at night the lights go off
-  a few minutes after someone leaves. A profile without `off_delay_night`
-  uses `off_delay`;
-- otherwise, while a light is held on by a level override: `off_delay_held`
-  (living: 60 min);
-- otherwise `off_delay` (20 min living, 60 s utility).
-
-After that delay in `clearing` the room becomes `vacant` and fades off. Any
-presence during `clearing` returns it to `people`. `desired()` is 0 only for
-`vacant`. A restart during `clearing` resumes the same countdown from the
-saved time with the saved delay. Room occupancy outranks house Away.
+No off delay: `off_delay`, `off_delay_held` and `off_delay_night` above `0s` are refused at config load; a room reported clear becomes `vacant` and fades off at once.
+`desired()` is 0 only for `vacant`. Room occupancy outranks house Away.
 
 **Motion evidence** is level-based, not edge-based. While any input that the
 sensor's evidence policy counts (above: tracking on an EPP, PIR on a sensor
@@ -1461,16 +1436,12 @@ profiles:
   living:
     hand: full
     daylight: true
-    off_delay: 20m
-    off_delay_held: 60m
-    off_delay_night: 3m
     uncertain_off: 60m
     night_glide_from: "23:30"
     curve: [["00:00", 5], ["wake-30", 5], ["wake", 30], ["sunrise+120", 70],
             ["sunset", 70], ["sunset+60", 45], ["21:00", 45], ["23:30", 20]]
   utility:
     hand: level
-    off_delay: 60s
     fixed_while_occupied: true
     interp: step
     curve: [["00:00", 20], ["06:30", 80], ["21:00", 20]]
@@ -1558,8 +1529,7 @@ on_evidence: { agree_window: 5s, night_gate: 60s }
   scene lists only the lamps; the brain sets those, and the ceiling reports that
   follow within 5 s are adopted as part of the scene. Every enabled light in the listed rooms is held at the level it shows 5 s after the scene, whether or not it moved.
 - A light with `enabled: false` is never watched or commanded and is skipped in scenes. A room whose lights are all disabled is valid (8.4).
-- Optional keys not shown above: profile `hold` (default 4h), `max` and
-  `off_delay_night` (default: `off_delay`); light `min_on` (default 1) and
+- Optional keys not shown above: profile `hold` (default 4h) and `max`; light `min_on` (default 1) and
   `max`. There is no kelvin range key: ranges come from the lamps (9.1).
 - Each room has `owner: dls` or `owner: brain` (default `dls`, section 13).
   The brain sends no command of any kind, scenes included, to a light in a
