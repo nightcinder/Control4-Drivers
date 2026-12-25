@@ -294,7 +294,7 @@ rooms:
     sensors: [bar_epp]
     hours: "sunset-60..23:30" # fallback while all sensors are down (4.4), from DLS 1 (10.2)
     daylight: { dark: 2, bright: 12, own_light: [...] }   # lux from bar_epp; no lux key
-    lights: [{ id: 331, name: TV Lights }, { id: 333, name: Fireplace Lights }, { id: 335, name: Dining Lights }]
+    lights: [{ id: 331, name: TV Lights }, { id: 335, name: Dining Lights }, { id: 333, name: Fireplace Lights }]
   downstairs_lamps:
     source: assumed
     hours: "sunset-60..23:30"
