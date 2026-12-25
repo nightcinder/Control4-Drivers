@@ -5,12 +5,14 @@ Usage:
   python3 tools/check_public.py [path ...]     (default: every git-tracked file)
 
 Fails on private IPv4 addresses (except the RFC 5737 documentation ranges, loopback and CIDR network
-ranges), personal home paths and credential-looking strings. Also fails on device MAC addresses, except
-placeholders (see _is_placeholder_mac). A lower-case or all-digit MAC without separators only fails where
-the line names a MAC or appliance ID, or where it is a whole <default> value. Agent instruction files (CLAUDE.md,
+ranges), personal home paths and credential-looking strings. Agent instruction files (CLAUDE.md,
 AGENTS.md and similar) also fail on private infrastructure hostnames, when a list is configured (see
 C4_PRIVATE_HOSTS below). Binary files are skipped. The exit status is 1 on any finding and 2 on
 scanner/git error.
+
+Device MAC addresses also fail, except placeholders (see _is_placeholder_mac). A lower-case or all-digit MAC
+without separators only fails where the line names a MAC or appliance ID, or where it is a whole <default>
+value.
 """
 import argparse
 import ipaddress
@@ -95,22 +97,6 @@ def is_text(path, data):
     return b"\x00" not in data[:8192]
 
 
-def _is_cidr_network(line, match):
-    """Return True only for a private IPv4 CIDR network address, never a URL or host."""
-    before = line[:match.start()]
-    token_before = before.rsplit(None, 1)[-1] if before and not before[-1].isspace() else ""
-    if "://" in token_before:
-        return False
-    suffix = CIDR_SUFFIX.match(line, match.end())
-    if not suffix:
-        return False
-    try:
-        net = ipaddress.IPv4Network(f"{match.group(0)}/{suffix.group(1)}", strict=True)
-    except ValueError:
-        return False
-    return net.prefixlen < 32
-
-
 def _is_placeholder_mac(value):
     """Return True for an address that is clearly made up.
 
@@ -125,6 +111,22 @@ def _is_placeholder_mac(value):
 def _mac_matches(line):
     yield from MAC_SEPARATED.finditer(line)
     yield from (MAC_BARE_ANY if MAC_LABEL.search(line) else MAC_BARE_UPPER).finditer(line)
+
+
+def _is_cidr_network(line, match):
+    """Return True only for a private IPv4 CIDR network address, never a URL or host."""
+    before = line[:match.start()]
+    token_before = before.rsplit(None, 1)[-1] if before and not before[-1].isspace() else ""
+    if "://" in token_before:
+        return False
+    suffix = CIDR_SUFFIX.match(line, match.end())
+    if not suffix:
+        return False
+    try:
+        net = ipaddress.IPv4Network(f"{match.group(0)}/{suffix.group(1)}", strict=True)
+    except ValueError:
+        return False
+    return net.prefixlen < 32
 
 
 def scan_text(text, agent_file=False, infra_host=None):
