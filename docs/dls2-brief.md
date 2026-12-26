@@ -1340,8 +1340,8 @@ a room found lit and empty at its start waits for the same `SNAP`.
 unread for 2 minutes in a row, with the link up and a snapshot received, is
 named in the sender's alerts as `<light name> not readable`. It replaces that
 light's other alert lines and goes away when the light reports a level. After a
-restart the 2 minutes count from the restart. One 2 minute constant
-(`UNREAD_LIMIT`) serves this, the room wait and the raise above.
+restart the 2 minutes count from the first snapshot after the restart. One 2
+minute constant (`UNREAD_LIMIT`) serves this, the room wait and the raise above.
 
 **A room start and a light that reads `-`.** An unread light is never counted
 as lit from its last command. A sensor room with no light read on, and with a
