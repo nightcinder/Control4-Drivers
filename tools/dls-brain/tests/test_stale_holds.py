@@ -2594,7 +2594,7 @@ def test_a_room_waits_two_minutes_for_an_unread_light_then_starts_and_names_it(h
 
 def test_a_not_readable_light_stays_named_across_a_link_drop(house_config):
     house = _waiting_living(house_config)
-    house.wait(seconds=120)
+    house.wait(seconds=150)  # past the 2 min limit
     name = house_config.light_name(TV)
     assert _unreadable(house) == [f"{name} not readable"]
     house.step(LinkDownEvent())
