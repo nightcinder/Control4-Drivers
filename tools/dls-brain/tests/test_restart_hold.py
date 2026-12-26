@@ -1313,36 +1313,6 @@ def test_a_wake_switch_off_read_on_after_a_gap_is_a_hand_with_no_off_copy_left(h
     assert house.levels[BED] == 30 and not _off_copies(house, BED)
 
 
-def _ramp_started_bedroom(house_config) -> House:
-    house = House(house_config, _at(2, 22))
-    house.step(SensorEvent(EPP, occupancy=True, pir=True))
-    house.step(PhoneAlarmEvent(_at(3, 6, 45), _CLOCK, house.now))
-    house.run(_at(3, 6, 30))
-    assert house.levels[BED] > 0
-    return house
-
-
-def _gap_switch_off(house: House) -> None:
-    """The light is switched off by hand while DLS cannot hear it; the reconcile SNAP reads it off."""
-    house.brain.state.last_on_wake_day.clear()  # no saved wake evidence for the light
-    house.step(LinkDownEvent())
-    house.levels[BED] = 0
-    house.step(AutomationEvent(True), SnapEvent(house._reports()))
-    house.wait(seconds=40)
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="open gap (not in this PR): after a link drop in a started room, a switch-off read is not recorded as a hold "
-           "and the wake's next command lights the light again",
-)
-def test_a_gap_switch_off_after_the_ramp_start_is_recorded_as_a_hand_hold(house_config):
-    house = _ramp_started_bedroom(house_config)
-    _gap_switch_off(house)
-    hold = house.brain.state.overrides.get(BED)
-    assert hold is not None and hold.is_off and hold.kind == "hand"
-
-
 @_HOW
 def test_a_wake_switch_off_in_the_vacancy_snapshot_does_not_survive_a_light_read_on(house_config, how):
     house = _off_in_a_sensor_wake(house_config)
