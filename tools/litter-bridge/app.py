@@ -13,6 +13,8 @@ import asyncio
 import json
 import logging
 import os
+import re
+import socket
 import sys
 import threading
 import time
@@ -23,7 +25,7 @@ from pylitterbot import Account, LitterRobot4
 from pylitterbot.enums import LitterBoxStatus
 from pylitterbot.exceptions import LitterRobotLoginException
 
-VERSION = "0.1.2"
+VERSION = "0.1.4"
 
 STATE_FILE = os.environ.get("LITTER_STATE", "/data/litter-state.json")
 PORT = int(os.environ.get("PORT", "8793"))
@@ -47,6 +49,7 @@ MAX_AGE = 180        # seconds without a successful poll before /health fails
 LOGIN_RETRY = 300    # seconds to wait after a rejected login before trying again
 VISIT_GAP = 600      # visit events within this window without an intervening clean cycle are one visit
 MAX_BODY = 1024
+REQUEST_TIMEOUT = 10  # seconds a client may stay silent before its connection is closed
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("litter-bridge")
@@ -261,11 +264,93 @@ def reset_visits():
     return 200, {"ok": True, "visits_since_reset": 0}
 
 
+HEADER_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:")  # token name, then the colon, at line start
+
+
+class _ReadLog:
+    """Wraps a connection's rfile and records what readline returns for the header block.
+
+    The stdlib reads the header block with readline and treats b"" (EOF) as the
+    blank line that ends it. This keeps only the last line and whether any line was
+    not "token:" shaped, so parse_request can tell a finished header block from one
+    cut off by EOF, a shutdown or a timeout. Memory stays flat however many lines come.
+    """
+
+    def __init__(self, raw):
+        self._raw = raw
+        self.reset()
+
+    def reset(self):
+        self.count = 0    # lines returned since reset
+        self.last = b""   # the last line returned
+        self.bad = False  # a line that is neither blank nor "token:" shaped
+
+    def readline(self, size=-1):
+        line = self._raw.readline(size)
+        self.count += 1
+        self.last = line
+        bare_cr = b"\r" in line.removesuffix(b"\n").removesuffix(b"\r")  # the parser splits a line there
+        if bare_cr or line not in (b"\r\n", b"\n", b"") and not HEADER_LINE.match(line):
+            self.bad = True
+        return line
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "litter-bridge/0.1.2"
+    server_version = "litter-bridge/" + VERSION
+    timeout = REQUEST_TIMEOUT  # applied to the socket: a silent client is cut off
 
     def log_message(self, fmt, *args):  # no per-request logs
         return
+
+    def log_error(self, fmt, *args):  # timeouts and malformed requests; never the body
+        log.warning("http: %s", fmt % args)
+
+    def setup(self):
+        super().setup()
+        self.rfile = _ReadLog(self.rfile)
+
+    def parse_request(self):
+        # Only a request whose request line and header block both end with a blank
+        # line reaches do_GET / do_POST. Anything cut off is refused, never served.
+        if not self.raw_requestline.endswith(b"\n"):
+            self.log_error("request line not finished; closing connection")
+            self.close_connection = True
+            return False
+        self.rfile.reset()
+        if not super().parse_request():
+            return False
+        if self.rfile.count == 0:  # HTTP/0.9: no header block to check
+            return True
+        if self.rfile.last not in (b"\r\n", b"\n"):
+            self.log_error("headers not finished; closing connection")
+            self.close_connection = True
+            return False
+        # A malformed line may hide a header such as Content-Length. Each header line must be
+        # a token name, then a colon (RFC 9110 5.1); this also refuses obs-fold continuation lines.
+        if self.headers.defects or self.rfile.bad:
+            self.send_error(400, "malformed header line")
+            return False
+        return True
+
+    def handle(self):
+        # Whole-request deadline: a client that trickles bytes is cut off too, not only a silent one.
+        deadline = threading.Timer(REQUEST_TIMEOUT, self._expire)
+        deadline.daemon = True
+        deadline.start()
+        try:
+            super().handle()
+        finally:
+            deadline.cancel()
+
+    def _expire(self):
+        log.warning("http: request timed out (deadline reached); closing connection")
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def _send(self, code, body):
         data = json.dumps(body).encode()
@@ -287,16 +372,24 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/reset-visits":
             self._send(404, {"error": "not found"})
             return
-        try:
-            length = int(self.headers.get("Content-Length", "0") or 0)
-        except ValueError:
+        if "Transfer-Encoding" in self.headers:  # a chunked body is never read, so refuse it
+            self._send(400, {"error": "Transfer-Encoding not supported"})
+            return
+        values = self.headers.get_all("Content-Length") or ["0"]
+        raw = values[0].strip(" \t")  # trailing whitespace is OWS, not part of the value
+        if len(values) > 1 or not re.fullmatch(r"[0-9]+", raw):  # RFC 9110 8.6: 1*DIGIT, one value
             self._send(400, {"error": "bad Content-Length"})
             return
-        if length > MAX_BODY:
+        if len(raw) > 18 or int(raw) > MAX_BODY:  # 18 digits: int() stays far from its digit limit
             self._send(413, {"error": "body too large"})
             return
+        length = int(raw)
         if length:
-            self.rfile.read(length)
+            body = self.rfile.read(length)
+            if len(body) != length:  # the client closed or the deadline hit: do not reset
+                self.log_error("request body ended early (%d of %d bytes)", len(body), length)
+                self.close_connection = True
+                return
         self._send(*reset_visits())
 
 
