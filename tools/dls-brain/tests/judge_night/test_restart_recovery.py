@@ -86,24 +86,37 @@ def test_j21_restart_recover_fast_forward_dinner(rig_factory):
 
 def test_j21_restart_recover_fast_forward_snap_and_fallback(rig_factory):
     """(c–f) Live inputs win, a broken file is cold start, saved fallback resumes."""
-    def hand_restart(level):
+    def hand_restart(level, states, *, wait=35):
         rig = rig_factory("dls2", H.clock(14), document=_held_delay_house(), persist=True)
         rig.advance(1)
         _walk_in(rig)
         rig.physical_report(LIGHT, HELD)
         rig.advance(5)
         boot = H.clock(14, 10)
-        rig.restart(levels={LIGHT: level}, states={SENSOR: PRESENT}, at=boot)
-        rig.advance(35)
+        rig.restart(levels={LIGHT: level}, states={SENSOR: states}, at=boot)
+        rig.advance(wait)
         assert not rig.commands(boot.timestamp()), "recovery sent a light command during the re-read"
         return rig
 
-    dark = hand_restart(0)
+    dark = hand_restart(0, CLEAR)
     assert dark.level() == 0 and not dark.people()
     _walk_in(dark)
     assert dark.level() == LEVEL, "the stale hand hold survived a dark SNAP"
 
-    occupied = hand_restart(HELD)
+    # 4.3: nobody is there, so the hold goes at the start-up read, not after an off delay.
+    at_once = hand_restart(0, CLEAR, wait=1)
+    _walk_in(at_once)
+    assert at_once.level() == LEVEL, "the hand hold outlived the start-up read"
+
+    held_off = hand_restart(0, PRESENT)
+    assert held_off.level() == 0 and not held_off.people()
+    motion = held_off.t
+    _walk_in(held_off)
+    assert held_off.people(), "the motion did not reach the room"
+    held_off.advance(35)
+    assert held_off.level() == 0 and not held_off.commands(motion), "the hand-off hold was lost"
+
+    occupied = hand_restart(HELD, PRESENT)
     assert occupied.people() and occupied.reason() == "presence" and occupied.level() == HELD
     release = occupied.t
     occupied.binary(SENSOR, PRESENCE, False)

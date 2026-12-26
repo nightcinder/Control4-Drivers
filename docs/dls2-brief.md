@@ -791,10 +791,11 @@ last one ends at 06:45 and the light reaches 15% at the wake time, not a minute
 before. It is fifteen small steps, not one continuous glide. From `wake` onward,
 while the room's occupancy is `wake`, `desired()` is `wake.level` (15%).
 
-**Superseded for sensor rooms (spec v4.4, 7.3, OR21).** The wake ramp runs
-only while the room is occupied (`people`) and never in a vacant room; it
-holds to `hold_until`; a release fades the light off at once (the early-end fade
-is not in the code yet, night spec 7.3).
+**Superseded for sensor rooms (spec v4.4, 7.3, OR21; amended 2026-12-25).**
+The wake ramp runs only while the room is occupied (`people`) and never in a
+vacant room; it holds to `hold_until`; a release fades the light off at once
+with the normal 60 s vacancy fade (the 5 min early-end fade stays for house
+Away and a removed or moved alarm, night spec 7.3).
 The quiet-end rule below and "occupied by `wake`" for a sensor room no longer
 apply. The assumed-room rule at the end of this section is unchanged.
 
@@ -907,7 +908,8 @@ Away ends the day.
 
 A ramp start that clears a hand-off hold also drops the light's last command,
 so a keypad off at bedtime does not block the ramp. This is done only for rooms
-with `follow`; without it that command still blocks every wake step.
+with `follow`; without it that command still blocks every wake step. A
+switch-off first read after a gap (9.3) drops the command in every wake room.
 
 ### 8.4 Sensors lost
 
@@ -1147,11 +1149,9 @@ new glide baseline (section 6).
   hand, at once, on that single report. (Version 2 waited for a second report,
   which on Lutron could take up to 60 s.) **A periodic `SNAP` during our own
   fade** reads the load's present level mid-ramp, which is neither the old
-  nor the new target. A periodic-SNAP value for a light whose last command's
-  fade is still running, and which lies between that command's start level
-  and its target (with the 1-point tolerance), is ours and is ignored; it is
-  never a hand. Outside that range it is a hand, as above. The reconcile SNAP
-  of 9.3 reads the same way: an in-fade value is never a hand there.
+  nor the new target. A periodic-SNAP value that the echo rule of 9.3 explains
+  is ours and is ignored; it is never a hand. A value that rule does not
+  explain is a hand, as above. The reconcile SNAP of 9.3 reads the same way.
 - **LIFX** reports its own target. A target equal to the last command's target
   is ours, whatever the level is doing mid-ramp, except for the move back from
   a newer hand override described for Lutron above. That move, like a different
@@ -1205,9 +1205,9 @@ for the visit (section 6).
 **A hand while a sensor room waits for its re-read.** A light that goes on or
 off before the room has started is a hand, not the start reading: it lands as a
 live one (in a `hand: full` room a switch-off is held while the room cannot say
-it is empty). The end of our own command is not a hand. A command counts as
-still landing only if the last read was taken before it was 5 s over and showed
-the light between the command's start and target. A room that then starts
+it is empty). The end of our own command is not a hand. A command counts as still landing only if the last read was taken before it was
+5 s over and the echo rule below explains that read. A dim during our running
+fade that the echo rule does not explain is a hand, as a switch-on or -off is. A room that then starts
 empty follows the rules below.
 
 **A switch-off in a sensor room.** A switch-off needs a light that was on. In
@@ -1252,9 +1252,8 @@ its power returns stays on.
   the vacancy snapshot inside its grace, and the holds a wake ramp set aside.
   No copy is left that can bring the off override back.
 - The one exception to "on means a hand": a command of ours that is newer than
-  the override put the light where it reads (its target within tolerance, or
-  between start and target while its fade runs, a fade to off included). Then
-  the override stays.
+  the override explains where the light reads (the echo rule below, a fade to off included).
+  Then the override stays.
 - A hold that ran out while the brain was down is no hold at that moment.
 - A scene override stays, also the Off scene followed by a tap on during the
   gap: the scene may never have been sent (Automation Off).
@@ -1272,8 +1271,8 @@ rules of section 6 decide what stays: normally a new hand override at that
 level or off.
 
 - A command of ours explains the level only when it is newer than the override
-  and the light reads its target within tolerance, or a value between start and
-  target while its fade runs. Night-glide and fade steps are such commands.
+  and the echo rule below explains the reading. Night-glide and fade steps are
+  such commands.
 - The override stays, with its set time, when the light reads the override's
   level or the level is explained. Scene overrides and shadow are unchanged.
 - A hold that ran out while the brain was down is no hold at that moment.
@@ -1288,8 +1287,14 @@ level or off.
 - A walk-in while the light still reads `-` restores the hold but cannot
   command the light. When the level arrives, the level the room left the light
   at is still no hand. The walk-in is not replayed.
-- While our fade to off runs, a level between its start and target is explained
-  by it, unless the light has already reported that fade finished.
+- **The echo rule** (the one test of "our command explains this level"): the
+  light reads the command's target, or, while its fade runs, a level on the way
+  that has not turned back from an earlier reading on the way (else the start
+  level) and is at most 10 s ahead of the fade's straight line; a reading may
+  lag. Once the light has reported a fade finished (and for LIFX, which reports
+  its target) only the target is explained. Accepted limit: a dim that lands
+  less than 10 s ahead of the straight line reads as our fade, also when a
+  switch-off follows it.
 - An end-fade raise whose fade back to off is over (`end_time` + `end_fade`) has
   run out. Another level lands as a tap on an unheld light the fade had put out.
   The raise's own level, off, or a level our newer command explains leaves no
@@ -1305,18 +1310,53 @@ level or off.
   nothing more is sent, unconfirmed off retries included. A LIFX change still
   being confirmed lands first. A lamp that does not show the last command loses
   that command too, so the next hours drive it from what it reads. A light unread
-  since a gap keeps the raise until it is read, for the rule above.
-- A sensor room that a restart judges `vacant` records nothing, as for an off
-  override.
+  since a gap keeps the raise for the rule above until 2 minutes after that time
+  (`end_time` + `end_fade` + 2 minutes). Then the raise ends, also if the gap
+  itself was longer, and when the light is read it falls back into line as one
+  back from offline does (night spec 7.5). This is saved, so it holds across
+  another restart or reconnect.
+- A sensor room that a restart judges `vacant` records nothing when the
+  sensors report the room empty (marking a read `0` judged off so a later
+  periodic `SNAP` does not invent a switch-off), except a saved switch-off made
+  during the running wake. When no light of the room is read on and the sensors
+  report presence or cannot say (not answered yet, down or unknown), a readable
+  `0` against a saved on override (a scene override included) or a last command
+  above `0` (not explained by a newer command of ours) is judged before the room
+  start settles its holds: in a `hand: full` room it becomes a hand-off hold at
+  that first read, kept until an up
+  sensor reports empty. A switch-off read after a gap during a wake blocks the
+  wake ramp only if the light was last seen on during that same wake; if it was
+  last seen on before the ramp start, the switch-off counts as made before it
+  and is cleared as at ramp start (W1). That holds after every gap, whichever
+  read finds the switch-off (restart or reconnect, in a dark or a lit room),
+  also in a fallback wake and in a fixed-schedule wake room. In a wake room a
+  switch-off read after a gap also drops the light's last command (8.3), so
+  that command cannot block a later ramp. Once the wake is
+  over, or before today's ramp start, it is a hand-off hold as usual.
 - A light that only returns from offline, with no restart or reconnect, keeps
   its on override (night spec 7.5).
+
+**No room start while the link is down.** After a link drop, or `A on`, a sensor
+room is not started until the reconcile `SNAP` has been read, so its saved holds
+and commands stay for that read to judge. The sensor wait and the unread wait
+run on, and one that ran out in the gap ends at that `SNAP`. The vacancy fade of
+a room found lit and empty at its start waits for the same `SNAP`.
+
+**A light that stays unreadable.** A light of an enabled room that has been
+unread for 2 minutes in a row, with the link up and a snapshot received, is
+named in the sender's alerts as `<light name> not readable`. It replaces that
+light's other alert lines and goes away when the light reports a level. After a
+restart the 2 minutes count from the first snapshot after the restart. One 2
+minute constant (`UNREAD_LIMIT`) serves this, the room wait and the raise above.
 
 **A room start and a light that reads `-`.** An unread light is never counted
 as lit from its last command. A sensor room with no light read on, and with a
 light unread, is not started while the result depends on that light: its
-sensors hold it (presence, or they cannot say). While it waits, no light is
+sensors hold it (presence, or they cannot say). It waits at most 2 minutes from
+when its wait began; then it starts with that light counted as not lit, as when
+the sensor grace ends the wait. A second restart starts a new 2 minutes. While it waits, no light is
 judged by the room and DLS sends its lights nothing of its own. Hands and
-scenes record their holds, as below. A second restart waits the same way. A
+scenes record their holds, as below. A
 waiting room does not set the house Home latch. Off delays above `0s`
 (`off_delay`, `off_delay_held`, `off_delay_night`) are refused at config load,
 and the waiting room has no off-delay or return handling.
@@ -1336,13 +1376,21 @@ and the waiting room has no off-delay or return handling.
   it then reads. A lamp first read after the scene's window,
   and by the time the room starts, gets the scene hold at the level it then
   shows.
+- A dim during our running fade that the echo rule does not explain is a hand
+  here too: it and what follows it on that light are judged live, so a
+  switch-off after it is held. A switch-off with no such move before it is
+  judged with the first read. A first report from an unread light cannot be told
+  from a tap.
 - When presence is lost while the room waits, the room is vacant at once: the
   vacancy snapshot keeps its holds for a quick return, lamps read as on fade
   off, and an unread light is sent nothing.
 - A light that never becomes readable gets nothing while its room waits, and
-  does not keep the other lights from a walk-in or a vacancy. A hand can still
-  switch it. No alert names such a light. Only the actuator-reboot check reports
-  unread levels (`DLS2 actuator levels did not stabilize after reboot`).
+  does not keep the other lights from a walk-in or a vacancy. In a room found
+  empty at its start, each light that is on gets the vacancy fade once it has
+  been read; an unread one gets it when it is read, if the room is still empty and
+  the light is not held. A hand can still switch it. After 2 minutes unread the
+  alerts name it as
+  `<light name> not readable` (above).
 
 **Accepted limit of a `-` first read (decided; row
 440145eff9f581748353ec4a3478dd7c).** In this case a `-` first read does not

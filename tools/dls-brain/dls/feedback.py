@@ -26,6 +26,8 @@ from dls.wake import wake_runs
 LUTRON_TOL = 1
 LIFX_TOL = 2
 SCENE_WINDOW_SEC = 5.0
+# How far a lamp may run ahead of the straight line of our own fade before a hand moved it.
+FADE_LEAD = timedelta(seconds=10)
 
 
 def reported_target(report: LightReport) -> int | None:
@@ -44,14 +46,43 @@ def matches_kelvin(report: LightReport, kelvin: int) -> bool:
     return report.kelvin is not None and abs(report.kelvin - kelvin) <= 50
 
 
-def within_periodic_fade(report: LightReport, state: PersistedState) -> bool:
+def command_explains(
+    report: LightReport, last: LastLevelCommand, previous: LightReport | None = None, *,
+    finished: bool = False, after_end: timedelta = timedelta(0),
+) -> bool:
+    """Whether our last level command explains this reading (spec 9.3). The one echo rule: the light is at the
+    command's target, or, while the fade runs, at a level on the way that it can have reached, not back from a level
+    on the way read before it (`previous` when it lies between the start level and the target, else the start level)
+    and not past where the fade is `FADE_LEAD` after the read. A reading may lag the fade. `finished`: the light has
+    already reported the target, so only that is left. LIFX reports its target, so no level on the way is ever a LIFX
+    one."""
+    if matches_target(report, last.target):
+        return True
+    if finished or report.is_lifx or report.level is None:
+        return False
+    if not last.sent_time <= report.reported_at < last.fade_end + after_end:
+        return False
+    behind = last.start_level
+    low, high = sorted((last.start_level, last.target))
+    if (
+        previous is not None and previous.level is not None and previous.reported_at >= last.sent_time
+        and not matches_target(previous, last.target) and low <= previous.level <= high
+    ):
+        behind = previous.level
+    span = (last.fade_end - last.sent_time).total_seconds()
+    ahead_of = (report.reported_at + FADE_LEAD - last.sent_time).total_seconds()
+    frac = min(1.0, ahead_of / span) if span > 0 else 1.0
+    ahead = last.start_level + frac * (last.target - last.start_level)
+    # In the fade's own direction: a `previous` already past `ahead` leaves nothing between the two.
+    way = 1 if last.target >= last.start_level else -1
+    return (report.level - behind) * way >= -LUTRON_TOL and (report.level - ahead) * way <= LUTRON_TOL
+
+
+def within_periodic_fade(report: LightReport, state: PersistedState, previous: LightReport | None = None) -> bool:
+    """A reading part-way through our own fade: ours, but not yet at the target."""
     last = state.last_level_cmds.get(report.light_id)
     return (
-        not report.is_lifx and report.level is not None and last is not None
-        and last.sent_time <= report.reported_at < last.fade_end
-        and min(last.start_level, last.target) - LUTRON_TOL <= report.level
-        <= max(last.start_level, last.target) + LUTRON_TOL
-        and not matches_target(report, last.target)
+        last is not None and not matches_target(report, last.target) and command_explains(report, last, previous)
     )
 
 
@@ -210,12 +241,12 @@ def handle_light_report(
     if level is not None and level > 0:
         volatile.judged_off.discard(lid)
     last = state.last_level_cmds.get(lid)
-    if periodic and not config.shadow and within_periodic_fade(report, state):
+    if periodic and not config.shadow and within_periodic_fade(report, state, previous):
         return
     volatile.latest_reports[lid] = report
     if level is None:
         return
-    if light.room_id in volatile.rooms_awaiting_lights and lid not in volatile.lit_in_wait:
+    if light.room_id in volatile.rooms_awaiting_lights and lid not in volatile.lit_in_wait | volatile.dimmed_in_wait:
         # The room has not started: the reconcile judges this read once it does.
         confirm_report(report, volatile)
         volatile.pending_reconcile.add(lid)
@@ -446,14 +477,11 @@ def _judge_holds_after_gap(
     room = config.rooms[light.room_id]
     rs = state.rooms[room.id]
     last = state.last_level_cmds.get(lid)
-    # Our command explains a light only if the light is where it put it, or on the way: also a fade to off. A fade to
-    # off that the light has already reported finished explains no level on the way.
+    # A fade to off that the light has already reported finished explains no level on the way.
     snap = rs.snapshot if snapshot_valid(rs.snapshot, now) else None
     seen_off = snap is not None and level > 0 and lid in snap.seen_off
     faded_off = last is not None and last.target == 0 and snap is not None and (seen_off or snap.levels.get(lid) == 0)
-    ours = last is not None and (
-        matches_target(report, last.target) or (not faded_off and within_periodic_fade(report, state))
-    )
+    ours = last is not None and command_explains(report, last, finished=faded_off)
     on_holds = lid in volatile.pending_reconcile
     raised = state.overrides.get(lid)
     if raise_has_ended(raised, room, now, config):
@@ -475,7 +503,8 @@ def _judge_holds_after_gap(
     held = [(store, store[lid]) for store in stores if lid in store]
 
     def contradicts(store: dict, ov) -> bool:
-        if ov.kind == "scene" or (ours and last.sent_time > ov.set_time):
+        # A command of the same step was sent after the hold: a wake's first step at the ramp start that set it aside.
+        if ov.kind == "scene" or (ours and last.sent_time >= ov.set_time):
             return False
         if ov.is_off:
             return level > 0
@@ -535,6 +564,19 @@ def adopt_lifx_timeouts(
                 config.lights_by_id[lid], pending.target, now, config, state, volatile, pending.previous_target,
                 from_gap=pending.from_gap,
             )
+
+
+def _off_from_before_wake(
+    light: LightConfig, room: RoomConfig, now: datetime, config: HouseConfig, state: PersistedState,
+) -> bool:
+    """A switch-off read after a gap that today's ramp start would have cleared, had DLS heard it in time (W1): the
+    wake runs, its ramp start has run (in sensor mode or in fallback), and the light was last seen on before it."""
+    rs = state.rooms[room.id]
+    today = now.astimezone(config.location.tz).date().isoformat()
+    return (
+        (rs.wake_session_day == today or rs.occupancy == "wake")
+        and wake_runs(room, now, config, state) and not _last_on_in_wake(light.id, now, config, state)
+    )
 
 
 def apply_hand_change(
@@ -611,6 +653,19 @@ def apply_hand_change(
                 else:
                     state.overrides.pop(lid, None)
                     state.last_level_cmds.pop(lid, None)
+            return
+
+    if from_gap and level == 0 and room.source == "sensor" and room.wake is not None:
+        # Our command from before the unheard switch-off would fail the blind check of every wake step once a ramp
+        # start clears the hold, in a fixed-schedule room too.
+        state.last_level_cmds.pop(lid, None)
+        # W1 holds after any gap, whichever read finds the switch-off: it ends as the ramp start ends a hold. A
+        # withdrawn wake gives it back.
+        if _off_from_before_wake(light, room, now, config, state):
+            hold = record_override(light, level, "hand", now, config, state)
+            del state.overrides[lid]
+            if room.wake.follow is not None:
+                rs.wake_cleared_holds[lid] = hold
             return
 
     # A hand switch-off in a vacant sensor room is discarded only when the room can say it is empty and keeps no
@@ -744,9 +799,19 @@ def reconcile_light(
         return False
     volatile.pending_reconcile.discard(lid)
     if room.source == "sensor" and rs.occupancy == "vacant":
-        # A 0 skipped only because the room read vacant was not judged against a non-zero last command
-        # (a wake restart can claim the room right after, and the next periodic SNAP still holds it).
-        return level > 0
+        # A 0 skipped only because the room read vacant was not judged against a non-zero last command.
+        if level == 0:
+            cannot_say_empty = (
+                True if volatile.cannot_say_empty is None else volatile.cannot_say_empty(room.id)
+            )
+            if (cannot_say_empty or room.id in volatile.kept_holds) and not _is_repeated_off(
+                room, lid, level, state.overrides.get(lid), volatile.pending_lifx_second.get(lid), config, volatile,
+            ):
+                apply_hand_change(light, level, now, config, state, volatile, reconciled=True, from_gap=True)
+            if not config.shadow:
+                volatile.judged_off.add(lid)
+            return False
+        return True
     # A level mid-way through our own running fade is not a hand, as for a periodic SNAP (spec 9.2).
     if not within_periodic_fade(report, state):
         if _is_repeated_off(
