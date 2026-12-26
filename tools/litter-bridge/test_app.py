@@ -262,6 +262,104 @@ class HttpRequestTests(unittest.TestCase):
         self.assertEqual(sock.recv(64), b"")
         self.assertEqual(app.STATE["visits_since_reset"], 3)
 
+    # --- Header block cut off, or malformed: refused, never served, never a reset. ---
+
+    def _cut_off(self, payload, *, half_close):
+        """Send a request that never finishes its header block; return the reply, or None if closed unanswered."""
+        with mock.patch.object(app, "REQUEST_TIMEOUT", 1):  # the deadline cuts the silent ones
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            try:
+                sock.sendall(payload)
+                if half_close:
+                    sock.shutdown(socket.SHUT_WR)
+                chunks = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        return b"".join(chunks)
+                    chunks.append(data)
+            finally:
+                sock.close()
+
+    def test_stall_or_close_before_content_length_no_reset(self):
+        # The four payloads from the review: a silent client or a half-close ends the request early.
+        payloads = [
+            b"POST /reset-visits HTTP/1.0\r\n",
+            b"POST /reset-visits HTTP/1.0\r\nContent-Len",
+            b"POST /reset-visits HTTP/1.0",
+            b"POST /reset-visits HTTP/1.0\r\nContent-Length: 5\r\n",
+        ]
+        for payload in payloads:
+            for half_close in (False, True):
+                with self.subTest(payload=payload, half_close=half_close):
+                    reply = self._cut_off(payload, half_close=half_close)
+                    self.assertEqual(reply, b"")
+                    self.assertEqual(app.STATE["visits_since_reset"], 3)
+
+    def test_trickled_headers_at_deadline_no_reset(self):
+        # Headers that never end: the deadline shuts the socket, which must not end the headers.
+        with mock.patch.object(app, "REQUEST_TIMEOUT", 1):
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            self.addCleanup(sock.close)
+            sock.sendall(b"POST /reset-visits HTTP/1.0\r\n")
+            self._trickle(sock, b"X-Pad: " + b"a" * 60, 0.1)
+            self.assertEqual(self._recv_close(sock), b"")
+        self.assertEqual(app.STATE["visits_since_reset"], 3)
+
+    def test_space_before_colon_refused(self):
+        # "Content-Length : -1" is malformed; the stdlib drops it and would reset with 200.
+        data, how = self._send_and_read(
+            b"POST /reset-visits HTTP/1.0\r\nContent-Length : -1\r\n\r\n")
+        self.assertEqual(how, "closed")
+        self.assertTrue(data.startswith(b"HTTP/1.0 400"), data[:40])
+        self.assertEqual(app.STATE["visits_since_reset"], 3)
+
+    def test_junk_line_before_content_length_refused(self):
+        data, how = self._send_and_read(
+            b"POST /reset-visits HTTP/1.0\r\njunk\r\nContent-Length: -1\r\n\r\n")
+        self.assertEqual(how, "closed")
+        self.assertTrue(data.startswith(b"HTTP/1.0 400"), data[:40])
+        self.assertEqual(app.STATE["visits_since_reset"], 3)
+
+    def test_bare_lf_reset_still_works(self):
+        data, how = self._send_and_read(b"POST /reset-visits HTTP/1.0\nContent-Length: 0\n\n")
+        self.assertEqual(how, "closed")
+        self.assertTrue(data.startswith(b"HTTP/1.0 200"), data[:40])
+        self.assertEqual(app.STATE["visits_since_reset"], 0)
+
+    def test_get_with_cut_headers_refused(self):
+        self.assertEqual(
+            self._cut_off(b"GET /health HTTP/1.0\r\nX-Pad: a", half_close=True), b"")
+
+    def test_get_with_defect_refused(self):
+        data, how = self._send_and_read(b"GET /health HTTP/1.0\r\njunk\r\n\r\n")
+        self.assertEqual(how, "closed")
+        self.assertTrue(data.startswith(b"HTTP/1.0 400"), data[:40])
+
+    def test_http09_get_still_served(self):
+        # HTTP/0.9 has no header block; it was served before and still is.
+        data, how = self._send_and_read(b"GET /health\r\n")
+        self.assertEqual(how, "closed")
+        self.assertTrue(data.startswith(b'{"status": '), data[:40])  # 0.9 replies have no status line
+
+    def test_overlong_header_line_431_no_reset(self):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        try:
+            try:
+                sock.sendall(b"POST /reset-visits HTTP/1.0\r\nX-Pad: " + b"a" * 70000 + b"\r\n\r\n")
+            except OSError:  # the server may close while the rest is still being sent
+                pass
+            data = b""
+            try:
+                while chunk := sock.recv(4096):
+                    data += chunk
+            except ConnectionResetError:
+                pass
+        finally:
+            sock.close()
+        self.assertTrue(data.startswith(b"HTTP/1.0 431"), data[:40])
+        self.assertEqual(app.STATE["visits_since_reset"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -264,6 +264,27 @@ def reset_visits():
     return 200, {"ok": True, "visits_since_reset": 0}
 
 
+class _ReadLog:
+    """Wraps a connection's rfile and keeps every line that readline returns.
+
+    The stdlib reads the header block with readline and treats b"" (EOF) as the
+    blank line that ends it. This keeps the raw lines so parse_request can tell a
+    finished header block from one cut off by EOF, a shutdown or a timeout.
+    """
+
+    def __init__(self, raw):
+        self._raw = raw
+        self.lines = []
+
+    def readline(self, size=-1):
+        line = self._raw.readline(size)
+        self.lines.append(line)
+        return line
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "litter-bridge/" + VERSION
     timeout = REQUEST_TIMEOUT  # applied to the socket: a silent client is cut off
@@ -273,6 +294,31 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_error(self, fmt, *args):  # timeouts and malformed requests; never the body
         log.warning("http: %s", fmt % args)
+
+    def setup(self):
+        super().setup()
+        self.rfile = _ReadLog(self.rfile)
+
+    def parse_request(self):
+        # Only a request whose request line and header block both end with a blank
+        # line reaches do_GET / do_POST. Anything cut off is refused, never served.
+        if not self.raw_requestline.endswith(b"\n"):
+            self.log_error("request line not finished; closing connection")
+            self.close_connection = True
+            return False
+        self.rfile.lines = []
+        if not super().parse_request():
+            return False
+        if not self.rfile.lines:  # HTTP/0.9: no header block to check
+            return True
+        if self.rfile.lines[-1] not in (b"\r\n", b"\n"):
+            self.log_error("headers not finished; closing connection")
+            self.close_connection = True
+            return False
+        if self.headers.defects:  # a malformed line may hide a header such as Content-Length
+            self.send_error(400, "malformed header line")
+            return False
+        return True
 
     def handle(self):
         # Whole-request deadline: a client that trickles bytes is cut off too, not only a silent one.
