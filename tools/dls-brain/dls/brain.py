@@ -728,6 +728,10 @@ class Brain:
                     self.snapshot_requested = False
                     self._has_snapshot = True
                     self._reconcile_next_snapshot = False
+                    for rid in self.volatile.rooms_awaiting_lights:
+                        # The unread-light limit counts link-up time with a snapshot (spec 9.3): a wait that was
+                        # open through a link drop or an Automation off starts again here.
+                        self.volatile.rooms_awaiting_lights[rid] = now
                     reported_ids = {report.light_id for report in ev.reports}
                     for rid in tuple(self._automation_walk_in):
                         if any(lt.id not in reported_ids for lt in self.config.rooms[rid].lights):
@@ -771,6 +775,7 @@ class Brain:
         self._track_unread(now)
         current_levels = self._current_levels()
         self._return_lapsed_raises()
+        self._judge_late_reads(now)
         self._return_lights(now, commands)
         fallback_rooms: list = []
         for rid in self.sensor_rooms:
@@ -1081,9 +1086,14 @@ class Brain:
         self.volatile.lit_in_wait.difference_update(lt.id for lt in room.lights)
         self.volatile.dimmed_in_wait.difference_update(lt.id for lt in room.lights)
         if not self.occupancy.core.is_lit(rid) and self.state.rooms[rid].occupancy != "clearing":
-            # Nothing holds the room: the lights that are on get the vacancy fade (4.3), and so does one not read
-            # yet, once it is.
-            self._unlit_at_start.update(lt.id for lt in room.lights if lights_on or self._unread(lt.id))
+            if self.occupancy.core.holding(rid):
+                # The sensors hold the room: it is not lit only because the wait ran out before an unread light
+                # was read. That read decides the room (see `_judge_late_reads`), it is not faded off.
+                self.volatile.held_unread.update(lt.id for lt in room.lights if self._unread(lt.id))
+            else:
+                # Nothing holds the room: the lights that are on get the vacancy fade (4.3), and so does one not
+                # read yet, once it is.
+                self._unlit_at_start.update(lt.id for lt in room.lights if lights_on or self._unread(lt.id))
         rs = self.state.rooms[rid]
         if (
             self._restarted and rs.occupancy == "vacant"
@@ -1093,6 +1103,25 @@ class Brain:
                 report = self.volatile.latest_reports.get(lt.id)
                 if lt.id in self.volatile.pending_reconcile or report is None or report.level is None:
                     self.volatile.restart_vacant[lt.id] = (rs.since,)
+
+    def _judge_late_reads(self, now: datetime) -> None:
+        """A light unread when its held room started, read after the limit (spec 9.3). `handle_light_report` queued
+        the read for the reconcile, as a read inside the wait is. Here a lit read makes a room still held lit again,
+        as a readable first read would, so the reconcile judges it against a lit room and nothing is faded off."""
+        for lid in sorted(self.volatile.held_unread):
+            report = self.volatile.latest_reports.get(lid)
+            if report is None or report.level is None:
+                continue
+            self.volatile.held_unread.discard(lid)
+            room = self.config.rooms[self.config.lights_by_id[lid].room_id]
+            core = self.occupancy.core
+            # Only a room the start left vacant: a wake or a robot in it keeps its own state.
+            if (
+                reported_target(report) > 0 and core.holding(room.id) and not core.is_lit(room.id)
+                and self.state.rooms[room.id].occupancy == "vacant"
+            ):
+                self.occupancy.resume_room(room, True, now)
+                LOGGER.info("%s: light %d read lit after the limit while held: room lit again", room.id, lid)
 
     def _note_hand_in_wait(self, report: LightReport, *, periodic: bool = False) -> None:
         """A light goes on or off while its room has not started: a hand, not the start reading, so it lands as a live
