@@ -500,7 +500,8 @@ def _judge_holds_after_gap(
     held = [(store, store[lid]) for store in stores if lid in store]
 
     def contradicts(store: dict, ov) -> bool:
-        if ov.kind == "scene" or (ours and last.sent_time > ov.set_time):
+        # A command of the same step was sent after the hold: a wake's first step at the ramp start that set it aside.
+        if ov.kind == "scene" or (ours and last.sent_time >= ov.set_time):
             return False
         if ov.is_off:
             return level > 0
@@ -560,6 +561,19 @@ def adopt_lifx_timeouts(
                 config.lights_by_id[lid], pending.target, now, config, state, volatile, pending.previous_target,
                 from_gap=pending.from_gap,
             )
+
+
+def _off_from_before_wake(
+    light: LightConfig, room: RoomConfig, now: datetime, config: HouseConfig, state: PersistedState,
+) -> bool:
+    """A switch-off read after a gap that today's ramp start would have cleared, had DLS heard it in time (W1): the
+    wake runs, its ramp start has run (in sensor mode or in fallback), and the light was last seen on before it."""
+    rs = state.rooms[room.id]
+    today = now.astimezone(config.location.tz).date().isoformat()
+    return (
+        (rs.wake_session_day == today or rs.occupancy == "wake")
+        and wake_runs(room, now, config, state) and not _last_on_in_wake(light.id, now, config, state)
+    )
 
 
 def apply_hand_change(
@@ -636,6 +650,19 @@ def apply_hand_change(
                 else:
                     state.overrides.pop(lid, None)
                     state.last_level_cmds.pop(lid, None)
+            return
+
+    if from_gap and level == 0 and room.source == "sensor" and room.wake is not None:
+        # Our command from before the unheard switch-off would fail the blind check of every wake step once a ramp
+        # start clears the hold, in a fixed-schedule room too.
+        state.last_level_cmds.pop(lid, None)
+        # W1 holds after any gap, whichever read finds the switch-off: it ends as the ramp start ends a hold. A
+        # withdrawn wake gives it back.
+        if _off_from_before_wake(light, room, now, config, state):
+            hold = record_override(light, level, "hand", now, config, state)
+            del state.overrides[lid]
+            if room.wake.follow is not None:
+                rs.wake_cleared_holds[lid] = hold
             return
 
     # A hand switch-off in a vacant sensor room is discarded only when the room can say it is empty and keeps no

@@ -21,7 +21,6 @@ from dls.curve import resolve_time_expr, round_half_up
 from dls.daylight import DaylightTracker, own_light_lux
 from dls.feedback import (
     LUTRON_TOL,
-    _last_on_in_wake,
     active_scene,
     apply_hand_change,
     command_explains,
@@ -78,7 +77,6 @@ from dls.wake import (
     wake_alarm_status,
     wake_hold_end,
     wake_time,
-    wake_runs,
     wake_withdrawn,
 )
 
@@ -1040,8 +1038,6 @@ class Brain:
             return
         if not self.occupancy.core.holding(room.id) or self.config.profiles[room.profile].hand != "full":
             return  # an empty room, or a `hand: level` one: the reconcile judges the read after the start
-        rs = self.state.rooms[room.id]
-        today = self._local_now(now).date().isoformat()
         for lt in room.lights:
             lid = lt.id
             if lid not in self.volatile.pending_reconcile or lid in self._first_start_lights:
@@ -1068,25 +1064,6 @@ class Brain:
                     )
             self.volatile.pending_reconcile.discard(lid)
             self.volatile.judged_off.add(lid)
-            self._clear_pre_wake_restart_off(room, lt, rs, today, now)
-
-    def _clear_pre_wake_restart_off(
-        self, room: RoomConfig, light: LightConfig, rs: RoomPersistedState, today: str, now: datetime,
-    ) -> None:
-        """If today's wake already ran its ramp start before a restart, a switch-off read now whose light was last
-        seen on before the ramp start still counts as made before the wake (W1)."""
-        ov = self.state.overrides.get(light.id)
-        if (
-            ov is None or not ov.is_off or ov.kind != "hand"
-            or room.wake is None or rs.wake_session_day != today
-            or not wake_runs(room, now, self.config, self.state)
-            or _last_on_in_wake(light.id, now, self.config, self.state)
-        ):
-            return
-        if room.wake.follow is not None:
-            rs.wake_cleared_holds[light.id] = ov
-            self.state.last_level_cmds.pop(light.id, None)
-        del self.state.overrides[light.id]
 
     def _start_room(self, room: RoomConfig, lights_on: bool, now: datetime, commands: list[Command]) -> None:
         rid = room.id

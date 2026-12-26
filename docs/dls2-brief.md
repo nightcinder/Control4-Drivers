@@ -908,7 +908,8 @@ Away ends the day.
 
 A ramp start that clears a hand-off hold also drops the light's last command,
 so a keypad off at bedtime does not block the ramp. This is done only for rooms
-with `follow`; without it that command still blocks every wake step.
+with `follow`; without it that command still blocks every wake step. A
+switch-off first read after a gap (9.3) drops the command in every wake room.
 
 ### 8.4 Sensors lost
 
@@ -1326,7 +1327,12 @@ level or off.
   sensor reports empty. A switch-off read after a gap during a wake blocks the
   wake ramp only if the light was last seen on during that same wake; if it was
   last seen on before the ramp start, the switch-off counts as made before it
-  and is cleared as at ramp start (W1).
+  and is cleared as at ramp start (W1). That holds after every gap, whichever
+  read finds the switch-off (restart or reconnect, in a dark or a lit room),
+  also in a fallback wake and in a fixed-schedule wake room. In a wake room a
+  switch-off read after a gap also drops the light's last command (8.3), so
+  that command cannot block a later ramp. Once the wake is
+  over, or before today's ramp start, it is a hand-off hold as usual.
 - A light that only returns from offline, with no restart or reconnect, keeps
   its on override (night spec 7.5).
 
