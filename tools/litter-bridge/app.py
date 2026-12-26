@@ -268,20 +268,29 @@ HEADER_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:")  # token name, then t
 
 
 class _ReadLog:
-    """Wraps a connection's rfile and keeps every line that readline returns.
+    """Wraps a connection's rfile and records what readline returns for the header block.
 
     The stdlib reads the header block with readline and treats b"" (EOF) as the
-    blank line that ends it. This keeps the raw lines so parse_request can tell a
-    finished header block from one cut off by EOF, a shutdown or a timeout.
+    blank line that ends it. This keeps only the last line and whether any line was
+    not "token:" shaped, so parse_request can tell a finished header block from one
+    cut off by EOF, a shutdown or a timeout. Memory stays flat however many lines come.
     """
 
     def __init__(self, raw):
         self._raw = raw
-        self.lines = []
+        self.reset()
+
+    def reset(self):
+        self.count = 0    # lines returned since reset
+        self.last = b""   # the last line returned
+        self.bad = False  # a line that is neither blank nor "token:" shaped
 
     def readline(self, size=-1):
         line = self._raw.readline(size)
-        self.lines.append(line)
+        self.count += 1
+        self.last = line
+        if line not in (b"\r\n", b"\n", b"") and not HEADER_LINE.match(line):
+            self.bad = True
         return line
 
     def __getattr__(self, name):
@@ -309,19 +318,18 @@ class Handler(BaseHTTPRequestHandler):
             self.log_error("request line not finished; closing connection")
             self.close_connection = True
             return False
-        self.rfile.lines = []
+        self.rfile.reset()
         if not super().parse_request():
             return False
-        if not self.rfile.lines:  # HTTP/0.9: no header block to check
+        if self.rfile.count == 0:  # HTTP/0.9: no header block to check
             return True
-        if self.rfile.lines[-1] not in (b"\r\n", b"\n"):
+        if self.rfile.last not in (b"\r\n", b"\n"):
             self.log_error("headers not finished; closing connection")
             self.close_connection = True
             return False
         # A malformed line may hide a header such as Content-Length. Each header line must be
         # a token name, then a colon (RFC 9110 5.1); this also refuses obs-fold continuation lines.
-        bad_line = any(not HEADER_LINE.match(line) for line in self.rfile.lines[:-1])
-        if self.headers.defects or bad_line:
+        if self.headers.defects or self.rfile.bad:
             self.send_error(400, "malformed header line")
             return False
         return True
