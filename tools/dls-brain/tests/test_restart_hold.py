@@ -3914,6 +3914,25 @@ def test_unread_limit_unread_again_after_a_late_read_is_listed_and_not_judged_tw
     assert _unreadable(house) == [f"{house_config.light_name(BED)} not readable"]
 
 
+def test_unread_limit_second_lit_read_and_a_restart_after_it_change_nothing(house_config):
+    """Once a late lit read has resumed the held room, a second identical lit read, and then a restart with the light
+    readable and presence still there, send no command: the room stays people and the lamp stays lit."""
+    house = _walked_in_upstairs(house_config)
+    lit = house.levels[BED]
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=180)
+    _read(house, BED)
+    house.wait(minutes=2)
+    _read(house, BED)  # the same lit level again
+    house.wait(minutes=1)
+    assert not _sent(house, BED) and _state_of(house, UPSTAIRS) == "people" and house.levels[BED] == lit
+    house.sent.clear()
+    _restart_with_unread(house, (), present=EPP)
+    house.wait(minutes=3)
+    assert not _sent(house, BED), _sent(house, BED)
+    assert _state_of(house, UPSTAIRS) == "people" and house.levels[BED] == lit
+
+
 def test_unread_limit_held_room_lit_report_ahead_of_the_reconcile_snapshot_waits_for_it(house_config):
     """A lit report that arrives after the reconnect but before the reconcile snapshot does not resume the room: the
     snapshot is judged against the room as it was (spec 9.3). The snapshot then finds the lamp lit: no command."""
