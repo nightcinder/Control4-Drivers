@@ -1385,8 +1385,11 @@ and the waiting room has no off-delay or return handling.
   vacancy snapshot keeps its holds for a quick return, lamps read as on fade
   off, and an unread light is sent nothing.
 - A light that never becomes readable gets nothing while its room waits, and
-  does not keep the other lights from a walk-in or a vacancy. A hand can still
-  switch it. After 2 minutes unread the alerts name it as
+  does not keep the other lights from a walk-in or a vacancy. In a room found
+  empty at its start, each light that is on gets the vacancy fade once it has
+  been read; an unread one gets it when it is read, if the room is still empty and
+  the light is not held. A hand can still switch it. After 2 minutes unread the
+  alerts name it as
   `<light name> not readable` (above).
 
 **Accepted limit of a `-` first read (decided; row

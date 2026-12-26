@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import logging
 from pathlib import Path
@@ -326,7 +326,7 @@ class Brain:
         self._reconcile_next_snapshot = False
         self._started_at: datetime | None = restarted_at
         self._started_rooms: set[str] = set()
-        self._unlit_at_start: set[str] = set()
+        self._unlit_at_start: set[int] = set()  # lights still owed the vacancy fade of a room found unlit
         # Sensor-room wake (spec 7.3, OR21): rooms the wake drove while `people` this session, and rooms that just
         # started (or returned from fallback) whose live presence is checked once against an open session.
         self._wake_people: set[str] = set()
@@ -1081,11 +1081,10 @@ class Brain:
         self.volatile.rooms_awaiting_lights.pop(rid, None)
         self.volatile.lit_in_wait.difference_update(lt.id for lt in room.lights)
         self.volatile.dimmed_in_wait.difference_update(lt.id for lt in room.lights)
-        if (
-            lights_on and not self.occupancy.core.is_lit(rid)
-            and self.state.rooms[rid].occupancy != "clearing"
-        ):
-            self._unlit_at_start.add(rid)  # lights on and nothing holds the room: vacancy fade (4.3)
+        if not self.occupancy.core.is_lit(rid) and self.state.rooms[rid].occupancy != "clearing":
+            # Nothing holds the room: the lights that are on get the vacancy fade (4.3), and so does one not read
+            # yet, once it is.
+            self._unlit_at_start.update(lt.id for lt in room.lights if lights_on or self._unread(lt.id))
         rs = self.state.rooms[rid]
         if (
             self._restarted and rs.occupancy == "vacant"
@@ -1375,12 +1374,17 @@ class Brain:
 
         self._reconcile_room(room, now, commands)
         if (
-            room.id in self._unlit_at_start and room.id not in self.volatile.rooms_awaiting_sensor_reread
+            room.id not in self.volatile.rooms_awaiting_sensor_reread
             and not self._reconcile_next_snapshot  # a link drop empties the reconcile, and nothing can be sent
-            and all(lt.id not in self.volatile.pending_reconcile for lt in room.lights)
         ):
-            self._unlit_at_start.discard(room.id)
-            self._fade_off_unlit(room, now, commands)
+            # Light by light: one that stays unread does not keep the others on (spec 9.3).
+            judged = tuple(
+                lt for lt in room.lights
+                if lt.id in self._unlit_at_start and lt.id not in self.volatile.pending_reconcile
+            )
+            if judged:
+                self._unlit_at_start.difference_update(lt.id for lt in judged)
+                self._fade_off_unlit(replace(room, lights=judged), now, commands)
 
         fac, _, _ = self.daylight.factor(room.id, now)
         commanded_lights: set[int] = set()

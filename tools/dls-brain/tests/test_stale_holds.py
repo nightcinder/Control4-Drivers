@@ -2660,6 +2660,84 @@ def test_not_readable_replaces_not_responding_until_the_light_reports(house_conf
     assert not _unreadable(house)
 
 
+def test_not_readable_replaces_refused_while_the_light_is_unread(house_config):
+    house = _living_evening(house_config)
+    name = house_config.light_name(TV)
+    house.unread = {TV}
+    house.step(LightReportEvent(house._report(TV)))
+    house.brain.volatile.refused_lights[TV] = "LIGHT"
+    house.wait(seconds=119)
+    assert f"{name} refused LIGHT" in house.brain.alerts and not _unreadable(house)
+    house.wait(seconds=1)
+    assert [a for a in house.brain.alerts if a.startswith(name)] == [f"{name} not readable"]
+
+
+# -- an empty room found lit at restart, with one light unreadable ----------------------------------------------
+
+
+def _empty_lit_restart_with_tv_unread(config) -> House:
+    house = _living_evening(config)
+    _restart_with_unread(house, (TV,), present=None)
+    house.wait(seconds=40)
+    return house
+
+
+def test_an_unreadable_light_does_not_keep_an_empty_rooms_other_lights_on(house_config):
+    house = _empty_lit_restart_with_tv_unread(house_config)
+    assert house.levels[LEFT_LAMP] == 0 and house.levels[RIGHT_LAMP] == 0
+    house.wait(minutes=30)
+    assert _room(house, "living_room") == "vacant" and not _sent(house, TV)
+    assert _unreadable(house) == [f"{house_config.light_name(TV)} not readable"]
+
+
+@pytest.mark.parametrize("read_by", ["report", "periodic", "reconnect"])
+def test_an_unreadable_light_read_later_in_an_empty_room_fades_off(house_config, read_by):
+    house = _empty_lit_restart_with_tv_unread(house_config)
+    house.wait(minutes=5)
+    assert house.levels[TV] > 0
+    if read_by == "report":
+        _read(house, TV)
+    else:
+        house.unread.clear()
+        if read_by == "periodic":
+            house.step(SnapEvent(house._reports(), reconcile=False))
+        else:
+            house.step(LinkDownEvent())
+            house.step(AutomationEvent(True), SnapEvent(house._reports()))
+            house.snapped = house.now
+    house.wait(minutes=1)
+    assert all(house.levels[lid] == 0 for lid in LIVING) and TV not in house.brain.state.overrides
+
+
+def test_a_second_restart_still_owes_the_unread_light_its_fade(house_config):
+    house = _empty_lit_restart_with_tv_unread(house_config)  # the other lights are off by now
+    _restart_with_unread(house, (TV,), present=None)
+    house.wait(seconds=40)
+    house.unread.clear()
+    house.step(LinkDownEvent())
+    house.step(AutomationEvent(True), SnapEvent(house._reports()))  # its first read is a reconcile one
+    house.snapped = house.now
+    house.wait(minutes=1)
+    assert house.levels[TV] == 0 and TV not in house.brain.state.overrides
+
+
+def test_an_unreadable_light_read_after_a_walk_in_is_not_faded_off(house_config):
+    house = _empty_lit_restart_with_tv_unread(house_config)
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
+    house.wait(seconds=40)
+    _read(house, TV)
+    house.wait(minutes=2)
+    assert _room(house, "living_room") == "people" and all(house.levels[lid] > 0 for lid in LIVING)
+
+
+def test_the_owed_fade_leaves_alone_a_light_switched_on_after_it(house_config):
+    house = _empty_lit_restart_with_tv_unread(house_config)
+    house.hand(LEFT_LAMP, 60)
+    _read(house, TV)
+    house.wait(minutes=2)
+    assert house.levels[LEFT_LAMP] == 60 and house.levels[TV] == 0
+
+
 def _wait_link_down(house: House, *, seconds: int) -> None:
     """Advance the clock with the link down and no snapshots."""
     until = house.now + timedelta(seconds=seconds)
@@ -2725,7 +2803,7 @@ def test_link_drop_keeps_the_fade_owed_to_an_empty_room_found_lit_at_restart(hou
     house = _living_evening(house_config)
     _restart_with_unread(house, (TV,), present=None)
     house.wait(seconds=40)
-    assert "living_room" in house.brain._started_rooms and house.levels[LEFT_LAMP] > 0
+    assert "living_room" in house.brain._started_rooms and house.levels[TV] > 0  # the unread light's fade is owed
     if drop:
         house.step(LinkDownEvent())
         _wait_link_down(house, seconds=60)
