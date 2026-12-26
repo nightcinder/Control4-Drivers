@@ -2738,6 +2738,33 @@ def test_the_owed_fade_leaves_alone_a_light_switched_on_after_it(house_config):
     assert house.levels[LEFT_LAMP] == 60 and house.levels[TV] == 0
 
 
+def test_the_owed_fade_leaves_alone_an_unread_light_a_scene_has_set(house_config):
+    scene = SceneConfig("Living", "Movie", ["living_room"], {TV: 30})
+    config = replace(house_config, scenes={**house_config.scenes, "Living": {"Movie": scene}})
+    house = _empty_lit_restart_with_tv_unread(config)
+    house.step(SceneEvent("Living", "Movie"))
+    house.levels[TV] = 30
+    house.wait(seconds=10)
+    _read(house, TV)
+    house.wait(minutes=2)
+    assert house.levels[TV] == 30 and house.brain.state.overrides[TV].kind == "scene"
+
+
+def test_the_owed_fade_still_takes_a_light_with_a_scene_hold_from_before_the_restart(house_config):
+    scene = SceneConfig("Living", "Movie", ["living_room"], {TV: 30})
+    config = replace(house_config, scenes={**house_config.scenes, "Living": {"Movie": scene}})
+    house = _living_evening(config)
+    house.step(SceneEvent("Living", "Movie"))
+    house.levels[TV] = 30
+    house.wait(seconds=10)
+    assert house.brain.state.overrides[TV].kind == "scene"
+    _restart_with_unread(house, (TV,), present=None)
+    house.wait(seconds=40)
+    _read(house, TV)
+    house.wait(minutes=2)
+    assert house.levels[TV] == 0
+
+
 def _wait_link_down(house: House, *, seconds: int) -> None:
     """Advance the clock with the link down and no snapshots."""
     until = house.now + timedelta(seconds=seconds)
