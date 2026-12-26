@@ -1291,8 +1291,9 @@ level or off.
   light reads the command's target, or, while its fade runs, a level on the way
   that has not turned back from an earlier reading on the way (else the start
   level) and is at most 10 s ahead of the fade's straight line; a reading may
-  lag. Once the light has reported a fade finished (and for LIFX, which reports
-  its target) only the target is explained. Accepted limit: a dim that lands
+  lag. On the read after a gap, once the light has reported a fade to off finished,
+  only the target is explained. For LIFX, which reports its target, only the
+  target is ever explained. Accepted limit: a dim that lands
   less than 10 s ahead of the straight line reads as our fade, also when a
   switch-off follows it.
 - An end-fade raise whose fade back to off is over (`end_time` + `end_fade`) has
