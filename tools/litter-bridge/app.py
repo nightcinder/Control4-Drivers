@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -23,7 +24,7 @@ from pylitterbot import Account, LitterRobot4
 from pylitterbot.enums import LitterBoxStatus
 from pylitterbot.exceptions import LitterRobotLoginException
 
-VERSION = "0.1.2"
+VERSION = "0.1.4"
 
 STATE_FILE = os.environ.get("LITTER_STATE", "/data/litter-state.json")
 PORT = int(os.environ.get("PORT", "8793"))
@@ -47,6 +48,7 @@ MAX_AGE = 180        # seconds without a successful poll before /health fails
 LOGIN_RETRY = 300    # seconds to wait after a rejected login before trying again
 VISIT_GAP = 600      # visit events within this window without an intervening clean cycle are one visit
 MAX_BODY = 1024
+REQUEST_TIMEOUT = 10  # seconds a client may stay silent before its connection is closed
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("litter-bridge")
@@ -262,10 +264,14 @@ def reset_visits():
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "litter-bridge/0.1.2"
+    server_version = "litter-bridge/" + VERSION
+    timeout = REQUEST_TIMEOUT  # applied to the socket: a silent client is cut off
 
     def log_message(self, fmt, *args):  # no per-request logs
         return
+
+    def log_error(self, fmt, *args):  # timeouts and malformed requests; never the body
+        log.warning("http: %s", fmt % args)
 
     def _send(self, code, body):
         data = json.dumps(body).encode()
@@ -287,14 +293,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/reset-visits":
             self._send(404, {"error": "not found"})
             return
-        try:
-            length = int(self.headers.get("Content-Length", "0") or 0)
-        except ValueError:
+        raw = self.headers.get("Content-Length", "0") or "0"
+        if not re.fullmatch(r"[0-9]+", raw):  # refuses -1, +5, 1_0, abc
             self._send(400, {"error": "bad Content-Length"})
             return
-        if length > MAX_BODY:
+        if len(raw) > 18 or int(raw) > MAX_BODY:  # 18 digits: int() stays far from its digit limit
             self._send(413, {"error": "body too large"})
             return
+        length = int(raw)
         if length:
             self.rfile.read(length)
         self._send(*reset_visits())

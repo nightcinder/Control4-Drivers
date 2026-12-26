@@ -1,8 +1,11 @@
 import asyncio
 import os
+import socket
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timezone
+from http.server import ThreadingHTTPServer
 
 from pylitterbot.enums import LitterBoxStatus
 
@@ -103,6 +106,107 @@ class ScanActivityTests(unittest.TestCase):
         self.assertEqual(body["visits_since_reset"], 0)
         self.assertEqual(app.STATE["visits_since_reset"], 0)
         self.assertFalse(app.STATE["visit_open"])
+
+
+class HttpRequestTests(unittest.TestCase):
+    """Raw-socket tests against a local server on an ephemeral port (no live service)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_state_file = app.STATE_FILE
+        app.STATE_FILE = os.path.join(self._tmp.name, "state.json")
+        with app.lock:
+            app.STATE.update(visits_since_reset=3, visit_open=True)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        app.STATE_FILE = self._orig_state_file
+        self._tmp.cleanup()
+
+    def _send_and_read(self, payload, wait=3.0):
+        """Send payload, read until the server closes ("closed") or `wait` passes ("timeout")."""
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=wait)
+        try:
+            if payload:
+                sock.sendall(payload)
+            chunks = []
+            try:
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        return b"".join(chunks), "closed"
+                    chunks.append(data)
+            except TimeoutError:
+                return b"".join(chunks), "timeout"
+        finally:
+            sock.close()
+
+    def test_negative_content_length_refused_without_reading(self):
+        # Before the fix the handler called rfile.read(-1), which waits for the client to close.
+        data, how = self._send_and_read(
+            b"POST /reset-visits HTTP/1.0\r\nContent-Length: -1\r\n\r\n")
+        self.assertEqual(how, "closed")
+        self.assertTrue(data.startswith(b"HTTP/1.0 400"), data[:40])
+        self.assertEqual(app.STATE["visits_since_reset"], 3)
+
+    def test_non_plain_content_length_refused(self):
+        for value in ("-99999", "+5", "1_0", "0x10", "abc", "1.5"):
+            with self.subTest(value=value):
+                data, how = self._send_and_read(
+                    f"POST /reset-visits HTTP/1.0\r\nContent-Length: {value}\r\n\r\n".encode())
+                self.assertEqual(how, "closed")
+                self.assertTrue(data.startswith(b"HTTP/1.0 400"), data[:40])
+        self.assertEqual(app.STATE["visits_since_reset"], 3)
+
+    def test_oversized_content_length_still_413(self):
+        for value in ("1025", "99999999999", "9" * 40):
+            with self.subTest(value=value):
+                data, how = self._send_and_read(
+                    f"POST /reset-visits HTTP/1.0\r\nContent-Length: {value}\r\n\r\n".encode())
+                self.assertEqual(how, "closed")
+                self.assertTrue(data.startswith(b"HTTP/1.0 413"), data[:40])
+        self.assertEqual(app.STATE["visits_since_reset"], 3)
+
+    def test_zero_length_reset_still_works(self):
+        data, how = self._send_and_read(
+            b"POST /reset-visits HTTP/1.0\r\nContent-Length: 0\r\n\r\n")
+        self.assertEqual(how, "closed")
+        self.assertTrue(data.startswith(b"HTTP/1.0 200"), data[:40])
+        self.assertEqual(app.STATE["visits_since_reset"], 0)
+
+    def test_handler_has_request_timeout(self):
+        self.assertIsInstance(app.REQUEST_TIMEOUT, (int, float))
+        self.assertGreater(app.REQUEST_TIMEOUT, 0)
+        self.assertEqual(app.Handler.timeout, app.REQUEST_TIMEOUT)
+
+    # The shipped handler is used as is: the server closes a stalled client after
+    # app.Handler.timeout (10 s), so these clients wait up to 20 s for the close.
+    STALL_WAIT = 20.0
+
+    def test_silent_client_cut_off_and_others_served(self):
+        stalled = socket.create_connection(("127.0.0.1", self.port), timeout=self.STALL_WAIT)
+        self.addCleanup(stalled.close)
+        stalled.sendall(b"POST /reset-visits HTTP/1.0\r\nContent-Length: 5\r\n")  # headers never end
+        with self.assertLogs("litter-bridge", level="WARNING") as logs:
+            # Another client is still served while the stalled one is open.
+            other = socket.create_connection(("127.0.0.1", self.port), timeout=3.0)
+            other.sendall(b"GET /health HTTP/1.0\r\n\r\n")
+            self.assertTrue(other.recv(64).startswith(b"HTTP/1.0 "))
+            other.close()
+            # The stalled connection is closed by the server after the timeout.
+            self.assertEqual(stalled.recv(64), b"")
+        self.assertTrue(any("timed out" in line for line in logs.output), logs.output)
+
+    def test_stalled_body_cut_off_and_reset_not_applied(self):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=self.STALL_WAIT)
+        self.addCleanup(sock.close)
+        sock.sendall(b"POST /reset-visits HTTP/1.0\r\nContent-Length: 5\r\n\r\n")  # body never comes
+        self.assertEqual(sock.recv(64), b"")
+        self.assertEqual(app.STATE["visits_since_reset"], 3)
 
 
 if __name__ == "__main__":
