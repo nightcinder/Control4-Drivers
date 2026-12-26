@@ -1359,9 +1359,11 @@ as lit from its last command. A sensor room with no light read on, and with a
 light unread, is not started while the result depends on that light: its
 sensors hold it (presence, or they cannot say). It waits at most 2 minutes from
 when its wait began. A link drop, or Automation on, starts that count again at
-the reconcile snapshot after it, so time with no reconcile snapshot does not
-count; then it starts with that light
-counted as not lit, as when the sensor grace ends the wait. A second restart
+the reconcile snapshot after it, so time before that snapshot does not count;
+then it starts with that light counted as not lit, as when the sensor grace
+ends the wait. Automation off does not start that count again: a wait that runs
+out while Automation is off starts its room then, with nothing sent. The count
+is link-up time with a snapshot, so time with Automation off counts until then. A second restart
 starts a new 2 minutes. While it waits, no light is
 judged by the room and DLS sends its lights nothing of its own. Hands and
 scenes record their holds, as below. A

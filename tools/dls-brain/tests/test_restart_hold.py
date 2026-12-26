@@ -27,8 +27,8 @@ from dls.state import LastLevelCommand, LightReport, OverrideRecord, PersistedSt
 from dls.wake import wake_runs
 from tests.conftest import sensor_baseline, sensor_link
 from tests.test_stale_holds import (
-    LEFT_LAMP, LIVING, RIGHT_LAMP, House, _at, _hold, _off_copies, _read, _restart_with_unread, _sent, _unreadable,
-    _waiting_living,
+    LEFT_LAMP, LIVING, RIGHT_LAMP, House, _at, _hold, _living_evening, _off_copies, _read, _restart_with_unread, _sent,
+    _unreadable, _waiting_living,
 )
 from tests.test_stale_holds import _room as _state_of
 
@@ -3950,3 +3950,117 @@ def test_unread_limit_held_room_lit_report_ahead_of_the_reconcile_snapshot_waits
     house.wait(minutes=2)
     assert not _sent(house, BED), _sent(house, BED)
     assert _state_of(house, UPSTAIRS) == "people" and house.levels[BED] > 0
+
+
+def test_unread_limit_level_12_lit_read_keeps_light(house_config):
+    """The brief's reproduction at its own level: the walk-in lamp is at 12. Read lit after the limit: no command,
+    the lamp stays at 12 and the room is people (not vacant)."""
+    house = _walked_in_upstairs(house_config)
+    house.levels[BED] = 12
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=180)
+    house.sent.clear()
+    _read(house, BED)
+    house.wait(minutes=2)
+    assert not _sent(house, BED), _sent(house, BED)
+    assert house.levels[BED] == 12 and _state_of(house, UPSTAIRS) == "people"
+
+
+def test_unread_limit_listed_light_stays_listed_through_a_link_drop(house_config):
+    """A light already listed `not readable` stays listed through a link drop and the reconcile snapshot, until it reads."""
+    house = _waiting_living(house_config)
+    name = house_config.light_name(TV)
+    house.wait(seconds=180)
+    assert _unreadable(house) == [f"{name} not readable"]
+    house.step(LinkDownEvent())
+    assert _unreadable(house) == [f"{name} not readable"]
+    house.now += timedelta(minutes=4)
+    house.snapped = house.now
+    house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    house.wait(seconds=60)
+    assert _unreadable(house) == [f"{name} not readable"]
+    _read(house, TV)
+    house.wait(seconds=10)
+    assert _unreadable(house) == []
+
+
+def test_unread_limit_fallback_after_the_limit_keeps_a_late_lit_lamp(house_config):
+    """The held room goes to fallback after the limit (sensor down): a late lit read leaves the lamp as it is, with no
+    command (spec 4.4: a room in fallback keeps its lights as they are)."""
+    house = _walked_in_upstairs(house_config)
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=180)
+    house.step(SensorLostEvent(EPP))
+    house.wait(minutes=4)
+    house.sent.clear()
+    _read(house, BED)
+    house.wait(minutes=2)
+    assert not _sent(house, BED), _sent(house, BED)
+    assert house.levels[BED] > 0
+
+
+def test_unread_limit_walk_in_ends_the_wait_and_a_late_lit_read_is_not_faded(house_config):
+    """A walk-in ends the wait at once (a sensor rise, limit 1). The room is people; the unread lamp's later lit read
+    is never sent a switch-off."""
+    house = _waiting_living(house_config)
+    house.wait(seconds=30)
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
+    house.wait(seconds=40)
+    assert _state_of(house, "living_room") == "people" and not house.brain.volatile.rooms_awaiting_lights
+    house.sent.clear()
+    house.levels[TV] = 30
+    _read(house, TV)
+    house.wait(seconds=40)
+    assert not [c for c in _sent(house, TV) if c.value == 0], _sent(house, TV)
+    assert _state_of(house, "living_room") == "people"
+
+
+def test_unread_limit_wake_open_at_restart_gives_no_wait_and_a_late_lit_read_keeps_light(house_config):
+    """A wake session is open at the restart with the lamp unread: the room does not wait, starts with the lamp counted
+    as not lit, and a later lit read sends nothing."""
+    house = _asleep_lamp_on(house_config, True)
+    house.run(_at(3, 6, 30))
+    _restart_with_unread(house, (BED,), present=EPP)
+    assert "upstairs" not in house.brain.volatile.rooms_awaiting_lights
+    house.wait(seconds=30)
+    lvl = house.levels[BED]
+    house.sent.clear()
+    _read(house, BED)
+    house.wait(minutes=3)
+    assert not _sent(house, BED), _sent(house, BED)
+    assert house.levels[BED] == lvl and _state_of(house, UPSTAIRS) == "people"
+
+
+def test_unread_limit_automation_off_and_on_restarts_the_clock(house_config):
+    """Automation off (under the limit) and back on is a reconcile snapshot: the 2 minutes of the room wait run again
+    from it, so the wait is not over 60 s after Automation comes back on."""
+    house = _waiting_living(house_config)
+    house.wait(seconds=60)
+    house.step(AutomationEvent(False))
+    house.wait(seconds=30)
+    house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    house.snapped = house.now
+    house.wait(seconds=119)
+    assert "living_room" in house.brain.volatile.rooms_awaiting_lights
+    house.wait(seconds=1)
+    assert "living_room" not in house.brain.volatile.rooms_awaiting_lights
+
+
+def test_unread_limit_empty_room_fades_its_other_lights_and_the_unread_one_on_its_read(house_config):
+    """Empty living room, lamps on, the TV unread at the restart: after the limit the room starts vacant and the readable
+    lamps fade as before. The TV stays listed `not readable` and is faded when it is read lit (spec 9.3)."""
+    house = _living_evening(house_config)
+    house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
+    house.wait(minutes=3)
+    house.levels.update({lid: 30 for lid in LIVING})  # on, lit while the brain was down; the room is empty
+    saved_levels = {lid: house.levels[lid] for lid in LIVING}
+    _restart_with_unread(house, (TV,), present=None)
+    house.wait(minutes=3)
+    assert _unreadable(house) == [f"{house_config.light_name(TV)} not readable"]
+    assert house.brain.state.rooms["living_room"].occupancy == "vacant"
+    assert house.levels[LEFT_LAMP] == 0 and house.levels[RIGHT_LAMP] == 0, house.levels
+    house.sent.clear()
+    _read(house, TV)
+    house.wait(seconds=40)
+    assert _sent(house, TV) and _sent(house, TV)[-1].value == 0, _sent(house, TV)
+    assert not _unreadable(house) and saved_levels[TV] > 0
