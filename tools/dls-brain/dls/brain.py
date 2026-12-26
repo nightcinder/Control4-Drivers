@@ -620,7 +620,6 @@ class Brain:
                 self.volatile.latest_commands.clear()
                 self.volatile.pending_reconcile.clear()
                 self.volatile.unread_since.clear()
-                self.volatile.not_readable.clear()
                 self._reconcile_next_snapshot = True
                 commands.clear()
                 scene_commands.clear()
