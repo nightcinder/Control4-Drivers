@@ -264,6 +264,9 @@ def reset_visits():
     return 200, {"ok": True, "visits_since_reset": 0}
 
 
+HEADER_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:")  # token name, then the colon, at line start
+
+
 class _ReadLog:
     """Wraps a connection's rfile and keeps every line that readline returns.
 
@@ -315,7 +318,10 @@ class Handler(BaseHTTPRequestHandler):
             self.log_error("headers not finished; closing connection")
             self.close_connection = True
             return False
-        if self.headers.defects:  # a malformed line may hide a header such as Content-Length
+        # A malformed line may hide a header such as Content-Length. Each header line must be
+        # a token name, then a colon (RFC 9110 5.1); this also refuses obs-fold continuation lines.
+        bad_line = any(not HEADER_LINE.match(line) for line in self.rfile.lines[:-1])
+        if self.headers.defects or bad_line:
             self.send_error(400, "malformed header line")
             return False
         return True
@@ -358,7 +364,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": "not found"})
             return
         values = self.headers.get_all("Content-Length") or ["0"]
-        raw = values[0] or "0"
+        raw = (values[0] or "0").strip(" \t")  # trailing whitespace is OWS, not part of the value
         if len(values) > 1 or not re.fullmatch(r"[0-9]+", raw):  # RFC 9110 8.6: 1*DIGIT, one value
             self._send(400, {"error": "bad Content-Length"})
             return

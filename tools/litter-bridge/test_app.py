@@ -327,6 +327,13 @@ class HttpRequestTests(unittest.TestCase):
         self.assertTrue(data.startswith(b"HTTP/1.0 200"), data[:40])
         self.assertEqual(app.STATE["visits_since_reset"], 0)
 
+    def test_padded_content_length_reset_still_works(self):
+        # Trailing whitespace after the digits is optional whitespace: the start SHA accepted it.
+        data, how = self._send_and_read(b"POST /reset-visits HTTP/1.0\r\nContent-Length: 0 \r\n\r\n")
+        self.assertEqual(how, "closed")
+        self.assertTrue(data.startswith(b"HTTP/1.0 200"), data[:40])
+        self.assertEqual(app.STATE["visits_since_reset"], 0)
+
     def test_bare_lf_reset_still_works(self):
         data, how = self._send_and_read(b"POST /reset-visits HTTP/1.0\nContent-Length: 0\n\n")
         self.assertEqual(how, "closed")
@@ -343,10 +350,51 @@ class HttpRequestTests(unittest.TestCase):
         self.assertTrue(data.startswith(b"HTTP/1.0 400"), data[:40])
 
     def test_http09_get_still_served(self):
-        # HTTP/0.9 has no header block; it was served before and still is.
-        data, how = self._send_and_read(b"GET /health\r\n")
+        # HTTP/0.9 request line (no version): reply depends on the Python version (see below).
+        # Python 3.14 serves it. Python 3.12 (the image) reads a header block first, so the
+        # deadline closes it unanswered; the start SHA does the same on 3.12. Either way: no crash, no reset.
+        with mock.patch.object(app, "REQUEST_TIMEOUT", 1):
+            data, how = self._send_and_read(b"GET /health\r\n", wait=5.0)
         self.assertEqual(how, "closed")
-        self.assertTrue(data.startswith(b'{"status": '), data[:40])  # 0.9 replies have no status line
+        self.assertTrue(data == b"" or data.startswith(b'{"status": '), data[:40])
+
+    def test_continuation_line_hiding_content_length_refused(self):
+        # obs-fold: the "Content-Length" line is read as part of X, so no header is left to reset with.
+        for payload in (
+            b"POST /reset-visits HTTP/1.0\r\nX: y\r\n Content-Length: -1\r\n\r\n",
+            b"POST /reset-visits HTTP/1.0\r\nContent-Length: 0\r\n -1\r\n\r\n",
+        ):
+            with self.subTest(payload=payload):
+                data, how = self._send_and_read(payload)
+                self.assertEqual(how, "closed")
+                self.assertTrue(data.startswith(b"HTTP/1.0 400"), data[:40])
+                self.assertEqual(app.STATE["visits_since_reset"], 3)
+
+    def test_non_token_header_name_refused(self):
+        # Not a defect for the stdlib, and it would leave the reset running with no Content-Length.
+        for line in (b"Content-Length(x): -1", b'"Content-Length": -1', b"Content-Length@: -1"):
+            with self.subTest(line=line):
+                data, how = self._send_and_read(
+                    b"POST /reset-visits HTTP/1.0\r\n" + line + b"\r\n\r\n")
+                self.assertEqual(how, "closed")
+                self.assertTrue(data.startswith(b"HTTP/1.0 400"), data[:40])
+                self.assertEqual(app.STATE["visits_since_reset"], 3)
+
+    def test_ordinary_headers_reset_still_works(self):
+        data, how = self._send_and_read(
+            b"POST /reset-visits HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test/1.0\r\n"
+            b"Accept: */*\r\nX-Empty:\r\nContent-Length: 0\r\n\r\n")
+        self.assertEqual(how, "closed")
+        self.assertTrue(data.startswith(b"HTTP/1.0 200"), data[:40])
+        self.assertEqual(app.STATE["visits_since_reset"], 0)
+
+    def test_too_many_headers_431_no_reset(self):
+        headers = b"".join(b"X-%d: y\r\n" % i for i in range(101))
+        data, how = self._send_and_read(
+            b"POST /reset-visits HTTP/1.0\r\n" + headers + b"\r\n")
+        self.assertEqual(how, "closed")
+        self.assertTrue(data.startswith(b"HTTP/1.0 431"), data[:40])
+        self.assertEqual(app.STATE["visits_since_reset"], 3)
 
     def test_overlong_header_line_431_no_reset(self):
         sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
