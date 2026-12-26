@@ -3895,3 +3895,39 @@ def test_unread_limit_held_room_read_lit_after_a_link_drop_keeps_light(house_con
     assert not _sent(house, BED), _sent(house, BED)
     assert _state_of(house, UPSTAIRS) == "people" and house.levels[BED] > 0
 
+
+def test_unread_limit_unread_again_after_a_late_read_is_listed_and_not_judged_twice(house_config):
+    """A late lit read is judged once (the held-unread entry goes at that read). Unread again later, the light is listed
+    `not readable` after the limit, and nothing is sent: the room stays people and the lamp stays lit."""
+    house = _walked_in_upstairs(house_config)
+    lit = house.levels[BED]
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=180)
+    _read(house, BED)
+    house.wait(minutes=2)
+    assert _state_of(house, UPSTAIRS) == "people" and house.levels[BED] == lit
+    house.sent.clear()
+    house.unread.add(BED)
+    house.wait(minutes=3)
+    assert not _sent(house, BED), _sent(house, BED)
+    assert _state_of(house, UPSTAIRS) == "people" and house.levels[BED] == lit
+    assert _unreadable(house) == [f"{house_config.light_name(BED)} not readable"]
+
+
+def test_unread_limit_held_room_lit_report_ahead_of_the_reconcile_snapshot_waits_for_it(house_config):
+    """A lit report that arrives after the reconnect but before the reconcile snapshot does not resume the room: the
+    snapshot is judged against the room as it was (spec 9.3). The snapshot then finds the lamp lit: no command."""
+    house = _walked_in_upstairs(house_config)
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=180)
+    house.step(LinkDownEvent())
+    house.now += timedelta(minutes=3)
+    house.snapped = house.now
+    house.sent.clear()
+    house.unread.discard(BED)
+    house.step(AutomationEvent(True), LightReportEvent(house._report(BED)))  # ahead of the snapshot
+    assert _state_of(house, UPSTAIRS) == "vacant" and not _sent(house, BED)
+    house.step(SnapEvent(house._reports()))
+    house.wait(minutes=2)
+    assert not _sent(house, BED), _sent(house, BED)
+    assert _state_of(house, UPSTAIRS) == "people" and house.levels[BED] > 0

@@ -1108,6 +1108,8 @@ class Brain:
         """A light unread when its held room started, read after the limit (spec 9.3). `handle_light_report` queued
         the read for the reconcile, as a read inside the wait is. Here a lit read makes a room still held lit again,
         as a readable first read would, so the reconcile judges it against a lit room and nothing is faded off."""
+        if not self._has_snapshot or self._reconcile_next_snapshot:
+            return  # a read ahead of the reconcile snapshot must not change what that snapshot is judged against
         for lid in sorted(self.volatile.held_unread):
             report = self.volatile.latest_reports.get(lid)
             if report is None or report.level is None:
