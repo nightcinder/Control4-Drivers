@@ -1339,23 +1339,30 @@ level or off.
 
 **No room start while the link is down.** After a link drop, or `A on`, a sensor
 room is not started until the reconcile `SNAP` has been read, so its saved holds
-and commands stay for that read to judge. The sensor wait and the unread wait
-run on, and one that ran out in the gap ends at that `SNAP`. The vacancy fade of
-a room found lit and empty at its start waits for the same `SNAP`.
+and commands stay for that read to judge. The sensor wait runs on, and one
+that ran out in the gap ends at that `SNAP`. The unread wait does not count the
+gap: it starts again at that `SNAP` (see the 2 minute limit below). The vacancy
+fade of a room found lit and empty at its start waits for the same `SNAP`.
 
 **A light that stays unreadable.** A light of an enabled room that has been
 unread for 2 minutes in a row, with the link up and a snapshot received, is
 named in the sender's alerts as `<light name> not readable`. It replaces that
 light's other alert lines and goes away when the light reports a level. After a
-restart the 2 minutes count from the first snapshot after the restart. One 2
-minute constant (`UNREAD_LIMIT`) serves this, the room wait and the raise above.
+restart the 2 minutes count from the first snapshot after the restart. A link
+drop starts the count again at the first snapshot after the link is back, so
+the time down does not count. A name already listed stays listed until the
+light reads. One 2 minute constant (`UNREAD_LIMIT`) serves this, the room wait
+and the raise above.
 
 **A room start and a light that reads `-`.** An unread light is never counted
 as lit from its last command. A sensor room with no light read on, and with a
 light unread, is not started while the result depends on that light: its
 sensors hold it (presence, or they cannot say). It waits at most 2 minutes from
-when its wait began; then it starts with that light counted as not lit, as when
-the sensor grace ends the wait. A second restart starts a new 2 minutes. While it waits, no light is
+when its wait began. A link drop, or Automation on, starts that count again at
+the reconcile snapshot after it, so time with no reconcile snapshot does not
+count; then it starts with that light
+counted as not lit, as when the sensor grace ends the wait. A second restart
+starts a new 2 minutes. While it waits, no light is
 judged by the room and DLS sends its lights nothing of its own. Hands and
 scenes record their holds, as below. A
 waiting room does not set the house Home latch. Off delays above `0s`
@@ -1385,6 +1392,13 @@ and the waiting room has no off-delay or return handling.
 - When presence is lost while the room waits, the room is vacant at once: the
   vacancy snapshot keeps its holds for a quick return, lamps read as on fade
   off, and an unread light is sent nothing.
+- A held room that started with a light still unread (the 2 minute limit, the
+  sensor grace or a wake session ended the wait) is not faded while the
+  sensors hold it. Its light's first read is judged as a read in the
+  wait is: a lit read makes a room that is still held and vacant lit again, as a
+  readable first read would, with no command; a switch-off read is a hand-off
+  hold, as above. A room no longer held at that read keeps the vacancy path: a
+  lit lamp is faded off as before.
 - A light that never becomes readable gets nothing while its room waits, and
   does not keep the other lights from a walk-in or a vacancy. In a room found
   empty at its start, each light that is on gets the vacancy fade once it has
