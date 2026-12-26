@@ -321,6 +321,12 @@ class HttpRequestTests(unittest.TestCase):
         self.assertTrue(data.startswith(b"HTTP/1.0 400"), data[:40])
         self.assertEqual(app.STATE["visits_since_reset"], 3)
 
+    def test_no_content_length_reset_still_works(self):
+        data, how = self._send_and_read(b"POST /reset-visits HTTP/1.0\r\n\r\n")
+        self.assertEqual(how, "closed")
+        self.assertTrue(data.startswith(b"HTTP/1.0 200"), data[:40])
+        self.assertEqual(app.STATE["visits_since_reset"], 0)
+
     def test_bare_lf_reset_still_works(self):
         data, how = self._send_and_read(b"POST /reset-visits HTTP/1.0\nContent-Length: 0\n\n")
         self.assertEqual(how, "closed")
