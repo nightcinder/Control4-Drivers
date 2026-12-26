@@ -52,9 +52,10 @@ def command_explains(
 ) -> bool:
     """Whether our last level command explains this reading (spec 9.3). The one echo rule: the light is at the
     command's target, or, while the fade runs, at a level on the way that it can have reached, not back from a level
-    on the way read before it (`previous`, else the start level) and not past where the fade is `FADE_LEAD` after the
-    read. A reading may lag the fade. `finished`: the light has already reported the target, so only that is left.
-    LIFX reports its target, so no level on the way is ever a LIFX one."""
+    on the way read before it (`previous` when it lies between the start level and the target, else the start level)
+    and not past where the fade is `FADE_LEAD` after the read. A reading may lag the fade. `finished`: the light has
+    already reported the target, so only that is left. LIFX reports its target, so no level on the way is ever a LIFX
+    one."""
     if matches_target(report, last.target):
         return True
     if finished or report.is_lifx or report.level is None:
@@ -62,17 +63,19 @@ def command_explains(
     if not last.sent_time <= report.reported_at < last.fade_end + after_end:
         return False
     behind = last.start_level
+    low, high = sorted((last.start_level, last.target))
     if (
         previous is not None and previous.level is not None and previous.reported_at >= last.sent_time
-        and not matches_target(previous, last.target)
+        and not matches_target(previous, last.target) and low - LUTRON_TOL <= previous.level <= high + LUTRON_TOL
     ):
         behind = previous.level
     span = (last.fade_end - last.sent_time).total_seconds()
     ahead_of = (report.reported_at + FADE_LEAD - last.sent_time).total_seconds()
     frac = min(1.0, ahead_of / span) if span > 0 else 1.0
     ahead = last.start_level + frac * (last.target - last.start_level)
-    low, high = sorted((behind, ahead))
-    return low - LUTRON_TOL <= report.level <= high + LUTRON_TOL
+    # In the fade's own direction: a `previous` already past `ahead` leaves nothing between the two.
+    way = 1 if last.target >= last.start_level else -1
+    return (report.level - behind) * way >= -LUTRON_TOL and (report.level - ahead) * way <= LUTRON_TOL
 
 
 def within_periodic_fade(report: LightReport, state: PersistedState, previous: LightReport | None = None) -> bool:

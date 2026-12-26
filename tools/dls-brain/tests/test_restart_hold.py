@@ -22,7 +22,7 @@ from dls.brain import (
     SensorUnknownEvent,
     SnapEvent,
 )
-from dls.feedback import adopt_lifx_timeouts, handle_light_report, queue_snapshot
+from dls.feedback import adopt_lifx_timeouts, command_explains, handle_light_report, queue_snapshot
 from dls.state import LastLevelCommand, LightReport, OverrideRecord, PersistedState, VolatileState, load_state
 from dls.wake import wake_runs
 from tests.conftest import sensor_baseline, sensor_link
@@ -3710,3 +3710,37 @@ def test_a_withdrawn_wake_gives_back_the_switch_off_read_after_a_gap(house_confi
     house.step(PhoneAlarmEvent(None, None, house.now))
     house.run(_at(3, 6, 40))
     assert house.levels[BED] == 0 and house.brain.state.overrides[BED].is_off
+
+
+# -- the echo rule: an earlier reading counts only if it was on our fade's way ----------------------------------
+
+
+def _explains(start: int, target: int, *reads: tuple[int, int]) -> bool:
+    """Our 60 s fade from `start` to `target`: whether the last (second, level) read is ours, given the one before."""
+    t0 = _at(2, 20)
+    last = LastLevelCommand(start, target, t0, t0 + timedelta(seconds=60), "vacancy")
+    *previous, report = [
+        LightReport(TV, level, None, None, None, False, t0 + timedelta(seconds=sec)) for sec, level in reads
+    ]
+    return command_explains(report, last, *previous)
+
+
+@pytest.mark.parametrize("start, target, reads", [
+    pytest.param(40, 0, [(10, 80), (20, 60)], id="down_after_a_read_above_the_start"),
+    pytest.param(40, 0, [(10, 10), (12, 20)], id="down_after_a_read_past_the_line"),
+    pytest.param(20, 60, [(10, 10), (20, 15)], id="up_after_a_read_below_the_start"),
+    pytest.param(20, 60, [(5, 55), (6, 40)], id="up_after_a_read_past_the_line"),
+    pytest.param(40, 20, [(30, 10), (31, 25)], id="down_after_a_read_past_the_target"),
+])
+def test_a_read_that_was_not_on_the_way_explains_no_later_one(start, target, reads):
+    assert not _explains(start, target, *reads)
+
+
+@pytest.mark.parametrize("start, target, previous, back, onward", [
+    pytest.param(40, 0, (20, 26), (25, 32), (25, 22), id="down"),
+    pytest.param(20, 60, (20, 34), (25, 28), (25, 38), id="up"),
+])
+def test_a_read_on_the_way_is_what_a_later_one_must_not_turn_back_from(start, target, previous, back, onward):
+    assert not _explains(start, target, previous, back)
+    assert _explains(start, target, previous, onward)
+    assert _explains(start, target, back)  # without the earlier read it is on the way
