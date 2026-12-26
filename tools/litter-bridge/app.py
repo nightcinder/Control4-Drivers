@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -273,6 +274,23 @@ class Handler(BaseHTTPRequestHandler):
     def log_error(self, fmt, *args):  # timeouts and malformed requests; never the body
         log.warning("http: %s", fmt % args)
 
+    def handle(self):
+        # Whole-request deadline: a client that trickles bytes is cut off too, not only a silent one.
+        deadline = threading.Timer(REQUEST_TIMEOUT, self._expire)
+        deadline.daemon = True
+        deadline.start()
+        try:
+            super().handle()
+        finally:
+            deadline.cancel()
+
+    def _expire(self):
+        log.warning("http: request timed out (deadline reached); closing connection")
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
     def _send(self, code, body):
         data = json.dumps(body).encode()
         self.send_response(code)
@@ -293,8 +311,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/reset-visits":
             self._send(404, {"error": "not found"})
             return
-        raw = self.headers.get("Content-Length", "0") or "0"
-        if not re.fullmatch(r"[0-9]+", raw):  # refuses -1, +5, 1_0, abc
+        values = self.headers.get_all("Content-Length") or ["0"]
+        raw = values[0] or "0"
+        if len(values) > 1 or not re.fullmatch(r"[0-9]+", raw):  # RFC 9110 8.6: 1*DIGIT, one value
             self._send(400, {"error": "bad Content-Length"})
             return
         if len(raw) > 18 or int(raw) > MAX_BODY:  # 18 digits: int() stays far from its digit limit
@@ -302,7 +321,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         length = int(raw)
         if length:
-            self.rfile.read(length)
+            body = self.rfile.read(length)
+            if len(body) != length:  # the client closed or the deadline hit: do not reset
+                self.log_error("request body ended early (%d of %d bytes)", len(body), length)
+                self.close_connection = True
+                return
         self._send(*reset_visits())
 
 

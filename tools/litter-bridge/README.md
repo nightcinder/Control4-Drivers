@@ -25,3 +25,4 @@ robot about every 30 s, counts cat visits, and serves JSON on port 8793.
 - A rejected login is retried every 300 s, so a bad password does not cause a
   tight retry loop.
 - Each poll makes two cloud calls (refresh and activity history).
+- `POST /reset-visits` takes a plain `Content-Length` (digits, one header). A body over 1024 bytes gets 413, a bad length 400. A request that takes more than 10 s, silent or trickling, is closed and logged as `timed out`.

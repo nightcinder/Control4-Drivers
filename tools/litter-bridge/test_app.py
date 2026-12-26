@@ -3,9 +3,11 @@ import os
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
+from unittest import mock
 
 from pylitterbot.enums import LitterBoxStatus
 
@@ -177,6 +179,58 @@ class HttpRequestTests(unittest.TestCase):
         self.assertEqual(how, "closed")
         self.assertTrue(data.startswith(b"HTTP/1.0 200"), data[:40])
         self.assertEqual(app.STATE["visits_since_reset"], 0)
+
+    def _trickle(self, sock, data, interval):
+        """Send one byte every `interval` s until the server drops the connection."""
+        for i in range(len(data)):
+            try:
+                sock.sendall(data[i:i + 1])
+            except OSError:
+                return
+            time.sleep(interval)
+
+    def _recv_close(self, sock):
+        try:
+            return sock.recv(64)
+        except ConnectionResetError:
+            return b""
+
+    def test_trickling_headers_cut_off_by_request_deadline(self):
+        # A client that never goes quiet for 10 s still gets cut off at the request deadline.
+        with mock.patch.object(app, "REQUEST_TIMEOUT", 1):
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            self.addCleanup(sock.close)
+            start = time.monotonic()
+            self._trickle(sock, b"GET /health HTTP/1.0\r\nX-Pad: " + b"a" * 200, 0.1)
+            self.assertLess(time.monotonic() - start, 5)
+            self.assertEqual(self._recv_close(sock), b"")
+
+    def test_trickling_body_cut_off_and_reset_not_applied(self):
+        with mock.patch.object(app, "REQUEST_TIMEOUT", 1):
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            self.addCleanup(sock.close)
+            sock.sendall(b"POST /reset-visits HTTP/1.0\r\nContent-Length: 1000\r\n\r\n")
+            start = time.monotonic()
+            self._trickle(sock, b"x" * 1000, 0.1)
+            self.assertLess(time.monotonic() - start, 5)
+            self.assertEqual(self._recv_close(sock), b"")
+        self.assertEqual(app.STATE["visits_since_reset"], 3)
+
+    def test_truncated_body_does_not_reset(self):
+        # Client promises 10 body bytes, sends 3, then closes: the reset must not run.
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        self.addCleanup(sock.close)
+        sock.sendall(b"POST /reset-visits HTTP/1.0\r\nContent-Length: 10\r\n\r\nabc")
+        sock.shutdown(socket.SHUT_WR)
+        self.assertEqual(self._recv_close(sock), b"")
+        self.assertEqual(app.STATE["visits_since_reset"], 3)
+
+    def test_repeated_content_length_refused(self):
+        data, how = self._send_and_read(
+            b"POST /reset-visits HTTP/1.0\r\nContent-Length: 0\r\nContent-Length: -1\r\n\r\n")
+        self.assertEqual(how, "closed")
+        self.assertTrue(data.startswith(b"HTTP/1.0 400"), data[:40])
+        self.assertEqual(app.STATE["visits_since_reset"], 3)
 
     def test_handler_has_request_timeout(self):
         self.assertIsInstance(app.REQUEST_TIMEOUT, (int, float))
