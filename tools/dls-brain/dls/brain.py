@@ -1659,8 +1659,9 @@ class Brain:
         self, room: RoomConfig, now: datetime, local_now: datetime,
         commands: list[Command], eff_home: bool,
     ) -> None:
-        """Wake in an occupied room only (spec 7.3, OR21). The ramp runs while the room is `people`; a release
-        during the session ends the wake light with the 5 min early-end fade; a vacant room gets nothing."""
+        """Wake in an occupied room only (spec 7.3, OR21). The ramp runs while the room is `people`; a release that
+        leaves the room vacant ends the wake light with the normal 60 s vacancy fade, and a vacant room gets nothing.
+        The 5 min early-end fade is for house Away, a removed or moved alarm and a release into an off delay."""
         assert room.wake is not None
         rs = self.state.rooms[room.id]
         today = local_now.date().isoformat()
