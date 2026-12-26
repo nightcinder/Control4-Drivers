@@ -289,7 +289,8 @@ class _ReadLog:
         line = self._raw.readline(size)
         self.count += 1
         self.last = line
-        if line not in (b"\r\n", b"\n", b"") and not HEADER_LINE.match(line):
+        bare_cr = b"\r" in line.removesuffix(b"\n").removesuffix(b"\r")  # the parser splits a line there
+        if bare_cr or line not in (b"\r\n", b"\n", b"") and not HEADER_LINE.match(line):
             self.bad = True
         return line
 
@@ -371,8 +372,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/reset-visits":
             self._send(404, {"error": "not found"})
             return
+        if "Transfer-Encoding" in self.headers:  # a chunked body is never read, so refuse it
+            self._send(400, {"error": "Transfer-Encoding not supported"})
+            return
         values = self.headers.get_all("Content-Length") or ["0"]
-        raw = (values[0] or "0").strip(" \t")  # trailing whitespace is OWS, not part of the value
+        raw = values[0].strip(" \t")  # trailing whitespace is OWS, not part of the value
         if len(values) > 1 or not re.fullmatch(r"[0-9]+", raw):  # RFC 9110 8.6: 1*DIGIT, one value
             self._send(400, {"error": "bad Content-Length"})
             return
