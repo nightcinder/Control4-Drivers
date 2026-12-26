@@ -3731,6 +3731,8 @@ def _explains(start: int, target: int, *reads: tuple[int, int]) -> bool:
     pytest.param(20, 60, [(10, 10), (20, 15)], id="up_after_a_read_below_the_start"),
     pytest.param(20, 60, [(5, 55), (6, 40)], id="up_after_a_read_past_the_line"),
     pytest.param(40, 20, [(30, 10), (31, 25)], id="down_after_a_read_past_the_target"),
+    pytest.param(40, 0, [(2, 41), (3, 42)], id="down_after_a_read_one_above_the_start"),
+    pytest.param(20, 60, [(2, 19), (3, 18)], id="up_after_a_read_one_below_the_start"),
 ])
 def test_a_read_that_was_not_on_the_way_explains_no_later_one(start, target, reads):
     assert not _explains(start, target, *reads)

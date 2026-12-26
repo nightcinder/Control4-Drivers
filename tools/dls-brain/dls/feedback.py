@@ -66,7 +66,7 @@ def command_explains(
     low, high = sorted((last.start_level, last.target))
     if (
         previous is not None and previous.level is not None and previous.reported_at >= last.sent_time
-        and not matches_target(previous, last.target) and low - LUTRON_TOL <= previous.level <= high + LUTRON_TOL
+        and not matches_target(previous, last.target) and low <= previous.level <= high
     ):
         behind = previous.level
     span = (last.fade_end - last.sent_time).total_seconds()
