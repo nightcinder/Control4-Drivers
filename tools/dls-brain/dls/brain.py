@@ -1017,7 +1017,7 @@ class Brain:
         """Start each sensor room from the real light levels and sensor presence once its snapshot and sensors
         have reported (spec 4.3). Nothing saved says a room is lit: an unread light is not lit, and a room whose
         start depends on one waits (9.3)."""
-        if not self._has_snapshot:
+        if not self._has_snapshot or self._reconcile_next_snapshot:
             return
         levels = self._current_levels()
         for rid in self.sensor_rooms:
@@ -1397,10 +1397,13 @@ class Brain:
         )
 
         self._reconcile_room(room, now, commands)
-        if room.id in self._unlit_at_start and room.id not in self.volatile.rooms_awaiting_sensor_reread:
-            if all(lt.id not in self.volatile.pending_reconcile for lt in room.lights):
-                self._unlit_at_start.discard(room.id)
-                self._fade_off_unlit(room, now, commands)
+        if (
+            room.id in self._unlit_at_start and room.id not in self.volatile.rooms_awaiting_sensor_reread
+            and not self._reconcile_next_snapshot  # a link drop empties the reconcile, and nothing can be sent
+            and all(lt.id not in self.volatile.pending_reconcile for lt in room.lights)
+        ):
+            self._unlit_at_start.discard(room.id)
+            self._fade_off_unlit(room, now, commands)
 
         fac, _, _ = self.daylight.factor(room.id, now)
         commanded_lights: set[int] = set()

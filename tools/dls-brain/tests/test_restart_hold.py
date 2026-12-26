@@ -3234,6 +3234,33 @@ def test_switch_off_in_link_drop_inside_30s_wait_stays_off(house_config, held):
     assert house.levels[BED] == 0 and house.brain.state.overrides[BED].is_off
 
 
+@pytest.mark.parametrize("held", ["hand_on", "unheld"])
+def test_switch_off_in_link_drop_outlasting_30s_wait_stays_off(house_config, held):
+    house = _evening_in_bed(house_config)
+    if held == "hand_on":
+        house.hand(BED, 50)
+    house.levels[BED] = 0
+    _restart_waiting_for_sensor(house)
+    house.wait(seconds=5)
+    house.step(LinkDownEvent())
+    until = house.now + timedelta(seconds=40)
+    while house.now < until:
+        house.now = min(until, house.now + timedelta(seconds=10))
+        house.brain.step(house.now, [])
+    assert "upstairs" not in house.brain._started_rooms
+    if held == "hand_on":
+        assert house.brain.state.overrides[BED].level == 50
+    else:
+        assert BED in house.brain.state.last_level_cmds
+    house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    house.snapped = house.now
+    assert "upstairs" in house.brain._started_rooms
+    assert house.brain.state.overrides[BED].is_off
+    house.step(SensorEvent(EPP, occupancy=True, pir=False))
+    _pir_rise(house)
+    assert house.levels[BED] == 0 and house.brain.state.overrides[BED].is_off
+
+
 @pytest.mark.parametrize("occupancy", [True, None], ids=["present", "no_sensor"])
 def test_wake_dim_then_off_while_down_stays_off(house_config, occupancy):
     house = House(house_config, _at(2, 22))

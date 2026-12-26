@@ -2660,6 +2660,82 @@ def test_not_readable_replaces_not_responding_until_the_light_reports(house_conf
     assert not _unreadable(house)
 
 
+def _wait_link_down(house: House, *, seconds: int) -> None:
+    """Advance the clock with the link down and no snapshots."""
+    until = house.now + timedelta(seconds=seconds)
+    while house.now < until:
+        house.now = min(until, house.now + TICK)
+        house.brain.step(house.now, [])
+
+
+@pytest.mark.parametrize("held", ["hand_on", "unheld"])
+def test_link_drop_outlasting_the_unread_wait_keeps_the_restart_switch_off(house_config, held):
+    house = _living_evening(house_config)
+    if held == "hand_on":
+        house.hand(LEFT_LAMP, 50)
+    house.levels.update(dict.fromkeys(LIVING, 0))
+    _restart_with_unread(house, (TV,), present="bar_epp")
+    assert "living_room" in house.brain.volatile.rooms_awaiting_lights
+    house.wait(seconds=30)
+    house.step(LinkDownEvent())
+    _wait_link_down(house, seconds=120)
+    assert "living_room" not in house.brain._started_rooms
+    assert "living_room" in house.brain.volatile.rooms_awaiting_lights
+    assert not _unreadable(house)
+    if held == "hand_on":
+        assert _hold(house, LEFT_LAMP) == ("hand", 50)
+    else:
+        assert LEFT_LAMP in house.brain.state.last_level_cmds
+    house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    house.snapped = house.now
+    assert "living_room" in house.brain._started_rooms
+    assert not house.brain.volatile.rooms_awaiting_lights
+    assert house.brain.state.overrides[LEFT_LAMP].is_off
+    house.step(SensorEvent("bar_epp", pir=True))
+    house.wait(seconds=40)
+    assert house.levels[LEFT_LAMP] == 0 and house.brain.state.overrides[LEFT_LAMP].is_off
+
+
+def test_link_drop_ending_before_room_start_still_expires_unread_limit_and_names_light(house_config):
+    house = _living_evening(house_config)
+    house.hand(LEFT_LAMP, 50)
+    house.levels.update(dict.fromkeys(LIVING, 0))
+    _restart_with_unread(house, (TV,), present="bar_epp")
+    assert "living_room" in house.brain.volatile.rooms_awaiting_lights
+    house.wait(seconds=30)
+    house.step(LinkDownEvent())
+    _wait_link_down(house, seconds=30)
+    assert "living_room" in house.brain.volatile.rooms_awaiting_lights and not _unreadable(house)
+    house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    house.snapped = house.now
+    assert "living_room" in house.brain.volatile.rooms_awaiting_lights and not _unreadable(house)
+    house.wait(seconds=60)
+    assert not house.brain.volatile.rooms_awaiting_lights
+    assert house.brain.state.overrides[LEFT_LAMP].is_off
+    assert not _unreadable(house)
+    house.wait(seconds=60)
+    assert _unreadable(house) == [f"{house_config.light_name(TV)} not readable"]
+    house.step(SensorEvent("bar_epp", pir=True))
+    house.wait(seconds=40)
+    assert house.levels[LEFT_LAMP] == 0 and house.brain.state.overrides[LEFT_LAMP].is_off
+
+
+@pytest.mark.parametrize("drop", [False, True], ids=["link_up", "link_drop"])
+def test_link_drop_keeps_the_fade_owed_to_an_empty_room_found_lit_at_restart(house_config, drop):
+    house = _living_evening(house_config)
+    _restart_with_unread(house, (TV,), present=None)
+    house.wait(seconds=40)
+    assert "living_room" in house.brain._started_rooms and house.levels[LEFT_LAMP] > 0
+    if drop:
+        house.step(LinkDownEvent())
+        _wait_link_down(house, seconds=60)
+        house.step(AutomationEvent(True), SnapEvent(house._reports()))
+        house.snapped = house.now
+    _read(house, TV)
+    house.wait(minutes=1)
+    assert all(house.levels[lid] == 0 for lid in LIVING)
+
+
 def _unread_raise(config, how: str) -> tuple[House, datetime]:
     """A raised lamp that reads `-` after a gap; also returns when its raise is given up."""
     house, ended = _raised(config)

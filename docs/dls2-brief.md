@@ -1330,6 +1330,12 @@ level or off.
 - A light that only returns from offline, with no restart or reconnect, keeps
   its on override (night spec 7.5).
 
+**No room start while the link is down.** After a link drop, or `A on`, a sensor
+room is not started until the reconcile `SNAP` has been read, so its saved holds
+and commands stay for that read to judge. The sensor wait and the unread wait
+run on, and one that ran out in the gap ends at that `SNAP`. The vacancy fade of
+a room found lit and empty at its start waits for the same `SNAP`.
+
 **A light that stays unreadable.** A light of an enabled room that has been
 unread for 2 minutes in a row, with the link up and a snapshot received, is
 named in the sender's alerts as `<light name> not readable`. It replaces that
