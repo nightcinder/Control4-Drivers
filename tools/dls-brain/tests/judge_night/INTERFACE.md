@@ -57,7 +57,7 @@ Use `dls2rt.adapter.SensorAdapter(config, sensor_hosts, emit, alert=callback, mo
 
 ### J21 restart recovery
 
-The judge creates state through sensor input, scene or hand feedback, and the ordinary `Brain.save()` path. It advances the injected clock across downtime without a brain tick, then supplies a physical SNAP and the current sensor baselines. The unreadable-file case writes malformed JSON before loading. The assertions cover the original Dinner deadline, expiry while down, dark and present SNAPs with prior hand holds, and the 30 s sensor ceiling with and without saved fallback.
+The judge creates state through sensor input, scene or hand feedback, and the ordinary `Brain.save()` path. It advances the injected clock across downtime without a brain tick, then supplies a physical SNAP and the current sensor baselines. The unreadable-file case writes malformed JSON before loading. The assertions cover the original Dinner deadline, expiry while down, dark SNAPs with and without presence and a lit SNAP with presence, each with a prior hand hold, and the 30 s sensor ceiling with and without saved fallback.
 
 The shadow lifecycle case starts `Runtime.run()` with an injected clock, fake link, weather stub and `MemorySink`. A scripted link worker failure forces the real runtime to rebuild its brain. The cold boot starts the brain in a separate Python process with the same state path. The tests inspect emitted `would` commands and check that shadow creates no state file. The reconnect case sends `LinkDownEvent`, `AutomationEvent(True)` and a reconcile SNAP with physical zero after a virtual 60% walk-in. At the next curve change, the normal drift step is 62% with or without the reconnect.
 
