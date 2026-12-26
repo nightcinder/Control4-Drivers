@@ -2592,6 +2592,15 @@ def test_a_room_waits_two_minutes_for_an_unread_light_then_starts_and_names_it(h
     assert not _unreadable(house) and house.levels[TV] > 0
 
 
+def test_a_not_readable_light_stays_named_across_a_link_drop(house_config):
+    house = _waiting_living(house_config)
+    house.wait(seconds=120)
+    name = house_config.light_name(TV)
+    assert _unreadable(house) == [f"{name} not readable"]
+    house.step(LinkDownEvent())
+    assert _unreadable(house) == [f"{name} not readable"]
+
+
 def test_a_tap_in_the_wait_keeps_its_hold_past_the_limit(house_config):
     house = _waiting_living(house_config)
     house.hand(LEFT_LAMP, 60)
