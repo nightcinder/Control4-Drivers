@@ -1487,16 +1487,18 @@ def _as_bool_online(vars_map: dict[str, Any], online_var: str | None) -> bool:
 
 
 def _as_int_value(val: Any) -> int | None:
-    if isinstance(val, bool) or val is None:
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
         return None
-    if isinstance(val, (int, float)):
-        return int(round(val))
-    if isinstance(val, str):
-        try:
-            return int(round(float(val.strip())))
-        except ValueError:
-            return None
-    return None
+    try:
+        num = float(val.strip() if isinstance(val, str) else val)
+    except ValueError:
+        return None
+    if not (num == num and num not in (float("inf"), float("-inf"))):
+        return None
+    try:
+        return int(round(num))
+    except (ValueError, OverflowError):
+        return None
 
 
 def _as_var_string(val: Any) -> str:
@@ -1517,7 +1519,7 @@ async def _fetch_dls2_holds(cfg: dict) -> dict[str, dict]:
     try:
         timeout = aiohttp.ClientTimeout(total=DLS2_TIMEOUT_S)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(f"{base}/holds", headers=headers) as resp:
+            async with session.get(f"{base}/holds", headers=headers, allow_redirects=False) as resp:
                 if resp.status != 200:
                     return {}
                 body = await resp.json()
@@ -1728,8 +1730,10 @@ def _render_tile(tile: dict, vars_by_item: dict[int, dict[str, Any] | None]) -> 
 
 
 async def build_house_snapshot(bridge: "Bridge", house_cfg: dict, cfg: dict) -> dict:
-    item_ids = sorted(house_cfg["tracked_item_ids"])
+    page_items = {iid for (iid, _vname) in house_cfg["page_vars_index"]}
+    item_ids = sorted(house_cfg["tracked_item_ids"] | page_items)
     sem = asyncio.Semaphore(HOUSE_READ_CONCURRENCY)
+    house_clock0 = bridge._house_ws_clock
 
     async def _read_one(iid: int) -> tuple[int, dict[str, Any] | None]:
         async with sem:
@@ -1748,6 +1752,11 @@ async def build_house_snapshot(bridge: "Bridge", house_cfg: dict, cfg: dict) -> 
             vars_by_item[iid] = None
         else:
             vars_by_item[res[0]] = res[1]
+            if res[0] in page_items:
+                for vname, val in res[1].items():
+                    if (res[0], vname) in house_cfg["page_vars_index"]:
+                        if bridge._house_ws_seen_at.get((res[0], vname), 0) <= house_clock0:
+                            bridge._note_house_var(res[0], vname, val, emit_on_first=False)
 
     holds = await _fetch_dls2_holds(cfg)
     rooms_out = []
@@ -2177,7 +2186,7 @@ async def _release_dls2_hold(request: web.Request, room: dict) -> web.Response:
     try:
         timeout = aiohttp.ClientTimeout(total=DLS2_TIMEOUT_S * 2)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(url, headers=headers) as resp:
+            async with session.post(url, headers=headers, allow_redirects=False) as resp:
                 ok = 200 <= resp.status < 300
                 if not ok:
                     await _log_write(request, None, False, f"dls2 HTTP {resp.status}", "automatic", {"room": room["id"]})

@@ -1793,6 +1793,10 @@ async def test_house_ws_snapshot_page_var_and_unreachable():
         first = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
         assert first["type"] == "snapshot" and len(first["rooms"]) == 2
         cb99 = FakeWebsocket.last.callbacks[99]
+        HouseDirector.vars[99] = [
+            {"varName": "UI_STATE", "value": '{"state":"charging","seq":5}'},
+            {"varName": "UI_ART", "value": '{"data":"xyz"}'},
+        ]
         await cb99(99, {"iddevice": 99, "data": [{"varName": "UI_ART", "value": '{"data":"xyz"}'}]})
         pv = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
         assert pv == {"type": "page_var", "pageId": "vac-page", "var": "UI_ART", "value": '{"data":"xyz"}'}
@@ -2140,5 +2144,90 @@ async def test_house_page_get_does_not_overwrite_newer_ws_event():
         assert bridge._house_var_values[(99, "UI_STATE")] == '{"state":"new"}'
     finally:
         bridge.get_variables = orig_get_vars
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_inf_nan_values_render_unavailable():
+    client, _ = await make_house_client()
+    try:
+        for bad in ("inf", "-inf", "nan", 1e999):
+            HouseDirector.vars[10] = [{"varName": "LIGHT_LEVEL", "value": bad}]
+            r = await client.get("/house", headers=HELIX_AUTH)
+            assert r.status == 200
+            body = await r.json()
+            lamp = next(t for rm in body["rooms"] for t in rm["tiles"] if t["id"] == "studio-lamp")
+            assert lamp["answers"] is False and lamp["percent"] == 0
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_dls2_release_does_not_follow_redirects():
+    dls_app = _web.Application()
+
+    async def redir(req):
+        return _web.Response(status=302, headers={"Location": "/login"})
+
+    async def login(req):
+        return _web.Response(status=200, text="<html>login</html>")
+
+    dls_app.router.add_post("/holds/{room}/release", redir)
+    dls_app.router.add_get("/login", login)
+    dls_server = TestServer(dls_app)
+    await dls_server.start_server()
+    client, _ = await make_house_client(dls2_url=f"http://{dls_server.host}:{dls_server.port}")
+    try:
+        res = await client.post("/house/tiles/studio", json={"type": "automatic"}, headers=HELIX_AUTH)
+        assert res.status == 502
+    finally:
+        await client.close()
+        await dls_server.close()
+
+
+@pytest.mark.asyncio
+async def test_house_ws_resync_refreshes_page_vars_and_handles_ws_reconnect_and_note_var():
+    client, bridge = await make_house_client(dls2_url="")
+    client.app[c4.CFG]["house_ws_check_s"] = 0.05
+    client.app[c4.CFG]["house_ws_holds_refresh_s"] = 0.1
+    ws_flag = [True]
+    bridge.websocket_up = lambda: ws_flag[0]
+    try:
+        HouseDirector.vars[99] = [{"varName": "UI_STATE", "value": '{"state":"docked"}'}]
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        init = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert init["type"] == "snapshot"
+
+        # Timer resync must pick up UI_STATE changes even with C4_POLL_S=0.
+        HouseDirector.vars[99] = [{"varName": "UI_STATE", "value": '{"state":"cleaning"}'}]
+        seen = set()
+        for _ in range(4):
+            msg = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+            if msg["type"] == "page_var" and msg["var"] == "UI_STATE" and '"cleaning"' in msg["value"]:
+                seen.add("page_var")
+            if msg["type"] == "snapshot":
+                vac = next(t for rm in msg["rooms"] for t in rm["tiles"] if t["id"] == "vac-page")
+                if vac["note"] == "cleaning":
+                    seen.add("snapshot")
+            if seen == {"page_var", "snapshot"}:
+                break
+        assert seen == {"page_var", "snapshot"}
+
+        # Websocket reconnect (False -> True) triggers a snapshot resync.
+        ws_flag[0] = False
+        await asyncio.sleep(0.08)
+        HouseDirector.vars[10][0]["value"] = 27
+        ws_flag[0] = True
+        got_27 = False
+        for _ in range(6):
+            msg = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+            if msg["type"] == "snapshot":
+                lamp = next(t for rm in msg["rooms"] for t in rm["tiles"] if t["id"] == "studio-lamp")
+                if lamp["percent"] == 27:
+                    got_27 = True
+                    break
+        assert got_27
+        await ws.close()
+    finally:
         await client.close()
 
