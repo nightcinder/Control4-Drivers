@@ -898,7 +898,7 @@ class Bridge:
             data = await self._call(lambda d: d.get_item_variables(item_id), mark_down=mark_down)
         return [{"name": v.get("varName", v.get("name")), "value": _undef(v.get("value"))} for v in data]
 
-    async def send_command(self, item_id: int, command: str, params: dict, mark_down: bool = False) -> Any:
+    async def send_command(self, item_id: int, command: str, params: dict, mark_down: bool = True) -> Any:
         uri = f"/api/v1/items/{item_id}/commands"
         text = await self._call(lambda d: d.send_post_request(uri, command, params), mark_down=mark_down)
         try:
@@ -1795,10 +1795,11 @@ async def build_house_snapshot(bridge: "Bridge", house_cfg: dict, cfg: dict) -> 
     for iid, res in zip(item_ids, results):
         if isinstance(res, asyncio.CancelledError):
             raise res
-        if isinstance(res, DirectorDown):
+        if isinstance(res, DirectorDown) or (isinstance(res, BaseException) and _is_auth_error(res)):
+            down_exc = res if isinstance(res, DirectorDown) else DirectorDown("auth rejected")
             if first_down is None:
-                first_down = res
-            log.debug("house variable read down for item %s: %s", iid, res)
+                first_down = down_exc
+            log.debug("house variable read down for item %s: %s", iid, down_exc)
             vars_by_item[iid] = None
         elif isinstance(res, BaseException):
             log.debug("house variable read failed for item %s: %s", iid, type(res).__name__)
@@ -1930,7 +1931,7 @@ async def variables(request: web.Request) -> web.Response:
     names = [n for n in request.query.get("names", "").split(",") if n]
     if any(not NAME_RE.match(n) for n in names):
         return web.json_response({"error": "bad variable name"}, status=400)
-    result = await request.app[BRIDGE].get_variables(_item_id(request), names, mark_down=False)
+    result = await request.app[BRIDGE].get_variables(_item_id(request), names)
     return web.json_response(result)
 
 
@@ -1990,11 +1991,16 @@ async def _log_write(
 
 
 async def _send_logged(
-    request: web.Request, item_id: int, cmd: str, params: dict, ok_label: str
+    request: web.Request,
+    item_id: int,
+    cmd: str,
+    params: dict,
+    ok_label: str,
+    mark_down: bool = True,
 ) -> Any:
     """Send a Director command and always emit one audit line, even on failure or timeout."""
     try:
-        result = await request.app[BRIDGE].send_command(item_id, cmd, params)
+        result = await request.app[BRIDGE].send_command(item_id, cmd, params, mark_down=mark_down)
     except Exception as exc:
         await _log_write(request, item_id, False, f"send failed: {type(exc).__name__}", cmd, params)
         raise
@@ -2297,7 +2303,7 @@ async def house_tile_set(request: web.Request) -> web.Response:
         else:
             cmd = tile["command"]
             params = {**tile["extraParams"], tile["levelParam"]: pct}
-        await _send_logged(request, tile["itemId"], cmd, params, "house level sent")
+        await _send_logged(request, tile["itemId"], cmd, params, "house level sent", mark_down=False)
         return web.json_response({"ok": True})
 
     if ttype == "stepper" and vtype == "number":
@@ -2320,7 +2326,7 @@ async def house_tile_set(request: web.Request) -> web.Response:
             if mode_val == tile["coolModeValue"].strip().lower():
                 cmd = tile["coolCommand"]
         params = {tile["valueParam"]: num}
-        await _send_logged(request, tile["itemId"], cmd, params, "house stepper sent")
+        await _send_logged(request, tile["itemId"], cmd, params, "house stepper sent", mark_down=False)
         return web.json_response({"ok": True})
 
     if ttype == "door" and vtype == "shut":
@@ -2330,7 +2336,7 @@ async def house_tile_set(request: web.Request) -> web.Response:
             return web.json_response({"error": "shut must be a bool"}, status=400)
         cmd = tile["closeCommand"] if shut else tile["openCommand"]
         params = tile["closeParams"] if shut else tile["openParams"]
-        await _send_logged(request, tile["itemId"], cmd, params, "house door sent")
+        await _send_logged(request, tile["itemId"], cmd, params, "house door sent", mark_down=False)
         return web.json_response({"ok": True})
 
     if ttype == "scene" and vtype == "choice":
@@ -2339,7 +2345,7 @@ async def house_tile_set(request: web.Request) -> web.Response:
             await _log_write(request, tile["itemId"], False, "unknown scene option", tile_id, body)
             return web.json_response({"error": "unknown scene option"}, status=400)
         params = {tile["roomParam"]: tile["roomValue"], tile["sceneParam"]: opt_id}
-        await _send_logged(request, tile["itemId"], tile["command"], params, "house scene sent")
+        await _send_logged(request, tile["itemId"], tile["command"], params, "house scene sent", mark_down=False)
         return web.json_response({"ok": True})
 
     await _log_write(request, tile.get("itemId"), False, f"type mismatch {ttype}/{vtype}", tile_id)
@@ -2400,7 +2406,7 @@ async def house_page_command(request: web.Request) -> web.Response:
     if not any(rx.fullmatch(cmd) for rx in page["allowedRe"]):
         await _log_write(request, page["itemId"], False, f"page command not allowed: {cmd[:40]}", cmd)
         return web.json_response({"error": f"command not allowed: {cmd[:40]}"}, status=403)
-    await _send_logged(request, page["itemId"], cmd, {}, "house page command sent")
+    await _send_logged(request, page["itemId"], cmd, {}, "house page command sent", mark_down=False)
     return web.json_response({"ok": True})
 
 

@@ -1743,7 +1743,7 @@ async def test_house_failed_write_emits_audit_log(caplog):
     caplog.set_level(logging.INFO, logger="c4-bridge")
     client, bridge = await make_house_client(write=True)
     try:
-        async def boom(item_id, command, params):
+        async def boom(item_id, command, params, mark_down=True):
             raise c4.DirectorDown("timeout")
 
         bridge.send_command = boom
@@ -2475,4 +2475,102 @@ async def test_house_dls2_get_holds_refuses_redirects_and_allowlists_fail_closed
     assert c4._render_tile(tile_page, {3: {"UI_STATE": {"state": "docked"}}})["note"] == "docked"
     assert c4._render_tile(tile_page, {3: {"UI_STATE": 123}})["note"] is None
     assert c4._render_tile(tile_page, {3: {"UI_STATE": {"state": "  "}}})["note"] is None
+
+
+@pytest.mark.asyncio
+async def test_items_routes_mark_director_down_on_outage_even_without_poller():
+    client, bridge = await make_house_client(write=True)
+    client.app[c4.CFG]["poll_s"] = 0
+    bridge._poll_s = 0
+    orig_get_item = bridge.director.get_item_variables
+    orig_get_req = bridge.director.send_get_request
+    orig_post_req = bridge.director.send_post_request
+
+    async def timeout_all(*_args, **_kwargs):
+        raise asyncio.TimeoutError()
+
+    bridge.director.get_item_variables = timeout_all
+    bridge.director.send_get_request = timeout_all
+    bridge.director.send_post_request = timeout_all
+    try:
+        admin_auth = AUTH
+        assert (await client.get("/healthz")).status == 200
+
+        r_var = await client.get("/items/10/variables", headers=admin_auth)
+        assert r_var.status == 503
+        assert bridge.director_ok is False
+        assert (await client.get("/healthz")).status == 503
+
+        bridge.director_ok = True
+        r_cmd = await client.post("/items/10/command", json={"command": "ON"}, headers=admin_auth)
+        assert r_cmd.status == 503
+        assert bridge.director_ok is False
+        assert (await client.get("/healthz")).status == 503
+    finally:
+        bridge.director.get_item_variables = orig_get_item
+        bridge.director.send_get_request = orig_get_req
+        bridge.director.send_post_request = orig_post_req
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_poll_once_single_item_vs_all_items_timeout():
+    client, bridge = await make_house_client()
+    orig_info = bridge.director.get_all_item_info
+    orig_get = bridge.director.get_item_variables
+
+    async def two_drivers():
+        return [
+            {"id": 10, "name": "D1", "type": 6, "filename": "d1.c4z"},
+            {"id": 11, "name": "D2", "type": 6, "filename": "d2.c4z"},
+        ]
+
+    async def fail_one(item_id):
+        if item_id == 10:
+            raise asyncio.TimeoutError()
+        return await orig_get(item_id)
+
+    async def fail_all(_item_id):
+        raise asyncio.TimeoutError()
+
+    bridge.director.get_all_item_info = two_drivers
+    bridge._items_cache = None
+    try:
+        bridge.director_ok = True
+        bridge.director.get_item_variables = fail_one
+        await bridge.poll_once()
+        assert bridge.director_ok is True
+
+        bridge.director.get_item_variables = fail_all
+        with pytest.raises(c4.DirectorDown):
+            await bridge.poll_once()
+        assert bridge.director_ok is False
+    finally:
+        bridge.director.get_all_item_info = orig_info
+        bridge.director.get_item_variables = orig_get
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_persistent_auth_rejection_returns_503():
+    from pyControl4.error_handling import Unauthorized
+
+    client, bridge = await make_house_client()
+    orig_get = bridge.director.get_item_variables
+
+    async def always_unauth(_item_id):
+        raise Unauthorized("bad token")
+
+    async def fake_refresh(_seen_gen):
+        return None
+
+    bridge._refresh_token = fake_refresh
+    bridge.director.get_item_variables = always_unauth
+    try:
+        r = await client.get("/house", headers=HELIX_AUTH)
+        assert r.status == 503
+        assert bridge.director_ok is False
+    finally:
+        bridge.director.get_item_variables = orig_get
+        await client.close()
 
