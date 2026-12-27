@@ -1271,3 +1271,1306 @@ async def test_cancelled_fast_read_clears_pending_and_stop_leaves_no_fast_task()
     assert bridge._fast_tasks == set()
     await cb(483, msg)  # after stop(): no read is scheduled
     assert bridge._fast_tasks == set()
+
+
+# ---- 0.2.0 generic /house API, helix token, driver page relay -------------------------
+
+HELIX_TOKEN = "test-helix-token"
+HELIX_AUTH = {"Authorization": f"Bearer {HELIX_TOKEN}"}
+
+SAMPLE_HOUSE_CONFIG = {
+    "rooms": [
+        {
+            "id": "whole-house",
+            "name": "Whole house",
+            "wholeHouse": True,
+            "tiles": [
+                {
+                    "id": "side-door",
+                    "name": "Side door",
+                    "type": "door",
+                    "itemId": 20,
+                    "doorKind": "door",
+                    "shutVar": "STATE",
+                    "shutValues": ["Closed"],
+                    "openCommand": "OPEN",
+                    "closeCommand": "CLOSE",
+                },
+                {
+                    "id": "front-lock",
+                    "name": "Front lock",
+                    "type": "door",
+                    "itemId": 21,
+                    "stateItemId": 22,
+                    "doorKind": "lock",
+                    "shutVar": "LockStatus",
+                    "shutValues": ["locked"],
+                    "openCommand": "Unlock",
+                    "closeCommand": "Lock",
+                    "warnVar": "BatteryStatus",
+                    "warnValues": ["warning", "critical"],
+                    "noteVar": "BatteryLevel",
+                    "noteTemplate": "Low battery {value}%",
+                    "noteOnlyWhenWarn": True,
+                    "onlineVar": "Online",
+                },
+                {
+                    "id": "vac-page",
+                    "name": "Vacuum",
+                    "type": "page",
+                    "itemId": 99,
+                    "webPath": "/driver/vacuum/vacuum2.html",
+                    "allowedCommands": [r"^UI_(START|STOP|PAUSE|DOCK|REFRESH)$"],
+                    "variables": ["UI_STATE", "UI_ART"],
+                    "noteVar": "UI_STATE",
+                    "noteJsonKey": "state",
+                    "noteMap": {"charging": "Docked"},
+                },
+                {
+                    "id": "cameras",
+                    "name": "Cameras",
+                    "type": "page",
+                    "cameras": ["Cam A", "Cam B"],
+                },
+                {
+                    "id": "house-status",
+                    "name": "Sensor",
+                    "type": "status",
+                    "itemId": 23,
+                    "valueVar": "TEMP",
+                    "template": "Pantry {value}F",
+                    "warnValues": ["hot"],
+                },
+            ],
+        },
+        {
+            "id": "studio",
+            "name": "Studio",
+            "dlsRoom": "studio",
+            "tiles": [
+                {
+                    "id": "studio-lamp",
+                    "name": "Lamp",
+                    "type": "level",
+                    "itemId": 10,
+                    "levelKind": "warm_lamp",
+                    "levelVars": ["LIGHT_LEVEL", "Level"],
+                    "command": "RAMP_TO_LEVEL",
+                    "levelParam": "LEVEL",
+                    "extraParams": {"TIME": 500},
+                },
+                {
+                    "id": "studio-switch",
+                    "name": "Switch",
+                    "type": "level",
+                    "itemId": 11,
+                    "levelKind": "neutral_lamp",
+                    "dimmable": False,
+                    "onVar": "LIGHT_STATE",
+                    "onCommand": "ON",
+                    "offCommand": "OFF",
+                },
+                {
+                    "id": "studio-curtain",
+                    "name": "Curtain",
+                    "type": "level",
+                    "itemId": 12,
+                    "levelKind": "curtain",
+                    "levelVars": ["Level"],
+                    "command": "SET_LEVEL_TARGET",
+                    "levelParam": "LEVEL_TARGET",
+                },
+                {
+                    "id": "studio-offline",
+                    "name": "Offline lamp",
+                    "type": "level",
+                    "itemId": 13,
+                    "onlineVar": "Online",
+                },
+                {
+                    "id": "studio-stat",
+                    "name": "Thermostat",
+                    "type": "stepper",
+                    "itemId": 30,
+                    "min": 55,
+                    "max": 85,
+                    "step": 1,
+                    "unit": "°",
+                    "valueVar": "HEAT_SETPOINT_F",
+                    "coolValueVar": "COOL_SETPOINT_F",
+                    "modeVar": "HVAC_MODE",
+                    "coolModeValue": "Cool",
+                    "noteVar": "TEMPERATURE_F",
+                    "notePrefix": "Now ",
+                    "noteUnit": "°",
+                    "command": "SET_SETPOINT_HEAT",
+                    "coolCommand": "SET_SETPOINT_COOL",
+                    "valueParam": "FAHRENHEIT",
+                },
+                {
+                    "id": "studio-scene",
+                    "name": "Scenes",
+                    "type": "scene",
+                    "itemId": 40,
+                    "command": "ApplyScene",
+                    "roomParam": "ROOM",
+                    "sceneParam": "SCENE",
+                    "roomValue": "Studio",
+                    "options": [{"id": "bright", "name": "Bright"}, {"id": "off", "name": "Off"}],
+                },
+            ],
+        },
+    ]
+}
+
+
+class HouseDirector(FakeDirector):
+    vars: dict = {}
+    fail_items: set = set()
+
+    async def get_item_variables(self, item_id):
+        self._check()
+        if item_id in HouseDirector.fail_items:
+            raise ValueError("item read error")
+        return [dict(v) for v in HouseDirector.vars.get(item_id, [])]
+
+    async def send_get_request(self, uri):
+        self._check()
+        item_id = int(uri.split("/items/")[1].split("/")[0])
+        if item_id in HouseDirector.fail_items:
+            raise ValueError("item read error")
+        want = uri.split("varnames=")[1].split(",") if "varnames=" in uri else None
+        rows = [dict(v) for v in HouseDirector.vars.get(item_id, [])]
+        if want is not None:
+            rows = [r for r in rows if r["varName"] in want]
+        return json.dumps(rows)
+
+
+async def make_house_client(write=True, house_cfg=None, helix_token=HELIX_TOKEN, dls2_url="", dls2_token=""):
+    FakeAccount.calls = 0
+    HouseDirector.fail_items = set()
+    HouseDirector.vars = {
+        10: [{"varName": "LIGHT_LEVEL", "value": 45}],
+        11: [{"varName": "LIGHT_STATE", "value": 1}],
+        12: [{"varName": "Level", "value": 70}],
+        13: [{"varName": "LIGHT_LEVEL", "value": 50}, {"varName": "Online", "value": "0"}],
+        20: [{"varName": "STATE", "value": "Closed"}],
+        22: [
+            {"varName": "LockStatus", "value": "locked"},
+            {"varName": "BatteryStatus", "value": "warning"},
+            {"varName": "BatteryLevel", "value": 24},
+            {"varName": "Online", "value": "1"},
+        ],
+        23: [{"varName": "TEMP", "value": 40}],
+        30: [
+            {"varName": "HVAC_MODE", "value": "Heat"},
+            {"varName": "HEAT_SETPOINT_F", "value": 68},
+            {"varName": "COOL_SETPOINT_F", "value": 74},
+            {"varName": "TEMPERATURE_F", "value": 69},
+        ],
+        99: [
+            {"varName": "UI_STATE", "value": '{"state":"charging","seq":5}'},
+            {"varName": "UI_ART", "value": '{"data":"abc"}'},
+        ],
+    }
+    bridge = c4.Bridge(
+        "u", "p", "host",
+        account_factory=FakeAccount,
+        director_factory=HouseDirector,
+        websocket_factory=FakeWebsocket,
+        session_factory=FakeSession,
+    )
+    cfg = {
+        "username": "u",
+        "password": "p",
+        "host": "host",
+        "token": TOKEN,
+        "helix_token": helix_token,
+        "write": write,
+        "house_config": c4.parse_house_config(SAMPLE_HOUSE_CONFIG) if house_cfg is None else house_cfg,
+        "dls2_url": dls2_url,
+        "dls2_token": dls2_token,
+    }
+    client = TestClient(TestServer(c4.create_app(cfg, bridge=bridge, autostart=False)))
+    await client.start_server()
+    await bridge.login()
+    return client, bridge
+
+
+@pytest.mark.asyncio
+async def test_helix_token_scoped_to_house_routes_only():
+    client, _ = await make_house_client()
+    try:
+        # Allowed on /house*
+        assert (await client.get("/house", headers=HELIX_AUTH)).status == 200
+        # Refused with 403 on raw bridge routes
+        for path in ("/items", "/items/10", "/items/10/variables", "/ws"):
+            assert (await client.get(path, headers=HELIX_AUTH)).status == 403, path
+        assert (await client.post("/items/10/command", json={"command": "ON"}, headers=HELIX_AUTH)).status == 403
+        # Query token only allowed on /ws and /house/ws, not REST /house
+        assert (await client.get("/house?token=" + HELIX_TOKEN)).status == 401
+        ws = await client.ws_connect("/house/ws?token=" + HELIX_TOKEN)
+        await ws.close()
+        # Bridge token still reaches both raw routes and /house
+        assert (await client.get("/items", headers=AUTH)).status == 200
+        assert (await client.get("/house", headers=AUTH)).status == 200
+        # Same token for both is rejected at startup
+        with pytest.raises(RuntimeError, match="differ"):
+            c4.create_app({"token": TOKEN, "helix_token": TOKEN})
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_routes_404_when_config_absent():
+    client, _ = await make_client(write=True)
+    try:
+        assert (await client.get("/house", headers=AUTH)).status == 404
+        assert (await client.get("/house/ws", headers=AUTH)).status == 404
+        assert (await client.post("/house/tiles/x", json={"type": "level", "percent": 10}, headers=AUTH)).status == 404
+        assert (await client.get("/house/pages/x", headers=AUTH)).status == 404
+        assert (await client.post("/house/pages/x/command", json={"command": "UI_REFRESH"}, headers=AUTH)).status == 404
+    finally:
+        await client.close()
+
+
+def test_house_config_validation_rejects_bad_configs():
+    def bad(mod):
+        cfg = json.loads(json.dumps(SAMPLE_HOUSE_CONFIG))
+        mod(cfg)
+        with pytest.raises(RuntimeError):
+            c4.parse_house_config(cfg)
+
+    bad(lambda c: c["rooms"].append({"id": "studio", "name": "Dup", "tiles": []}))
+    bad(lambda c: c["rooms"][0]["tiles"][0].update({"id": "studio"}))
+    bad(lambda c: c["rooms"][0]["tiles"][2].update({"webPath": "/api/v1/items"}))
+    bad(lambda c: c["rooms"][0]["tiles"][2].update({"webPath": "/driver/a/../b/page.html"}))
+    bad(lambda c: c["rooms"][0]["tiles"][2].update({"webPath": "/driver/a/page.html?x=1"}))
+    bad(lambda c: c["rooms"][0]["tiles"][2].update({"allowedCommands": ["[unclosed"]}))
+    bad(lambda c: c["rooms"][1]["tiles"][0].update({"itemId": True}))
+    bad(lambda c: c["rooms"][1]["tiles"][4].update({"min": 90, "max": 60}))
+    bad(lambda c: c["rooms"][1]["tiles"][0].update({"type": "unknown"}))
+    bad(lambda c: c["rooms"][1]["tiles"][0].update({"onlineVar": 123}))
+    bad(lambda c: c["rooms"][0].update({"wholeHouse": "false"}))
+    bad(lambda c: c["rooms"][0]["tiles"][4].update({"warning": "false"}))
+    bad(lambda c: c["rooms"][0]["tiles"][1].update({"noteOnlyWhenWarn": "yes"}))
+    bad(lambda c: c["rooms"][0]["tiles"][0].update({"shutVr": "STATE"}))
+    bad(lambda c: c["rooms"][1].update({"dlsRom": "studio"}))
+    bad(lambda c: c["rooms"][1]["tiles"][4].pop("modeVar", None))
+    bad(lambda c: (c["rooms"][1]["tiles"][4].pop("modeVar", None), c["rooms"][1]["tiles"][4].pop("coolCommand", None)))
+
+
+@pytest.mark.asyncio
+async def test_house_snapshot_renders_all_tile_types_and_isolates_item_errors():
+    client, bridge = await make_house_client()
+    try:
+        HouseDirector.fail_items = {23}
+        r = await client.get("/house", headers=HELIX_AUTH)
+        assert r.status == 200
+        body = await r.json()
+        assert isinstance(body["updatedAtMs"], int)
+        by_id = {t["id"]: t for rm in body["rooms"] for t in rm["tiles"]}
+        assert by_id["studio-lamp"] == {
+            "type": "level", "id": "studio-lamp", "name": "Lamp",
+            "percent": 45, "kind": "warm_lamp", "dimmable": True, "answers": True, "note": None,
+        }
+        assert by_id["studio-switch"]["percent"] == 100 and by_id["studio-switch"]["dimmable"] is False
+        assert by_id["studio-curtain"]["percent"] == 70 and by_id["studio-curtain"]["kind"] == "curtain"
+        assert by_id["studio-offline"]["answers"] is False
+        assert by_id["side-door"]["shut"] is True and by_id["side-door"]["warning"] is False
+        assert by_id["front-lock"]["shut"] is True and by_id["front-lock"]["warning"] is True
+        assert by_id["front-lock"]["note"] == "Low battery 24%"
+        assert by_id["vac-page"]["note"] == "Docked" and by_id["vac-page"]["hasWebPage"] is True
+        assert by_id["cameras"]["cameras"] == ["Cam A", "Cam B"] and by_id["cameras"]["hasWebPage"] is False
+        assert by_id["studio-stat"]["number"] == 68 and by_id["studio-stat"]["note"] == "Now 69°"
+        assert by_id["house-status"]["warning"] is True and "Unavailable" in by_id["house-status"]["name"]
+        # Cool mode reads COOL_SETPOINT_F
+        HouseDirector.vars[30][0]["value"] = "Cool"
+        body2 = await (await client.get("/house", headers=HELIX_AUTH)).json()
+        stat2 = next(t for rm in body2["rooms"] for t in rm["tiles"] if t["id"] == "studio-stat")
+        assert stat2["number"] == 74
+        # DirectorDown returns 503
+        bridge.director.down = True
+        assert (await client.get("/house", headers=HELIX_AUTH)).status == 503
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_missing_or_undefined_vars_render_unavailable():
+    client, _ = await make_house_client()
+    try:
+        HouseDirector.vars[10] = [{"varName": "LIGHT_LEVEL", "value": "Undefined"}]
+        HouseDirector.vars[11] = [{"varName": "LIGHT_STATE", "value": ""}]
+        HouseDirector.vars[20] = [{"varName": "STATE", "value": "   "}]
+        HouseDirector.vars[23] = [{"varName": "TEMP", "value": None}]
+        HouseDirector.vars[30] = [
+            {"varName": "HVAC_MODE", "value": "Heat"},
+            {"varName": "HEAT_SETPOINT_F", "value": 68},
+            {"varName": "TEMPERATURE_F", "value": ""},
+        ]
+        HouseDirector.vars[99] = [{"varName": "UI_STATE", "value": '{"other":"value"}'}]
+        body = await (await client.get("/house", headers=HELIX_AUTH)).json()
+        by_id = {t["id"]: t for rm in body["rooms"] for t in rm["tiles"]}
+        assert by_id["studio-lamp"]["answers"] is False and by_id["studio-lamp"]["percent"] == 0
+        assert by_id["studio-switch"]["answers"] is False
+        assert by_id["side-door"]["shut"] is False and by_id["side-door"]["warning"] is True
+        assert by_id["side-door"]["note"] == "Unavailable"
+        assert by_id["studio-stat"]["note"] is None
+        assert by_id["house-status"]["warning"] is True and "Unavailable" in by_id["house-status"]["name"]
+        assert by_id["vac-page"]["note"] is None
+        # Empty string on status.valueVar also renders Unavailable
+        HouseDirector.vars[23] = [{"varName": "TEMP", "value": "  "}]
+        body2 = await (await client.get("/house", headers=HELIX_AUTH)).json()
+        status2 = next(t for rm in body2["rooms"] for t in rm["tiles"] if t["id"] == "house-status")
+        assert status2["warning"] is True and "Unavailable" in status2["name"]
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_dls2_holds_and_release():
+    releases = []
+    dls_app = _web.Application()
+
+    async def get_holds(request):
+        assert request.headers.get("Authorization") == "Bearer dls-tok"
+        return _web.json_response({"holds": {"studio": {"type": "held", "by": "switch", "until": "23:00"}}})
+
+    async def release(request):
+        assert request.headers.get("Authorization") == "Bearer dls-tok"
+        releases.append(request.match_info["room"])
+        return _web.json_response({"ok": True})
+
+    dls_app.router.add_get("/holds", get_holds)
+    dls_app.router.add_post("/holds/{room}/release", release)
+    dls_server = TestServer(dls_app)
+    await dls_server.start_server()
+    dls_url = f"http://{dls_server.host}:{dls_server.port}"
+    client, _ = await make_house_client(dls2_url=dls_url, dls2_token="dls-tok")
+    try:
+        body = await (await client.get("/house", headers=HELIX_AUTH)).json()
+        studio = next(r for r in body["rooms"] if r["id"] == "studio")
+        assert studio["control"] == {"type": "held", "by": "switch", "until": "23:00"}
+        # Also verify hold release pushes a fresh snapshot to connected /house/ws clients.
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        init_snap = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert init_snap["type"] == "snapshot"
+        res = await client.post("/house/tiles/studio", json={"type": "automatic"}, headers=HELIX_AUTH)
+        assert res.status == 200 and releases == ["studio"]
+        refreshed = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert refreshed["type"] == "snapshot"
+        await ws.close()
+    finally:
+        await client.close()
+        await dls_server.close()
+
+    # DLS2 502 path when hold service returns error
+    bad_app = _web.Application()
+
+    async def bad_release(req):
+        return _web.Response(status=500)
+
+    bad_app.router.add_post("/holds/{room}/release", bad_release)
+    bad_server = TestServer(bad_app)
+    await bad_server.start_server()
+    bad_client, _ = await make_house_client(dls2_url=f"http://{bad_server.host}:{bad_server.port}")
+    try:
+        assert (await bad_client.post("/house/tiles/studio", json={"type": "automatic"}, headers=HELIX_AUTH)).status == 502
+    finally:
+        await bad_client.close()
+        await bad_server.close()
+
+    # Without DLS2_URL configured, automatic returns 501 and /house still works with control=None.
+    client2, _ = await make_house_client(dls2_url="")
+    try:
+        body2 = await (await client2.get("/house", headers=HELIX_AUTH)).json()
+        assert next(r for r in body2["rooms"] if r["id"] == "studio")["control"] is None
+        assert (await client2.post("/house/tiles/studio", json={"type": "automatic"}, headers=HELIX_AUTH)).status == 501
+    finally:
+        await client2.close()
+
+
+@pytest.mark.asyncio
+async def test_house_tile_writes_and_audit_log(caplog):
+    caplog.set_level(logging.INFO, logger="c4-bridge")
+    client, bridge = await make_house_client(write=True)
+    headers = {**HELIX_AUTH, "X-authentik-username": "tester"}
+    try:
+        assert (await client.post("/house/tiles/studio-lamp", json={"type": "level", "percent": 60}, headers=headers)).status == 200
+        assert (await client.post("/house/tiles/studio-switch", json={"type": "level", "percent": 0}, headers=headers)).status == 200
+        assert (await client.post("/house/tiles/studio-curtain", json={"type": "level", "percent": 25}, headers=headers)).status == 200
+        assert (await client.post("/house/tiles/studio-stat", json={"type": "number", "number": 70}, headers=headers)).status == 200
+        HouseDirector.vars[30][0]["value"] = "Cool"
+        assert (await client.post("/house/tiles/studio-stat", json={"type": "number", "number": 73}, headers=headers)).status == 200
+        assert (await client.post("/house/tiles/front-lock", json={"type": "shut", "shut": False}, headers=headers)).status == 200
+        assert (await client.post("/house/tiles/front-lock", json={"type": "shut", "shut": True}, headers=headers)).status == 200
+        assert (await client.post("/house/tiles/studio-scene", json={"type": "choice", "optionId": "bright"}, headers=headers)).status == 200
+        assert bridge.director.posts == [
+            ("/api/v1/items/10/commands", "RAMP_TO_LEVEL", {"TIME": 500, "LEVEL": 60}),
+            ("/api/v1/items/11/commands", "OFF", {}),
+            ("/api/v1/items/12/commands", "SET_LEVEL_TARGET", {"LEVEL_TARGET": 25}),
+            ("/api/v1/items/30/commands", "SET_SETPOINT_HEAT", {"FAHRENHEIT": 70}),
+            ("/api/v1/items/30/commands", "SET_SETPOINT_COOL", {"FAHRENHEIT": 73}),
+            ("/api/v1/items/21/commands", "Unlock", {}),
+            ("/api/v1/items/21/commands", "Lock", {}),
+            ("/api/v1/items/40/commands", "ApplyScene", {"ROOM": "Studio", "SCENE": "bright"}),
+        ]
+        # Validation rejections
+        assert (await client.post("/house/tiles/studio-lamp", json={"type": "level", "percent": 101}, headers=headers)).status == 400
+        assert (await client.post("/house/tiles/studio-lamp", json={"type": "level", "percent": True}, headers=headers)).status == 400
+        assert (await client.post("/house/tiles/studio-stat", json={"type": "number", "number": 99}, headers=headers)).status == 400
+        assert (await client.post("/house/tiles/studio-scene", json={"type": "choice", "optionId": "nope"}, headers=headers)).status == 400
+        assert (await client.post("/house/tiles/missing", json={"type": "level", "percent": 10}, headers=headers)).status == 404
+        assert (await client.post("/house/tiles/studio-lamp", json={"type": "shut", "shut": True}, headers=headers)).status == 400
+        log_text = "\n".join(r.getMessage() for r in caplog.records if r.name == "c4-bridge")
+        assert "role=helix" in log_text and "user=tester" in log_text
+        assert HELIX_TOKEN not in log_text and TOKEN not in log_text
+    finally:
+        await client.close()
+
+    # Writes disabled
+    ro_client, ro_bridge = await make_house_client(write=False)
+    try:
+        assert (await ro_client.post("/house/tiles/studio-lamp", json={"type": "level", "percent": 10}, headers=HELIX_AUTH)).status == 403
+        assert ro_bridge.director.posts == []
+    finally:
+        await ro_client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_failed_write_emits_audit_log(caplog):
+    caplog.set_level(logging.INFO, logger="c4-bridge")
+    client, bridge = await make_house_client(write=True)
+    try:
+        async def boom(item_id, command, params, mark_down=True):
+            raise c4.DirectorDown("timeout")
+
+        bridge.send_command = boom
+        r = await client.post("/house/tiles/front-lock", json={"type": "shut", "shut": False}, headers=HELIX_AUTH)
+        assert r.status == 503
+        r2 = await client.post("/house/pages/vac-page/command", json={"command": "UI_REFRESH"}, headers=HELIX_AUTH)
+        assert r2.status == 503
+        logs = "\n".join(rec.getMessage() for rec in caplog.records if rec.name == "c4-bridge")
+        assert "write ok=False item=21" in logs and "send failed: DirectorDown" in logs
+        assert "write ok=False item=99" in logs and "UI_REFRESH" in logs
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_page_fetch_and_command_relay():
+    client, bridge = await make_house_client(write=True)
+    seen_paths = []
+
+    async def fake_fetch(web_path):
+        seen_paths.append(web_path)
+        return "<html><head></head><body>ok</body></html>"
+
+    bridge.fetch_driver_page = fake_fetch
+    try:
+        r = await client.get("/house/pages/vac-page", headers=HELIX_AUTH)
+        assert r.status == 200
+        body = await r.json()
+        assert seen_paths == ["/driver/vacuum/vacuum2.html"]
+        assert body["id"] == "vac-page" and "<body>ok</body>" in body["html"]
+        assert body["variables"] == {
+            "UI_STATE": '{"state":"charging","seq":5}',
+            "UI_ART": '{"data":"abc"}',
+        }
+        assert (await client.get("/house/pages/cameras", headers=HELIX_AUTH)).status == 404
+        assert (await client.post("/house/pages/vac-page/command", json={"command": "UI_REFRESH"}, headers=HELIX_AUTH)).status == 200
+        assert bridge.director.posts == [("/api/v1/items/99/commands", "UI_REFRESH", {})]
+        assert (await client.post("/house/pages/vac-page/command", json={"command": "UI_DELETE_ALL"}, headers=HELIX_AUTH)).status == 403
+        assert (await client.post("/house/pages/vac-page/command", json={"command": "UI_START;DROP"}, headers=HELIX_AUTH)).status == 400
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_ws_snapshot_page_var_and_unreachable():
+    client, bridge = await make_house_client()
+    try:
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        first = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert first["type"] == "snapshot" and len(first["rooms"]) == 2
+        cb99 = FakeWebsocket.last.callbacks[99]
+        HouseDirector.vars[99] = [
+            {"varName": "UI_STATE", "value": '{"state":"charging","seq":5}'},
+            {"varName": "UI_ART", "value": '{"data":"xyz"}'},
+        ]
+        await cb99(99, {"iddevice": 99, "data": [{"varName": "UI_ART", "value": '{"data":"xyz"}'}]})
+        pv = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert pv == {"type": "page_var", "pageId": "vac-page", "var": "UI_ART", "value": '{"data":"xyz"}'}
+        # Tracked item triggers debounced snapshot
+        HouseDirector.vars[10][0]["value"] = 80
+        cb10 = FakeWebsocket.last.callbacks[10]
+        await cb10(10, {"iddevice": 10, "data": {"LIGHT_LEVEL": 80}})
+        snap = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert snap["type"] == "snapshot"
+        lamp = next(t for rm in snap["rooms"] for t in rm["tiles"] if t["id"] == "studio-lamp")
+        assert lamp["percent"] == 80
+        # DirectorDown pushes unreachable
+        bridge.director.down = True
+        await cb10(10, {"iddevice": 10, "data": {"LIGHT_LEVEL": 90}})
+        down = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert down == {"type": "unreachable"}
+        await ws.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_ws_event_during_inflight_snapshot_pushes_followup_and_closes_cleanly():
+    client, bridge = await make_house_client()
+    try:
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        first = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert first["type"] == "snapshot"
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        reads = {"n": 0}
+        orig_get_vars = bridge.get_variables
+
+        async def slow_get_vars(item_id, names, mark_down=True):
+            if item_id == 10 and not names:
+                reads["n"] += 1
+                if reads["n"] == 1:
+                    entered.set()
+                    await release.wait()
+                    return [{"name": "LIGHT_LEVEL", "value": 60}]
+            return await orig_get_vars(item_id, names, mark_down=mark_down)
+
+        bridge.get_variables = slow_get_vars
+        cb10 = FakeWebsocket.last.callbacks[10]
+        HouseDirector.vars[10][0]["value"] = 60
+        await cb10(10, {"iddevice": 10, "data": {"LIGHT_LEVEL": 60}})
+        await asyncio.wait_for(entered.wait(), 2)
+
+        # Second change arrives while the first snapshot read is still in flight.
+        HouseDirector.vars[10][0]["value"] = 95
+        await cb10(10, {"iddevice": 10, "data": {"LIGHT_LEVEL": 95}})
+        release.set()
+
+        snap1 = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        snap2 = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        lamp1 = next(t for rm in snap1["rooms"] for t in rm["tiles"] if t["id"] == "studio-lamp")
+        lamp2 = next(t for rm in snap2["rooms"] for t in rm["tiles"] if t["id"] == "studio-lamp")
+        assert lamp1["percent"] == 60
+        assert lamp2["percent"] == 95
+
+        await ws.close()
+        await asyncio.sleep(0.05)
+        assert bridge._subscribers == set()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_ws_poll_sends_untruncated_ui_state_and_ui_art():
+    client, bridge = await make_house_client()
+    bridge._poll_s = 30.0
+    bridge._poll_value_max = 1000
+    long_state = json.dumps({"t": "rbrock", "seq": 10, "pad": "a" * 1500})
+    art_value = '{"t":"art","data":"' + ("b" * 1200) + '"}'
+
+    async def info_with_c4z():
+        return [
+            {"id": 99, "name": "Vacuum", "typeName": "device", "filename": "roborock.c4z"},
+            {"id": 10, "name": "Lamp", "typeName": "light", "filename": "light.c4i"},
+        ]
+
+    try:
+        bridge.director.get_all_item_info = info_with_c4z
+        bridge._items_cache = None
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        raw_q = bridge.subscribe()
+        assert json.loads((await asyncio.wait_for(ws.receive(), 2)).data)["type"] == "snapshot"
+        await bridge.poll_once()  # baseline
+        assert drain(raw_q) == []
+
+        HouseDirector.vars[99] = [
+            {"varName": "UI_STATE", "value": long_state},
+            {"varName": "UI_ART", "value": art_value},
+        ]
+        await bridge.poll_once()
+        got = {}
+        for _ in range(2):
+            msg = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+            assert msg["type"] == "page_var" and msg["pageId"] == "vac-page"
+            got[msg["var"]] = msg["value"]
+        assert got["UI_STATE"] == long_state and len(got["UI_STATE"]) > 1500
+        assert got["UI_ART"] == art_value
+        # Raw /ws stream keeps its existing cut + skip behavior.
+        raw_events = drain(raw_q)
+        assert len(raw_events) == 1 and raw_events[0]["var"] == "UI_STATE"
+        assert raw_events[0]["value"].endswith("...") and len(raw_events[0]["value"]) == 1003
+        await ws.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_ws_detects_director_outage_and_resyncs_on_recovery():
+    client, bridge = await make_house_client()
+    client.app[c4.CFG]["house_ws_check_s"] = 0.05
+    try:
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        first = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert first["type"] == "snapshot"
+
+        # No item event is emitted; the independent monitor detects director_ok=False.
+        bridge.director_ok = False
+        down = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert down == {"type": "unreachable"}
+
+        HouseDirector.vars[10][0]["value"] = 88
+        bridge.director_ok = True
+        rec = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert rec["type"] == "snapshot"
+        lamp = next(t for rm in rec["rooms"] for t in rm["tiles"] if t["id"] == "studio-lamp")
+        assert lamp["percent"] == 88
+        await ws.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_fetch_driver_page_redirect_size_and_bad_path():
+    import ssl
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        crt, key = os.path.join(d, "c.crt"), os.path.join(d, "c.key")
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+             "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-keyout", key, "-out", crt],
+            check=True, capture_output=True,
+        )
+        fp = subprocess.run(
+            ["openssl", "x509", "-in", crt, "-noout", "-fingerprint", "-sha256"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip().split("=", 1)[1]
+
+        srv_app = _web.Application()
+
+        async def ok_page(r):
+            return _web.Response(text="<html>ok</html>")
+
+        async def redir_page(r):
+            return _web.Response(status=302, headers={"Location": "http://127.0.0.1/x"})
+
+        async def big_page(r):
+            return _web.Response(text="x" * (c4.DRIVER_PAGE_MAX_BYTES + 10))
+
+        srv_app.router.add_get("/driver/ok/page.html", ok_page)
+        srv_app.router.add_get("/driver/redir/page.html", redir_page)
+        srv_app.router.add_get("/driver/big/page.html", big_page)
+        ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        ctx.load_cert_chain(crt, key)
+        srv = TestServer(srv_app, host="127.0.0.1")
+        await srv.start_server(ssl=ctx)
+
+        bridge = c4.Bridge(
+            "u", "p", f"127.0.0.1:{srv.port}",
+            account_factory=FakeAccount,
+            director_factory=FakeDirector,
+            websocket_factory=FakeWebsocket,
+            director_cert_sha256=fp,
+        )
+        try:
+            assert await bridge.fetch_driver_page("/driver/ok/page.html") == "<html>ok</html>"
+            with pytest.raises(c4.DriverPageError) as exc:
+                await bridge.fetch_driver_page("/driver/redir/page.html")
+            assert exc.value.status == 302
+            with pytest.raises(ValueError, match="size limit"):
+                await bridge.fetch_driver_page("/driver/big/page.html")
+            with pytest.raises(ValueError, match="webPath"):
+                await bridge.fetch_driver_page("/driver/a/../b.html")
+        finally:
+            await bridge.stop()
+            await srv.close()
+
+
+@pytest.mark.asyncio
+async def test_house_ws_periodic_resync_without_dls2():
+    client, _ = await make_house_client(dls2_url="")
+    client.app[c4.CFG]["house_ws_check_s"] = 0.05
+    client.app[c4.CFG]["house_ws_holds_refresh_s"] = 0.1
+    try:
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        first = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert first["type"] == "snapshot"
+        # Change state with no Director event and no DLS2 configured: timer resync must deliver it.
+        HouseDirector.vars[10][0]["value"] = 63
+        refreshed = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert refreshed["type"] == "snapshot"
+        lamp = next(t for rm in refreshed["rooms"] for t in rm["tiles"] if t["id"] == "studio-lamp")
+        assert lamp["percent"] == 63
+        await ws.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_unreadable_mode_warn_and_online_fail_safe():
+    client, bridge = await make_house_client(write=True)
+    try:
+        HouseDirector.vars[30] = [
+            {"varName": "HVAC_MODE", "value": "Undefined"},
+            {"varName": "HEAT_SETPOINT_F", "value": 68},
+            {"varName": "COOL_SETPOINT_F", "value": 74},
+            {"varName": "TEMPERATURE_F", "value": 69},
+        ]
+        # Missing warnVar (front-lock uses stateItemId=22) and missing onlineVar (studio-offline) must fail safe.
+        HouseDirector.vars[22] = [
+            {"varName": "LockStatus", "value": "locked"},
+            {"varName": "Online", "value": "1"},
+        ]
+        HouseDirector.vars[13] = [{"varName": "LIGHT_LEVEL", "value": 50}]
+
+        body = await (await client.get("/house", headers=HELIX_AUTH)).json()
+        by_id = {t["id"]: t for rm in body["rooms"] for t in rm["tiles"]}
+        assert by_id["studio-stat"]["note"] == "Unavailable"
+        assert by_id["front-lock"]["shut"] is True
+        assert by_id["front-lock"]["warning"] is True
+        assert by_id["studio-offline"]["answers"] is False
+
+        # Stepper write must refuse when modeVar is unreadable (never default to heat command).
+        res = await client.post("/house/tiles/studio-stat", json={"type": "number", "number": 70}, headers=HELIX_AUTH)
+        assert res.status == 503
+        assert bridge.director.posts == []
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_audit_log_escapes_newlines_and_logs_unknown_page(caplog):
+    caplog.set_level(logging.INFO, logger="c4-bridge")
+    client, _ = await make_house_client(write=True)
+    try:
+        r1 = await client.post("/house/tiles/x%0Awrite%20ok=True", json={"type": "level", "percent": 1}, headers=HELIX_AUTH)
+        assert r1.status == 404
+        r2 = await client.post("/house/tiles/studio-lamp", json={"type": "bad\nline"}, headers=HELIX_AUTH)
+        assert r2.status == 400
+        r3 = await client.post("/house/pages/missing-page/command", json={"command": "UI_REFRESH"}, headers=HELIX_AUTH)
+        assert r3.status == 404
+        recs = [rec.getMessage() for rec in caplog.records if rec.name == "c4-bridge" and "write ok=" in rec.getMessage()]
+        assert len(recs) == 3
+        assert all("\n" not in m and "\r" not in m for m in recs)
+        assert any("missing-page" in m for m in recs)
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_ws_recovers_from_director_down_via_periodic_timer():
+    client, bridge = await make_house_client(dls2_url="")
+    client.app[c4.CFG]["house_ws_check_s"] = 0.05
+    client.app[c4.CFG]["house_ws_holds_refresh_s"] = 0.1
+    try:
+        bridge.director.down = True
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        down = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert down == {"type": "unreachable"}
+
+        # Simulate C4_POLL_S=0 where director_ok stays stale (False) even after Director comes back.
+        bridge.director_ok = False
+        bridge.director.down = False
+        HouseDirector.vars[10][0]["value"] = 41
+        rec = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert rec["type"] == "snapshot"
+        lamp = next(t for rm in rec["rooms"] for t in rm["tiles"] if t["id"] == "studio-lamp")
+        assert lamp["percent"] == 41
+        await ws.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_page_get_updates_page_var_baseline():
+    client, bridge = await make_house_client()
+
+    async def fake_fetch(web_path):
+        return "<html><head></head><body>ok</body></html>"
+
+    bridge.fetch_driver_page = fake_fetch
+    try:
+        HouseDirector.vars[99] = [{"varName": "UI_STATE", "value": '{"state":"docked"}'}]
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        assert json.loads((await asyncio.wait_for(ws.receive(), 2)).data)["type"] == "snapshot"
+
+        # Seed baseline at A, then change to B and load page before next poll.
+        bridge._note_house_var(99, "UI_STATE", '{"state":"docked"}', emit_on_first=False)
+        HouseDirector.vars[99] = [{"varName": "UI_STATE", "value": '{"state":"cleaning"}'}]
+        res = await client.get("/house/pages/vac-page", headers=HELIX_AUTH)
+        assert res.status == 200
+        # Client received B via page load (and bridge baseline updated to B).
+        assert bridge._house_var_values[(99, "UI_STATE")] == '{"state":"cleaning"}'
+        # When variable returns to A, /house/ws must emit A.
+        msg_b = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert msg_b["type"] == "page_var" and '"cleaning"' in msg_b["value"]
+        bridge._note_house_var(99, "UI_STATE", '{"state":"docked"}', emit_on_first=True)
+        msg_a = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert msg_a["type"] == "page_var" and '"docked"' in msg_a["value"]
+        await ws.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_page_get_does_not_overwrite_newer_ws_event():
+    client, bridge = await make_house_client()
+    orig_get_vars = bridge.get_variables
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow_get_vars(item_id, names, mark_down=True):
+        started.set()
+        await gate.wait()
+        return [{"name": "UI_STATE", "value": '{"state":"old"}'}]
+
+    async def fake_fetch(web_path):
+        return "<html><head></head><body>ok</body></html>"
+
+    bridge.fetch_driver_page = fake_fetch
+    bridge.get_variables = slow_get_vars
+    try:
+        task = asyncio.create_task(client.get("/house/pages/vac-page", headers=HELIX_AUTH))
+        await asyncio.wait_for(started.wait(), 2)
+        # Newer event arrives while house_page_get's get_variables call is in flight.
+        bridge._note_house_var(99, "UI_STATE", '{"state":"new"}', emit_on_first=True)
+        gate.set()
+        res = await task
+        assert res.status == 200
+        assert bridge._house_var_values[(99, "UI_STATE")] == '{"state":"new"}'
+    finally:
+        bridge.get_variables = orig_get_vars
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_inf_nan_values_render_unavailable():
+    client, _ = await make_house_client()
+    try:
+        for bad in ("inf", "-inf", "nan", 1e999):
+            HouseDirector.vars[10] = [{"varName": "LIGHT_LEVEL", "value": bad}]
+            r = await client.get("/house", headers=HELIX_AUTH)
+            assert r.status == 200
+            body = await r.json()
+            lamp = next(t for rm in body["rooms"] for t in rm["tiles"] if t["id"] == "studio-lamp")
+            assert lamp["answers"] is False and lamp["percent"] == 0
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_dls2_release_does_not_follow_redirects():
+    dls_app = _web.Application()
+
+    async def redir(req):
+        return _web.Response(status=302, headers={"Location": "/login"})
+
+    async def login(req):
+        return _web.Response(status=200, text="<html>login</html>")
+
+    dls_app.router.add_post("/holds/{room}/release", redir)
+    dls_app.router.add_get("/login", login)
+    dls_server = TestServer(dls_app)
+    await dls_server.start_server()
+    client, _ = await make_house_client(dls2_url=f"http://{dls_server.host}:{dls_server.port}")
+    try:
+        res = await client.post("/house/tiles/studio", json={"type": "automatic"}, headers=HELIX_AUTH)
+        assert res.status == 502
+    finally:
+        await client.close()
+        await dls_server.close()
+
+
+@pytest.mark.asyncio
+async def test_house_ws_resync_refreshes_page_vars_and_handles_ws_reconnect_and_note_var():
+    client, bridge = await make_house_client(dls2_url="")
+    client.app[c4.CFG]["house_ws_check_s"] = 0.05
+    client.app[c4.CFG]["house_ws_holds_refresh_s"] = 0.1
+    ws_flag = [True]
+    bridge.websocket_up = lambda: ws_flag[0]
+    try:
+        HouseDirector.vars[99] = [{"varName": "UI_STATE", "value": '{"state":"docked"}'}]
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        init = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert init["type"] == "snapshot"
+
+        # Timer resync must pick up UI_STATE changes even with C4_POLL_S=0.
+        HouseDirector.vars[99] = [{"varName": "UI_STATE", "value": '{"state":"cleaning"}'}]
+        seen = set()
+        for _ in range(4):
+            msg = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+            if msg["type"] == "page_var" and msg["var"] == "UI_STATE" and '"cleaning"' in msg["value"]:
+                seen.add("page_var")
+            if msg["type"] == "snapshot":
+                vac = next(t for rm in msg["rooms"] for t in rm["tiles"] if t["id"] == "vac-page")
+                if vac["note"] == "cleaning":
+                    seen.add("snapshot")
+            if seen == {"page_var", "snapshot"}:
+                break
+        assert seen == {"page_var", "snapshot"}
+
+        # Websocket reconnect (False -> True) triggers a snapshot resync (isolated from timer).
+        await ws.close()
+        client.app[c4.CFG]["house_ws_holds_refresh_s"] = 60.0
+        ws2 = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        assert json.loads((await asyncio.wait_for(ws2.receive(), 2)).data)["type"] == "snapshot"
+        ws_flag[0] = False
+        await asyncio.sleep(0.08)
+        HouseDirector.vars[10][0]["value"] = 27
+        ws_flag[0] = True
+        got_27 = False
+        for _ in range(4):
+            msg = json.loads((await asyncio.wait_for(ws2.receive(), 2)).data)
+            if msg["type"] == "snapshot":
+                lamp = next(t for rm in msg["rooms"] for t in rm["tiles"] if t["id"] == "studio-lamp")
+                if lamp["percent"] == 27:
+                    got_27 = True
+                    break
+        assert got_27
+        # noteVar page_var triggers a snapshot resync (isolated from timer).
+        HouseDirector.vars[99] = [{"varName": "UI_STATE", "value": '{"state":"paused"}'}]
+        bridge._note_house_var(99, "UI_STATE", '{"state":"paused"}', emit_on_first=True)
+        got_paused = False
+        for _ in range(4):
+            msg = json.loads((await asyncio.wait_for(ws2.receive(), 2)).data)
+            if msg["type"] == "snapshot":
+                vac = next(t for rm in msg["rooms"] for t in rm["tiles"] if t["id"] == "vac-page")
+                if vac["note"] == "paused":
+                    got_paused = True
+                    break
+        assert got_paused
+        await ws2.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_single_item_timeout_does_not_blank_whole_house():
+    client, bridge = await make_house_client()
+    client.app[c4.CFG]["house_ws_check_s"] = 0.05
+    client.app[c4.CFG]["house_ws_holds_refresh_s"] = 0.1
+    orig_dir_get = bridge.director.get_item_variables
+
+    async def timeout_item_99(item_id):
+        if item_id == 99:
+            raise asyncio.TimeoutError()
+        return await orig_dir_get(item_id)
+
+    bridge.director.get_item_variables = timeout_item_99
+    try:
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        seen_types = []
+        for _ in range(4):
+            msg = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+            seen_types.append(msg["type"])
+        assert "unreachable" not in seen_types
+        assert seen_types[0] == "snapshot"
+        assert (await client.get("/healthz")).status == 200
+        body = await (await client.get("/house", headers=HELIX_AUTH)).json()
+        by_id = {t["id"]: t for rm in body["rooms"] for t in rm["tiles"]}
+        assert by_id["vac-page"]["note"] is None
+        assert by_id["studio-lamp"]["answers"] is True and by_id["studio-lamp"]["percent"] == 45
+        await ws.close()
+    finally:
+        bridge.director.get_item_variables = orig_dir_get
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_call_retry_wraps_timeout_and_respects_mark_down():
+    from pyControl4.error_handling import Unauthorized
+
+    bridge = c4.Bridge("user", "pass", "127.0.0.1")
+    bridge.director = HouseDirector("127.0.0.1", "tok")
+    bridge.director_ok = True
+    refreshed = []
+
+    async def fake_refresh(_seen_gen):
+        refreshed.append(True)
+        return None
+
+    bridge._refresh_token = fake_refresh
+    calls = [0]
+
+    async def auth_then_timeout(_director):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise Unauthorized("expired")
+        raise asyncio.TimeoutError()
+
+    with pytest.raises(c4.DirectorDown, match="TimeoutError"):
+        await bridge._call(auth_then_timeout, mark_down=False)
+    assert bridge.director_ok is True
+    assert len(refreshed) == 1
+
+    calls[0] = 0
+    with pytest.raises(c4.DirectorDown, match="TimeoutError"):
+        await bridge._call(auth_then_timeout, mark_down=True)
+    assert bridge.director_ok is False
+
+
+@pytest.mark.asyncio
+async def test_house_single_item_tile_page_and_cmd_timeouts_keep_healthz_ok():
+    client, bridge = await make_house_client(write=True)
+    orig_get_req = bridge.director.send_get_request
+    orig_post_req = bridge.director.send_post_request
+
+    async def timeout_get(uri):
+        if "/30/" in uri or "/99/" in uri:
+            raise asyncio.TimeoutError()
+        return await orig_get_req(uri)
+
+    async def timeout_post(uri, cmd, params):
+        raise asyncio.TimeoutError()
+
+    orig_fetch = bridge.fetch_driver_page
+
+    async def fake_page(_path):
+        return "<html><body>ok</body></html>"
+
+    bridge.director.send_get_request = timeout_get
+    bridge.director.send_post_request = timeout_post
+    bridge.fetch_driver_page = fake_page
+    try:
+        r_stat = await client.post("/house/tiles/studio-stat", json={"type": "number", "number": 70}, headers=HELIX_AUTH)
+        assert r_stat.status == 503
+        assert bridge.director_ok is True
+        assert (await client.get("/healthz")).status == 200
+
+        r_page = await client.get("/house/pages/vac-page", headers=HELIX_AUTH)
+        assert r_page.status == 503
+        assert bridge.director_ok is True
+        assert (await client.get("/healthz")).status == 200
+
+        r_cmd = await client.post("/house/tiles/studio-lamp", json={"type": "level", "percent": 50}, headers=HELIX_AUTH)
+        assert r_cmd.status == 503
+        assert bridge.director_ok is True
+        assert (await client.get("/healthz")).status == 200
+    finally:
+        bridge.director.send_get_request = orig_get_req
+        bridge.director.send_post_request = orig_post_req
+        bridge.fetch_driver_page = orig_fetch
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_unchanged_read_does_not_suppress_newer_page_var():
+    client, bridge = await make_house_client()
+    try:
+        HouseDirector.vars[99] = [{"varName": "UI_STATE", "value": '{"state":"docked"}'}]
+        await client.get("/house", headers=HELIX_AUTH)
+        clock0 = bridge._house_ws_clock
+        # Unchanged read must not advance _house_ws_clock or _house_ws_seen_at.
+        bridge._note_house_var(99, "UI_STATE", '{"state":"docked"}', emit_on_first=False)
+        assert bridge._house_ws_clock == clock0
+        assert bridge._house_ws_seen_at.get((99, "UI_STATE"), 0) <= clock0
+        # A slightly slower read arriving with a newer value still passes the clock0 check.
+        bridge._note_house_var(99, "UI_STATE", '{"state":"cleaning"}', emit_on_first=False)
+        assert bridge._house_var_values[(99, "UI_STATE")] == '{"state":"cleaning"}'
+        assert bridge._house_ws_clock == clock0 + 1
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_page_errors_and_write_disabled_and_config_guards(monkeypatch, tmp_path):
+    client, bridge = await make_house_client(write=False)
+    orig_fetch = bridge.fetch_driver_page
+
+    async def fail_404(_path):
+        raise c4.DriverPageError(404, "missing")
+
+    async def fail_size(_path):
+        raise c4.DriverPageError(502, "page exceeds 512KB limit")
+
+    try:
+        bridge.fetch_driver_page = fail_404
+        assert (await client.get("/house/pages/vac-page", headers=HELIX_AUTH)).status == 404
+        bridge.fetch_driver_page = fail_size
+        assert (await client.get("/house/pages/vac-page", headers=HELIX_AUTH)).status == 502
+
+        assert (
+            await client.post("/house/pages/vac-page/command", json={"command": "UI_REFRESH"}, headers=HELIX_AUTH)
+        ).status == 403
+        assert (
+            await client.post("/house/tiles/studio", json={"type": "automatic"}, headers=HELIX_AUTH)
+        ).status == 403
+    finally:
+        bridge.fetch_driver_page = orig_fetch
+        await client.close()
+
+    # Reject dot-segment room/tile IDs and load_house_config file/JSON errors.
+    for bad_id in (".", "..", "a..b"):
+        with pytest.raises(RuntimeError, match="invalid room id"):
+            c4.parse_house_config({"rooms": [{"id": bad_id, "name": "Bad", "tiles": []}]})
+    with pytest.raises(RuntimeError, match="failed to load"):
+        c4.load_house_config(str(tmp_path / "missing.json"))
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not json", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="failed to load"):
+        c4.load_house_config(str(bad_json))
+
+    # cfg_from_env reads 0.2.0 env vars.
+    monkeypatch.setenv("C4_BRIDGE_HELIX_TOKEN", "helix-secret")
+    monkeypatch.setenv("C4_BRIDGE_TOKEN", "admin-secret")
+    monkeypatch.setenv("C4_HOUSE_CONFIG", str(bad_json))
+    monkeypatch.setenv("DLS2_URL", "http://dls2.local:8080")
+    monkeypatch.setenv("DLS2_TOKEN", "dls-tok")
+    env_cfg = c4.cfg_from_env()
+    assert env_cfg["helix_token"] == "helix-secret"
+    assert env_cfg["house_config_path"] == str(bad_json)
+    assert env_cfg["dls2_url"] == "http://dls2.local:8080"
+    assert env_cfg["dls2_token"] == "dls-tok"
+
+
+@pytest.mark.asyncio
+async def test_house_dls2_get_holds_refuses_redirects_and_allowlists_fail_closed():
+    dls_app = _web.Application()
+
+    async def redir(req):
+        return _web.Response(status=302, headers={"Location": "/login"})
+
+    async def login(req):
+        return _web.Response(status=200, text='{"studio":{"type":"held","by":"leak"}}')
+
+    dls_app.router.add_get("/holds", redir)
+    dls_app.router.add_get("/login", login)
+    dls_server = TestServer(dls_app)
+    await dls_server.start_server()
+    try:
+        holds = await c4._fetch_dls2_holds({"dls2_url": f"http://{dls_server.host}:{dls_server.port}"})
+        assert holds == {}
+    finally:
+        await dls_server.close()
+
+    # Unknown onlineVar / onVar strings must fail closed, and dimmable=False with onVar must not fall back to level.
+    assert c4._as_bool_online({"Online": "disconnected"}, "Online") is False
+    assert c4._as_bool_online({"Online": "connected"}, "Online") is True
+    tile_sw = {
+        "id": "sw", "name": "Switch", "type": "level", "itemId": 1, "levelKind": "warm_lamp",
+        "dimmable": False, "levelVars": ["LIGHT_LEVEL"], "onVar": "POWER", "onlineVar": None,
+    }
+    rendered = c4._render_tile(tile_sw, {1: {"POWER": "Undefined", "LIGHT_LEVEL": 80}})
+    assert rendered["answers"] is False
+    # door noteVar filters empty strings; page noteJsonKey accepts dicts and ignores empty values.
+    tile_door = {
+        "id": "d", "name": "Door", "type": "door", "stateItemId": 2, "doorKind": "lock",
+        "shutVar": "LockStatus", "shutValues": frozenset({"locked"}), "warnVar": None,
+        "warnValues": frozenset(), "noteVar": "Bat", "noteTemplate": "Low {value}%",
+        "noteOnlyWhenWarn": False, "onlineVar": None,
+    }
+    assert c4._render_tile(tile_door, {2: {"LockStatus": "locked", "Bat": "   "}})["note"] is None
+    tile_page = {
+        "id": "p", "name": "Page", "type": "page", "itemId": 3, "noteVar": "UI_STATE",
+        "noteJsonKey": "state", "noteMap": {}, "cameras": [], "webPath": None,
+    }
+    assert c4._render_tile(tile_page, {3: {"UI_STATE": {"state": "docked"}}})["note"] == "docked"
+    assert c4._render_tile(tile_page, {3: {"UI_STATE": 123}})["note"] is None
+    assert c4._render_tile(tile_page, {3: {"UI_STATE": {"state": "  "}}})["note"] is None
+
+
+@pytest.mark.asyncio
+async def test_items_routes_mark_director_down_on_outage_even_without_poller():
+    client, bridge = await make_house_client(write=True)
+    client.app[c4.CFG]["poll_s"] = 0
+    bridge._poll_s = 0
+    orig_get_item = bridge.director.get_item_variables
+    orig_get_req = bridge.director.send_get_request
+    orig_post_req = bridge.director.send_post_request
+
+    async def timeout_all(*_args, **_kwargs):
+        raise asyncio.TimeoutError()
+
+    bridge.director.get_item_variables = timeout_all
+    bridge.director.send_get_request = timeout_all
+    bridge.director.send_post_request = timeout_all
+    try:
+        admin_auth = AUTH
+        assert (await client.get("/healthz")).status == 200
+
+        r_var = await client.get("/items/10/variables", headers=admin_auth)
+        assert r_var.status == 503
+        assert bridge.director_ok is False
+        assert (await client.get("/healthz")).status == 503
+
+        bridge.director_ok = True
+        r_cmd = await client.post("/items/10/command", json={"command": "ON"}, headers=admin_auth)
+        assert r_cmd.status == 503
+        assert bridge.director_ok is False
+        assert (await client.get("/healthz")).status == 503
+    finally:
+        bridge.director.get_item_variables = orig_get_item
+        bridge.director.send_get_request = orig_get_req
+        bridge.director.send_post_request = orig_post_req
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_poll_once_single_item_vs_all_items_timeout():
+    client, bridge = await make_house_client()
+    orig_info = bridge.director.get_all_item_info
+    orig_get = bridge.director.get_item_variables
+
+    async def two_drivers():
+        return [
+            {"id": 10, "name": "D1", "type": 6, "filename": "d1.c4z"},
+            {"id": 11, "name": "D2", "type": 6, "filename": "d2.c4z"},
+        ]
+
+    async def fail_one(item_id):
+        if item_id == 10:
+            raise asyncio.TimeoutError()
+        return await orig_get(item_id)
+
+    async def fail_all(_item_id):
+        raise asyncio.TimeoutError()
+
+    bridge.director.get_all_item_info = two_drivers
+    bridge._items_cache = None
+    try:
+        bridge.director_ok = True
+        bridge.director.get_item_variables = fail_one
+        await bridge.poll_once()
+        assert bridge.director_ok is True
+
+        bridge.director.get_item_variables = fail_all
+        with pytest.raises(c4.DirectorDown):
+            await bridge.poll_once()
+        assert bridge.director_ok is False
+    finally:
+        bridge.director.get_all_item_info = orig_info
+        bridge.director.get_item_variables = orig_get
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_persistent_auth_rejection_returns_503():
+    from pyControl4.error_handling import Unauthorized
+
+    client, bridge = await make_house_client()
+    orig_get = bridge.director.get_item_variables
+
+    async def always_unauth(_item_id):
+        raise Unauthorized("bad token")
+
+    async def fake_refresh(_seen_gen):
+        return None
+
+    bridge._refresh_token = fake_refresh
+    bridge.director.get_item_variables = always_unauth
+    try:
+        r = await client.get("/house", headers=HELIX_AUTH)
+        assert r.status == 503
+        assert bridge.director_ok is False
+    finally:
+        bridge.director.get_item_variables = orig_get
+        await client.close()
+
