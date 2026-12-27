@@ -2802,6 +2802,12 @@ def test_link_drop_outlasting_the_unread_wait_keeps_the_restart_switch_off(house
         assert LEFT_LAMP in house.brain.state.last_level_cmds
     house.step(AutomationEvent(True), SnapEvent(house._reports()))
     house.snapped = house.now
+    # The unread limit counts only from the reconcile snapshot (spec 9.3): the wait runs its 2 minutes again.
+    assert "living_room" not in house.brain._started_rooms
+    assert "living_room" in house.brain.volatile.rooms_awaiting_lights
+    house.wait(seconds=119)
+    assert "living_room" not in house.brain._started_rooms
+    house.wait(seconds=1)
     assert "living_room" in house.brain._started_rooms
     assert not house.brain.volatile.rooms_awaiting_lights
     assert house.brain.state.overrides[LEFT_LAMP].is_off
@@ -2823,12 +2829,12 @@ def test_link_drop_ending_before_room_start_still_expires_unread_limit_and_names
     house.step(AutomationEvent(True), SnapEvent(house._reports()))
     house.snapped = house.now
     assert "living_room" in house.brain.volatile.rooms_awaiting_lights and not _unreadable(house)
-    house.wait(seconds=60)
+    house.wait(seconds=119)  # the 2 minutes run again from the reconcile snapshot (spec 9.3)
+    assert "living_room" in house.brain.volatile.rooms_awaiting_lights and not _unreadable(house)
+    house.wait(seconds=1)
     assert not house.brain.volatile.rooms_awaiting_lights
     assert house.brain.state.overrides[LEFT_LAMP].is_off
-    assert not _unreadable(house)
-    house.wait(seconds=60)
-    assert _unreadable(house) == [f"{house_config.light_name(TV)} not readable"]
+    assert _unreadable(house) == [f"{house_config.light_name(TV)} not readable"]  # the same 2 minutes, from the SNAP
     house.step(SensorEvent("bar_epp", pir=True))
     house.wait(seconds=40)
     assert house.levels[LEFT_LAMP] == 0 and house.brain.state.overrides[LEFT_LAMP].is_off

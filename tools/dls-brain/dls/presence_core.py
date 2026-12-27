@@ -150,6 +150,7 @@ class _Room:
         self.down_since: float | None = None
         self.pending_on: str | None = None  # an on-edge seen before the room's start-up completed
         self.saved_fallback = False  # the saved state had the room in fallback: no new grace at the ceiling
+        self.emptied = False  # the sensors reported it empty, and none has reported anyone since
 
 
 class PresenceCore:
@@ -396,6 +397,12 @@ class PresenceCore:
         r = self._rooms.get(room)
         return bool(r and self._hold_reason(r) is not None)
 
+    def reported_empty(self, room: str) -> bool:
+        """The sensors have said the room is empty and none has reported anyone since. A later dropout, which makes
+        `holding` true again, takes nothing back."""
+        r = self._rooms.get(room)
+        return bool(r and r.emptied)
+
     def mode(self, room: str) -> str:
         return self._rooms[room].mode
 
@@ -447,6 +454,10 @@ class PresenceCore:
 
     def _refresh_down_since(self, t: float) -> None:
         for room in self._rooms.values():
+            if self._hold_reason(room) is None:  # every sensor change passes here
+                room.emptied = True
+            elif self._present(room) is not None:
+                room.emptied = False
             if not self._began:
                 room.down_since = None
                 continue
