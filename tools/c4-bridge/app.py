@@ -478,16 +478,25 @@ class Bridge:
         await self.get_items()  # refreshes self._poll_ids (30 s TTL)
         ids = list(self._poll_ids)
         emitted = 0
+        ok_count = 0
+        first_down: DirectorDown | None = None
         for iid in ids:
             try:
                 emitted += await self._read_item(iid)
-            except DirectorDown:
-                raise
+                ok_count += 1
+            except DirectorDown as exc:
+                self.poll_errors += 1
+                if first_down is None:
+                    first_down = exc
+                continue
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - one bad item must not stop the pass
                 self.poll_errors += 1
                 continue
+        if ids and ok_count == 0 and first_down is not None:
+            self.director_ok = False
+            raise first_down
         gone = set(self._poll_seen) - set(ids)
         if gone:
             self._poll_seen -= gone
@@ -517,7 +526,7 @@ class Bridge:
                 return 0  # removed from the Director since it was scheduled
             clock0 = self._ws_clock
             house_clock0 = self._house_ws_clock
-            rows = await self._call(lambda d, i=iid: d.get_item_variables(i))
+            rows = await self._call(lambda d, i=iid: d.get_item_variables(i), mark_down=False)
             first = iid not in self._poll_seen
             self._poll_seen.add(iid)
             house_first = iid not in self._house_var_seen
@@ -787,7 +796,7 @@ class Bridge:
 
     # ---- director calls ------------------------------------------------------------
 
-    async def _call(self, fn: Callable[[Any], Any], relogin: bool = True) -> Any:
+    async def _call(self, fn: Callable[[Any], Any], relogin: bool = True, mark_down: bool = True) -> Any:
         """Run fn(director); on an auth error log in again once and retry."""
         if self.director is None:
             raise DirectorDown("not logged in")
@@ -818,7 +827,8 @@ class Bridge:
                 self.director_ok = True
                 return result
             if isinstance(exc, (aiohttp.ClientError, asyncio.TimeoutError, OSError)):
-                self.director_ok = False
+                if mark_down:
+                    self.director_ok = False
                 raise DirectorDown(type(exc).__name__) from exc
             raise
 
@@ -866,13 +876,13 @@ class Bridge:
                 return item
         return None
 
-    async def get_variables(self, item_id: int, names: list[str]) -> list[dict]:
+    async def get_variables(self, item_id: int, names: list[str], mark_down: bool = True) -> list[dict]:
         if names:
             uri = f"/api/v1/items/{item_id}/variables?varnames={quote(','.join(names), safe=',')}"
-            text = await self._call(lambda d: d.send_get_request(uri))
+            text = await self._call(lambda d: d.send_get_request(uri), mark_down=mark_down)
             data = json.loads(text)
         else:
-            data = await self._call(lambda d: d.get_item_variables(item_id))
+            data = await self._call(lambda d: d.get_item_variables(item_id), mark_down=mark_down)
         return [{"name": v.get("varName", v.get("name")), "value": _undef(v.get("value"))} for v in data]
 
     async def send_command(self, item_id: int, command: str, params: dict) -> Any:
@@ -1739,12 +1749,18 @@ async def build_house_snapshot(bridge: "Bridge", house_cfg: dict, cfg: dict) -> 
     page_items = {iid for (iid, _vname) in house_cfg["page_vars_index"]}
     item_ids = sorted(house_cfg["tracked_item_ids"] | page_items)
     sem = asyncio.Semaphore(HOUSE_READ_CONCURRENCY)
-    house_clock0 = bridge._house_ws_clock
 
     async def _read_one(iid: int) -> tuple[int, dict[str, Any] | None]:
         async with sem:
-            rows = await bridge.get_variables(iid, [])
-            return iid, {r["name"]: r["value"] for r in rows if isinstance(r.get("name"), str)}
+            item_clock0 = bridge._house_ws_clock
+            rows = await bridge.get_variables(iid, [], mark_down=False)
+            vmap = {r["name"]: r["value"] for r in rows if isinstance(r.get("name"), str)}
+            if iid in page_items:
+                for vname, val in vmap.items():
+                    if (iid, vname) in house_cfg["page_vars_index"]:
+                        if bridge._house_ws_seen_at.get((iid, vname), 0) <= item_clock0:
+                            bridge._note_house_var(iid, vname, val, emit_on_first=False)
+            return iid, vmap
 
     results = await asyncio.gather(*(_read_one(iid) for iid in item_ids), return_exceptions=True)
     vars_by_item: dict[int, dict[str, Any] | None] = {}
@@ -1764,12 +1780,8 @@ async def build_house_snapshot(bridge: "Bridge", house_cfg: dict, cfg: dict) -> 
         else:
             ok_count += 1
             vars_by_item[res[0]] = res[1]
-            if res[0] in page_items:
-                for vname, val in res[1].items():
-                    if (res[0], vname) in house_cfg["page_vars_index"]:
-                        if bridge._house_ws_seen_at.get((res[0], vname), 0) <= house_clock0:
-                            bridge._note_house_var(res[0], vname, val, emit_on_first=False)
     if item_ids and ok_count == 0 and first_down is not None:
+        bridge.director_ok = False
         raise first_down
 
     holds = await _fetch_dls2_holds(cfg)

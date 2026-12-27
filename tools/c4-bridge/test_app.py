@@ -1833,14 +1833,14 @@ async def test_house_ws_event_during_inflight_snapshot_pushes_followup_and_close
         reads = {"n": 0}
         orig_get_vars = bridge.get_variables
 
-        async def slow_get_vars(item_id, names):
+        async def slow_get_vars(item_id, names, mark_down=True):
             if item_id == 10 and not names:
                 reads["n"] += 1
                 if reads["n"] == 1:
                     entered.set()
                     await release.wait()
                     return [{"name": "LIGHT_LEVEL", "value": 60}]
-            return await orig_get_vars(item_id, names)
+            return await orig_get_vars(item_id, names, mark_down=mark_down)
 
         bridge.get_variables = slow_get_vars
         cb10 = FakeWebsocket.last.callbacks[10]
@@ -2123,7 +2123,7 @@ async def test_house_page_get_does_not_overwrite_newer_ws_event():
     gate = asyncio.Event()
     started = asyncio.Event()
 
-    async def slow_get_vars(item_id, names):
+    async def slow_get_vars(item_id, names, mark_down=True):
         started.set()
         await gate.wait()
         return [{"name": "UI_STATE", "value": '{"state":"old"}'}]
@@ -2137,8 +2137,6 @@ async def test_house_page_get_does_not_overwrite_newer_ws_event():
         task = asyncio.create_task(client.get("/house/pages/vac-page", headers=HELIX_AUTH))
         await asyncio.wait_for(started.wait(), 2)
         # Newer event arrives while house_page_get's get_variables call is in flight.
-        bridge._house_ws_clock += 1
-        bridge._house_ws_seen_at[(99, "UI_STATE")] = bridge._house_ws_clock
         bridge._note_house_var(99, "UI_STATE", '{"state":"new"}', emit_on_first=True)
         gate.set()
         res = await task
@@ -2253,22 +2251,31 @@ async def test_house_ws_resync_refreshes_page_vars_and_handles_ws_reconnect_and_
 @pytest.mark.asyncio
 async def test_house_single_item_timeout_does_not_blank_whole_house():
     client, bridge = await make_house_client()
-    orig_get_vars = bridge.get_variables
+    client.app[c4.CFG]["house_ws_check_s"] = 0.05
+    client.app[c4.CFG]["house_ws_holds_refresh_s"] = 0.1
+    orig_dir_get = bridge.director.get_item_variables
 
-    async def slow_one(item_id, names):
+    async def timeout_item_99(item_id):
         if item_id == 99:
-            raise c4.DirectorDown("TimeoutError")
-        return await orig_get_vars(item_id, names)
+            raise asyncio.TimeoutError()
+        return await orig_dir_get(item_id)
 
-    bridge.get_variables = slow_one
+    bridge.director.get_item_variables = timeout_item_99
     try:
-        r = await client.get("/house", headers=HELIX_AUTH)
-        assert r.status == 200
-        body = await r.json()
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        seen_types = []
+        for _ in range(4):
+            msg = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+            seen_types.append(msg["type"])
+        assert "unreachable" not in seen_types
+        assert seen_types[0] == "snapshot"
+        assert (await client.get("/healthz")).status == 200
+        body = await (await client.get("/house", headers=HELIX_AUTH)).json()
         by_id = {t["id"]: t for rm in body["rooms"] for t in rm["tiles"]}
         assert by_id["vac-page"]["note"] is None
         assert by_id["studio-lamp"]["answers"] is True and by_id["studio-lamp"]["percent"] == 45
+        await ws.close()
     finally:
-        bridge.get_variables = orig_get_vars
+        bridge.director.get_item_variables = orig_dir_get
         await client.close()
 
