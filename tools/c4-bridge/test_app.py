@@ -2024,13 +2024,17 @@ async def test_house_unreadable_mode_warn_and_online_fail_safe():
             {"varName": "COOL_SETPOINT_F", "value": 74},
             {"varName": "TEMPERATURE_F", "value": 69},
         ]
-        # Missing warnVar (front-lock) and missing onlineVar (studio-offline) must fail safe.
-        HouseDirector.vars[21] = [{"varName": "LockStatus", "value": "locked"}]
+        # Missing warnVar (front-lock uses stateItemId=22) and missing onlineVar (studio-offline) must fail safe.
+        HouseDirector.vars[22] = [
+            {"varName": "LockStatus", "value": "locked"},
+            {"varName": "Online", "value": "1"},
+        ]
         HouseDirector.vars[13] = [{"varName": "LIGHT_LEVEL", "value": 50}]
 
         body = await (await client.get("/house", headers=HELIX_AUTH)).json()
         by_id = {t["id"]: t for rm in body["rooms"] for t in rm["tiles"]}
         assert by_id["studio-stat"]["note"] == "Unavailable"
+        assert by_id["front-lock"]["shut"] is True
         assert by_id["front-lock"]["warning"] is True
         assert by_id["studio-offline"]["answers"] is False
 
@@ -2278,4 +2282,197 @@ async def test_house_single_item_timeout_does_not_blank_whole_house():
     finally:
         bridge.director.get_item_variables = orig_dir_get
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_call_retry_wraps_timeout_and_respects_mark_down():
+    from pyControl4.error_handling import Unauthorized
+
+    bridge = c4.Bridge("user", "pass", "127.0.0.1")
+    bridge.director = HouseDirector("127.0.0.1", "tok")
+    bridge.director_ok = True
+    refreshed = []
+
+    async def fake_refresh(_seen_gen):
+        refreshed.append(True)
+        return None
+
+    bridge._refresh_token = fake_refresh
+    calls = [0]
+
+    async def auth_then_timeout(_director):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise Unauthorized("expired")
+        raise asyncio.TimeoutError()
+
+    with pytest.raises(c4.DirectorDown, match="TimeoutError"):
+        await bridge._call(auth_then_timeout, mark_down=False)
+    assert bridge.director_ok is True
+    assert len(refreshed) == 1
+
+    calls[0] = 0
+    with pytest.raises(c4.DirectorDown, match="TimeoutError"):
+        await bridge._call(auth_then_timeout, mark_down=True)
+    assert bridge.director_ok is False
+
+
+@pytest.mark.asyncio
+async def test_house_single_item_tile_page_and_cmd_timeouts_keep_healthz_ok():
+    client, bridge = await make_house_client(write=True)
+    orig_get_req = bridge.director.send_get_request
+    orig_post_req = bridge.director.send_post_request
+
+    async def timeout_get(uri):
+        if "/30/" in uri or "/99/" in uri:
+            raise asyncio.TimeoutError()
+        return await orig_get_req(uri)
+
+    async def timeout_post(uri, cmd, params):
+        raise asyncio.TimeoutError()
+
+    orig_fetch = bridge.fetch_driver_page
+
+    async def fake_page(_path):
+        return "<html><body>ok</body></html>"
+
+    bridge.director.send_get_request = timeout_get
+    bridge.director.send_post_request = timeout_post
+    bridge.fetch_driver_page = fake_page
+    try:
+        r_stat = await client.post("/house/tiles/studio-stat", json={"type": "number", "number": 70}, headers=HELIX_AUTH)
+        assert r_stat.status == 503
+        assert bridge.director_ok is True
+        assert (await client.get("/healthz")).status == 200
+
+        r_page = await client.get("/house/pages/vac-page", headers=HELIX_AUTH)
+        assert r_page.status == 503
+        assert bridge.director_ok is True
+        assert (await client.get("/healthz")).status == 200
+
+        r_cmd = await client.post("/house/tiles/studio-lamp", json={"type": "level", "percent": 50}, headers=HELIX_AUTH)
+        assert r_cmd.status == 503
+        assert bridge.director_ok is True
+        assert (await client.get("/healthz")).status == 200
+    finally:
+        bridge.director.send_get_request = orig_get_req
+        bridge.director.send_post_request = orig_post_req
+        bridge.fetch_driver_page = orig_fetch
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_unchanged_read_does_not_suppress_newer_page_var():
+    client, bridge = await make_house_client()
+    try:
+        HouseDirector.vars[99] = [{"varName": "UI_STATE", "value": '{"state":"docked"}'}]
+        await client.get("/house", headers=HELIX_AUTH)
+        clock0 = bridge._house_ws_clock
+        # Unchanged read must not advance _house_ws_clock or _house_ws_seen_at.
+        bridge._note_house_var(99, "UI_STATE", '{"state":"docked"}', emit_on_first=False)
+        assert bridge._house_ws_clock == clock0
+        assert bridge._house_ws_seen_at.get((99, "UI_STATE"), 0) <= clock0
+        # A slightly slower read arriving with a newer value still passes the clock0 check.
+        bridge._note_house_var(99, "UI_STATE", '{"state":"cleaning"}', emit_on_first=False)
+        assert bridge._house_var_values[(99, "UI_STATE")] == '{"state":"cleaning"}'
+        assert bridge._house_ws_clock == clock0 + 1
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_page_errors_and_write_disabled_and_config_guards(monkeypatch, tmp_path):
+    client, bridge = await make_house_client(write=False)
+    orig_fetch = bridge.fetch_driver_page
+
+    async def fail_404(_path):
+        raise c4.DriverPageError(404, "missing")
+
+    async def fail_size(_path):
+        raise c4.DriverPageError(502, "page exceeds 512KB limit")
+
+    try:
+        bridge.fetch_driver_page = fail_404
+        assert (await client.get("/house/pages/vac-page", headers=HELIX_AUTH)).status == 404
+        bridge.fetch_driver_page = fail_size
+        assert (await client.get("/house/pages/vac-page", headers=HELIX_AUTH)).status == 502
+
+        assert (
+            await client.post("/house/pages/vac-page/command", json={"command": "UI_REFRESH"}, headers=HELIX_AUTH)
+        ).status == 403
+        assert (
+            await client.post("/house/tiles/studio", json={"type": "automatic"}, headers=HELIX_AUTH)
+        ).status == 403
+    finally:
+        bridge.fetch_driver_page = orig_fetch
+        await client.close()
+
+    # Reject dot-segment room/tile IDs and load_house_config file/JSON errors.
+    for bad_id in (".", "..", "a..b"):
+        with pytest.raises(RuntimeError, match="invalid room id"):
+            c4.parse_house_config({"rooms": [{"id": bad_id, "name": "Bad", "tiles": []}]})
+    with pytest.raises(RuntimeError, match="failed to load"):
+        c4.load_house_config(str(tmp_path / "missing.json"))
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not json", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="failed to load"):
+        c4.load_house_config(str(bad_json))
+
+    # cfg_from_env reads 0.2.0 env vars.
+    monkeypatch.setenv("C4_BRIDGE_HELIX_TOKEN", "helix-secret")
+    monkeypatch.setenv("C4_BRIDGE_TOKEN", "admin-secret")
+    monkeypatch.setenv("C4_HOUSE_CONFIG", str(bad_json))
+    monkeypatch.setenv("DLS2_URL", "http://dls2.local:8080")
+    monkeypatch.setenv("DLS2_TOKEN", "dls-tok")
+    env_cfg = c4.cfg_from_env()
+    assert env_cfg["helix_token"] == "helix-secret"
+    assert env_cfg["house_config_path"] == str(bad_json)
+    assert env_cfg["dls2_url"] == "http://dls2.local:8080"
+    assert env_cfg["dls2_token"] == "dls-tok"
+
+
+@pytest.mark.asyncio
+async def test_house_dls2_get_holds_refuses_redirects_and_allowlists_fail_closed():
+    dls_app = _web.Application()
+
+    async def redir(req):
+        return _web.Response(status=302, headers={"Location": "/login"})
+
+    async def login(req):
+        return _web.Response(status=200, text='{"studio":{"type":"held","by":"leak"}}')
+
+    dls_app.router.add_get("/holds", redir)
+    dls_app.router.add_get("/login", login)
+    dls_server = TestServer(dls_app)
+    await dls_server.start_server()
+    try:
+        holds = await c4._fetch_dls2_holds({"dls2_url": f"http://{dls_server.host}:{dls_server.port}"})
+        assert holds == {}
+    finally:
+        await dls_server.close()
+
+    # Unknown onlineVar / onVar strings must fail closed, and dimmable=False with onVar must not fall back to level.
+    assert c4._as_bool_online({"Online": "disconnected"}, "Online") is False
+    assert c4._as_bool_online({"Online": "connected"}, "Online") is True
+    tile_sw = {
+        "id": "sw", "name": "Switch", "type": "level", "itemId": 1, "levelKind": "warm_lamp",
+        "dimmable": False, "levelVars": ["LIGHT_LEVEL"], "onVar": "POWER", "onlineVar": None,
+    }
+    rendered = c4._render_tile(tile_sw, {1: {"POWER": "Undefined", "LIGHT_LEVEL": 80}})
+    assert rendered["answers"] is False
+    # door noteVar filters empty strings; page noteJsonKey accepts dicts and ignores empty values.
+    tile_door = {
+        "id": "d", "name": "Door", "type": "door", "stateItemId": 2, "doorKind": "lock",
+        "shutVar": "LockStatus", "shutValues": frozenset({"locked"}), "warnVar": None,
+        "warnValues": frozenset(), "noteVar": "Bat", "noteTemplate": "Low {value}%",
+        "noteOnlyWhenWarn": False, "onlineVar": None,
+    }
+    assert c4._render_tile(tile_door, {2: {"LockStatus": "locked", "Bat": "   "}})["note"] is None
+    tile_page = {
+        "id": "p", "name": "Page", "type": "page", "itemId": 3, "noteVar": "UI_STATE",
+        "noteJsonKey": "state", "noteMap": {}, "cameras": [], "webPath": None,
+    }
+    assert c4._render_tile(tile_page, {3: {"UI_STATE": {"state": "docked"}}})["note"] == "docked"
+    assert c4._render_tile(tile_page, {3: {"UI_STATE": 123}})["note"] is None
+    assert c4._render_tile(tile_page, {3: {"UI_STATE": {"state": "  "}}})["note"] is None
 

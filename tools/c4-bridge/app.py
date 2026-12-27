@@ -126,6 +126,14 @@ CATEGORY_RE = re.compile(r"^[a-z_]{1,32}$")
 # 0.1.6: per-item driver commands (for example DLS "Release Room Override"): words and single spaces
 ITEM_CMD_RE = re.compile(r"^[A-Za-z0-9_.:-]+( [A-Za-z0-9_.:-]+){0,7}$")
 HOUSE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+HOUSE_READ_TIMEOUT_S = 10.0
+HOUSE_ONLINE_TRUE = frozenset({"1", "true", "online", "yes", "connected"})
+HOUSE_ON_TRUE = frozenset({"1", "true", "on", "yes"})
+HOUSE_ON_FALSE = frozenset({"0", "false", "off", "no"})
+
+
+def _valid_house_id(val: Any) -> bool:
+    return isinstance(val, str) and bool(HOUSE_ID_RE.match(val)) and val not in (".", "..") and ".." not in val
 WEB_PATH_RE = re.compile(r"^/driver/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.html$")
 LEVEL_KINDS = frozenset({"warm_lamp", "neutral_lamp", "curtain"})
 DOOR_KINDS = frozenset({"door", "lock"})
@@ -408,13 +416,14 @@ class Bridge:
     def _note_house_var(self, item_id: int, var_name: str, value: Any, emit_on_first: bool = True) -> None:
         if (item_id, var_name) not in self._house_watched_vars:
             return
-        self._house_ws_clock += 1
-        self._house_ws_seen_at[(item_id, var_name)] = self._house_ws_clock
         val_str = _as_var_string(value)
         key = (item_id, var_name)
         had = key in self._house_var_values
         changed = (not had) or (self._house_var_values[key] != val_str)
         self._house_var_values[key] = val_str
+        if changed:
+            self._house_ws_clock += 1
+            self._house_ws_seen_at[key] = self._house_ws_clock
         if changed and (had or emit_on_first):
             self._emit_house({"type": "page_var", "item": item_id, "var": var_name, "value": val_str})
 
@@ -823,6 +832,10 @@ class Bridge:
                 except Exception as retry_exc:
                     if _is_auth_error(retry_exc):
                         self.director_ok = False
+                    elif isinstance(retry_exc, (aiohttp.ClientError, asyncio.TimeoutError, OSError)):
+                        if mark_down:
+                            self.director_ok = False
+                        raise DirectorDown(type(retry_exc).__name__) from retry_exc
                     raise
                 self.director_ok = True
                 return result
@@ -885,9 +898,9 @@ class Bridge:
             data = await self._call(lambda d: d.get_item_variables(item_id), mark_down=mark_down)
         return [{"name": v.get("varName", v.get("name")), "value": _undef(v.get("value"))} for v in data]
 
-    async def send_command(self, item_id: int, command: str, params: dict) -> Any:
+    async def send_command(self, item_id: int, command: str, params: dict, mark_down: bool = False) -> Any:
         uri = f"/api/v1/items/{item_id}/commands"
-        text = await self._call(lambda d: d.send_post_request(uri, command, params))
+        text = await self._call(lambda d: d.send_post_request(uri, command, params), mark_down=mark_down)
         try:
             return json.loads(text) if text else None
         except ValueError:
@@ -1143,7 +1156,7 @@ def _validate_tile(raw: Any, seen_ids: set[str], room_id: str) -> dict:
     tid = raw.get("id")
     name = raw.get("name")
     ttype = raw.get("type")
-    if not isinstance(tid, str) or not HOUSE_ID_RE.match(tid):
+    if not _valid_house_id(tid):
         raise RuntimeError(f"room {room_id}: invalid tile id {tid!r}")
     if tid in seen_ids:
         raise RuntimeError(f"duplicate house id {tid!r}")
@@ -1416,7 +1429,7 @@ def parse_house_config(data: Any) -> dict:
             raise RuntimeError("each room must be an object")
         rid = raw_room.get("id")
         rname = raw_room.get("name")
-        if not isinstance(rid, str) or not HOUSE_ID_RE.match(rid):
+        if not _valid_house_id(rid):
             raise RuntimeError(f"invalid room id {rid!r}")
         if rid in seen_ids:
             raise RuntimeError(f"duplicate house id {rid!r}")
@@ -1424,7 +1437,7 @@ def parse_house_config(data: Any) -> dict:
             raise RuntimeError(f"room {rid}: name is required")
         _reject_unknown_keys(raw_room, _ROOM_KEYS, f"room {rid}")
         dls_room = _opt_str(raw_room, "dlsRoom", f"room {rid}")
-        if dls_room is not None and not HOUSE_ID_RE.match(dls_room):
+        if dls_room is not None and not _valid_house_id(dls_room):
             raise RuntimeError(f"room {rid}: invalid dlsRoom {dls_room!r}")
         whole_house = _opt_bool(raw_room, "wholeHouse", False, f"room {rid}")
         raw_tiles = raw_room.get("tiles")
@@ -1499,7 +1512,7 @@ def _as_bool_online(vars_map: dict[str, Any], online_var: str | None) -> bool:
     val = vars_map[online_var]
     if _is_missing(val):
         return False
-    return str(val).strip().lower() not in ("0", "false", "offline", "no")
+    return str(val).strip().lower() in HOUSE_ONLINE_TRUE
 
 
 def _as_int_value(val: Any) -> int | None:
@@ -1581,13 +1594,18 @@ def _render_tile(tile: dict, vars_by_item: dict[int, dict[str, Any] | None]) -> 
                 if pct is not None:
                     break
         on_var = tile["onVar"]
+        on_state: bool | None = None
         if on_var and on_var in vmap and not _is_missing(vmap[on_var]):
             on_raw = str(vmap[on_var]).strip().lower()
-            is_on = on_raw not in ("0", "false", "off", "no")
-            if not tile["dimmable"]:
-                pct = 100 if is_on else 0
-            elif pct is None:
-                pct = 100 if is_on else 0
+            if on_raw in HOUSE_ON_TRUE:
+                on_state = True
+            elif on_raw in HOUSE_ON_FALSE:
+                on_state = False
+        if not tile["dimmable"] and on_var:
+            # Fail closed when a non-dimmable tile declares onVar and it is missing/unrecognized.
+            pct = (100 if on_state else 0) if on_state is not None else None
+        elif on_state is not None and (not tile["dimmable"] or pct is None):
+            pct = 100 if on_state else 0
         if pct is None:
             return {
                 "type": "level",
@@ -1674,7 +1692,7 @@ def _render_tile(tile: dict, vars_by_item: dict[int, dict[str, Any] | None]) -> 
         note = None
         if tile["noteVar"] and (not tile["noteOnlyWhenWarn"] or warning):
             nval = vmap.get(tile["noteVar"])
-            if nval is not None:
+            if not _is_missing(nval):
                 tmpl = tile["noteTemplate"]
                 note = tmpl.replace("{value}", str(nval)) if tmpl else str(nval)
         return {
@@ -1693,16 +1711,18 @@ def _render_tile(tile: dict, vars_by_item: dict[int, dict[str, Any] | None]) -> 
             vmap = vars_by_item.get(tile["itemId"])
             if vmap is not None and vmap.get(tile["noteVar"]) is not None:
                 raw_val = vmap[tile["noteVar"]]
-                if tile["noteJsonKey"] and isinstance(raw_val, str):
-                    try:
-                        parsed_json = json.loads(raw_val)
-                        if isinstance(parsed_json, dict) and parsed_json.get(tile["noteJsonKey"]) is not None:
-                            raw_val = parsed_json[tile["noteJsonKey"]]
-                        else:
+                if tile["noteJsonKey"]:
+                    if isinstance(raw_val, dict):
+                        raw_val = raw_val.get(tile["noteJsonKey"])
+                    elif isinstance(raw_val, str):
+                        try:
+                            parsed_json = json.loads(raw_val)
+                            raw_val = parsed_json.get(tile["noteJsonKey"]) if isinstance(parsed_json, dict) else None
+                        except ValueError:
                             raw_val = None
-                    except ValueError:
+                    else:
                         raw_val = None
-                if raw_val is not None:
+                if not _is_missing(raw_val):
                     key = str(raw_val)
                     note = tile["noteMap"].get(key, key)
         return {
@@ -1753,7 +1773,13 @@ async def build_house_snapshot(bridge: "Bridge", house_cfg: dict, cfg: dict) -> 
     async def _read_one(iid: int) -> tuple[int, dict[str, Any] | None]:
         async with sem:
             item_clock0 = bridge._house_ws_clock
-            rows = await bridge.get_variables(iid, [], mark_down=False)
+            try:
+                rows = await asyncio.wait_for(
+                    bridge.get_variables(iid, [], mark_down=False),
+                    timeout=HOUSE_READ_TIMEOUT_S,
+                )
+            except asyncio.TimeoutError as exc:
+                raise DirectorDown("TimeoutError") from exc
             vmap = {r["name"]: r["value"] for r in rows if isinstance(r.get("name"), str)}
             if iid in page_items:
                 for vname, val in vmap.items():
@@ -1904,7 +1930,7 @@ async def variables(request: web.Request) -> web.Response:
     names = [n for n in request.query.get("names", "").split(",") if n]
     if any(not NAME_RE.match(n) for n in names):
         return web.json_response({"error": "bad variable name"}, status=400)
-    result = await request.app[BRIDGE].get_variables(_item_id(request), names)
+    result = await request.app[BRIDGE].get_variables(_item_id(request), names, mark_down=False)
     return web.json_response(result)
 
 
@@ -2282,11 +2308,11 @@ async def house_tile_set(request: web.Request) -> web.Response:
         cmd = tile["command"]
         if tile["coolCommand"] and tile["modeVar"]:
             try:
-                rows = await bridge.get_variables(tile["itemId"], [tile["modeVar"]])
+                rows = await bridge.get_variables(tile["itemId"], [tile["modeVar"]], mark_down=False)
             except Exception as exc:
                 await _log_write(request, tile["itemId"], False, f"mode read failed: {type(exc).__name__}", tile_id)
                 raise
-            raw_mode = rows[0]["value"] if rows else None
+            raw_mode = next((r["value"] for r in rows if r.get("name") == tile["modeVar"]), None)
             if _is_missing(raw_mode):
                 await _log_write(request, tile["itemId"], False, "mode unavailable", tile_id)
                 return web.json_response({"error": "thermostat mode unavailable"}, status=503)
@@ -2338,7 +2364,7 @@ async def house_page_get(request: web.Request) -> web.Response:
     variables_out: dict[str, str] = {}
     if page["itemId"] is not None and page["variables"]:
         house_clock0 = bridge._house_ws_clock
-        rows = await bridge.get_variables(page["itemId"], page["variables"])
+        rows = await bridge.get_variables(page["itemId"], page["variables"], mark_down=False)
         for row in rows:
             vname = row.get("name")
             if isinstance(vname, str) and row.get("value") is not None:
