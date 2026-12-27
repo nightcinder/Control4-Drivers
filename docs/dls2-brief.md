@@ -1363,9 +1363,8 @@ the reconcile snapshot after it, so time before that snapshot does not count;
 then it starts with that light counted as not lit, as when the sensor grace
 ends the wait. Automation off does not start that count again: a wait that runs
 out while Automation is off starts its room then, with nothing sent. The count
-is link-up time with a snapshot, so time with Automation off counts until then. A second restart
-starts a new 2 minutes. While it waits, no light is
-judged by the room and DLS sends its lights nothing of its own. Hands and
+is link-up time with a snapshot, so time with Automation off counts until then.
+A second restart starts a new 2 minutes. While it waits, no light is judged by the room and DLS sends its lights nothing of its own. Hands and
 scenes record their holds, as below. A
 waiting room does not set the house Home latch. Off delays above `0s`
 (`off_delay`, `off_delay_held`, `off_delay_night`) are refused at config load,
