@@ -4033,6 +4033,84 @@ def test_unread_limit_restart_before_the_reconcile_snapshot_changes_nothing(hous
     assert _state_of(house, UPSTAIRS) == "people" and house.levels[BED] > 0
 
 
+def _late_read_by(house, how: str, value: str) -> None:
+    """The unread lamp (337) is read after the limit by `how`: a level report, the periodic snapshot, the reconcile
+    snapshot after a link drop, or a report that arrives ahead of that reconcile snapshot. `value` is `lit` or `off`."""
+    if value == "off":
+        house.levels[BED] = 0
+    if how == "report":
+        _read(house, BED)
+    elif how == "periodic_snap":
+        house.unread.discard(BED)  # the next periodic snapshot carries the level
+    else:
+        house.step(LinkDownEvent())
+        house.now += timedelta(minutes=3)
+        house.snapped = house.now
+        house.unread.discard(BED)
+        if how == "reconcile_snap":
+            house.step(AutomationEvent(True), SnapEvent(house._reports()))
+        else:  # report_ahead_of_snap
+            house.step(AutomationEvent(True), LightReportEvent(house._report(BED)))
+            house.step(SnapEvent(house._reports()))
+
+
+@pytest.mark.parametrize("value, how", [
+    ("lit", "report"), ("lit", "periodic_snap"), ("lit", "reconcile_snap"), ("lit", "report_ahead_of_snap"),
+    ("off", "report"), ("off", "periodic_snap"), ("off", "reconcile_snap"), ("off", "report_ahead_of_snap"),
+])
+def test_unread_limit_held_room_late_read_by_each_source_keeps_the_brief_result(house_config, value, how):
+    """Read after the limit in a held room, by each source. A lit read keeps the lamp on with no command (the fix). A 0
+    read keeps a9a132a's result: back from offline (7.5), no hold, nothing sent."""
+    house = _walked_in_upstairs(house_config)
+    lit = house.levels[BED]
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=180)
+    house.sent.clear()
+    _late_read_by(house, how, value)
+    house.wait(minutes=2)
+    assert BED not in house.brain.volatile.pending_reconcile and BED not in house.brain._unlit_at_start
+    if value == "lit":
+        assert not _sent(house, BED), _sent(house, BED)
+        assert house.levels[BED] == lit and _state_of(house, UPSTAIRS) == "people"
+    else:
+        # a9a132a's result by source: a 0 from the reconcile snapshot after a link drop is a hand (as on main), any
+        # other 0 read after the limit is back from offline (no hold)
+        hold = ("hand", 0) if how == "reconcile_snap" else None
+        assert (house.levels[BED], _state_of(house, UPSTAIRS), _hold(house, BED), _sent(house, BED)) == (
+            0, "vacant", hold, [],
+        )
+
+
+@pytest.mark.parametrize("wait_s", [60, 180], ids=["inside_the_limit", "after_the_limit"])
+def test_unread_limit_held_room_lit_report_keeps_the_lamp_inside_and_after_the_limit(house_config, wait_s):
+    """The same lit read, inside the 2 minute limit (60 s) and after it (180 s): no command, room people."""
+    house = _walked_in_upstairs(house_config)
+    lit = house.levels[BED]
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=wait_s)
+    house.sent.clear()
+    _read(house, BED)
+    house.wait(minutes=2)
+    assert not _sent(house, BED), _sent(house, BED)
+    assert house.levels[BED] == lit and _state_of(house, UPSTAIRS) == "people"
+
+
+def test_unread_limit_empty_at_start_and_held_at_the_read_keeps_a_lit_lamp(house_config):
+    """The room starts empty (no presence) with the lamp unread. Presence comes back (a walk-in) before the limit ends,
+    and the lamp is read lit after it: the lamp is not switched off."""
+    house = _walked_in_upstairs(house_config)
+    _restart_with_unread(house, (BED,), present=None)
+    house.wait(seconds=60)
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))  # held at the read, empty at the start
+    house.wait(seconds=150)
+    house.sent.clear()
+    house.levels[BED] = house.levels[BED] or 30
+    _read(house, BED)
+    house.wait(minutes=2)
+    _no_switch_off(house, BED)
+    assert house.levels[BED] > 0 and _state_of(house, UPSTAIRS) == "people"
+
+
 def test_unread_limit_level_12_lit_read_keeps_light(house_config):
     """The brief's reproduction at its own level: the walk-in lamp is at 12. Read lit after the limit: no command,
     the lamp stays at 12 and the room is people (not vacant)."""

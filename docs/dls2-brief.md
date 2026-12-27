@@ -1411,8 +1411,9 @@ and the waiting room has no off-delay or return handling.
     hand hold.
 
   While the sensors hold the room, its unread lamp is sent nothing, not even a
-  fade; the fade waits for the lamp's read or for the room's release. A read that
-  comes after a link drop, before the reconcile snapshot, waits for that
+  fade. A lamp still unread when the room is released gets no fade either (as on
+  main); its later lit read fades it, and a 0 read is judged as above. A read
+  that comes after a link drop, before the reconcile snapshot, waits for that
   snapshot and is judged there.
 - A light that never becomes readable gets nothing while its room waits, and
   does not keep the other lights from a walk-in or a vacancy. In a room found
