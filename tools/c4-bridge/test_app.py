@@ -1550,6 +1550,12 @@ def test_house_config_validation_rejects_bad_configs():
     bad(lambda c: c["rooms"][1]["tiles"][0].update({"itemId": True}))
     bad(lambda c: c["rooms"][1]["tiles"][4].update({"min": 90, "max": 60}))
     bad(lambda c: c["rooms"][1]["tiles"][0].update({"type": "unknown"}))
+    bad(lambda c: c["rooms"][1]["tiles"][0].update({"onlineVar": 123}))
+    bad(lambda c: c["rooms"][0].update({"wholeHouse": "false"}))
+    bad(lambda c: c["rooms"][0]["tiles"][4].update({"warning": "false"}))
+    bad(lambda c: c["rooms"][0]["tiles"][1].update({"noteOnlyWhenWarn": "yes"}))
+    bad(lambda c: c["rooms"][0]["tiles"][0].update({"shutVr": "STATE"}))
+    bad(lambda c: c["rooms"][1].update({"dlsRom": "studio"}))
 
 
 @pytest.mark.asyncio
@@ -1589,6 +1595,27 @@ async def test_house_snapshot_renders_all_tile_types_and_isolates_item_errors():
 
 
 @pytest.mark.asyncio
+async def test_house_missing_or_undefined_vars_render_unavailable():
+    client, _ = await make_house_client()
+    try:
+        HouseDirector.vars[10] = [{"varName": "LIGHT_LEVEL", "value": "Undefined"}]
+        HouseDirector.vars[20] = []
+        HouseDirector.vars[23] = [{"varName": "TEMP", "value": None}]
+        HouseDirector.vars[30] = [{"varName": "HVAC_MODE", "value": "Heat"}]
+        HouseDirector.vars[99] = [{"varName": "UI_STATE", "value": '{"other":"value"}'}]
+        body = await (await client.get("/house", headers=HELIX_AUTH)).json()
+        by_id = {t["id"]: t for rm in body["rooms"] for t in rm["tiles"]}
+        assert by_id["studio-lamp"]["answers"] is False and by_id["studio-lamp"]["percent"] == 0
+        assert by_id["side-door"]["shut"] is False and by_id["side-door"]["warning"] is True
+        assert by_id["side-door"]["note"] == "Unavailable"
+        assert by_id["studio-stat"]["note"] == "Unavailable"
+        assert by_id["house-status"]["warning"] is True and "Unavailable" in by_id["house-status"]["name"]
+        assert by_id["vac-page"]["note"] is None
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_house_dls2_holds_and_release():
     releases = []
     dls_app = _web.Application()
@@ -1612,11 +1639,34 @@ async def test_house_dls2_holds_and_release():
         body = await (await client.get("/house", headers=HELIX_AUTH)).json()
         studio = next(r for r in body["rooms"] if r["id"] == "studio")
         assert studio["control"] == {"type": "held", "by": "switch", "until": "23:00"}
+        # Also verify hold release pushes a fresh snapshot to connected /house/ws clients.
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        init_snap = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert init_snap["type"] == "snapshot"
         res = await client.post("/house/tiles/studio", json={"type": "automatic"}, headers=HELIX_AUTH)
         assert res.status == 200 and releases == ["studio"]
+        refreshed = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert refreshed["type"] == "snapshot"
+        await ws.close()
     finally:
         await client.close()
         await dls_server.close()
+
+    # DLS2 502 path when hold service returns error
+    bad_app = _web.Application()
+
+    async def bad_release(req):
+        return _web.Response(status=500)
+
+    bad_app.router.add_post("/holds/{room}/release", bad_release)
+    bad_server = TestServer(bad_app)
+    await bad_server.start_server()
+    bad_client, _ = await make_house_client(dls2_url=f"http://{bad_server.host}:{bad_server.port}")
+    try:
+        assert (await bad_client.post("/house/tiles/studio", json={"type": "automatic"}, headers=HELIX_AUTH)).status == 502
+    finally:
+        await bad_client.close()
+        await bad_server.close()
 
     # Without DLS2_URL configured, automatic returns 501 and /house still works with control=None.
     client2, _ = await make_house_client(dls2_url="")
@@ -1673,6 +1723,26 @@ async def test_house_tile_writes_and_audit_log(caplog):
         assert ro_bridge.director.posts == []
     finally:
         await ro_client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_failed_write_emits_audit_log(caplog):
+    caplog.set_level(logging.INFO, logger="c4-bridge")
+    client, bridge = await make_house_client(write=True)
+    try:
+        async def boom(item_id, command, params):
+            raise c4.DirectorDown("timeout")
+
+        bridge.send_command = boom
+        r = await client.post("/house/tiles/front-lock", json={"type": "shut", "shut": False}, headers=HELIX_AUTH)
+        assert r.status == 503
+        r2 = await client.post("/house/pages/vac-page/command", json={"command": "UI_REFRESH"}, headers=HELIX_AUTH)
+        assert r2.status == 503
+        logs = "\n".join(rec.getMessage() for rec in caplog.records if rec.name == "c4-bridge")
+        assert "write ok=False item=21" in logs and "send failed: DirectorDown" in logs
+        assert "write ok=False item=99" in logs and "UI_REFRESH" in logs
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio
@@ -1778,4 +1848,131 @@ async def test_house_ws_event_during_inflight_snapshot_pushes_followup_and_close
         assert bridge._subscribers == set()
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_ws_poll_sends_untruncated_ui_state_and_ui_art():
+    client, bridge = await make_house_client()
+    bridge._poll_s = 30.0
+    bridge._poll_value_max = 1000
+    long_state = json.dumps({"t": "rbrock", "seq": 10, "pad": "a" * 1500})
+    art_value = '{"t":"art","data":"' + ("b" * 1200) + '"}'
+
+    async def info_with_c4z():
+        return [
+            {"id": 99, "name": "Vacuum", "typeName": "device", "filename": "roborock.c4z"},
+            {"id": 10, "name": "Lamp", "typeName": "light", "filename": "light.c4i"},
+        ]
+
+    try:
+        bridge.director.get_all_item_info = info_with_c4z
+        bridge._items_cache = None
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        raw_q = bridge.subscribe()
+        assert json.loads((await asyncio.wait_for(ws.receive(), 2)).data)["type"] == "snapshot"
+        await bridge.poll_once()  # baseline
+        assert drain(raw_q) == []
+
+        HouseDirector.vars[99] = [
+            {"varName": "UI_STATE", "value": long_state},
+            {"varName": "UI_ART", "value": art_value},
+        ]
+        await bridge.poll_once()
+        got = {}
+        for _ in range(2):
+            msg = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+            assert msg["type"] == "page_var" and msg["pageId"] == "vac-page"
+            got[msg["var"]] = msg["value"]
+        assert got["UI_STATE"] == long_state and len(got["UI_STATE"]) > 1500
+        assert got["UI_ART"] == art_value
+        # Raw /ws stream keeps its existing cut + skip behavior.
+        raw_events = drain(raw_q)
+        assert len(raw_events) == 1 and raw_events[0]["var"] == "UI_STATE"
+        assert raw_events[0]["value"].endswith("...") and len(raw_events[0]["value"]) == 1003
+        await ws.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_ws_detects_director_outage_and_resyncs_on_recovery():
+    client, bridge = await make_house_client()
+    client.app[c4.CFG]["house_ws_check_s"] = 0.05
+    try:
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        first = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert first["type"] == "snapshot"
+
+        # No item event is emitted; the independent monitor detects director_ok=False.
+        bridge.director_ok = False
+        down = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert down == {"type": "unreachable"}
+
+        HouseDirector.vars[10][0]["value"] = 88
+        bridge.director_ok = True
+        rec = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert rec["type"] == "snapshot"
+        lamp = next(t for rm in rec["rooms"] for t in rm["tiles"] if t["id"] == "studio-lamp")
+        assert lamp["percent"] == 88
+        await ws.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_fetch_driver_page_redirect_size_and_bad_path():
+    import ssl
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        crt, key = os.path.join(d, "c.crt"), os.path.join(d, "c.key")
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+             "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-keyout", key, "-out", crt],
+            check=True, capture_output=True,
+        )
+        fp = subprocess.run(
+            ["openssl", "x509", "-in", crt, "-noout", "-fingerprint", "-sha256"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip().split("=", 1)[1]
+
+        srv_app = _web.Application()
+
+        async def ok_page(r):
+            return _web.Response(text="<html>ok</html>")
+
+        async def redir_page(r):
+            return _web.Response(status=302, headers={"Location": "http://127.0.0.1/x"})
+
+        async def big_page(r):
+            return _web.Response(text="x" * (c4.DRIVER_PAGE_MAX_BYTES + 10))
+
+        srv_app.router.add_get("/driver/ok/page.html", ok_page)
+        srv_app.router.add_get("/driver/redir/page.html", redir_page)
+        srv_app.router.add_get("/driver/big/page.html", big_page)
+        ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        ctx.load_cert_chain(crt, key)
+        srv = TestServer(srv_app, host="127.0.0.1")
+        await srv.start_server(ssl=ctx)
+
+        bridge = c4.Bridge(
+            "u", "p", f"127.0.0.1:{srv.port}",
+            account_factory=FakeAccount,
+            director_factory=FakeDirector,
+            websocket_factory=FakeWebsocket,
+            director_cert_sha256=fp,
+        )
+        try:
+            assert await bridge.fetch_driver_page("/driver/ok/page.html") == "<html>ok</html>"
+            with pytest.raises(c4.DriverPageError) as exc:
+                await bridge.fetch_driver_page("/driver/redir/page.html")
+            assert exc.value.status == 302
+            with pytest.raises(ValueError, match="size limit"):
+                await bridge.fetch_driver_page("/driver/big/page.html")
+            with pytest.raises(ValueError, match="webPath"):
+                await bridge.fetch_driver_page("/driver/a/../b.html")
+        finally:
+            await bridge.stop()
+            await srv.close()
 
