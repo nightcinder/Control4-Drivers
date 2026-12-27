@@ -1403,8 +1403,9 @@ and the waiting room has no off-delay or return handling.
   - a lit read in a room that is occupied (a walk-in, a wake, an arrival, a
     robot) keeps the lamp as the room's own rules say;
   - a lit read in a room released before the read, or reported empty at its
-    start with nobody since, keeps the vacancy path: the lamp is faded off as
-    before, also when the sensors have dropped since and can no longer say;
+    start, with nobody reported since, keeps the vacancy path: the lamp is faded
+    off as before, also when the sensors have dropped since and can no longer
+    say;
   - a lit read in a room in fallback keeps the lamp; no hold of another lamp
     changes;
   - a read inside the 2 minutes is judged as a read in the wait is (a switch-off
@@ -1416,7 +1417,8 @@ and the waiting room has no off-delay or return handling.
 
   While the sensors hold the room, its unread lamp is sent nothing, not even a
   fade. A lamp still unread when the room is released gets no fade either (as on
-  main); its later lit read fades it, and a 0 read is judged as above. A read
+  main); its later lit read fades it unless presence was reported again first,
+  and a 0 read is judged as above. A read
   that comes after a link drop, before the reconcile snapshot, waits for that
   snapshot and is judged there.
 - A light that never becomes readable gets nothing while its room waits, and
