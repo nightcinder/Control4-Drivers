@@ -1399,8 +1399,10 @@ and the waiting room has no off-delay or return handling.
   wait is: a lit read makes a room that is still held and vacant lit again, as a
   readable first read would, with no command; a switch-off read is a hand-off
   hold, as above. A read that comes after a link drop, before the reconcile
-  snapshot, waits for that snapshot and is judged there. A room no longer held at
-  that read keeps the vacancy path: a lit lamp is faded off as before.
+  snapshot, waits for that snapshot and is judged there. A room released before
+  that read, at any time, keeps the vacancy path: a lit lamp is faded off as
+  before. Once the room has emptied or started a new lit period, the light's
+  first read is that of a light back from offline (7.5), not a hand.
 - A light that never becomes readable gets nothing while its room waits, and
   does not keep the other lights from a walk-in or a vacancy. In a room found
   empty at its start, each light that is on gets the vacancy fade once it has

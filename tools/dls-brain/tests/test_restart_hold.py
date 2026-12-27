@@ -3848,6 +3848,63 @@ def test_unread_limit_room_empties_before_the_late_read_fades_the_lamp_as_usual(
     assert [c.transition for c in _sent(house, BED)] == ["vacancy"] and house.levels[BED] == 0
 
 
+def test_unread_limit_room_empties_after_the_limit_before_the_read_fades_the_lamp(house_config):
+    house = _walked_in_upstairs(house_config)
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=180)  # the room has started held, the light is still unread
+    house.step(SensorEvent(EPP, occupancy=False, pir=False))
+    house.wait(minutes=30)
+    house.sent.clear()
+    _read(house, BED)
+    house.wait(seconds=40)
+    assert [c.transition for c in _sent(house, BED)] == ["vacancy"] and house.levels[BED] == 0
+
+
+@pytest.mark.parametrize("how", ["vacancy_and_walk_in", "rise_while_held", "fallback"])
+def test_unread_limit_off_read_after_a_later_lit_period_is_no_hand(house_config, how):
+    """The lamp stays unread into a later lit period, which sends it nothing. Read off then, it is back from offline
+    (spec 7.5): no hold, and it gets the room's level."""
+    house = _walked_in_upstairs(house_config)
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=180)
+    house.levels[BED] = 0
+    if how == "vacancy_and_walk_in":
+        house.step(SensorEvent(EPP, occupancy=False, pir=False))
+        house.wait(minutes=60)
+        house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    elif how == "rise_while_held":
+        house.step(SensorEvent(EPP, pir=False))
+        house.step(SensorEvent(EPP, pir=True))
+    else:
+        house.step(SensorLostEvent(EPP))
+    house.wait(minutes=5)
+    assert _state_of(house, UPSTAIRS) == "people"
+    house.sent.clear()
+    _read(house, BED)
+    house.wait(minutes=2)
+    assert _hold(house, BED) is None and house.levels[BED] > 0
+    assert [c.transition for c in _sent(house, BED)] == ["return"], _sent(house, BED)
+
+
+@pytest.mark.parametrize("gap", ["link_drop", "automation_off"])
+def test_unread_limit_hand_during_the_wait_survives_a_gap(house_config, gap):
+    """A gap starts the 2 minutes again, but a hand set earlier in the wait is still one set during it."""
+    house = _waiting_living(house_config)
+    house.wait(seconds=30)
+    house.hand(LEFT_LAMP, 40)
+    if gap == "link_drop":
+        house.step(LinkDownEvent())
+        house.now += timedelta(minutes=3)
+    else:
+        house.step(AutomationEvent(False))
+        house.wait(seconds=30)
+    house.snapped = house.now
+    house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    house.wait(minutes=4)
+    assert "living_room" not in house.brain.volatile.rooms_awaiting_lights
+    assert _hold(house, LEFT_LAMP) == ("hand", 40)
+
+
 def test_unread_limit_empty_room_fades_a_lit_late_read_as_before(house_config):
     house = _walked_in_upstairs(house_config)
     house.step(SensorEvent(EPP, occupancy=False, pir=False))
