@@ -1103,10 +1103,10 @@ class Brain:
     def _judge_late_reads(self, now: datetime) -> None:
         """A light marked at its room's start (`_unlit_at_start`) that reads lit after the wait ran out (spec 9.3). A
         read ahead of the reconcile SNAP changes nothing until that SNAP is judged. Then, per room: a room in fallback
-        keeps its lights (its marks go); a room the sensors hold and that is vacant is lit again, so the reconcile judges
-        the read against a lit room and nothing is faded off; any other room takes the usual path, where a vacant room
-        fades the lamp and an occupied one keeps it. The state is read at the read, so a release, a walk-in, a wake or
-        a sensor return before the read is decided by the room as it is then."""
+        keeps its lights (its marks go); a vacant room the sensors hold, and have not reported empty with nobody since,
+        is lit again, so the reconcile judges the read against a lit room and nothing is faded off; any other room takes
+        the usual path, where a vacant room fades the lamp and an occupied one keeps it. The state is read at the read,
+        so a release, a walk-in, a wake or a sensor return before the read is decided by the room as it is then."""
         if not self._has_snapshot or self._reconcile_next_snapshot:
             return
         core = self.occupancy.core
@@ -1121,7 +1121,7 @@ class Brain:
             if self.occupancy.room_mode(room) == "fallback":
                 self._unlit_at_start.difference_update(lids)
                 continue
-            if not core.holding(rid) or self.state.rooms[rid].occupancy != "vacant":
+            if core.reported_empty(rid) or self.state.rooms[rid].occupancy != "vacant":  # not reported empty: held
                 continue  # the usual path: `_return_lights` and `_step_sensor_room_edges`
             self._unlit_at_start.difference_update(lt.id for lt in room.lights)
             self.volatile.returned_lights.difference_update(lids)

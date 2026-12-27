@@ -4397,6 +4397,44 @@ def test_unread_limit_released_then_presence_again_keeps_a_late_lit_lamp(house_c
     assert house.levels[BED] > 0 and _state_of(house, UPSTAIRS) == "people"
 
 
+@pytest.mark.parametrize("how", ["released", "empty_at_start"])
+def test_unread_limit_empty_then_sensor_lost_fades_a_late_lit_lamp(house_config, how):
+    """The sensor reports the room empty, then drops: it cannot say, but has reported nobody since. The late lit read
+    keeps the vacancy path, with no hold (50 is not the walk-in's level)."""
+    house = _walked_in_upstairs(house_config)
+    _restart_with_unread(house, (BED,), present=EPP if how == "released" else None)
+    house.wait(seconds=180)
+    if how == "released":
+        house.step(SensorEvent(EPP, occupancy=False, pir=False))
+        house.wait(minutes=30)
+    house.step(SensorLostEvent(EPP))
+    house.wait(seconds=30)
+    house.levels[BED] = 50
+    house.sent.clear()
+    _read(house, BED)
+    house.wait(seconds=60)
+    assert (house.levels[BED], _state_of(house, UPSTAIRS), _hold(house, BED)) == (0, "vacant", None)
+    assert [c.transition for c in _sent(house, BED)] == ["vacancy"], _sent(house, BED)
+
+
+def test_unread_limit_presence_after_empty_then_sensor_lost_keeps_a_late_lit_lamp(house_config):
+    """Presence reported again after the empty report, then the sensor drops: the room is held as before the drop."""
+    house = _walked_in_upstairs(house_config)
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=180)
+    house.step(SensorEvent(EPP, occupancy=False, pir=False))
+    house.wait(minutes=3)
+    house.step(SensorEvent(EPP, occupancy=True, pir=False))
+    house.step(SensorLostEvent(EPP))
+    house.wait(seconds=30)
+    house.levels[BED] = 50
+    house.sent.clear()
+    _read(house, BED)
+    house.wait(seconds=60)
+    _no_switch_off(house, BED)
+    assert house.levels[BED] == 50 and _state_of(house, UPSTAIRS) == "people"
+
+
 def test_unread_limit_walk_in_before_the_read_keeps_a_late_lit_lamp(house_config):
     """Released after the limit, then a walk-in (a PIR rise) before the lit read: the room is people and the lamp is not
     switched off, with no hold left from the wait."""

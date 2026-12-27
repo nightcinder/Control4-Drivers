@@ -1397,18 +1397,22 @@ and the waiting room has no off-delay or return handling.
   sensor grace or a wake session ended the wait) is not faded while the
   sensors hold it. Its light's first read is decided by the room as it is at
   that read, not by how the wait ended:
-  - a lit read in a room the sensors hold and that is vacant lights the room
-    again, as a readable first read would, with no command; the lamp stays on;
+  - a lit read in a room that is vacant, that the sensors hold and have not
+    reported empty with nobody since, lights the room again, as a readable
+    first read would, with no command; the lamp stays on;
   - a lit read in a room that is occupied (a walk-in, a wake, an arrival, a
     robot) keeps the lamp as the room's own rules say;
-  - a lit read in a room released before the read, at any time, keeps the
-    vacancy path: the lamp is faded off as before;
+  - a lit read in a room released before the read, or reported empty at its
+    start with nobody since, keeps the vacancy path: the lamp is faded off as
+    before, also when the sensors have dropped since and can no longer say;
   - a lit read in a room in fallback keeps the lamp; no hold of another lamp
     changes;
   - a read inside the 2 minutes is judged as a read in the wait is (a switch-off
     read is a hand-off hold, as above); a read after the 2 minutes is judged as
     a light back from offline (7.5), as on main, so a switch-off read records no
-    hand hold.
+    hand hold. The exception, also as on main, is one in the reconcile snapshot
+    after a link drop or Automation on: in a room the sensors hold it is a
+    hand-off hold.
 
   While the sensors hold the room, its unread lamp is sent nothing, not even a
   fade. A lamp still unread when the room is released gets no fade either (as on
