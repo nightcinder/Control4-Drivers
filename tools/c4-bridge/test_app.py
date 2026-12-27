@@ -1732,3 +1732,50 @@ async def test_house_ws_snapshot_page_var_and_unreachable():
     finally:
         await client.close()
 
+
+@pytest.mark.asyncio
+async def test_house_ws_event_during_inflight_snapshot_pushes_followup_and_closes_cleanly():
+    client, bridge = await make_house_client()
+    try:
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        first = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert first["type"] == "snapshot"
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        reads = {"n": 0}
+        orig_get_vars = bridge.get_variables
+
+        async def slow_get_vars(item_id, names):
+            if item_id == 10 and not names:
+                reads["n"] += 1
+                if reads["n"] == 1:
+                    entered.set()
+                    await release.wait()
+                    return [{"name": "LIGHT_LEVEL", "value": 60}]
+            return await orig_get_vars(item_id, names)
+
+        bridge.get_variables = slow_get_vars
+        cb10 = FakeWebsocket.last.callbacks[10]
+        HouseDirector.vars[10][0]["value"] = 60
+        await cb10(10, {"iddevice": 10, "data": {"LIGHT_LEVEL": 60}})
+        await asyncio.wait_for(entered.wait(), 2)
+
+        # Second change arrives while the first snapshot read is still in flight.
+        HouseDirector.vars[10][0]["value"] = 95
+        await cb10(10, {"iddevice": 10, "data": {"LIGHT_LEVEL": 95}})
+        release.set()
+
+        snap1 = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        snap2 = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        lamp1 = next(t for rm in snap1["rooms"] for t in rm["tiles"] if t["id"] == "studio-lamp")
+        lamp2 = next(t for rm in snap2["rooms"] for t in rm["tiles"] if t["id"] == "studio-lamp")
+        assert lamp1["percent"] == 60
+        assert lamp2["percent"] == 95
+
+        await ws.close()
+        await asyncio.sleep(0.05)
+        assert bridge._subscribers == set()
+    finally:
+        await client.close()
+

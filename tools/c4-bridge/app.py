@@ -1839,8 +1839,21 @@ async def house_ws_handler(request: web.Request) -> web.WebSocketResponse:
     page_vars = house_cfg["page_vars_index"]
     q = bridge.subscribe()
     dirty = asyncio.Event()
+    send_lock = asyncio.Lock()
     unreachable = False
     debounce_task: asyncio.Task | None = None
+
+    async def safe_send(payload: dict) -> None:
+        text = json.dumps(payload)
+        async with send_lock:
+            if not ws.closed:
+                await ws.send_str(text)
+
+    async def _drain() -> None:
+        async for _ in ws:
+            pass
+
+    drain_task = asyncio.create_task(_drain())
 
     async def send_snapshot() -> None:
         nonlocal unreachable
@@ -1849,16 +1862,17 @@ async def house_ws_handler(request: web.Request) -> web.WebSocketResponse:
         try:
             snap = await build_house_snapshot(bridge, house_cfg, cfg)
             unreachable = False
-            await ws.send_str(json.dumps({"type": "snapshot", **snap}))
+            await safe_send({"type": "snapshot", **snap})
         except DirectorDown:
             unreachable = True
-            if not ws.closed:
-                await ws.send_str(json.dumps({"type": "unreachable"}))
+            await safe_send({"type": "unreachable"})
 
     async def debounced_push() -> None:
         try:
-            await asyncio.sleep(HOUSE_WS_DEBOUNCE_S)
-            if dirty.is_set():
+            while dirty.is_set() and not ws.closed:
+                await asyncio.sleep(HOUSE_WS_DEBOUNCE_S)
+                if not dirty.is_set() or ws.closed:
+                    break
                 dirty.clear()
                 await send_snapshot()
         except asyncio.CancelledError:
@@ -1875,7 +1889,7 @@ async def house_ws_handler(request: web.Request) -> web.WebSocketResponse:
     try:
         await send_snapshot()
         last_retry = time.monotonic()
-        while not ws.closed:
+        while not ws.closed and not drain_task.done():
             try:
                 line = await asyncio.wait_for(q.get(), timeout=1.0)
             except asyncio.TimeoutError:
@@ -1895,23 +1909,24 @@ async def house_ws_handler(request: web.Request) -> web.WebSocketResponse:
             if pages:
                 val_str = _as_var_string(ev.get("value"))
                 for page in pages:
-                    await ws.send_str(json.dumps({
+                    await safe_send({
                         "type": "page_var",
                         "pageId": page["id"],
                         "var": vname,
                         "value": val_str,
-                    }))
+                    })
             if iid in tracked:
                 schedule_snapshot()
     except (ConnectionResetError, asyncio.CancelledError):
         pass
     finally:
-        if debounce_task is not None:
-            debounce_task.cancel()
-            try:
-                await debounce_task
-            except (asyncio.CancelledError, Exception):
-                pass
+        for task in (debounce_task, drain_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
         bridge.unsubscribe(q)
     return ws
 
