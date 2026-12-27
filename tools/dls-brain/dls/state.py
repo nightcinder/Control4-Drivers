@@ -532,9 +532,6 @@ class VolatileState:
     rooms_awaiting_lights: dict[str, datetime] = field(default_factory=dict)
     # Waits above that a gap interrupted: the 2 minute limit counts from here instead. Not saved.
     unread_limit_from: dict[str, datetime] = field(default_factory=dict)
-    # Lights unread when their held room started on (the wait ran out): their first read is judged then, as a read
-    # inside the wait is (spec 9.3), until the room empties or starts a new lit period. Not saved.
-    held_unread: set[int] = field(default_factory=set)
     scenes_in_wait: dict[str, datetime] = field(default_factory=dict)  # a scene pressed while the room waited
     lit_in_wait: set[int] = field(default_factory=set)  # lit by a hand or a scene while their room waited
     dimmed_in_wait: set[int] = field(default_factory=set)  # dimmed off our fade's way while their room waited

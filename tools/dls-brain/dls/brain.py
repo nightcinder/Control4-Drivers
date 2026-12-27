@@ -1087,14 +1087,9 @@ class Brain:
         self.volatile.lit_in_wait.difference_update(lt.id for lt in room.lights)
         self.volatile.dimmed_in_wait.difference_update(lt.id for lt in room.lights)
         if not self.occupancy.core.is_lit(rid) and self.state.rooms[rid].occupancy != "clearing":
-            if self.occupancy.core.holding(rid):
-                # The sensors hold the room: it is not lit only because the wait ran out before an unread light
-                # was read. That read decides the room (see `_judge_late_reads`), it is not faded off.
-                self.volatile.held_unread.update(lt.id for lt in room.lights if self._unread(lt.id))
-            else:
-                # Nothing holds the room: the lights that are on get the vacancy fade (4.3), and so does one not
-                # read yet, once it is.
-                self._unlit_at_start.update(lt.id for lt in room.lights if lights_on or self._unread(lt.id))
+            # The lights that are on get the vacancy fade (4.3), and so does one not read yet, once it is read lit
+            # with the room not held (see `_judge_late_reads` for a held room).
+            self._unlit_at_start.update(lt.id for lt in room.lights if lights_on or self._unread(lt.id))
         rs = self.state.rooms[rid]
         if (
             self._restarted and rs.occupancy == "vacant"
@@ -1106,30 +1101,34 @@ class Brain:
                     self.volatile.restart_vacant[lt.id] = (rs.since,)
 
     def _judge_late_reads(self, now: datetime) -> None:
-        """A light unread when its held room started, read after the limit (spec 9.3). `handle_light_report` queued
-        the read for the reconcile, as a read inside the wait is. Here a lit read makes a room still held lit again,
-        as a readable first read would, so the reconcile judges it against a lit room and nothing is faded off.
-        A room released before the read owes the light its vacancy fade after all."""
+        """A light marked at its room's start (`_unlit_at_start`) that reads lit after the wait ran out (spec 9.3). A
+        read ahead of the reconcile SNAP changes nothing until that SNAP is judged. Then, per room: a room in fallback
+        keeps its lights (its marks go); a room the sensors hold and that is vacant is lit again, so the reconcile judges
+        the read against a lit room and nothing is faded off; any other room takes the usual path, where a vacant room
+        fades the lamp and an occupied one keeps it. The state is read at the read, so a release, a walk-in, a wake or
+        a sensor return before the read is decided by the room as it is then."""
+        if not self._has_snapshot or self._reconcile_next_snapshot:
+            return
         core = self.occupancy.core
-        for lid in sorted(self.volatile.held_unread):
-            room = self.config.rooms[self.config.lights_by_id[lid].room_id]
-            if not core.holding(room.id):
-                self.volatile.held_unread.discard(lid)
-                self._unlit_at_start.add(lid)
-                continue
-            if not self._has_snapshot or self._reconcile_next_snapshot:
-                continue  # a read ahead of the reconcile snapshot must not change what that snapshot is judged against
+        lit_by_room: dict[str, list[int]] = {}
+        for lid in sorted(self._unlit_at_start):
             report = self.volatile.latest_reports.get(lid)
-            if report is None or report.level is None:
+            if report is None or report.level is None or (reported_target(report) or 0) <= 0:
                 continue
-            self.volatile.held_unread.discard(lid)
-            # Only a room the start left vacant: a wake or a robot in it keeps its own state.
-            if (
-                reported_target(report) > 0 and not core.is_lit(room.id)
-                and self.state.rooms[room.id].occupancy == "vacant"
-            ):
+            lit_by_room.setdefault(self.config.lights_by_id[lid].room_id, []).append(lid)
+        for rid, lids in lit_by_room.items():
+            room = self.config.rooms[rid]
+            if self.occupancy.room_mode(room) == "fallback":
+                self._unlit_at_start.difference_update(lids)
+                continue
+            if not core.holding(rid) or self.state.rooms[rid].occupancy != "vacant":
+                continue  # the usual path: `_return_lights` and `_step_sensor_room_edges`
+            self._unlit_at_start.difference_update(lt.id for lt in room.lights)
+            self.volatile.returned_lights.difference_update(lids)
+            self.volatile.pending_reconcile.update(lids)
+            if not core.is_lit(rid):
                 self.occupancy.resume_room(room, True, now)
-                LOGGER.info("%s: light %d read lit after the limit while held: room lit again", room.id, lid)
+                LOGGER.info("%s: light(s) %s read lit after the limit while held: room lit again", rid, lids)
 
     def _note_hand_in_wait(self, report: LightReport, *, periodic: bool = False) -> None:
         """A light goes on or off while its room has not started: a hand, not the start reading, so it lands as a live
@@ -1210,6 +1209,8 @@ class Brain:
             rs = self.state.rooms.get(room.id)
             if rs is None or (room.source == "sensor" and room.id not in self._started_rooms):
                 continue  # wait until the room has started
+            if lid in self._unlit_at_start and (not self._has_snapshot or self._reconcile_next_snapshot):
+                continue  # a marked light read before the reconcile SNAP: `_judge_late_reads` decides after it
             self.volatile.returned_lights.discard(lid)
             if lid in self.state.overrides:
                 continue
@@ -1386,8 +1387,6 @@ class Brain:
         self._step_assumed_room(
             room, now, self._local_now(now), current_levels, commands, home_changed=False, eff_home=eff_home,
         )
-        if self.state.rooms[room.id].occupancy != "vacant":  # a new lit period here too
-            self.volatile.held_unread.difference_update(lt.id for lt in room.lights)
 
     def _step_sensor_room_edges(
         self,
@@ -1409,18 +1408,18 @@ class Brain:
         occ_events: list[OccupancyTransition] = self.occupancy.step_sensor_room(
             room, now, current_levels, edges, robot_lux=robot_lux,
         )
-        if occ_events:  # a new lit period: an unread light was sent nothing, so its read is no hand (7.5)
-            self.volatile.held_unread.difference_update(lt.id for lt in room.lights)
-
         self._reconcile_room(room, now, commands)
         if (
             room.id not in self.volatile.rooms_awaiting_sensor_reread
             and not self._reconcile_next_snapshot  # a link drop empties the reconcile, and nothing can be sent
         ):
-            # Light by light: one that stays unread does not keep the others on (spec 9.3).
+            # Light by light: one that stays unread does not keep the others on (spec 9.3). In a room the sensors hold, an
+            # unread light keeps its mark until it reads (`_judge_late_reads`), so its fade is not sent under presence.
+            held = self.occupancy.core.holding(room.id)
             judged = tuple(
                 lt for lt in room.lights
                 if lt.id in self._unlit_at_start and lt.id not in self.volatile.pending_reconcile
+                and not (held and self._unread(lt.id))
             )
             if judged:
                 self._unlit_at_start.difference_update(lt.id for lt in judged)

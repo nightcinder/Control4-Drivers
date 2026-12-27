@@ -1395,14 +1395,25 @@ and the waiting room has no off-delay or return handling.
   off, and an unread light is sent nothing.
 - A held room that started with a light still unread (the 2 minute limit, the
   sensor grace or a wake session ended the wait) is not faded while the
-  sensors hold it. Its light's first read is judged as a read in the
-  wait is: a lit read makes a room that is still held and vacant lit again, as a
-  readable first read would, with no command; a switch-off read is a hand-off
-  hold, as above. A read that comes after a link drop, before the reconcile
-  snapshot, waits for that snapshot and is judged there. A room released before
-  that read, at any time, keeps the vacancy path: a lit lamp is faded off as
-  before. Once the room has emptied or started a new lit period, the light's
-  first read is that of a light back from offline (7.5), not a hand.
+  sensors hold it. Its light's first read is decided by the room as it is at
+  that read, not by how the wait ended:
+  - a lit read in a room the sensors hold and that is vacant lights the room
+    again, as a readable first read would, with no command; the lamp stays on;
+  - a lit read in a room that is occupied (a walk-in, a wake, an arrival, a
+    robot) keeps the lamp as the room's own rules say;
+  - a lit read in a room released before the read, at any time, keeps the
+    vacancy path: the lamp is faded off as before;
+  - a lit read in a room in fallback keeps the lamp; no hold of another lamp
+    changes;
+  - a read inside the 2 minutes is judged as a read in the wait is (a switch-off
+    read is a hand-off hold, as above); a read after the 2 minutes is judged as
+    a light back from offline (7.5), as on main, so a switch-off read records no
+    hand hold.
+
+  While the sensors hold the room, its unread lamp is sent nothing, not even a
+  fade; the fade waits for the lamp's read or for the room's release. A read that
+  comes after a link drop, before the reconcile snapshot, waits for that
+  snapshot and is judged there.
 - A light that never becomes readable gets nothing while its room waits, and
   does not keep the other lights from a walk-in or a vacancy. In a room found
   empty at its start, each light that is on gets the vacancy fade once it has

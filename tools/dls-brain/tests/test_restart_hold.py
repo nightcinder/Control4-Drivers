@@ -9,12 +9,14 @@ from datetime import datetime, timedelta
 import pytest
 
 from dls.brain import (
+    ArrivalTriggerEvent,
     AutomationEvent,
     Brain,
     LightReportEvent,
     LinkDownEvent,
     PhoneAlarmEvent,
     PhoneEvent,
+    RobotEvent,
     SceneEvent,
     SensorEvent,
     SensorLinkEvent,
@@ -27,8 +29,8 @@ from dls.state import LastLevelCommand, LightReport, OverrideRecord, PersistedSt
 from dls.wake import wake_runs
 from tests.conftest import sensor_baseline, sensor_link
 from tests.test_stale_holds import (
-    LEFT_LAMP, LIVING, RIGHT_LAMP, House, _at, _hold, _living_evening, _off_copies, _read, _restart_with_unread, _sent,
-    _unreadable, _waiting_living,
+    LAUNDRY, LEFT_LAMP, LIVING, RIGHT_LAMP, SENSORS, House, _at, _hold, _living_evening, _off_copies, _read,
+    _restart_with_unread, _sent, _unreadable, _waiting_living,
 )
 from tests.test_stale_holds import _room as _state_of
 
@@ -3786,21 +3788,21 @@ def test_unread_limit_held_room_lit_read_keeps_light(house_config, how):
     assert _state_of(house, UPSTAIRS) == "people"
 
 
-@pytest.mark.parametrize("wait_s", [60, 180], ids=["within_limit", "after_limit"])
-def test_unread_limit_held_room_read_off_is_judged_as_within_the_limit(house_config, wait_s):
-    """A lamp read off in a held room after the limit ends the same way as one read off inside the limit."""
-    outcome = {}
-    for seconds in (60, wait_s):
-        house = _walked_in_upstairs(house_config)
-        _restart_with_unread(house, (BED,), present=EPP)
-        house.wait(seconds=seconds)
-        house.levels[BED] = 0
-        _read(house, BED)
-        house.wait(minutes=2)
-        outcome[seconds] = (
-            house.levels[BED], _state_of(house, UPSTAIRS), _hold(house, BED), [c.value for c in _sent(house, BED)],
-        )
-    assert outcome[wait_s] == outcome[60], outcome
+@pytest.mark.parametrize("wait_s, hold", [(60, ("hand", 0)), (180, None)], ids=["within_limit", "after_limit"])
+def test_unread_limit_held_room_read_off_is_as_on_main(house_config, wait_s, hold):
+    """A lamp read off (0) in a held room: only lit reads are in scope of the fix (brief 442145), so a 0 read keeps
+    a9a132a's result. Inside the limit it is a hand (judged by the reconcile); after the limit it is back from
+    offline (spec 7.5): no hold, and nothing is sent."""
+    house = _walked_in_upstairs(house_config)
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=wait_s)
+    house.levels[BED] = 0
+    house.sent.clear()
+    _read(house, BED)
+    house.wait(minutes=2)
+    assert (house.levels[BED], _state_of(house, UPSTAIRS), _hold(house, BED), _sent(house, BED)) == (
+        0, "vacant", hold, [],
+    )
 
 
 def test_unread_limit_held_room_never_read_walk_in_and_hand_still_work(house_config):
@@ -3954,7 +3956,7 @@ def test_unread_limit_held_room_read_lit_after_a_link_drop_keeps_light(house_con
 
 
 def test_unread_limit_unread_again_after_a_late_read_is_listed_and_not_judged_twice(house_config):
-    """A late lit read is judged once (the held-unread entry goes at that read). Unread again later, the light is listed
+    """A late lit read is judged once (the mark goes at that read). Unread again later, the light is listed
     `not readable` after the limit, and nothing is sent: the room stays people and the lamp stays lit."""
     house = _walked_in_upstairs(house_config)
     lit = house.levels[BED]
@@ -4003,6 +4005,28 @@ def test_unread_limit_held_room_lit_report_ahead_of_the_reconcile_snapshot_waits
     house.unread.discard(BED)
     house.step(AutomationEvent(True), LightReportEvent(house._report(BED)))  # ahead of the snapshot
     assert _state_of(house, UPSTAIRS) == "vacant" and not _sent(house, BED)
+    house.step(SnapEvent(house._reports()))
+    house.wait(minutes=2)
+    assert not _sent(house, BED), _sent(house, BED)
+    assert _state_of(house, UPSTAIRS) == "people" and house.levels[BED] > 0
+
+
+def test_unread_limit_restart_before_the_reconcile_snapshot_changes_nothing(house_config):
+    """A lit read ahead of the reconcile snapshot, then a restart before that snapshot: the marks are volatile, so the new
+    brain starts the room from the snapshot and the lamp reads lit there. No command; the room stays people."""
+    house = _walked_in_upstairs(house_config)
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=180)
+    house.step(LinkDownEvent())
+    house.now += timedelta(minutes=3)
+    house.snapped = house.now
+    house.sent.clear()
+    house.unread.discard(BED)
+    house.step(AutomationEvent(True), LightReportEvent(house._report(BED)))  # lit, ahead of the snapshot
+    saved = PersistedState.from_dict(house.brain.state.to_dict())
+    house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+    baselines = [e for sid in SENSORS for e in sensor_baseline(sid, occupied=sid == EPP)]
+    house.step(PhoneEvent("p", True), *baselines)
     house.step(SnapEvent(house._reports()))
     house.wait(minutes=2)
     assert not _sent(house, BED), _sent(house, BED)
@@ -4121,3 +4145,309 @@ def test_unread_limit_empty_room_fades_its_other_lights_and_the_unread_one_on_it
     house.wait(seconds=40)
     assert _sent(house, TV) and _sent(house, TV)[-1].value == 0, _sent(house, TV)
     assert not _unreadable(house) and saved_levels[TV] > 0
+
+
+# -- claim 2062: the late read of a held room's lamp is judged by the state at the read (brief 442145, fix round) ----
+
+def _walked_in_living(config, at: datetime) -> House:
+    """The living room lit by a walk-in at `at` (Bar EPP sees someone)."""
+    house = House(config, at)
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
+    house.wait(minutes=10)
+    assert all(house.levels[lid] > 0 for lid in LIVING)
+    return house
+
+
+def _tv_lit_late_read(house: House) -> None:
+    """The TV lamp (unread at the restart) is read at the level it has (lit)."""
+    house.levels[TV] = house.levels[TV] or 30
+    house.sent.clear()
+    _read(house, TV)
+    house.wait(minutes=2)
+
+
+def _no_switch_off(house: House, lid: int) -> None:
+    assert not [c for c in _sent(house, lid) if c.value == 0], _sent(house, lid)
+
+
+@pytest.mark.parametrize("at", [_at(2, 19), _at(2, 23, 40)], ids=["in_hours", "outside_hours"])
+def test_unread_limit_fallback_late_read_keeps_a_hand_on_another_lamp(house_config, at):
+    """Review 2 (fallback), the repro: walk in, release, set all three lamps to 0, restart with the TV unread and
+    presence held, lose the sensor (fallback), hand LEFT to 70, then the TV reads lit. The hand stays."""
+    house = _walked_in_living(house_config, at)
+    house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
+    house.wait(minutes=3)
+    for lid in LIVING:
+        house.hand(lid, 0)
+    _restart_with_unread(house, (TV,), present="bar_epp")
+    house.wait(minutes=3)
+    house.step(SensorLostEvent("bar_epp"))
+    house.wait(minutes=5)
+    assert house.brain.occupancy.room_mode(house_config.rooms["living_room"]) == "fallback"
+    house.hand(LEFT_LAMP, 70)
+    assert _hold(house, LEFT_LAMP) == ("hand", 70)
+    house.sent.clear()
+    _tv_lit_late_read(house)
+    assert _hold(house, LEFT_LAMP) == ("hand", 70) and house.levels[LEFT_LAMP] == 70
+    assert not _sent(house, LEFT_LAMP), _sent(house, LEFT_LAMP)
+
+
+def test_unread_limit_fallback_late_read_without_hours_is_as_on_main(house_config):
+    """Fallback result as on main (brief 442145: fallback keeps a9a132a's result). A held room without `hours` that the
+    sensors lose is vacant in fallback; a late lit read of its unread lamp then takes the vacant path (faded at the
+    read). The hand on another lamp is kept."""
+    living = replace(house_config.rooms["living_room"], hours=None)
+    config = replace(house_config, rooms={**house_config.rooms, "living_room": living})
+    house = _walked_in_living(config, _at(2, 19))
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=False))
+    _restart_with_unread(house, (TV,), present="bar_epp")
+    house.wait(minutes=3)
+    house.step(SensorLostEvent("bar_epp"))
+    house.wait(minutes=5)
+    house.hand(LEFT_LAMP, 70)
+    house.sent.clear()
+    _read(house, TV)
+    house.wait(minutes=2)
+    assert _hold(house, LEFT_LAMP) == ("hand", 70) and house.levels[LEFT_LAMP] == 70
+    assert [(c.value, c.transition) for c in _sent(house, TV)] == [(0, "vacancy")], _sent(house, TV)
+    assert _state_of(house, "living_room") == "vacant"
+
+
+def test_unread_limit_fallback_starting_in_the_step_the_wait_ends_keeps_a_hand(house_config):
+    """The sensor is lost in the wait: its 3 min grace ends the wait and starts fallback in the same step. A hand on
+    another lamp then a late lit read: the hand stays and the lamp is not switched off."""
+    house = _walked_in_living(house_config, _at(2, 19))
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=False))
+    house.wait(minutes=1)
+    _restart_with_unread(house, (TV,), present="bar_epp")
+    house.wait(seconds=30)
+    house.step(SensorLostEvent("bar_epp"))
+    house.wait(minutes=3, seconds=30)
+    assert house.brain.occupancy.room_mode(house_config.rooms["living_room"]) == "fallback"
+    house.hand(LEFT_LAMP, 70)
+    _tv_lit_late_read(house)
+    assert _hold(house, LEFT_LAMP) == ("hand", 70) and house.levels[LEFT_LAMP] == 70
+    _no_switch_off(house, TV)
+
+
+@pytest.mark.parametrize("how", ["lit", "dark_held", "empty"])
+def test_unread_limit_sensor_return_late_read_is_judged_by_the_room_at_the_read(house_config, how):
+    """Review 2 (sensor return): the TV is unread through a sensor drop, and the sensor returns. A lit read after the
+    return keeps the lamp (the room is held: with a lit lamp at the return, or with none) and the room is `people`.
+    Empty: no presence at the return, so the lit read fades the lamp as usual."""
+    house = _walked_in_living(house_config, _at(2, 23, 40))
+    house.hand(LEFT_LAMP, 0)
+    house.hand(RIGHT_LAMP, 0)
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=False))
+    _restart_with_unread(house, (TV,), present="bar_epp")
+    house.wait(minutes=3)
+    house.step(SensorLostEvent("bar_epp"))
+    house.wait(minutes=5)
+    if how == "lit":
+        house.hand(LEFT_LAMP, 40)  # a readable lamp on at the return: the room returns lit
+    house.sent.clear()
+    house.step(sensor_link("bar_epp"), SensorEvent("bar_epp", occupancy=how != "empty", pir=False))
+    house.wait(minutes=2 if how != "empty" else 40)  # an empty room is vacant only after its off delay
+    if how != "empty":
+        assert not [c for c in _sent(house, TV) if c.value == 0], _sent(house, TV)
+        _tv_lit_late_read(house)
+        _no_switch_off(house, TV)
+        assert house.levels[TV] > 0 and _state_of(house, "living_room") == "people"
+    else:
+        _tv_lit_late_read(house)
+        assert [c.transition for c in _sent(house, TV)] == ["vacancy"] and house.levels[TV] == 0, _sent(house, TV)
+        assert _state_of(house, "living_room") == "vacant"
+
+
+def test_unread_limit_sensor_return_late_zero_is_back_from_offline(house_config):
+    """Review 2 (sensor return, walk-in): the sensor comes back with a walk-in. The TV, unread through the drop, is read
+    at 0: it is back from offline (spec 7.5), not a hand, so no hand hold is recorded (as on main)."""
+    house = _walked_in_living(house_config, _at(2, 23, 40))
+    house.hand(LEFT_LAMP, 0)
+    house.hand(RIGHT_LAMP, 0)
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=False))
+    _restart_with_unread(house, (TV,), present="bar_epp")
+    house.wait(minutes=3)
+    house.step(SensorLostEvent("bar_epp"))
+    house.wait(minutes=5)
+    house.hand(LEFT_LAMP, 40)
+    house.step(sensor_link("bar_epp"), SensorEvent("bar_epp", occupancy=True, pir=True))
+    house.wait(minutes=2)
+    house.levels[TV] = 0
+    house.sent.clear()
+    _read(house, TV)
+    house.wait(minutes=2)
+    assert _hold(house, TV) is None, _hold(house, TV)
+    assert [c.transition for c in _sent(house, TV)] == ["return"] and house.levels[TV] > 0, _sent(house, TV)
+
+
+def test_unread_limit_wake_claim_late_zero_is_back_from_offline(house_config):
+    """Review 2 (wake): a wake claim makes the room `people` with no transition. The upstairs TV-equivalent lamp (337)
+    is unread through the night; its read at 0 after the ramp is back from offline: no hand hold, nothing in
+    `wake_cleared_holds` (as on main)."""
+    house = _asleep_lamp_on(house_config, True)
+    house.run(_at(3, 6, 20))
+    house.unread.add(BED)
+    house.step(SensorEvent(EPP, occupancy=True, pir=False))
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=150)
+    house.deaf.add(BED)  # the SETs of the ramp are lost
+    house.run(_at(3, 6, 35))
+    house.levels[BED] = 0
+    house.deaf.discard(BED)
+    house.sent.clear()
+    _read(house, BED)
+    house.wait(minutes=2)
+    assert _hold(house, BED) is None, _hold(house, BED)
+    assert BED not in _room(house).wake_cleared_holds, _room(house).wake_cleared_holds
+
+
+def test_unread_limit_released_then_presence_again_keeps_a_late_lit_lamp(house_config):
+    """Released after the limit, then presence again with no walk-in edge (no PIR): the late lit read keeps the lamp."""
+    house = _walked_in_upstairs(house_config)
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=180)
+    house.step(SensorEvent(EPP, occupancy=False, pir=False))
+    house.wait(minutes=3)
+    house.step(SensorEvent(EPP, occupancy=True, pir=False))
+    house.wait(minutes=2)
+    house.levels[BED] = house.levels[BED] or 30
+    house.sent.clear()
+    _read(house, BED)
+    house.wait(minutes=2)
+    _no_switch_off(house, BED)
+    assert house.levels[BED] > 0 and _state_of(house, UPSTAIRS) == "people"
+
+
+def test_unread_limit_walk_in_before_the_read_keeps_a_late_lit_lamp(house_config):
+    """Released after the limit, then a walk-in (a PIR rise) before the lit read: the room is people and the lamp is not
+    switched off, with no hold left from the wait."""
+    house = _walked_in_upstairs(house_config)
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=180)
+    house.step(SensorEvent(EPP, occupancy=False, pir=False))
+    house.wait(minutes=3)
+    house.step(SensorEvent(EPP, occupancy=True, pir=True))
+    house.wait(minutes=2)
+    assert _state_of(house, UPSTAIRS) == "people"
+    house.levels[BED] = house.levels[BED] or 30
+    house.sent.clear()
+    _read(house, BED)
+    house.wait(minutes=2)
+    _no_switch_off(house, BED)
+    assert _state_of(house, UPSTAIRS) == "people"
+
+
+def test_unread_limit_walk_in_in_the_read_step_keeps_a_late_lit_lamp(house_config):
+    """Released after the limit, then the walk-in and the lit read come in the same step: the lamp is not switched off."""
+    house = _walked_in_upstairs(house_config)
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=180)
+    house.step(SensorEvent(EPP, occupancy=False, pir=False))
+    house.wait(minutes=3)
+    house.levels[BED] = 30
+    house.unread.discard(BED)
+    house.sent.clear()
+    house.step(SensorEvent(EPP, occupancy=True, pir=True), LightReportEvent(house._report(BED)))
+    house.wait(minutes=2)
+    _no_switch_off(house, BED)
+    assert _state_of(house, UPSTAIRS) == "people" and house.levels[BED] > 0
+
+
+def test_unread_limit_arrival_keeps_a_late_lit_lamp(house_config):
+    """Held living room, the lamp unread past the limit; an arrival (Home forced for 15 min) and then the lit read: the
+    lamp is not switched off."""
+    house = _walked_in_living(house_config, _at(2, 19))
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=False))
+    _restart_with_unread(house, (TV,), present="bar_epp")
+    house.wait(seconds=180)
+    house.step(ArrivalTriggerEvent(reason="test"))
+    house.wait(minutes=1)
+    _tv_lit_late_read(house)
+    _no_switch_off(house, TV)
+    assert house.levels[TV] > 0 and _state_of(house, "living_room") == "people"
+
+
+def test_unread_limit_robot_room_late_read_is_main_path(house_config):
+    """The laundry room with its robot in it and nobody sensed: the unread lamp's late lit read does not switch the lamp
+    off while the robot is there (as on main)."""
+    house = House(house_config, _at(2, 18))
+    house.step(RobotEvent("laundry", True))
+    house.levels[LAUNDRY] = 35
+    house.wait(minutes=2)
+    assert _state_of(house, "laundry") in ("robot", "vacant")
+    _restart_with_unread(house, (LAUNDRY,), present=None)
+    house.wait(seconds=180)
+    house.sent.clear()
+    _read(house, LAUNDRY)
+    house.wait(minutes=2)
+    _no_switch_off(house, LAUNDRY)
+    assert house.levels[LAUNDRY] == 35
+
+
+def test_unread_limit_two_unread_lamps_are_judged_on_their_own_reads(house_config):
+    """Two lamps unread at the start of a held living room. One reads lit after the limit; the other reads a minute
+    later. Each is kept on its own read, and neither is switched off."""
+    house = _walked_in_living(house_config, _at(2, 19))
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=False))
+    _restart_with_unread(house, (TV, LEFT_LAMP), present="bar_epp")
+    house.wait(seconds=180)
+    house.sent.clear()
+    _tv_lit_late_read(house)
+    assert _state_of(house, "living_room") == "people"
+    house.wait(minutes=1)
+    house.levels[LEFT_LAMP] = house.levels[LEFT_LAMP] or 30
+    house.sent.clear()
+    _read(house, LEFT_LAMP)
+    house.wait(minutes=2)
+    _no_switch_off(house, TV)
+    _no_switch_off(house, LEFT_LAMP)
+    assert house.levels[TV] > 0 and house.levels[LEFT_LAMP] > 0
+
+
+def test_unread_limit_light_missing_from_the_snapshot_is_judged_when_read(house_config):
+    """A periodic SNAP that leaves the TV out keeps it unread. Read lit later, it is kept as the read after the limit
+    (no switch-off); the snapshot's omission does not decide anything."""
+    house = _walked_in_living(house_config, _at(2, 19))
+    house.step(SensorEvent("bar_epp", occupancy=True, pir=False))
+    _restart_with_unread(house, (TV,), present="bar_epp")
+    house.wait(seconds=180)
+    house.step(SnapEvent([r for r in house._reports() if r.light_id != TV], reconcile=False))
+    house.wait(minutes=1)
+    house.sent.clear()
+    _tv_lit_late_read(house)
+    _no_switch_off(house, TV)
+    assert house.levels[TV] > 0 and _state_of(house, "living_room") == "people"
+
+
+def test_unread_limit_held_room_unread_lamp_left_out_of_the_snapshot_gets_no_fade_before_it_reads(house_config):
+    """A held room's lamp, last known on and left out of the restart's snapshot (so it is not queued for the reconcile):
+    its vacancy fade is not sent under presence. Nothing is sent to it until it reads; read lit, the room keeps it."""
+    house = _walked_in_upstairs(house_config)
+    assert house.brain.state.last_level_cmds[BED].target > 0
+    saved = PersistedState.from_dict(house.brain.state.to_dict())
+    house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+    house.unread = {BED}
+    house.sent.clear()
+    baselines = [e for sid in ("bar_epp", EPP, "laundry_ep1") for e in sensor_baseline(sid, occupied=sid == EPP)]
+    house.step(PhoneEvent("p", True), *baselines, SnapEvent([r for r in house._reports() if r.light_id != BED]))
+    house.wait(minutes=3)
+    assert not _sent(house, BED), _sent(house, BED)
+    _read(house, BED)
+    house.wait(minutes=2)
+    _no_switch_off(house, BED)
+    assert _state_of(house, UPSTAIRS) == "people" and house.levels[BED] > 0
+
+
+def test_unread_limit_held_room_lit_read_at_another_level_keeps_that_level(house_config):
+    """The lamp reads lit at a level other than the room's own target: the late read keeps the level it reads, with no
+    command (the read is judged against the lit room, not sent back to the target)."""
+    house = _walked_in_upstairs(house_config)
+    house.levels[BED] = 20
+    _restart_with_unread(house, (BED,), present=EPP)
+    house.wait(seconds=180)
+    house.sent.clear()
+    _read(house, BED)
+    house.wait(minutes=2)
+    assert not _sent(house, BED), _sent(house, BED)
+    assert house.levels[BED] == 20 and _state_of(house, UPSTAIRS) == "people"

@@ -252,13 +252,6 @@ def handle_light_report(
         volatile.pending_reconcile.add(lid)
         note_seen_off(light, report, now, config, state)
         return
-    if lid in volatile.held_unread:
-        # Unread when its held room started, and the wait ran out (spec 9.3): this first read is judged by the
-        # reconcile, as a read inside the wait is. Not the back-from-offline path, which marks a 0 judged off first.
-        confirm_report(report, volatile)
-        volatile.pending_reconcile.add(lid)
-        note_seen_off(light, report, now, config, state)
-        return
     # A held light whose room has not started waits for the reconcile, as a readable first read does.
     waits = (
         lid in volatile.pending_reconcile and light.room_id in volatile.rooms_awaiting_sensor_reread
