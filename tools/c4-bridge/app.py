@@ -61,7 +61,18 @@ name, the command and the outcome (0.1.7), so a light that changes by itself can
      session connector). Unset or blank keeps today's unverified behavior and logs one warning;
      a malformed value refuses to start. With a pin, socket.io's auto-reconnect is off (it
      reconnected without the pin): the watchdog reconnects a dropped websocket.
-aiohttp access logging is off because /ws accepts ?token= in the query string.
+0.2.0: generic House API for clients that render rooms and driver web pages without exposing
+     the raw /items or /ws routes. New optional env vars:
+     C4_BRIDGE_HELIX_TOKEN: separate bearer token allowed only on /house and /house/*.
+       Refused with 403 on /items* and /ws. Must differ from C4_BRIDGE_TOKEN.
+     C4_HOUSE_CONFIG: path to a JSON room/tile/page map file. Unset or blank leaves /house*
+       disabled (404). Validated strictly at startup (unique IDs, safe /driver/<dir>/<file>.html
+       paths, compiled command allowlist regexes).
+     DLS2_URL, DLS2_TOKEN: optional room-hold service for reading room control status and
+       releasing holds (GET /holds, POST /holds/<room>/release). Best-effort on reads.
+     Routes: GET /house, GET /house/ws, POST /house/tiles/{id}, GET /house/pages/{id},
+     POST /house/pages/{id}/command. Every write logs auth role and X-authentik-username if set.
+aiohttp access logging is off because /ws and /house/ws accept ?token= in the query string.
 """
 from __future__ import annotations
 
@@ -79,7 +90,7 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-VERSION = "0.1.13"
+VERSION = "0.2.0"
 log = logging.getLogger("c4-bridge")
 
 # The Director address used when C4_HOST is unset or blank (the compose passes ${C4_HOST:-}).
@@ -112,10 +123,28 @@ NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 CATEGORY_RE = re.compile(r"^[a-z_]{1,32}$")
 # 0.1.6: per-item driver commands (for example DLS "Release Room Override"): words and single spaces
 ITEM_CMD_RE = re.compile(r"^[A-Za-z0-9_.:-]+( [A-Za-z0-9_.:-]+){0,7}$")
+HOUSE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+WEB_PATH_RE = re.compile(r"^/driver/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.html$")
+LEVEL_KINDS = frozenset({"warm_lamp", "neutral_lamp", "curtain"})
+DOOR_KINDS = frozenset({"door", "lock"})
+HOUSE_READ_CONCURRENCY = 8
+HOUSE_WS_DEBOUNCE_S = 0.15
+HOUSE_WS_RETRY_S = 30.0
+DRIVER_PAGE_MAX_BYTES = 512 * 1024
+DRIVER_PAGE_TIMEOUT_S = 10.0
+DLS2_TIMEOUT_S = 2.0
 DEFAULT_WRITE_COMMANDS = frozenset({
     "ON", "OFF", "TOGGLE", "SET_LEVEL", "RAMP_TO_LEVEL",
     "SET_BRIGHTNESS_TARGET", "SET_COLOR_TARGET",
 })
+
+
+class DriverPageError(Exception):
+    """Raised when fetching a driver web page from the Director fails."""
+
+    def __init__(self, status: int, message: str = "") -> None:
+        super().__init__(message or f"HTTP {status}")
+        self.status = status
 
 
 class DirectorDown(Exception):
@@ -788,6 +817,27 @@ class Bridge:
         except ValueError:
             return text
 
+    async def fetch_driver_page(self, web_path: str) -> str:
+        """Fetch a driver's self-contained HTML page from the Director over the pinned session."""
+        if not WEB_PATH_RE.match(web_path) or ".." in web_path:
+            raise ValueError("invalid driver webPath")
+        if self._session is None:
+            self._session = self._session_factory()
+        url = f"https://{self.host}{web_path}"
+        timeout = aiohttp.ClientTimeout(total=DRIVER_PAGE_TIMEOUT_S)
+        try:
+            async with self._session.get(url, allow_redirects=False, timeout=timeout) as resp:
+                if resp.status != 200:
+                    raise DriverPageError(resp.status, f"driver page HTTP {resp.status}")
+                buf = bytearray()
+                async for chunk in resp.content.iter_chunked(16384):
+                    buf.extend(chunk)
+                    if len(buf) > DRIVER_PAGE_MAX_BYTES:
+                        raise ValueError("driver page exceeds size limit")
+                return buf.decode("utf-8", errors="replace")
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            raise DirectorDown(type(exc).__name__) from exc
+
 
 def _cert_fingerprint(value: str) -> aiohttp.Fingerprint | None:
     """Empty = no pin. A value that is not a SHA-256 fingerprint stops the start: never run unpinned by typo."""
@@ -930,29 +980,660 @@ def parse_event(device_id: int, message: Any) -> list[dict]:
     return events
 
 
+# ---- House configuration and helpers (0.2.0) --------------------------------------
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_params(raw: Any, ctx: str) -> dict[str, str | int | float]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"{ctx}: params must be an object")
+    out: dict[str, str | int | float] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not NAME_RE.match(k):
+            raise RuntimeError(f"{ctx}: bad param name {k!r}")
+        if not isinstance(v, (str, int, float)) or isinstance(v, bool):
+            raise RuntimeError(f"{ctx}: param {k!r} must be string or number")
+        out[k] = v
+    return out
+
+
+def _validate_str_list(raw: Any, default: list[str], ctx: str) -> list[str]:
+    if raw is None:
+        return list(default)
+    if not isinstance(raw, list) or not all(isinstance(x, str) and x for x in raw):
+        raise RuntimeError(f"{ctx}: must be a list of non-empty strings")
+    return list(raw)
+
+
+def _validate_tile(raw: Any, seen_ids: set[str], room_id: str) -> dict:
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"room {room_id}: tile must be an object")
+    tid = raw.get("id")
+    name = raw.get("name")
+    ttype = raw.get("type")
+    if not isinstance(tid, str) or not HOUSE_ID_RE.match(tid):
+        raise RuntimeError(f"room {room_id}: invalid tile id {tid!r}")
+    if tid in seen_ids:
+        raise RuntimeError(f"duplicate house id {tid!r}")
+    if not isinstance(name, str) or not name.strip():
+        raise RuntimeError(f"tile {tid}: name is required")
+    seen_ids.add(tid)
+    ctx = f"tile {tid}"
+
+    if ttype == "level":
+        iid = raw.get("itemId")
+        if not _is_int(iid) or iid <= 0:
+            raise RuntimeError(f"{ctx}: itemId must be a positive int")
+        kind = raw.get("levelKind", "warm_lamp")
+        if kind not in LEVEL_KINDS:
+            raise RuntimeError(f"{ctx}: invalid levelKind {kind!r}")
+        dimmable = raw.get("dimmable", True)
+        if not isinstance(dimmable, bool):
+            raise RuntimeError(f"{ctx}: dimmable must be bool")
+        cmd = raw.get("command", "RAMP_TO_LEVEL")
+        if not isinstance(cmd, str) or not ITEM_CMD_RE.match(cmd):
+            raise RuntimeError(f"{ctx}: invalid command {cmd!r}")
+        on_cmd = raw.get("onCommand")
+        off_cmd = raw.get("offCommand")
+        if on_cmd is not None and (not isinstance(on_cmd, str) or not ITEM_CMD_RE.match(on_cmd)):
+            raise RuntimeError(f"{ctx}: invalid onCommand")
+        if off_cmd is not None and (not isinstance(off_cmd, str) or not ITEM_CMD_RE.match(off_cmd)):
+            raise RuntimeError(f"{ctx}: invalid offCommand")
+        level_param = raw.get("levelParam", "LEVEL")
+        if not isinstance(level_param, str) or not NAME_RE.match(level_param):
+            raise RuntimeError(f"{ctx}: invalid levelParam")
+        return {
+            "id": tid,
+            "name": name,
+            "type": "level",
+            "itemId": iid,
+            "levelKind": kind,
+            "dimmable": dimmable,
+            "levelVars": _validate_str_list(raw.get("levelVars"), ["LIGHT_LEVEL", "Level"], f"{ctx}.levelVars"),
+            "onVar": raw.get("onVar") if isinstance(raw.get("onVar"), str) else None,
+            "onlineVar": raw.get("onlineVar") if isinstance(raw.get("onlineVar"), str) else None,
+            "command": cmd,
+            "levelParam": level_param,
+            "extraParams": _validate_params(raw.get("extraParams"), f"{ctx}.extraParams"),
+            "onCommand": on_cmd,
+            "offCommand": off_cmd,
+        }
+
+    if ttype == "stepper":
+        iid = raw.get("itemId")
+        mn, mx = raw.get("min"), raw.get("max")
+        step = raw.get("step", 1)
+        if not _is_int(iid) or iid <= 0:
+            raise RuntimeError(f"{ctx}: itemId must be a positive int")
+        if not _is_int(mn) or not _is_int(mx) or mn > mx:
+            raise RuntimeError(f"{ctx}: min/max must be ints with min <= max")
+        if not _is_int(step) or step < 1:
+            raise RuntimeError(f"{ctx}: step must be a positive int")
+        cmd = raw.get("command")
+        val_param = raw.get("valueParam")
+        val_var = raw.get("valueVar")
+        if not isinstance(cmd, str) or not ITEM_CMD_RE.match(cmd):
+            raise RuntimeError(f"{ctx}: invalid command")
+        if not isinstance(val_param, str) or not NAME_RE.match(val_param):
+            raise RuntimeError(f"{ctx}: invalid valueParam")
+        if not isinstance(val_var, str) or not val_var:
+            raise RuntimeError(f"{ctx}: valueVar is required")
+        cool_cmd = raw.get("coolCommand")
+        if cool_cmd is not None and (not isinstance(cool_cmd, str) or not ITEM_CMD_RE.match(cool_cmd)):
+            raise RuntimeError(f"{ctx}: invalid coolCommand")
+        return {
+            "id": tid,
+            "name": name,
+            "type": "stepper",
+            "itemId": iid,
+            "min": mn,
+            "max": mx,
+            "step": step,
+            "unit": str(raw.get("unit") or ""),
+            "valueVar": val_var,
+            "coolValueVar": raw.get("coolValueVar") if isinstance(raw.get("coolValueVar"), str) else None,
+            "modeVar": raw.get("modeVar") if isinstance(raw.get("modeVar"), str) else None,
+            "coolModeValue": str(raw.get("coolModeValue") or "Cool"),
+            "noteVar": raw.get("noteVar") if isinstance(raw.get("noteVar"), str) else None,
+            "notePrefix": str(raw.get("notePrefix") if raw.get("notePrefix") is not None else "Now "),
+            "noteUnit": str(raw.get("noteUnit") if raw.get("noteUnit") is not None else ""),
+            "command": cmd,
+            "coolCommand": cool_cmd,
+            "valueParam": val_param,
+            "onlineVar": raw.get("onlineVar") if isinstance(raw.get("onlineVar"), str) else None,
+        }
+
+    if ttype == "door":
+        iid = raw.get("itemId")
+        siid = raw.get("stateItemId", iid)
+        if not _is_int(iid) or iid <= 0 or not _is_int(siid) or siid <= 0:
+            raise RuntimeError(f"{ctx}: itemId/stateItemId must be positive ints")
+        dkind = raw.get("doorKind", "door")
+        if dkind not in DOOR_KINDS:
+            raise RuntimeError(f"{ctx}: invalid doorKind {dkind!r}")
+        shut_var = raw.get("shutVar")
+        if not isinstance(shut_var, str) or not shut_var:
+            raise RuntimeError(f"{ctx}: shutVar is required")
+        open_cmd = raw.get("openCommand")
+        close_cmd = raw.get("closeCommand")
+        if not isinstance(open_cmd, str) or not ITEM_CMD_RE.match(open_cmd):
+            raise RuntimeError(f"{ctx}: invalid openCommand")
+        if not isinstance(close_cmd, str) or not ITEM_CMD_RE.match(close_cmd):
+            raise RuntimeError(f"{ctx}: invalid closeCommand")
+        shut_values = _validate_str_list(raw.get("shutValues"), ["Closed", "locked"], f"{ctx}.shutValues")
+        warn_values = _validate_str_list(raw.get("warnValues"), [], f"{ctx}.warnValues")
+        return {
+            "id": tid,
+            "name": name,
+            "type": "door",
+            "itemId": iid,
+            "stateItemId": siid,
+            "doorKind": dkind,
+            "shutVar": shut_var,
+            "shutValues": frozenset(v.strip().lower() for v in shut_values),
+            "openCommand": open_cmd,
+            "openParams": _validate_params(raw.get("openParams"), f"{ctx}.openParams"),
+            "closeCommand": close_cmd,
+            "closeParams": _validate_params(raw.get("closeParams"), f"{ctx}.closeParams"),
+            "warnVar": raw.get("warnVar") if isinstance(raw.get("warnVar"), str) else None,
+            "warnValues": frozenset(v.strip().lower() for v in warn_values),
+            "noteVar": raw.get("noteVar") if isinstance(raw.get("noteVar"), str) else None,
+            "noteTemplate": raw.get("noteTemplate") if isinstance(raw.get("noteTemplate"), str) else None,
+            "noteOnlyWhenWarn": bool(raw.get("noteOnlyWhenWarn", False)),
+            "onlineVar": raw.get("onlineVar") if isinstance(raw.get("onlineVar"), str) else None,
+        }
+
+    if ttype == "page":
+        iid = raw.get("itemId")
+        if iid is not None and (not _is_int(iid) or iid <= 0):
+            raise RuntimeError(f"{ctx}: itemId must be a positive int")
+        web_path = raw.get("webPath")
+        if web_path is not None:
+            if not isinstance(web_path, str) or not WEB_PATH_RE.match(web_path) or ".." in web_path:
+                raise RuntimeError(f"{ctx}: invalid webPath {web_path!r}")
+        patterns = _validate_str_list(raw.get("allowedCommands"), [], f"{ctx}.allowedCommands")
+        compiled: list[re.Pattern[str]] = []
+        for pat in patterns:
+            try:
+                compiled.append(re.compile(pat))
+            except re.error as exc:
+                raise RuntimeError(f"{ctx}: bad allowedCommands regex {pat!r}: {exc}") from None
+        note_map = raw.get("noteMap")
+        if note_map is not None and (
+            not isinstance(note_map, dict)
+            or not all(isinstance(k, str) and isinstance(v, str) for k, v in note_map.items())
+        ):
+            raise RuntimeError(f"{ctx}: noteMap must map strings to strings")
+        cameras = _validate_str_list(raw.get("cameras"), [], f"{ctx}.cameras")
+        return {
+            "id": tid,
+            "name": name,
+            "type": "page",
+            "itemId": iid,
+            "webPath": web_path,
+            "allowedCommands": patterns,
+            "allowedRe": tuple(compiled),
+            "variables": _validate_str_list(raw.get("variables"), ["UI_STATE"], f"{ctx}.variables"),
+            "noteVar": raw.get("noteVar") if isinstance(raw.get("noteVar"), str) else None,
+            "noteJsonKey": raw.get("noteJsonKey") if isinstance(raw.get("noteJsonKey"), str) else None,
+            "noteMap": note_map or {},
+            "cameras": cameras,
+        }
+
+    if ttype == "scene":
+        iid = raw.get("itemId")
+        if not _is_int(iid) or iid <= 0:
+            raise RuntimeError(f"{ctx}: itemId must be a positive int")
+        cmd = raw.get("command")
+        room_param = raw.get("roomParam")
+        scene_param = raw.get("sceneParam")
+        room_value = raw.get("roomValue")
+        if not isinstance(cmd, str) or not ITEM_CMD_RE.match(cmd):
+            raise RuntimeError(f"{ctx}: invalid command")
+        if not isinstance(room_param, str) or not NAME_RE.match(room_param):
+            raise RuntimeError(f"{ctx}: invalid roomParam")
+        if not isinstance(scene_param, str) or not NAME_RE.match(scene_param):
+            raise RuntimeError(f"{ctx}: invalid sceneParam")
+        if not isinstance(room_value, str) or not room_value:
+            raise RuntimeError(f"{ctx}: roomValue is required")
+        opts = raw.get("options")
+        if not isinstance(opts, list) or not opts:
+            raise RuntimeError(f"{ctx}: options must be a non-empty list")
+        clean_opts: list[dict[str, str]] = []
+        opt_ids: set[str] = set()
+        for o in opts:
+            if (
+                not isinstance(o, dict)
+                or not isinstance(o.get("id"), str)
+                or not o["id"]
+                or not isinstance(o.get("name"), str)
+                or not o["name"]
+            ):
+                raise RuntimeError(f"{ctx}: each option requires non-empty id and name")
+            if o["id"] in opt_ids:
+                raise RuntimeError(f"{ctx}: duplicate scene option {o['id']!r}")
+            opt_ids.add(o["id"])
+            clean_opts.append({"id": o["id"], "name": o["name"]})
+        return {
+            "id": tid,
+            "name": name,
+            "type": "scene",
+            "itemId": iid,
+            "command": cmd,
+            "roomParam": room_param,
+            "sceneParam": scene_param,
+            "roomValue": room_value,
+            "options": clean_opts,
+            "optionIds": frozenset(opt_ids),
+        }
+
+    if ttype == "status":
+        iid = raw.get("itemId")
+        if iid is not None and (not _is_int(iid) or iid <= 0):
+            raise RuntimeError(f"{ctx}: itemId must be a positive int")
+        warn_values = _validate_str_list(raw.get("warnValues"), [], f"{ctx}.warnValues")
+        return {
+            "id": tid,
+            "name": name,
+            "type": "status",
+            "itemId": iid,
+            "valueVar": raw.get("valueVar") if isinstance(raw.get("valueVar"), str) else None,
+            "template": raw.get("template") if isinstance(raw.get("template"), str) else None,
+            "text": raw.get("text") if isinstance(raw.get("text"), str) else None,
+            "warnValues": frozenset(v.strip().lower() for v in warn_values),
+            "warning": bool(raw.get("warning", False)),
+        }
+
+    raise RuntimeError(f"{ctx}: unsupported tile type {ttype!r}")
+
+
+def parse_house_config(data: Any) -> dict:
+    """Validate and index a parsed house map dictionary. Raises RuntimeError on invalid input."""
+    if not isinstance(data, dict) or not isinstance(data.get("rooms"), list):
+        raise RuntimeError("house config must be an object with a 'rooms' list")
+    seen_ids: set[str] = set()
+    rooms: list[dict] = []
+    rooms_by_id: dict[str, dict] = {}
+    tiles_by_id: dict[str, dict] = {}
+    pages_by_id: dict[str, dict] = {}
+    page_vars_index: dict[tuple[int, str], list[dict]] = {}
+    tracked_item_ids: set[int] = set()
+
+    for raw_room in data["rooms"]:
+        if not isinstance(raw_room, dict):
+            raise RuntimeError("each room must be an object")
+        rid = raw_room.get("id")
+        rname = raw_room.get("name")
+        if not isinstance(rid, str) or not HOUSE_ID_RE.match(rid):
+            raise RuntimeError(f"invalid room id {rid!r}")
+        if rid in seen_ids:
+            raise RuntimeError(f"duplicate house id {rid!r}")
+        if not isinstance(rname, str) or not rname.strip():
+            raise RuntimeError(f"room {rid}: name is required")
+        dls_room = raw_room.get("dlsRoom")
+        if dls_room is not None and (not isinstance(dls_room, str) or not HOUSE_ID_RE.match(dls_room)):
+            raise RuntimeError(f"room {rid}: invalid dlsRoom {dls_room!r}")
+        raw_tiles = raw_room.get("tiles")
+        if not isinstance(raw_tiles, list):
+            raise RuntimeError(f"room {rid}: tiles must be a list")
+        seen_ids.add(rid)
+        tiles: list[dict] = []
+        for rt in raw_tiles:
+            tile = _validate_tile(rt, seen_ids, rid)
+            tiles.append(tile)
+            tiles_by_id[tile["id"]] = tile
+            if tile["type"] == "page":
+                pages_by_id[tile["id"]] = tile
+                if tile["itemId"] is not None:
+                    for vname in tile["variables"]:
+                        page_vars_index.setdefault((tile["itemId"], vname), []).append(tile)
+                    if tile["noteVar"]:
+                        tracked_item_ids.add(tile["itemId"])
+            elif tile["type"] == "door":
+                tracked_item_ids.add(tile["stateItemId"])
+            elif tile["type"] == "status":
+                if tile["itemId"] is not None:
+                    tracked_item_ids.add(tile["itemId"])
+            elif tile["type"] in ("level", "stepper"):
+                tracked_item_ids.add(tile["itemId"])
+        room = {
+            "id": rid,
+            "name": rname,
+            "wholeHouse": bool(raw_room.get("wholeHouse", False)),
+            "dlsRoom": dls_room,
+            "tiles": tiles,
+        }
+        rooms.append(room)
+        rooms_by_id[rid] = room
+
+    return {
+        "rooms": rooms,
+        "rooms_by_id": rooms_by_id,
+        "tiles_by_id": tiles_by_id,
+        "pages_by_id": pages_by_id,
+        "page_vars_index": page_vars_index,
+        "tracked_item_ids": frozenset(tracked_item_ids),
+    }
+
+
+def load_house_config(path: str) -> dict:
+    """Read and validate C4_HOUSE_CONFIG JSON file."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"failed to load C4_HOUSE_CONFIG {path!r}: {exc}") from None
+    return parse_house_config(data)
+
+
+def _as_bool_online(vars_map: dict[str, Any], online_var: str | None) -> bool:
+    if not online_var or online_var not in vars_map:
+        return True
+    val = vars_map[online_var]
+    if val is None:
+        return True
+    return str(val).strip().lower() not in ("0", "false", "offline", "no")
+
+
+def _as_int_value(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return int(round(val))
+    if isinstance(val, str):
+        try:
+            return int(round(float(val.strip())))
+        except ValueError:
+            return None
+    return None
+
+
+def _as_var_string(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    return json.dumps(val, separators=(",", ":"))
+
+
+async def _fetch_dls2_holds(cfg: dict) -> dict[str, dict]:
+    base = (cfg.get("dls2_url") or "").rstrip("/")
+    if not base:
+        return {}
+    headers = {}
+    if cfg.get("dls2_token"):
+        headers["Authorization"] = f"Bearer {cfg['dls2_token']}"
+    try:
+        timeout = aiohttp.ClientTimeout(total=DLS2_TIMEOUT_S)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(f"{base}/holds", headers=headers) as resp:
+                if resp.status != 200:
+                    return {}
+                body = await resp.json()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - holds are best-effort; never break /house
+        log.debug("dls2 holds fetch failed: %s", type(exc).__name__)
+        return {}
+    holds = body.get("holds") if isinstance(body, dict) and isinstance(body.get("holds"), dict) else body
+    if not isinstance(holds, dict):
+        return {}
+    out: dict[str, dict] = {}
+    for k, v in holds.items():
+        if not isinstance(k, str) or not isinstance(v, dict):
+            continue
+        htype = v.get("type")
+        if htype == "automatic":
+            out[k] = {"type": "automatic"}
+        elif htype == "held" and isinstance(v.get("by"), str):
+            out[k] = {"type": "held", "by": v["by"], "until": v.get("until") if isinstance(v.get("until"), str) else None}
+    return out
+
+
+def _render_tile(tile: dict, vars_by_item: dict[int, dict[str, Any] | None]) -> dict:
+    ttype = tile["type"]
+    if ttype == "level":
+        vmap = vars_by_item.get(tile["itemId"])
+        if vmap is None or not _as_bool_online(vmap, tile["onlineVar"]):
+            return {
+                "type": "level",
+                "id": tile["id"],
+                "name": tile["name"],
+                "percent": 0,
+                "kind": tile["levelKind"],
+                "dimmable": tile["dimmable"],
+                "answers": False,
+                "note": None,
+            }
+        pct: int | None = None
+        for vname in tile["levelVars"]:
+            if vname in vmap:
+                pct = _as_int_value(vmap[vname])
+                if pct is not None:
+                    break
+        on_var = tile["onVar"]
+        if on_var and on_var in vmap:
+            on_raw = str(vmap[on_var]).strip().lower() if vmap[on_var] is not None else ""
+            is_on = on_raw not in ("", "0", "false", "off", "no")
+            if not tile["dimmable"]:
+                pct = 100 if is_on else 0
+            elif pct is None:
+                pct = 100 if is_on else 0
+        pct = max(0, min(100, pct if pct is not None else 0))
+        return {
+            "type": "level",
+            "id": tile["id"],
+            "name": tile["name"],
+            "percent": pct,
+            "kind": tile["levelKind"],
+            "dimmable": tile["dimmable"],
+            "answers": True,
+            "note": None,
+        }
+
+    if ttype == "stepper":
+        vmap = vars_by_item.get(tile["itemId"])
+        note: str | None = None
+        number = tile["min"]
+        if vmap is None or not _as_bool_online(vmap, tile["onlineVar"]):
+            note = "Unavailable"
+        else:
+            mode_var = tile["modeVar"]
+            use_cool = bool(
+                mode_var
+                and tile["coolValueVar"]
+                and str(vmap.get(mode_var, "")).strip().lower() == tile["coolModeValue"].strip().lower()
+            )
+            var_name = tile["coolValueVar"] if use_cool else tile["valueVar"]
+            parsed = _as_int_value(vmap.get(var_name))
+            if parsed is not None:
+                number = max(tile["min"], min(tile["max"], parsed))
+            if tile["noteVar"] and vmap.get(tile["noteVar"]) is not None:
+                note = f"{tile['notePrefix']}{vmap[tile['noteVar']]}{tile['noteUnit']}"
+        return {
+            "type": "stepper",
+            "id": tile["id"],
+            "name": tile["name"],
+            "number": number,
+            "min": tile["min"],
+            "max": tile["max"],
+            "step": tile["step"],
+            "unit": tile["unit"],
+            "note": note,
+        }
+
+    if ttype == "door":
+        vmap = vars_by_item.get(tile["stateItemId"])
+        if vmap is None or not _as_bool_online(vmap, tile["onlineVar"]):
+            return {
+                "type": "door",
+                "id": tile["id"],
+                "name": tile["name"],
+                "kind": tile["doorKind"],
+                "shut": False,
+                "note": "Unavailable",
+                "warning": True,
+            }
+        shut_raw = vmap.get(tile["shutVar"])
+        shut = str(shut_raw).strip().lower() in tile["shutValues"] if shut_raw is not None else False
+        warning = False
+        if tile["warnVar"] and tile["warnVar"] in vmap and vmap[tile["warnVar"]] is not None:
+            warning = str(vmap[tile["warnVar"]]).strip().lower() in tile["warnValues"]
+        note = None
+        if tile["noteVar"] and (not tile["noteOnlyWhenWarn"] or warning):
+            nval = vmap.get(tile["noteVar"])
+            if nval is not None:
+                tmpl = tile["noteTemplate"]
+                note = tmpl.replace("{value}", str(nval)) if tmpl else str(nval)
+        return {
+            "type": "door",
+            "id": tile["id"],
+            "name": tile["name"],
+            "kind": tile["doorKind"],
+            "shut": shut,
+            "note": note,
+            "warning": warning,
+        }
+
+    if ttype == "page":
+        note = None
+        if tile["itemId"] is not None and tile["noteVar"]:
+            vmap = vars_by_item.get(tile["itemId"])
+            if vmap is not None and vmap.get(tile["noteVar"]) is not None:
+                raw_val = vmap[tile["noteVar"]]
+                if tile["noteJsonKey"] and isinstance(raw_val, str):
+                    try:
+                        parsed_json = json.loads(raw_val)
+                        if isinstance(parsed_json, dict) and parsed_json.get(tile["noteJsonKey"]) is not None:
+                            raw_val = parsed_json[tile["noteJsonKey"]]
+                    except ValueError:
+                        raw_val = None
+                if raw_val is not None:
+                    key = str(raw_val)
+                    note = tile["noteMap"].get(key, key)
+        return {
+            "type": "page",
+            "id": tile["id"],
+            "name": tile["name"],
+            "note": note,
+            "cameras": list(tile["cameras"]),
+        }
+
+    if ttype == "scene":
+        return {
+            "type": "scene",
+            "id": tile["id"],
+            "name": tile["name"],
+            "options": list(tile["options"]),
+            "activeId": None,
+        }
+
+    # status
+    text = tile["text"] or tile["name"]
+    warning = tile["warning"]
+    if tile["itemId"] is not None and tile["valueVar"]:
+        vmap = vars_by_item.get(tile["itemId"])
+        if vmap is None:
+            text = f"{tile['name']}: Unavailable"
+            warning = True
+        else:
+            val = vmap.get(tile["valueVar"])
+            if val is not None:
+                if tile["template"]:
+                    text = tile["template"].replace("{value}", str(val))
+                if tile["warnValues"]:
+                    warning = str(val).strip().lower() in tile["warnValues"]
+    return {
+        "type": "status",
+        "id": tile["id"],
+        "name": text,
+        "warning": warning,
+    }
+
+
+async def build_house_snapshot(bridge: "Bridge", house_cfg: dict, cfg: dict) -> dict:
+    item_ids = sorted(house_cfg["tracked_item_ids"])
+    sem = asyncio.Semaphore(HOUSE_READ_CONCURRENCY)
+
+    async def _read_one(iid: int) -> tuple[int, dict[str, Any] | None]:
+        async with sem:
+            rows = await bridge.get_variables(iid, [])
+            return iid, {r["name"]: r["value"] for r in rows if isinstance(r.get("name"), str)}
+
+    results = await asyncio.gather(*(_read_one(iid) for iid in item_ids), return_exceptions=True)
+    vars_by_item: dict[int, dict[str, Any] | None] = {}
+    for iid, res in zip(item_ids, results):
+        if isinstance(res, DirectorDown):
+            raise res
+        if isinstance(res, BaseException):
+            if isinstance(res, asyncio.CancelledError):
+                raise res
+            log.debug("house variable read failed for item %s: %s", iid, type(res).__name__)
+            vars_by_item[iid] = None
+        else:
+            vars_by_item[res[0]] = res[1]
+
+    holds = await _fetch_dls2_holds(cfg)
+    rooms_out = []
+    for room in house_cfg["rooms"]:
+        control = holds.get(room["dlsRoom"]) if room["dlsRoom"] else None
+        rooms_out.append({
+            "id": room["id"],
+            "name": room["name"],
+            "wholeHouse": room["wholeHouse"],
+            "note": None,
+            "control": control,
+            "tiles": [_render_tile(t, vars_by_item) for t in room["tiles"]],
+        })
+    return {"updatedAtMs": int(time.time() * 1000), "rooms": rooms_out}
+
+
 # ---- HTTP layer -------------------------------------------------------------------
 
 BRIDGE = web.AppKey("bridge", Bridge)
 CFG = web.AppKey("cfg", dict)
+HOUSE_CFG = web.AppKey("house_cfg", dict | None)
+AUTH_ROLE = web.RequestKey("auth_role", str)
 
 
-def _token_ok(request: web.Request, allow_query: bool) -> bool:
-    expected = request.app[CFG]["token"]
+def _token_info(request: web.Request, allow_query: bool) -> str | None:
+    cfg = request.app[CFG]
     supplied = ""
     header = request.headers.get("Authorization", "")
     if header.lower().startswith("bearer "):
         supplied = header[7:].strip()
     elif allow_query:
         supplied = request.query.get("token", "")
-    return bool(supplied) and hmac.compare_digest(supplied.encode(), expected.encode())
+    if not supplied:
+        return None
+    supplied_b = supplied.encode()
+    if hmac.compare_digest(supplied_b, cfg["token"].encode()):
+        return "bridge"
+    helix_token = cfg.get("helix_token") or ""
+    if helix_token and hmac.compare_digest(supplied_b, helix_token.encode()):
+        return "helix"
+    return None
+
+
+def _is_house_path(path: str) -> bool:
+    return ".." not in path.split("/") and (path == "/house" or path.startswith("/house/"))
 
 
 @web.middleware
 async def auth_middleware(request: web.Request, handler):
     if request.path == "/healthz":
         return await handler(request)
-    if not _token_ok(request, allow_query=request.path == "/ws"):
+    role = _token_info(request, allow_query=request.path in ("/ws", "/house/ws"))
+    if role is None:
         return web.json_response({"error": "unauthorized"}, status=401)
+    if role == "helix" and not _is_house_path(request.path):
+        return web.json_response({"error": "forbidden"}, status=403)
+    request[AUTH_ROLE] = role
     return await handler(request)
 
 
@@ -1040,20 +1721,27 @@ def _csv(value: str) -> list[str]:
 # nothing recorded it. Credentials and tokens are never logged.
 def _caller(request: web.Request) -> str:
     peer = request.headers.get("X-Forwarded-For") or request.remote or "?"
+    role = request.get(AUTH_ROLE, "")
+    user = (request.headers.get("X-authentik-username") or "").strip().replace('"', "")[:60]
     client = request.headers.get("X-Client") or request.headers.get("User-Agent") or ""
     client = client.strip().replace('"', "")[:60]
-    return f"{peer} ua={client}" if client else str(peer)
+    parts = [str(peer)]
+    if role:
+        parts.append(f"role={role}")
+    if user:
+        parts.append(f"user={user}")
+    if client:
+        parts.append(f"ua={client}")
+    return " ".join(parts)
 
 
-async def command(request: web.Request) -> web.Response:
-    caller = _caller(request)
-    item_id = _item_id(request)
-    cfg = request.app[CFG]
-
-    async def _log(ok: bool, outcome: str, sent: str = "", params_logged: Any = None) -> None:
-        """One line per write attempt. Never raises: logging must not break a command."""
-        try:
-            name = ""
+async def _log_write(
+    request: web.Request, item_id: int | None, ok: bool, outcome: str, sent: str = "", params_logged: Any = None
+) -> None:
+    """One line per write attempt. Never raises: logging must not break a command."""
+    try:
+        name = ""
+        if item_id is not None:
             try:
                 item = await request.app[BRIDGE].get_item(item_id)
             except Exception:  # noqa: BLE001 - a Director hiccup must not hide the attempt
@@ -1061,10 +1749,18 @@ async def command(request: web.Request) -> web.Response:
             if item:
                 name = " ".join(str(part) for part in (item.get("room"), item.get("name"))
                                 if part not in (None, "", 0))
-            log.info("write ok=%s item=%s name=%r command=%s params=%s outcome=%s caller=%s",
-                     ok, item_id, name, sent, _truncate_payload(params_logged, 120), outcome, caller)
-        except Exception:  # noqa: BLE001
-            pass
+        log.info("write ok=%s item=%s name=%r command=%s params=%s outcome=%s caller=%s",
+                 ok, item_id, name, sent, _truncate_payload(params_logged, 120), outcome, _caller(request))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def command(request: web.Request) -> web.Response:
+    item_id = _item_id(request)
+    cfg = request.app[CFG]
+
+    async def _log(ok: bool, outcome: str, sent: str = "", params_logged: Any = None) -> None:
+        await _log_write(request, item_id, ok, outcome, sent, params_logged)
 
     if not cfg["write"]:
         await _log(False, "writes disabled (C4_BRIDGE_WRITE=0)")
@@ -1119,11 +1815,283 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
+def _require_house_cfg(request: web.Request) -> dict | None:
+    return request.app[HOUSE_CFG]
+
+
+async def house_get(request: web.Request) -> web.Response:
+    house_cfg = _require_house_cfg(request)
+    if house_cfg is None:
+        return web.json_response({"error": "house config not enabled"}, status=404)
+    snap = await build_house_snapshot(request.app[BRIDGE], house_cfg, request.app[CFG])
+    return web.json_response(snap)
+
+
+async def house_ws_handler(request: web.Request) -> web.WebSocketResponse:
+    house_cfg = _require_house_cfg(request)
+    if house_cfg is None:
+        return web.json_response({"error": "house config not enabled"}, status=404)
+    ws = web.WebSocketResponse(heartbeat=30)
+    await ws.prepare(request)
+    bridge = request.app[BRIDGE]
+    cfg = request.app[CFG]
+    tracked = house_cfg["tracked_item_ids"]
+    page_vars = house_cfg["page_vars_index"]
+    q = bridge.subscribe()
+    dirty = asyncio.Event()
+    unreachable = False
+    debounce_task: asyncio.Task | None = None
+
+    async def send_snapshot() -> None:
+        nonlocal unreachable
+        if ws.closed:
+            return
+        try:
+            snap = await build_house_snapshot(bridge, house_cfg, cfg)
+            unreachable = False
+            await ws.send_str(json.dumps({"type": "snapshot", **snap}))
+        except DirectorDown:
+            unreachable = True
+            if not ws.closed:
+                await ws.send_str(json.dumps({"type": "unreachable"}))
+
+    async def debounced_push() -> None:
+        try:
+            await asyncio.sleep(HOUSE_WS_DEBOUNCE_S)
+            if dirty.is_set():
+                dirty.clear()
+                await send_snapshot()
+        except asyncio.CancelledError:
+            pass
+        except (ConnectionResetError, RuntimeError):
+            pass
+
+    def schedule_snapshot() -> None:
+        nonlocal debounce_task
+        dirty.set()
+        if debounce_task is None or debounce_task.done():
+            debounce_task = asyncio.ensure_future(debounced_push())
+
+    try:
+        await send_snapshot()
+        last_retry = time.monotonic()
+        while not ws.closed:
+            try:
+                line = await asyncio.wait_for(q.get(), timeout=1.0)
+            except asyncio.TimeoutError:
+                if unreachable and time.monotonic() - last_retry >= HOUSE_WS_RETRY_S:
+                    last_retry = time.monotonic()
+                    await send_snapshot()
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            iid = ev.get("item")
+            vname = ev.get("var")
+            if not _is_int(iid) or not isinstance(vname, str):
+                continue
+            pages = page_vars.get((iid, vname))
+            if pages:
+                val_str = _as_var_string(ev.get("value"))
+                for page in pages:
+                    await ws.send_str(json.dumps({
+                        "type": "page_var",
+                        "pageId": page["id"],
+                        "var": vname,
+                        "value": val_str,
+                    }))
+            if iid in tracked:
+                schedule_snapshot()
+    except (ConnectionResetError, asyncio.CancelledError):
+        pass
+    finally:
+        if debounce_task is not None:
+            debounce_task.cancel()
+            try:
+                await debounce_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        bridge.unsubscribe(q)
+    return ws
+
+
+async def _release_dls2_hold(request: web.Request, room: dict) -> web.Response:
+    cfg = request.app[CFG]
+    base = (cfg.get("dls2_url") or "").rstrip("/")
+    if not room.get("dlsRoom") or not base:
+        await _log_write(request, None, False, f"hold release not configured for {room['id']}", "automatic")
+        return web.json_response({"error": "room hold release not configured"}, status=501)
+    headers = {}
+    if cfg.get("dls2_token"):
+        headers["Authorization"] = f"Bearer {cfg['dls2_token']}"
+    url = f"{base}/holds/{quote(room['dlsRoom'], safe='')}/release"
+    try:
+        timeout = aiohttp.ClientTimeout(total=DLS2_TIMEOUT_S * 2)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(url, headers=headers) as resp:
+                ok = 200 <= resp.status < 300
+                if not ok:
+                    await _log_write(request, None, False, f"dls2 HTTP {resp.status}", "automatic", {"room": room["id"]})
+                    return web.json_response({"error": f"hold release failed (HTTP {resp.status})"}, status=502)
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+        await _log_write(request, None, False, f"dls2 error {type(exc).__name__}", "automatic", {"room": room["id"]})
+        return web.json_response({"error": "hold service unreachable"}, status=502)
+    await _log_write(request, None, True, "hold released", "automatic", {"room": room["id"]})
+    return web.json_response({"ok": True})
+
+
+async def house_tile_set(request: web.Request) -> web.Response:
+    house_cfg = _require_house_cfg(request)
+    if house_cfg is None:
+        return web.json_response({"error": "house config not enabled"}, status=404)
+    tile_id = request.match_info["id"]
+    cfg = request.app[CFG]
+    if not cfg["write"]:
+        await _log_write(request, None, False, "writes disabled (C4_BRIDGE_WRITE=0)", tile_id)
+        return web.json_response({"error": "writes disabled (C4_BRIDGE_WRITE=0)"}, status=403)
+    try:
+        body = await request.json()
+    except ValueError:
+        await _log_write(request, None, False, "invalid JSON", tile_id)
+        return web.json_response({"error": "invalid JSON"}, status=400)
+    if not isinstance(body, dict) or not isinstance(body.get("type"), str):
+        await _log_write(request, None, False, "missing value type", tile_id)
+        return web.json_response({"error": "missing value type"}, status=400)
+
+    vtype = body["type"]
+    if vtype == "automatic":
+        room = house_cfg["rooms_by_id"].get(tile_id)
+        if room is None:
+            return web.json_response({"error": "room not found"}, status=404)
+        return await _release_dls2_hold(request, room)
+
+    tile = house_cfg["tiles_by_id"].get(tile_id)
+    if tile is None:
+        return web.json_response({"error": "tile not found"}, status=404)
+
+    bridge = request.app[BRIDGE]
+    ttype = tile["type"]
+
+    if ttype == "level" and vtype == "level":
+        pct = body.get("percent")
+        if not _is_int(pct) or not (0 <= pct <= 100):
+            return web.json_response({"error": "percent must be an int 0..100"}, status=400)
+        if not tile["dimmable"] and pct == 0 and tile["offCommand"]:
+            cmd, params = tile["offCommand"], {}
+        elif not tile["dimmable"] and pct > 0 and tile["onCommand"]:
+            cmd, params = tile["onCommand"], {}
+        else:
+            cmd = tile["command"]
+            params = {**tile["extraParams"], tile["levelParam"]: pct}
+        await bridge.send_command(tile["itemId"], cmd, params)
+        await _log_write(request, tile["itemId"], True, "house level sent", cmd, params)
+        return web.json_response({"ok": True})
+
+    if ttype == "stepper" and vtype == "number":
+        num = body.get("number")
+        if not _is_int(num) or not (tile["min"] <= num <= tile["max"]):
+            return web.json_response({"error": f"number must be an int {tile['min']}..{tile['max']}"}, status=400)
+        cmd = tile["command"]
+        if tile["coolCommand"] and tile["modeVar"]:
+            rows = await bridge.get_variables(tile["itemId"], [tile["modeVar"]])
+            mode_val = str(rows[0]["value"] if rows else "").strip().lower()
+            if mode_val == tile["coolModeValue"].strip().lower():
+                cmd = tile["coolCommand"]
+        params = {tile["valueParam"]: num}
+        await bridge.send_command(tile["itemId"], cmd, params)
+        await _log_write(request, tile["itemId"], True, "house stepper sent", cmd, params)
+        return web.json_response({"ok": True})
+
+    if ttype == "door" and vtype == "shut":
+        shut = body.get("shut")
+        if not isinstance(shut, bool):
+            return web.json_response({"error": "shut must be a bool"}, status=400)
+        cmd = tile["closeCommand"] if shut else tile["openCommand"]
+        params = tile["closeParams"] if shut else tile["openParams"]
+        await bridge.send_command(tile["itemId"], cmd, params)
+        await _log_write(request, tile["itemId"], True, "house door sent", cmd, params)
+        return web.json_response({"ok": True})
+
+    if ttype == "scene" and vtype == "choice":
+        opt_id = body.get("optionId")
+        if not isinstance(opt_id, str) or opt_id not in tile["optionIds"]:
+            return web.json_response({"error": "unknown scene option"}, status=400)
+        params = {tile["roomParam"]: tile["roomValue"], tile["sceneParam"]: opt_id}
+        await bridge.send_command(tile["itemId"], tile["command"], params)
+        await _log_write(request, tile["itemId"], True, "house scene sent", tile["command"], params)
+        return web.json_response({"ok": True})
+
+    await _log_write(request, tile.get("itemId"), False, f"type mismatch {ttype}/{vtype}", tile_id)
+    return web.json_response({"error": f"value type {vtype!r} not valid for tile type {ttype!r}"}, status=400)
+
+
+async def house_page_get(request: web.Request) -> web.Response:
+    house_cfg = _require_house_cfg(request)
+    if house_cfg is None:
+        return web.json_response({"error": "house config not enabled"}, status=404)
+    page_id = request.match_info["id"]
+    page = house_cfg["pages_by_id"].get(page_id)
+    if page is None or not page["webPath"]:
+        return web.json_response({"error": "page not found"}, status=404)
+    bridge = request.app[BRIDGE]
+    try:
+        html = await bridge.fetch_driver_page(page["webPath"])
+    except DriverPageError as exc:
+        return web.json_response({"error": str(exc)}, status=404 if exc.status == 404 else 502)
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=502)
+    variables_out: dict[str, str] = {}
+    if page["itemId"] is not None and page["variables"]:
+        rows = await bridge.get_variables(page["itemId"], page["variables"])
+        for row in rows:
+            vname = row.get("name")
+            if isinstance(vname, str) and row.get("value") is not None:
+                variables_out[vname] = _as_var_string(row["value"])
+    return web.json_response({"id": page_id, "html": html, "variables": variables_out})
+
+
+async def house_page_command(request: web.Request) -> web.Response:
+    house_cfg = _require_house_cfg(request)
+    if house_cfg is None:
+        return web.json_response({"error": "house config not enabled"}, status=404)
+    page_id = request.match_info["id"]
+    page = house_cfg["pages_by_id"].get(page_id)
+    if page is None or page["itemId"] is None:
+        return web.json_response({"error": "page not found"}, status=404)
+    cfg = request.app[CFG]
+    if not cfg["write"]:
+        await _log_write(request, page["itemId"], False, "writes disabled (C4_BRIDGE_WRITE=0)")
+        return web.json_response({"error": "writes disabled (C4_BRIDGE_WRITE=0)"}, status=403)
+    try:
+        body = await request.json()
+    except ValueError:
+        await _log_write(request, page["itemId"], False, "invalid JSON")
+        return web.json_response({"error": "invalid JSON"}, status=400)
+    cmd = body.get("command") if isinstance(body, dict) else None
+    if not isinstance(cmd, str) or not ITEM_CMD_RE.match(cmd):
+        await _log_write(request, page["itemId"], False, "invalid page command", str(cmd)[:40])
+        return web.json_response({"error": "invalid command"}, status=400)
+    if not any(rx.fullmatch(cmd) for rx in page["allowedRe"]):
+        await _log_write(request, page["itemId"], False, f"page command not allowed: {cmd[:40]}", cmd)
+        return web.json_response({"error": f"command not allowed: {cmd[:40]}"}, status=403)
+    await request.app[BRIDGE].send_command(page["itemId"], cmd, {})
+    await _log_write(request, page["itemId"], True, "house page command sent", cmd, {})
+    return web.json_response({"ok": True})
+
+
 def create_app(cfg: dict, bridge: Bridge | None = None, autostart: bool = True) -> web.Application:
     if not cfg.get("token"):
         raise RuntimeError("C4_BRIDGE_TOKEN is required")
+    helix_token = cfg.get("helix_token") or ""
+    if helix_token and hmac.compare_digest(helix_token.encode(), cfg["token"].encode()):
+        raise RuntimeError("C4_BRIDGE_HELIX_TOKEN must differ from C4_BRIDGE_TOKEN")
+    house_cfg = cfg.get("house_config")
+    if house_cfg is None and cfg.get("house_config_path"):
+        house_cfg = load_house_config(cfg["house_config_path"])
     app = web.Application(middlewares=[auth_middleware, error_middleware])
     app[CFG] = cfg
+    app[HOUSE_CFG] = house_cfg
     if bridge is None:
         if not str(cfg.get("host") or "").strip():
             # Fail loudly instead of starting a bridge whose every connect raises InvalidUrlClientError.
@@ -1143,6 +2111,11 @@ def create_app(cfg: dict, bridge: Bridge | None = None, autostart: bool = True) 
     app.router.add_get("/items/{id}/variables", variables)
     app.router.add_post("/items/{id}/command", command)
     app.router.add_get("/ws", ws_handler)
+    app.router.add_get("/house", house_get)
+    app.router.add_get("/house/ws", house_ws_handler)
+    app.router.add_post("/house/tiles/{id}", house_tile_set)
+    app.router.add_get("/house/pages/{id}", house_page_get)
+    app.router.add_post("/house/pages/{id}/command", house_page_command)
 
     async def on_start(a: web.Application) -> None:
         if autostart:
@@ -1187,6 +2160,10 @@ def cfg_from_env() -> dict:
         "password": os.environ.get("C4_PASSWORD", ""),
         "host": os.environ.get("C4_HOST", "").strip() or C4_HOST_DEFAULT,
         "token": os.environ.get("C4_BRIDGE_TOKEN", ""),
+        "helix_token": os.environ.get("C4_BRIDGE_HELIX_TOKEN", "").strip(),
+        "house_config_path": os.environ.get("C4_HOUSE_CONFIG", "").strip(),
+        "dls2_url": os.environ.get("DLS2_URL", "").strip(),
+        "dls2_token": os.environ.get("DLS2_TOKEN", "").strip(),
         "director_cert_sha256": os.environ.get("C4_DIRECTOR_CERT_SHA256", ""),
         "loki_url": os.environ.get("LOKI_URL", "").strip(),
         "loki_events": os.environ.get("LOKI_EVENTS", "1").strip() != "0",
