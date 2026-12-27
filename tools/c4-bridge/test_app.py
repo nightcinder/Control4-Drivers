@@ -1578,8 +1578,8 @@ async def test_house_snapshot_renders_all_tile_types_and_isolates_item_errors():
         assert by_id["side-door"]["shut"] is True and by_id["side-door"]["warning"] is False
         assert by_id["front-lock"]["shut"] is True and by_id["front-lock"]["warning"] is True
         assert by_id["front-lock"]["note"] == "Low battery 24%"
-        assert by_id["vac-page"]["note"] == "Docked"
-        assert by_id["cameras"]["cameras"] == ["Cam A", "Cam B"]
+        assert by_id["vac-page"]["note"] == "Docked" and by_id["vac-page"]["hasWebPage"] is True
+        assert by_id["cameras"]["cameras"] == ["Cam A", "Cam B"] and by_id["cameras"]["hasWebPage"] is False
         assert by_id["studio-stat"]["number"] == 68 and by_id["studio-stat"]["note"] == "Now 69°"
         assert by_id["house-status"]["warning"] is True and "Unavailable" in by_id["house-status"]["name"]
         # Cool mode reads COOL_SETPOINT_F
@@ -1599,18 +1599,29 @@ async def test_house_missing_or_undefined_vars_render_unavailable():
     client, _ = await make_house_client()
     try:
         HouseDirector.vars[10] = [{"varName": "LIGHT_LEVEL", "value": "Undefined"}]
-        HouseDirector.vars[20] = []
+        HouseDirector.vars[11] = [{"varName": "LIGHT_STATE", "value": ""}]
+        HouseDirector.vars[20] = [{"varName": "STATE", "value": "   "}]
         HouseDirector.vars[23] = [{"varName": "TEMP", "value": None}]
-        HouseDirector.vars[30] = [{"varName": "HVAC_MODE", "value": "Heat"}]
+        HouseDirector.vars[30] = [
+            {"varName": "HVAC_MODE", "value": "Heat"},
+            {"varName": "HEAT_SETPOINT_F", "value": 68},
+            {"varName": "TEMPERATURE_F", "value": ""},
+        ]
         HouseDirector.vars[99] = [{"varName": "UI_STATE", "value": '{"other":"value"}'}]
         body = await (await client.get("/house", headers=HELIX_AUTH)).json()
         by_id = {t["id"]: t for rm in body["rooms"] for t in rm["tiles"]}
         assert by_id["studio-lamp"]["answers"] is False and by_id["studio-lamp"]["percent"] == 0
+        assert by_id["studio-switch"]["answers"] is False
         assert by_id["side-door"]["shut"] is False and by_id["side-door"]["warning"] is True
         assert by_id["side-door"]["note"] == "Unavailable"
-        assert by_id["studio-stat"]["note"] == "Unavailable"
+        assert by_id["studio-stat"]["note"] is None
         assert by_id["house-status"]["warning"] is True and "Unavailable" in by_id["house-status"]["name"]
         assert by_id["vac-page"]["note"] is None
+        # Empty string on status.valueVar also renders Unavailable
+        HouseDirector.vars[23] = [{"varName": "TEMP", "value": "  "}]
+        body2 = await (await client.get("/house", headers=HELIX_AUTH)).json()
+        status2 = next(t for rm in body2["rooms"] for t in rm["tiles"] if t["id"] == "house-status")
+        assert status2["warning"] is True and "Unavailable" in status2["name"]
     finally:
         await client.close()
 
@@ -1975,4 +1986,159 @@ async def test_fetch_driver_page_redirect_size_and_bad_path():
         finally:
             await bridge.stop()
             await srv.close()
+
+
+@pytest.mark.asyncio
+async def test_house_ws_periodic_resync_without_dls2():
+    client, _ = await make_house_client(dls2_url="")
+    client.app[c4.CFG]["house_ws_check_s"] = 0.05
+    client.app[c4.CFG]["house_ws_holds_refresh_s"] = 0.1
+    try:
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        first = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert first["type"] == "snapshot"
+        # Change state with no Director event and no DLS2 configured: timer resync must deliver it.
+        HouseDirector.vars[10][0]["value"] = 63
+        refreshed = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert refreshed["type"] == "snapshot"
+        lamp = next(t for rm in refreshed["rooms"] for t in rm["tiles"] if t["id"] == "studio-lamp")
+        assert lamp["percent"] == 63
+        await ws.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_unreadable_mode_warn_and_online_fail_safe():
+    client, bridge = await make_house_client(write=True)
+    try:
+        HouseDirector.vars[30] = [
+            {"varName": "HVAC_MODE", "value": "Undefined"},
+            {"varName": "HEAT_SETPOINT_F", "value": 68},
+            {"varName": "COOL_SETPOINT_F", "value": 74},
+            {"varName": "TEMPERATURE_F", "value": 69},
+        ]
+        # Missing warnVar (front-lock) and missing onlineVar (studio-offline) must fail safe.
+        HouseDirector.vars[21] = [{"varName": "LockStatus", "value": "locked"}]
+        HouseDirector.vars[13] = [{"varName": "LIGHT_LEVEL", "value": 50}]
+
+        body = await (await client.get("/house", headers=HELIX_AUTH)).json()
+        by_id = {t["id"]: t for rm in body["rooms"] for t in rm["tiles"]}
+        assert by_id["studio-stat"]["note"] == "Unavailable"
+        assert by_id["front-lock"]["warning"] is True
+        assert by_id["studio-offline"]["answers"] is False
+
+        # Stepper write must refuse when modeVar is unreadable (never default to heat command).
+        res = await client.post("/house/tiles/studio-stat", json={"type": "number", "number": 70}, headers=HELIX_AUTH)
+        assert res.status == 503
+        assert bridge.director.posts == []
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_audit_log_escapes_newlines_and_logs_unknown_page(caplog):
+    caplog.set_level(logging.INFO, logger="c4-bridge")
+    client, _ = await make_house_client(write=True)
+    try:
+        r1 = await client.post("/house/tiles/x%0Awrite%20ok=True", json={"type": "level", "percent": 1}, headers=HELIX_AUTH)
+        assert r1.status == 404
+        r2 = await client.post("/house/tiles/studio-lamp", json={"type": "bad\nline"}, headers=HELIX_AUTH)
+        assert r2.status == 400
+        r3 = await client.post("/house/pages/missing-page/command", json={"command": "UI_REFRESH"}, headers=HELIX_AUTH)
+        assert r3.status == 404
+        recs = [rec.getMessage() for rec in caplog.records if rec.name == "c4-bridge" and "write ok=" in rec.getMessage()]
+        assert len(recs) == 3
+        assert all("\n" not in m and "\r" not in m for m in recs)
+        assert any("missing-page" in m for m in recs)
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_ws_recovers_from_director_down_via_periodic_timer():
+    client, bridge = await make_house_client(dls2_url="")
+    client.app[c4.CFG]["house_ws_check_s"] = 0.05
+    client.app[c4.CFG]["house_ws_holds_refresh_s"] = 0.1
+    try:
+        bridge.director.down = True
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        down = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert down == {"type": "unreachable"}
+
+        # Simulate C4_POLL_S=0 where director_ok stays stale (False) even after Director comes back.
+        bridge.director_ok = False
+        bridge.director.down = False
+        HouseDirector.vars[10][0]["value"] = 41
+        rec = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert rec["type"] == "snapshot"
+        lamp = next(t for rm in rec["rooms"] for t in rm["tiles"] if t["id"] == "studio-lamp")
+        assert lamp["percent"] == 41
+        await ws.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_page_get_updates_page_var_baseline():
+    client, bridge = await make_house_client()
+
+    async def fake_fetch(web_path):
+        return "<html><head></head><body>ok</body></html>"
+
+    bridge.fetch_driver_page = fake_fetch
+    try:
+        HouseDirector.vars[99] = [{"varName": "UI_STATE", "value": '{"state":"docked"}'}]
+        ws = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        assert json.loads((await asyncio.wait_for(ws.receive(), 2)).data)["type"] == "snapshot"
+
+        # Seed baseline at A, then change to B and load page before next poll.
+        bridge._note_house_var(99, "UI_STATE", '{"state":"docked"}', emit_on_first=False)
+        HouseDirector.vars[99] = [{"varName": "UI_STATE", "value": '{"state":"cleaning"}'}]
+        res = await client.get("/house/pages/vac-page", headers=HELIX_AUTH)
+        assert res.status == 200
+        # Client received B via page load (and bridge baseline updated to B).
+        assert bridge._house_var_values[(99, "UI_STATE")] == '{"state":"cleaning"}'
+        # When variable returns to A, /house/ws must emit A.
+        msg_b = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert msg_b["type"] == "page_var" and '"cleaning"' in msg_b["value"]
+        bridge._note_house_var(99, "UI_STATE", '{"state":"docked"}', emit_on_first=True)
+        msg_a = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        assert msg_a["type"] == "page_var" and '"docked"' in msg_a["value"]
+        await ws.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_page_get_does_not_overwrite_newer_ws_event():
+    client, bridge = await make_house_client()
+    orig_get_vars = bridge.get_variables
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow_get_vars(item_id, names):
+        started.set()
+        await gate.wait()
+        return [{"name": "UI_STATE", "value": '{"state":"old"}'}]
+
+    async def fake_fetch(web_path):
+        return "<html><head></head><body>ok</body></html>"
+
+    bridge.fetch_driver_page = fake_fetch
+    bridge.get_variables = slow_get_vars
+    try:
+        task = asyncio.create_task(client.get("/house/pages/vac-page", headers=HELIX_AUTH))
+        await asyncio.wait_for(started.wait(), 2)
+        # Newer event arrives while house_page_get's get_variables call is in flight.
+        bridge._house_ws_clock += 1
+        bridge._house_ws_seen_at[(99, "UI_STATE")] = bridge._house_ws_clock
+        bridge._note_house_var(99, "UI_STATE", '{"state":"new"}', emit_on_first=True)
+        gate.set()
+        res = await task
+        assert res.status == 200
+        assert bridge._house_var_values[(99, "UI_STATE")] == '{"state":"new"}'
+    finally:
+        bridge.get_variables = orig_get_vars
+        await client.close()
 

@@ -1464,12 +1464,25 @@ def load_house_config(path: str) -> dict:
     return parse_house_config(data)
 
 
+def _is_missing(val: Any) -> bool:
+    return val is None or (isinstance(val, str) and val.strip().lower() in ("", "undefined"))
+
+
+def _clean_log_text(val: Any) -> str:
+    return "".join(
+        ch if (ord(ch) >= 32 and ord(ch) != 127) else repr(ch)[1:-1]
+        for ch in str(val)
+    )
+
+
 def _as_bool_online(vars_map: dict[str, Any], online_var: str | None) -> bool:
-    if not online_var or online_var not in vars_map:
+    if not online_var:
         return True
+    if online_var not in vars_map:
+        return False
     val = vars_map[online_var]
-    if val is None:
-        return True
+    if _is_missing(val):
+        return False
     return str(val).strip().lower() not in ("0", "false", "offline", "no")
 
 
@@ -1550,9 +1563,9 @@ def _render_tile(tile: dict, vars_by_item: dict[int, dict[str, Any] | None]) -> 
                 if pct is not None:
                     break
         on_var = tile["onVar"]
-        if on_var and on_var in vmap and vmap[on_var] is not None:
+        if on_var and on_var in vmap and not _is_missing(vmap[on_var]):
             on_raw = str(vmap[on_var]).strip().lower()
-            is_on = on_raw not in ("", "0", "false", "off", "no")
+            is_on = on_raw not in ("0", "false", "off", "no")
             if not tile["dimmable"]:
                 pct = 100 if is_on else 0
             elif pct is None:
@@ -1588,19 +1601,25 @@ def _render_tile(tile: dict, vars_by_item: dict[int, dict[str, Any] | None]) -> 
             note = "Unavailable"
         else:
             mode_var = tile["modeVar"]
-            use_cool = bool(
-                mode_var
-                and tile["coolValueVar"]
-                and str(vmap.get(mode_var, "")).strip().lower() == tile["coolModeValue"].strip().lower()
-            )
-            var_name = tile["coolValueVar"] if use_cool else tile["valueVar"]
-            parsed = _as_int_value(vmap.get(var_name))
-            if parsed is None:
+            needs_mode = bool(mode_var and (tile["coolValueVar"] or tile["coolCommand"]))
+            mode_raw = vmap.get(mode_var) if needs_mode else None
+            if needs_mode and _is_missing(mode_raw):
                 note = "Unavailable"
             else:
-                number = max(tile["min"], min(tile["max"], parsed))
-                if tile["noteVar"] and vmap.get(tile["noteVar"]) is not None:
-                    note = f"{tile['notePrefix']}{vmap[tile['noteVar']]}{tile['noteUnit']}"
+                mode_low = str(mode_raw).strip().lower() if mode_raw is not None else ""
+                use_cool = bool(
+                    needs_mode
+                    and tile["coolValueVar"]
+                    and mode_low == tile["coolModeValue"].strip().lower()
+                )
+                var_name = tile["coolValueVar"] if use_cool else tile["valueVar"]
+                parsed = _as_int_value(vmap.get(var_name))
+                if parsed is None:
+                    note = "Unavailable"
+                else:
+                    number = max(tile["min"], min(tile["max"], parsed))
+                    if tile["noteVar"] and not _is_missing(vmap.get(tile["noteVar"])):
+                        note = f"{tile['notePrefix']}{vmap[tile['noteVar']]}{tile['noteUnit']}"
         return {
             "type": "stepper",
             "id": tile["id"],
@@ -1616,7 +1635,7 @@ def _render_tile(tile: dict, vars_by_item: dict[int, dict[str, Any] | None]) -> 
     if ttype == "door":
         vmap = vars_by_item.get(tile["stateItemId"])
         shut_raw = vmap.get(tile["shutVar"]) if vmap is not None else None
-        if vmap is None or not _as_bool_online(vmap, tile["onlineVar"]) or shut_raw is None:
+        if vmap is None or not _as_bool_online(vmap, tile["onlineVar"]) or _is_missing(shut_raw):
             return {
                 "type": "door",
                 "id": tile["id"],
@@ -1628,8 +1647,12 @@ def _render_tile(tile: dict, vars_by_item: dict[int, dict[str, Any] | None]) -> 
             }
         shut = str(shut_raw).strip().lower() in tile["shutValues"]
         warning = False
-        if tile["warnVar"] and tile["warnVar"] in vmap and vmap[tile["warnVar"]] is not None:
-            warning = str(vmap[tile["warnVar"]]).strip().lower() in tile["warnValues"]
+        if tile["warnVar"]:
+            warn_raw = vmap.get(tile["warnVar"])
+            if _is_missing(warn_raw):
+                warning = True
+            else:
+                warning = str(warn_raw).strip().lower() in tile["warnValues"]
         note = None
         if tile["noteVar"] and (not tile["noteOnlyWhenWarn"] or warning):
             nval = vmap.get(tile["noteVar"])
@@ -1670,6 +1693,7 @@ def _render_tile(tile: dict, vars_by_item: dict[int, dict[str, Any] | None]) -> 
             "name": tile["name"],
             "note": note,
             "cameras": list(tile["cameras"]),
+            "hasWebPage": bool(tile["webPath"]),
         }
 
     if ttype == "scene":
@@ -1687,7 +1711,7 @@ def _render_tile(tile: dict, vars_by_item: dict[int, dict[str, Any] | None]) -> 
     if tile["itemId"] is not None and tile["valueVar"]:
         vmap = vars_by_item.get(tile["itemId"])
         val = vmap.get(tile["valueVar"]) if vmap is not None else None
-        if vmap is None or val is None:
+        if vmap is None or _is_missing(val):
             text = f"{tile['name']}: Unavailable"
             warning = True
         else:
@@ -1897,7 +1921,9 @@ async def _log_write(
                 name = " ".join(str(part) for part in (item.get("room"), item.get("name"))
                                 if part not in (None, "", 0))
         log.info("write ok=%s item=%s name=%r command=%s params=%s outcome=%s caller=%s",
-                 ok, item_id, name, sent, _truncate_payload(params_logged, 120), outcome, _caller(request))
+                 ok, item_id, _clean_log_text(name), _clean_log_text(sent),
+                 _clean_log_text(_truncate_payload(params_logged, 120)),
+                 _clean_log_text(outcome), _clean_log_text(_caller(request)))
     except Exception:  # noqa: BLE001
         pass
 
@@ -1997,7 +2023,6 @@ async def house_ws_handler(request: web.Request) -> web.WebSocketResponse:
     page_vars = house_cfg["page_vars_index"]
     check_s = cfg.get("house_ws_check_s", HOUSE_WS_CHECK_S)
     holds_refresh_s = cfg.get("house_ws_holds_refresh_s", HOUSE_WS_HOLDS_REFRESH_S)
-    has_dls2 = bool((cfg.get("dls2_url") or "").strip())
     q = bridge.subscribe()
     hq = bridge.subscribe_house()
     dirty = asyncio.Event()
@@ -2028,8 +2053,9 @@ async def house_ws_handler(request: web.Request) -> web.WebSocketResponse:
                 unreachable = False
                 await safe_send({"type": "snapshot", **snap})
             except DirectorDown:
-                unreachable = True
-                await safe_send({"type": "unreachable"})
+                if not unreachable:
+                    unreachable = True
+                    await safe_send({"type": "unreachable"})
 
     async def debounced_push() -> None:
         try:
@@ -2076,32 +2102,38 @@ async def house_ws_handler(request: web.Request) -> web.WebSocketResponse:
                 vname = msg.get("var")
                 if not _is_int(iid) or not isinstance(vname, str):
                     continue
-                for page in page_vars.get((iid, vname), ()):
+                matches = page_vars.get((iid, vname), ())
+                for page in matches:
                     await safe_send({
                         "type": "page_var",
                         "pageId": page["id"],
                         "var": vname,
                         "value": msg.get("value", ""),
                     })
+                if any(page["noteVar"] == vname for page in matches):
+                    schedule_snapshot()
 
     async def _monitor() -> None:
         nonlocal unreachable, last_director_ok, last_ws_up
-        last_holds = time.monotonic()
+        last_refresh = time.monotonic()
         while not ws.closed:
             await asyncio.sleep(check_s)
             if ws.closed:
                 break
             dir_ok = bridge.director is not None and bridge.director_ok
             ws_up = bridge.websocket_up()
-            if not dir_ok:
-                if not unreachable:
-                    unreachable = True
-                    await safe_send({"type": "unreachable"})
-            elif unreachable or (not last_director_ok) or (not last_ws_up and ws_up):
+            now = time.monotonic()
+            if not dir_ok and not unreachable:
+                async with snapshot_lock:
+                    dir_ok = bridge.director is not None and bridge.director_ok
+                    if not dir_ok and not unreachable:
+                        unreachable = True
+                        await safe_send({"type": "unreachable"})
+            if (unreachable and dir_ok) or (not last_director_ok and dir_ok) or (not last_ws_up and ws_up):
                 schedule_snapshot()
-                last_holds = time.monotonic()
-            elif has_dls2 and time.monotonic() - last_holds >= holds_refresh_s:
-                last_holds = time.monotonic()
+                last_refresh = now
+            elif now - last_refresh >= holds_refresh_s:
+                last_refresh = now
                 schedule_snapshot()
             last_director_ok = dir_ok
             last_ws_up = ws_up
@@ -2219,7 +2251,11 @@ async def house_tile_set(request: web.Request) -> web.Response:
             except Exception as exc:
                 await _log_write(request, tile["itemId"], False, f"mode read failed: {type(exc).__name__}", tile_id)
                 raise
-            mode_val = str(rows[0]["value"] if rows else "").strip().lower()
+            raw_mode = rows[0]["value"] if rows else None
+            if _is_missing(raw_mode):
+                await _log_write(request, tile["itemId"], False, "mode unavailable", tile_id)
+                return web.json_response({"error": "thermostat mode unavailable"}, status=503)
+            mode_val = str(raw_mode).strip().lower()
             if mode_val == tile["coolModeValue"].strip().lower():
                 cmd = tile["coolCommand"]
         params = {tile["valueParam"]: num}
@@ -2266,11 +2302,15 @@ async def house_page_get(request: web.Request) -> web.Response:
         return web.json_response({"error": str(exc)}, status=502)
     variables_out: dict[str, str] = {}
     if page["itemId"] is not None and page["variables"]:
+        house_clock0 = bridge._house_ws_clock
         rows = await bridge.get_variables(page["itemId"], page["variables"])
         for row in rows:
             vname = row.get("name")
             if isinstance(vname, str) and row.get("value") is not None:
-                variables_out[vname] = _as_var_string(row["value"])
+                val_str = _as_var_string(row["value"])
+                variables_out[vname] = val_str
+                if bridge._house_ws_seen_at.get((page["itemId"], vname), 0) <= house_clock0:
+                    bridge._note_house_var(page["itemId"], vname, val_str, emit_on_first=False)
     return web.json_response({"id": page_id, "html": html, "variables": variables_out})
 
 
@@ -2281,6 +2321,7 @@ async def house_page_command(request: web.Request) -> web.Response:
     page_id = request.match_info["id"]
     page = house_cfg["pages_by_id"].get(page_id)
     if page is None or page["itemId"] is None:
+        await _log_write(request, None, False, "page not found", page_id)
         return web.json_response({"error": "page not found"}, status=404)
     cfg = request.app[CFG]
     if not cfg["write"]:
