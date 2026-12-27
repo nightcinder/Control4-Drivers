@@ -1556,6 +1556,8 @@ def test_house_config_validation_rejects_bad_configs():
     bad(lambda c: c["rooms"][0]["tiles"][1].update({"noteOnlyWhenWarn": "yes"}))
     bad(lambda c: c["rooms"][0]["tiles"][0].update({"shutVr": "STATE"}))
     bad(lambda c: c["rooms"][1].update({"dlsRom": "studio"}))
+    bad(lambda c: c["rooms"][1]["tiles"][4].pop("modeVar", None))
+    bad(lambda c: (c["rooms"][1]["tiles"][4].pop("modeVar", None), c["rooms"][1]["tiles"][4].pop("coolCommand", None)))
 
 
 @pytest.mark.asyncio
@@ -2213,21 +2215,60 @@ async def test_house_ws_resync_refreshes_page_vars_and_handles_ws_reconnect_and_
                 break
         assert seen == {"page_var", "snapshot"}
 
-        # Websocket reconnect (False -> True) triggers a snapshot resync.
+        # Websocket reconnect (False -> True) triggers a snapshot resync (isolated from timer).
+        await ws.close()
+        client.app[c4.CFG]["house_ws_holds_refresh_s"] = 60.0
+        ws2 = await client.ws_connect("/house/ws", headers=HELIX_AUTH)
+        assert json.loads((await asyncio.wait_for(ws2.receive(), 2)).data)["type"] == "snapshot"
         ws_flag[0] = False
         await asyncio.sleep(0.08)
         HouseDirector.vars[10][0]["value"] = 27
         ws_flag[0] = True
         got_27 = False
-        for _ in range(6):
-            msg = json.loads((await asyncio.wait_for(ws.receive(), 2)).data)
+        for _ in range(4):
+            msg = json.loads((await asyncio.wait_for(ws2.receive(), 2)).data)
             if msg["type"] == "snapshot":
                 lamp = next(t for rm in msg["rooms"] for t in rm["tiles"] if t["id"] == "studio-lamp")
                 if lamp["percent"] == 27:
                     got_27 = True
                     break
         assert got_27
-        await ws.close()
+        # noteVar page_var triggers a snapshot resync (isolated from timer).
+        HouseDirector.vars[99] = [{"varName": "UI_STATE", "value": '{"state":"paused"}'}]
+        bridge._note_house_var(99, "UI_STATE", '{"state":"paused"}', emit_on_first=True)
+        got_paused = False
+        for _ in range(4):
+            msg = json.loads((await asyncio.wait_for(ws2.receive(), 2)).data)
+            if msg["type"] == "snapshot":
+                vac = next(t for rm in msg["rooms"] for t in rm["tiles"] if t["id"] == "vac-page")
+                if vac["note"] == "paused":
+                    got_paused = True
+                    break
+        assert got_paused
+        await ws2.close()
     finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_house_single_item_timeout_does_not_blank_whole_house():
+    client, bridge = await make_house_client()
+    orig_get_vars = bridge.get_variables
+
+    async def slow_one(item_id, names):
+        if item_id == 99:
+            raise c4.DirectorDown("TimeoutError")
+        return await orig_get_vars(item_id, names)
+
+    bridge.get_variables = slow_one
+    try:
+        r = await client.get("/house", headers=HELIX_AUTH)
+        assert r.status == 200
+        body = await r.json()
+        by_id = {t["id"]: t for rm in body["rooms"] for t in rm["tiles"]}
+        assert by_id["vac-page"]["note"] is None
+        assert by_id["studio-lamp"]["answers"] is True and by_id["studio-lamp"]["percent"] == 45
+    finally:
+        bridge.get_variables = orig_get_vars
         await client.close()
 

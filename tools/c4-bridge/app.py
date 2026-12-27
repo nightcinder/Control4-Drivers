@@ -408,6 +408,8 @@ class Bridge:
     def _note_house_var(self, item_id: int, var_name: str, value: Any, emit_on_first: bool = True) -> None:
         if (item_id, var_name) not in self._house_watched_vars:
             return
+        self._house_ws_clock += 1
+        self._house_ws_seen_at[(item_id, var_name)] = self._house_ws_clock
         val_str = _as_var_string(value)
         key = (item_id, var_name)
         had = key in self._house_var_values
@@ -1199,8 +1201,12 @@ def _validate_tile(raw: Any, seen_ids: set[str], room_id: str) -> dict:
         if not isinstance(val_var, str) or not val_var:
             raise RuntimeError(f"{ctx}: valueVar is required")
         cool_cmd = _opt_str(raw, "coolCommand", ctx)
+        cool_val_var = _opt_str(raw, "coolValueVar", ctx)
+        mode_var = _opt_str(raw, "modeVar", ctx)
         if cool_cmd is not None and not ITEM_CMD_RE.match(cool_cmd):
             raise RuntimeError(f"{ctx}: invalid coolCommand")
+        if (cool_cmd is not None or cool_val_var is not None) and mode_var is None:
+            raise RuntimeError(f"{ctx}: modeVar is required when coolCommand or coolValueVar is set")
         unit = raw.get("unit", "")
         if not isinstance(unit, str):
             raise RuntimeError(f"{ctx}: unit must be a string")
@@ -1223,8 +1229,8 @@ def _validate_tile(raw: Any, seen_ids: set[str], room_id: str) -> dict:
             "step": step,
             "unit": unit,
             "valueVar": val_var,
-            "coolValueVar": _opt_str(raw, "coolValueVar", ctx),
-            "modeVar": _opt_str(raw, "modeVar", ctx),
+            "coolValueVar": cool_val_var,
+            "modeVar": mode_var,
             "coolModeValue": cool_mode_val,
             "noteVar": _opt_str(raw, "noteVar", ctx),
             "notePrefix": note_prefix,
@@ -1742,21 +1748,29 @@ async def build_house_snapshot(bridge: "Bridge", house_cfg: dict, cfg: dict) -> 
 
     results = await asyncio.gather(*(_read_one(iid) for iid in item_ids), return_exceptions=True)
     vars_by_item: dict[int, dict[str, Any] | None] = {}
+    ok_count = 0
+    first_down: DirectorDown | None = None
     for iid, res in zip(item_ids, results):
-        if isinstance(res, DirectorDown):
+        if isinstance(res, asyncio.CancelledError):
             raise res
-        if isinstance(res, BaseException):
-            if isinstance(res, asyncio.CancelledError):
-                raise res
+        if isinstance(res, DirectorDown):
+            if first_down is None:
+                first_down = res
+            log.debug("house variable read down for item %s: %s", iid, res)
+            vars_by_item[iid] = None
+        elif isinstance(res, BaseException):
             log.debug("house variable read failed for item %s: %s", iid, type(res).__name__)
             vars_by_item[iid] = None
         else:
+            ok_count += 1
             vars_by_item[res[0]] = res[1]
             if res[0] in page_items:
                 for vname, val in res[1].items():
                     if (res[0], vname) in house_cfg["page_vars_index"]:
                         if bridge._house_ws_seen_at.get((res[0], vname), 0) <= house_clock0:
                             bridge._note_house_var(res[0], vname, val, emit_on_first=False)
+    if item_ids and ok_count == 0 and first_down is not None:
+        raise first_down
 
     holds = await _fetch_dls2_holds(cfg)
     rooms_out = []
