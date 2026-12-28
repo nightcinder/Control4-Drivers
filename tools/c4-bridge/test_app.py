@@ -1125,6 +1125,93 @@ async def test_poll_skips_ui_art_cuts_long_values_and_survives_item_errors():
 
 
 @pytest.mark.asyncio
+async def test_poll_once_records_late_director_outage_and_ends_the_pass():
+    """Fails before the fix: one good read kept director_ok True and read every remaining item."""
+    bridge = make_poll_bridge()
+    await bridge.login()
+    orig_info = bridge.director.get_all_item_info
+    orig_get = bridge.director.get_item_variables
+    items = [
+        {"id": 483, "name": "Daylight Lighting Scheduler", "typeName": "device",
+         "filename": "daylight_lighting_scheduler.c4z"},
+        {"id": 531, "name": "roborock", "typeName": "device", "filename": "roborock.c4z"},
+        {"id": 532, "name": "Late Driver", "typeName": "device", "filename": "late.c4z"},
+    ]
+    reads = []
+    info_calls = 0
+
+    async def items_then_down():
+        nonlocal info_calls
+        info_calls += 1
+        if info_calls > 1:
+            raise TimeoutError()
+        return items
+
+    async def first_ok_then_down(item_id):
+        reads.append(item_id)
+        if item_id == 483:
+            return [{"varName": "HEARTBEAT", "value": "2026-12-06T15:52:51"}]
+        raise TimeoutError()
+
+    bridge.director.get_all_item_info = items_then_down
+    bridge.director.get_item_variables = first_ok_then_down
+    bridge._items_cache = None
+    try:
+        bridge.director_ok = True
+        with pytest.raises(c4.DirectorDown):
+            await bridge.poll_once()
+        assert bridge.director_ok is False
+        assert reads == [483, 531]  # 532 is not read after the outage probe fails
+        assert info_calls == 2  # pass start item list, then the outage probe
+        assert bridge.poll_cycles == 0
+        reads.clear()
+        with pytest.raises(c4.DirectorDown):  # a second pass in the outage still records it
+            await bridge.poll_once()
+        assert bridge.director_ok is False
+        assert reads == [483, 531]
+    finally:
+        bridge.director.get_all_item_info = orig_info
+        bridge.director.get_item_variables = orig_get
+        await bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_poll_once_empty_probe_reply_keeps_single_item_failure_per_item():
+    """An empty item-list reply still means the Director answered, so the pass continues."""
+    bridge = make_poll_bridge()
+    await bridge.login()
+    orig_info = bridge.director.get_all_item_info
+    orig_get = bridge.director.get_item_variables
+    info_calls = 0
+    reads = []
+
+    async def items_then_empty():
+        nonlocal info_calls
+        info_calls += 1
+        return POLL_ITEMS if info_calls == 1 else []
+
+    async def one_ok_then_timeout(item_id):
+        reads.append(item_id)
+        if item_id == 483:
+            return [{"varName": "HEARTBEAT", "value": "x"}]
+        raise TimeoutError()
+
+    bridge.director.get_all_item_info = items_then_empty
+    bridge.director.get_item_variables = one_ok_then_timeout
+    bridge._items_cache = None
+    try:
+        bridge.director_ok = True
+        assert await bridge.poll_once() == 0
+        assert bridge.director_ok is True
+        assert reads == [483, 531]
+        assert info_calls == 2
+    finally:
+        bridge.director.get_all_item_info = orig_info
+        bridge.director.get_item_variables = orig_get
+        await bridge.stop()
+
+
+@pytest.mark.asyncio
 async def test_poll_loop_runs_from_start_and_can_be_switched_off():
     bridge = make_poll_bridge(poll_s=0.05)
     await bridge.login()
