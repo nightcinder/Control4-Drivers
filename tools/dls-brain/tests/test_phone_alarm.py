@@ -166,7 +166,6 @@ def test_a_bad_phone_alarm_block_is_refused(change):
     lambda raw: raw["rooms"][BED]["wake"].update(follow="calendar"),
     lambda raw: raw["rooms"][BED]["wake"].update(follow=None),
     lambda raw: raw.pop("phone_alarm"),
-    lambda raw: raw["rooms"][BED]["wake"].pop("days"),
     lambda raw: raw["rooms"][BED]["wake"].pop("hold_until"),
 ])
 def test_a_bad_follow_refuses_the_room(mutate):
@@ -174,6 +173,33 @@ def test_a_bad_follow_refuses_the_room(mutate):
     mutate(raw)
     config = load_config_dict(raw, location=TEST_LOCATION)
     assert BED not in config.rooms and BED in config.room_errors
+
+
+def test_followed_room_needs_only_hold_until(house_config):
+    wake = house_config.rooms[BED].wake
+    assert wake.follow == "phone_alarm"
+    assert wake.days == frozenset()
+
+
+def test_missing_hold_until_names_only_hold_until():
+    raw = raw_house()
+    del raw["rooms"][BED]["wake"]["hold_until"]
+    config = load_config_dict(raw, location=TEST_LOCATION)
+    assert BED not in config.rooms
+    message = config.room_errors[BED]
+    assert "hold_until is required" in message
+    assert "fallback" not in message
+    assert "days" not in message
+
+
+def test_days_with_follow_is_refused_not_ignored():
+    raw = raw_house()
+    raw["rooms"][BED]["wake"]["days"] = ["mon", "tue", "wed", "thu", "fri"]
+    config = load_config_dict(raw, location=TEST_LOCATION)
+    assert BED not in config.rooms
+    message = config.room_errors[BED]
+    assert "days is not used with follow: phone_alarm" in message
+    assert "fallback" not in message
 
 
 # ------------------------------------------------------------------ state
@@ -242,7 +268,9 @@ def test_no_alarm_set_means_no_wake(house_config):
 
 def test_a_room_without_follow_ignores_the_alarm():
     raw = raw_house()
-    del raw["rooms"][BED]["wake"]["follow"]
+    wake = raw["rooms"][BED]["wake"]
+    del wake["follow"]
+    wake["days"] = ["mon", "tue", "wed", "thu", "fri"]
     config = load_config_dict(raw, location=TEST_LOCATION)
     state = _reported(config, at(MONDAY, 5), at(MONDAY, 0))
     assert _wake(config, state, MONDAY).source == "schedule"
@@ -635,7 +663,9 @@ def test_a_keypad_off_at_bedtime_does_not_block_the_ramp(follow):
     rooms that follow the alarm; a room without `follow` is as before."""
     raw = raw_house()
     if not follow:
-        del raw["rooms"][BED]["wake"]["follow"]
+        wake = raw["rooms"][BED]["wake"]
+        del wake["follow"]
+        wake["days"] = ["mon", "tue", "wed", "thu", "fri"]
     rig = asleep(load_config_dict(raw, location=TEST_LOCATION), MONDAY)
     if follow:
         rig.alarm(at(MONDAY, 6, 45))

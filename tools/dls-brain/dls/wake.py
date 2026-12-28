@@ -1,7 +1,8 @@
 """The wake time of a room on a local day, and the phone alarm that can set it (spec 8.3).
 
 A `wake:` block follows its fixed schedule (`days`, the house `wake` time, `hold_until`), or with
-`follow: phone_alarm` the phone's next alarm. `wake_time` is the only place that decides which. Every instant here is
+`follow: phone_alarm` the phone's next alarm; a followed room has no `days` key and its `hold_until`
+is used only for days with no wake. `wake_time` is the only place that decides which. Every instant here is
 UTC, so sums are right across a DST change; local time is used only to find the date and to test the alarm window.
 """
 

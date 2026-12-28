@@ -32,7 +32,9 @@ def fixed_wake(raw: dict) -> dict:
     """The wake mechanics tests run on the fixed schedule, so they need no phone report; test_phone_alarm.py covers the
     shipped `follow: phone_alarm`."""
     for room in raw["rooms"].values():
-        room.get("wake", {}).pop("follow", None)
+        if room.get("wake"):
+            room["wake"].pop("follow", None)
+            room["wake"].setdefault("days", ["mon", "tue", "wed", "thu", "fri"])
     return raw
 
 

@@ -80,7 +80,7 @@ rooms:
     # own_light: Ceiling Lights measured on the Bedroom EPP 2026-12-02 22:45 (raw lux minus the 1.9 lx baseline).
     daylight: { dark: 2, bright: 12, own_light: [[0,0],[25,3.2],[50,12.6],[75,24.8],[100,31.3]] }
     lights: [{ id: 337, name: Ceiling Lights, max: 30 }]
-    wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45", follow: phone_alarm }
+    wake: { ramp: 30m, level: 15, hold_until: "07:45", follow: phone_alarm }
     end_fade_raise: stay
     dls_key: Upstairs
   guest_bedroom:

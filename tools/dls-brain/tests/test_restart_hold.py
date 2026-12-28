@@ -658,7 +658,7 @@ def _wake_config(config, follow: bool):
     if follow:
         return config
     room = config.rooms["upstairs"]
-    room = replace(room, wake=replace(room.wake, follow=None))
+    room = replace(room, wake=replace(room.wake, follow=None, days=frozenset(range(5))))
     return replace(config, rooms={**config.rooms, "upstairs": room})
 
 

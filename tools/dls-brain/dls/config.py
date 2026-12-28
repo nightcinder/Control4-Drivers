@@ -711,8 +711,10 @@ def _parse_room(
                 raise ConfigError(f"Room {room_id}.wake: follow must be phone_alarm, got {wk['follow']!r}")
             if not has_phone_alarm:
                 raise ConfigError(f"Room {room_id}.wake: follow needs the house phone_alarm block")
-            if "days" not in wk or "hold_until" not in wk:
-                raise ConfigError(f"Room {room_id}.wake: days and hold_until are required (the fallback schedule)")
+            if "days" in wk:
+                raise ConfigError(f"Room {room_id}.wake: days is not used with follow: phone_alarm")
+            if "hold_until" not in wk:
+                raise ConfigError(f"Room {room_id}.wake: hold_until is required")
         days_raw = wk.get("days", [])
         days: set[int] = set()
         for dn in days_raw:
