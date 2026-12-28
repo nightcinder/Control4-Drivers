@@ -453,7 +453,7 @@ An on-edge makes the room lit and the normal rules take over (the held light sta
 
 **Reconnect.** Every connect, reconnect or `on_up` starts a fresh baseline for that sensor. The first value of each entity after the connect is a baseline, whatever order the transport delivers `on_up`, the entity list and the first states. A link-up event is published before any state of that connection on every path (adapter, runtime replay). This closes the Neon MAJOR where an `on_up` without an entity list compared an initial `True` with the old `False` (8.2).
 
-**On holds after a gap.** After a restart, a reconnect or Automation off and on, a saved non-scene on hold that the light no longer shows, and no command of ours explains, is replaced as by a hand (v8 9.3).
+**On holds after a gap.** After a restart, a reconnect or Automation off and on, a saved non-scene on hold that the light no longer shows, and no command of ours explains, is replaced as by a hand (v8 9.3). A scene on hold read off on the first read after a restart, a reconnect or Automation off and on is also replaced as a hand switch-off, unless a newer command of ours explains the 0; a scene off hold, a scene on hold read on and shadow stay unchanged.
 
 **An end-fade raise with the brain up.** It ends when its fade back to off is over (`end_time` + `end_fade`), also when that fade never reached the lamp: no hold is left and nothing more is sent (v8 9.3).
 
@@ -619,7 +619,7 @@ The daylight factor uses the first source in this chain that has data:
 - DLS never disables a light for being broken. The per-light `enabled: false` key is removed (3.4). The Living Room Lamp goes back under DLS 2 in its v8 room and scenes.
 - A light that reports `-` or does not answer is **unavailable**. DLS sends it nothing and creates no override for it. It stays in its room and scenes.
 - When it reports a real level again it falls back into line at once: it gets the room's current target by the normal transition for that room state, and its return report is not a hand. This replaces the v8 known false positive of a LIFX bulb returning at full brightness reading as a hand.
-- One exception, a light held off: after an observation gap (this return, a restart, a reconnect, Automation off and on), a light that reads on against a non-scene off hold ends in the same hold state as a live hand at that level, and no stored copy of the off hold is left (v8 9.3 gives the detail). A bulb that is held off and comes back on with its power therefore stays on. A sensor room that a restart judges vacant and whose holds are not kept follows 4.3 instead: holds cleared, light faded, nothing recorded. Scene holds and shadow are unchanged.
+- One exception, a light held off: after an observation gap (this return, a restart, a reconnect, Automation off and on), a light that reads on against a non-scene off hold ends in the same hold state as a live hand at that level, and no stored copy of the off hold is left (v8 9.3 gives the detail). A bulb that is held off and comes back on with its power therefore stays on. A sensor room that a restart judges vacant and whose holds are not kept follows 4.3 instead: holds cleared, light faded, nothing recorded. A scene off hold, a scene on hold read on and shadow are unchanged; a scene on hold read off after a restart, a reconnect or Automation off and on, with no newer command of ours explaining the 0, is a hand switch-off.
 
 ### 7.6 Curtain module (OR17, OR19)
 
