@@ -24,6 +24,7 @@ from dls.brain import (
     SensorUnknownEvent,
     SnapEvent,
 )
+from dls.config import SceneConfig
 from dls.feedback import adopt_lifx_timeouts, command_explains, handle_light_report, queue_snapshot
 from dls.state import LastLevelCommand, LightReport, OverrideRecord, PersistedState, VolatileState, load_state
 from dls.wake import wake_runs
@@ -3406,6 +3407,71 @@ def test_a_scene_lit_light_switched_off_while_down_stays_off(house_config, comma
     house.wait(seconds=40)
     _pir_rise(house)
     assert house.levels[BED] == 0
+
+
+@pytest.mark.parametrize("again", [False, True], ids=["one_restart", "second_restart"])
+def test_a_restart_that_finds_the_hand_level_light_off_sends_the_re_on(house_config, again):
+    """`hand: level` with somebody present: the restart keeps the visit and reconcile derives the re-on (9.3, 5)."""
+    house = House(house_config, _at(2, 18))
+    house.step(SensorEvent("laundry_ep1", occupancy=True, pir=True))
+    house.wait(minutes=10)
+    house.hand(LAUNDRY, 55)
+    house.wait(minutes=2)
+    house.levels[LAUNDRY] = 0
+    _restart_with_unread(house, (), present="laundry_ep1")
+    if again:
+        house.wait(seconds=1)  # the second restart comes before the re-on is due
+        _restart_with_unread(house, (), present="laundry_ep1")
+    house.wait(minutes=2)
+    assert house.levels[LAUNDRY] == 55 and house.brain.state.rooms["laundry"].occupancy == "people"
+    assert LAUNDRY not in house.brain.state.overrides
+
+
+def test_a_restart_finds_the_hand_level_light_off_in_shadow_and_sends_nothing(house_config):
+    house = House(replace(house_config, shadow=True), _at(2, 18))
+    house.step(SensorEvent("laundry_ep1", occupancy=True, pir=True))
+    house.wait(minutes=10)
+    house.hand(LAUNDRY, 55)
+    house.wait(minutes=2)
+    house.levels[LAUNDRY] = 0
+    _restart_with_unread(house, (), present="laundry_ep1")
+    house.wait(minutes=2)
+    assert not house.sent
+
+
+@pytest.mark.parametrize("commanded", [True, False], ids=["after_a_command", "keypad_only"])
+def test_a_scene_hold_switched_off_in_a_room_started_lit_is_a_hand_off(house_config, commanded):
+    """A room another light starts as lit: a scene hold read off after a gap is the switch-off it is."""
+    scene = SceneConfig("Living", "Movie", ["living_room"], {TV: 30})
+    config = replace(house_config, scenes={**house_config.scenes, "Living": {"Movie": scene}})
+    seen = []
+    for how in ("restart", "link_drop"):
+        house = _living_evening(config)
+        house.step(SceneEvent("Living", "Movie"))
+        house.levels[TV] = 30
+        house.wait(seconds=10)
+        hold = house.brain.state.overrides[TV]
+        assert (hold.kind, hold.level) == ("scene", 30) and house.levels[LEFT_LAMP] > 0
+        if not commanded:
+            del house.brain.state.last_level_cmds[TV]
+        if how == "restart":
+            house.levels[TV] = 0
+            saved = PersistedState.from_dict(house.brain.state.to_dict())
+            house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+            house.step(
+                PhoneEvent("p", True), *sensor_baseline("bar_epp", occupied=True),
+                *sensor_baseline("bedroom_epp"), *sensor_baseline("laundry_ep1"), SnapEvent(house._reports()),
+            )
+        else:
+            house.step(LinkDownEvent())
+            house.levels[TV] = 0
+            house.step(AutomationEvent(True), SnapEvent(house._reports()))
+        house.wait(seconds=10)
+        ov = house.brain.state.overrides[TV]
+        seen.append((ov.kind, ov.level, ov.is_off, house.levels[TV], house.brain.state.rooms["living_room"].occupancy))
+        house.wait(minutes=5)
+        assert house.levels[TV] == 0
+    assert seen == [("hand", 0, True, 0, "people")] * 2, seen
 
 
 def test_a_link_drop_right_after_the_restart_keeps_the_same_hold(house_config):

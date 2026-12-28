@@ -463,10 +463,11 @@ def _judge_holds_after_gap(
     """A level read after an observation gap (restart, reconnect, offline light) against the saved holds of the
     light (spec 9.3). A level away from the hold that no newer command of ours explains was set by hand: it is applied
     as a live tap, and no stored copy of the old hold stays. Off holds are judged after every gap, on holds only on
-    the first read after a restart or reconnect (`pending_reconcile`). Scene holds stay (one may never have been
-    sent), and shadow's commands are virtual, so it changes nothing (Decision [99]). An end-fade raise that ran
-    out during the gap is dropped. After a restart or reconnect another level then lands as on an unheld light the
-    fade had put out.
+    the first read after a restart or reconnect (`pending_reconcile`). A scene off hold and a scene hold read on
+    stay (one may never have been sent); a scene on hold read 0 after a restart or reconnect is the switch-off it
+    is, as in a dark room start. Shadow's commands are virtual, so it changes nothing (Decision [99]). An
+    end-fade raise that ran out during the gap is dropped. After a restart or reconnect another level then lands
+    as on an unheld light the fade had put out.
     Returns whether the read is settled here: a hand was applied, or a ran-out raise was dropped."""
     lid = report.light_id
     vacant_since = volatile.restart_vacant.pop(lid, None)
@@ -504,7 +505,12 @@ def _judge_holds_after_gap(
 
     def contradicts(store: dict, ov) -> bool:
         # A command of the same step was sent after the hold: a wake's first step at the ramp start that set it aside.
-        if ov.kind == "scene" or (ours and last.sent_time >= ov.set_time):
+        if ov.kind == "scene":
+            # A scene hold on a light read off after a gap is the switch-off it is, as in a dark room start (9.3).
+            if not on_holds or ov.is_off or level != 0:
+                return False
+            return not (ours and last is not None and last.sent_time > ov.set_time)
+        if ours and last.sent_time >= ov.set_time:
             return False
         if ov.is_off:
             return level > 0
