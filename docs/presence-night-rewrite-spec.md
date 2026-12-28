@@ -417,7 +417,7 @@ At every start of DLS 2:
 | Real lights now | Live presence now | Saved state | Result |
 |-----------------|-------------------|-------------|--------|
 | off | presence (PIR True or the presence entity True on an up sensor), or the sensors cannot say: not reported yet, down, or an entity unknown | a hand-off hold (a light switched off by hand, not by a scene) | Not lit, no command. The hand-off holds are **kept**; other saved holds for the room are cleared (see below). It needs a normal on-edge (4.1). |
-| off | any other case | any | Not lit, whatever was saved. Saved holds for the room are cleared, except a switch-off made during the running wake (see below). It needs a normal on-edge (4.1). |
+| off | any other case | any | Not lit, whatever was saved. Saved holds for the room are cleared, except a switch-off made during the running wake (see below). It needs a normal on-edge (4.1). In a `hand: level` room with live presence, a restart that reads the light off keeps the visit and derives the re-on (v8 9.3). |
 | on | presence (PIR True or the presence entity True on an up sensor) | any | Lit (`reason` `pir` or `presence`). Saved holds are kept. The v8 reconcile rules (v8 9.3) apply to each light. |
 | on | no presence | an off delay that is still running at the current time | The off delay continues for its remaining time, holds included. A PIR rise in that time returns the room to `people` (4.2). |
 | on | no presence | an off delay that expired while DLS 2 was down, or no off delay saved | Vacancy transition now (v8 9.3 row "differs, sensor room vacant"). Saved holds are cleared. |

@@ -1076,6 +1076,22 @@ class Brain:
         self._wake_check_rooms.add(rid)
         self.state.rooms[rid].fallback_since = None  # a room starts in sensor mode; the core re-enters fallback
         self._hold_for_scene_in_wait(room, now)
+        level_room_off = (
+            not lights_on
+            and self.config.profiles[room.profile].hand == "level"
+            and self.state.rooms[rid].occupancy == "people"
+            and self.occupancy.core.present(rid)
+            and any(
+                lt.id in self.volatile.pending_reconcile
+                and (rep := self.volatile.latest_reports.get(lt.id)) is not None
+                and reported_target(rep) == 0
+                for lt in room.lights
+            )
+        )
+        if level_room_off:
+            # `hand: level` with somebody present: a restart that finds the light off keeps the visit; reconcile
+            # derives the re-on (spec 9.3, 5).
+            lights_on = True
         if not lights_on:
             self._judge_restart_offs(room, now)
         if not lights_on and (waited or self._has_unread(room)):

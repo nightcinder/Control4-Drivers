@@ -1684,9 +1684,8 @@ def test_a_hand_level_room_judges_both_read_types_alike(house_config, how, level
         _gap(case, how, read, level)
         house.wait(minutes=2)
         seen.append((_hold(house, lid), house.levels[lid]))
-    # A restart finds the room with its only light off, so nothing lights it; behind a live link the re-on does.
-    lit = not (how == "restart" and level == 0)
-    assert seen[0] == seen[1] and seen[0][0] != ("hand", 55) and (seen[0][1] > 0) == lit, seen
+    # A restart behind a live link, and a restart with presence, both send the re-on when the light is off.
+    assert seen[0] == seen[1] and seen[0][0] != ("hand", 55) and seen[0][1] > 0, seen
 
 
 # -- the marks a later read is judged against are on disk at once ----------------------------------------------
@@ -1793,7 +1792,8 @@ def test_an_unread_light_is_judged_like_a_readable_one_at_room_start(house_confi
             _read(house, LAUNDRY)
         house.wait(minutes=2)
         seen.append((_hold(house, LAUNDRY), house.levels[LAUNDRY], _room(house, "laundry")))
-    assert seen[0] == seen[1] and seen[0][1] == level, seen
+    # Off with somebody present gets the re-on to the room's saved level (55); a dim/unchanged keeps that level.
+    assert seen[0] == seen[1] and seen[0][1] == (55 if level == 0 else level), seen
 
 
 def test_a_light_switched_on_in_a_gap_and_read_late_is_not_faded_off(house_config):
@@ -1956,7 +1956,9 @@ def test_a_report_ahead_of_the_snap_leaves_a_waiting_room_to_the_reconcile(house
     _read(house, LAUNDRY)
     house.step(SnapEvent(house._reports()))
     house.wait(minutes=2)
-    assert _hold(house, LAUNDRY) is None and house.levels[LAUNDRY] == 0
+    # A readable off at the restart now gets the re-on (55) with presence; the unread one still reconciles off.
+    want = 0 if unread else 55
+    assert _hold(house, LAUNDRY) is None and house.levels[LAUNDRY] == want
 
 
 def test_a_waiting_room_whose_sensors_stay_down_still_falls_back(house_config):

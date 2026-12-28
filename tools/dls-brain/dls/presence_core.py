@@ -397,6 +397,11 @@ class PresenceCore:
         r = self._rooms.get(room)
         return bool(r and self._hold_reason(r) is not None)
 
+    def present(self, room: str) -> bool:
+        """The sensors report presence now (PIR or presence True on an up sensor), not merely silence."""
+        r = self._rooms.get(room)
+        return bool(r and self._present(r) is not None)
+
     def reported_empty(self, room: str) -> bool:
         """The sensors have said the room is empty and none has reported anyone since. A later dropout, which makes
         `holding` true again, takes nothing back."""
