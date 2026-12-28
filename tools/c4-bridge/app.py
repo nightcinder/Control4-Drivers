@@ -497,6 +497,16 @@ class Bridge:
                 self.poll_errors += 1
                 if first_down is None:
                     first_down = exc
+                # A failed item can be that item alone. Probe the Director directly (not through
+                # the items cache): if it fails too, the Director is down, so end the pass
+                # instead of waiting for each remaining item's timeout.
+                try:
+                    await self._call(lambda d: d.get_all_item_info())
+                except asyncio.CancelledError:
+                    raise
+                except Exception as probe_exc:
+                    self.director_ok = False
+                    raise first_down from probe_exc
                 continue
             except asyncio.CancelledError:
                 raise
