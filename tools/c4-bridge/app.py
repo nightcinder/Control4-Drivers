@@ -74,6 +74,9 @@ name, the command and the outcome (0.1.7), so a light that changes by itself can
        releasing holds (GET /holds, POST /holds/<room>/release). Best-effort on reads.
      Routes: GET /house, GET /house/ws, POST /house/tiles/{id}, GET /house/pages/{id},
      POST /house/pages/{id}/command. Every write logs auth role and X-authentik-username if set.
+0.2.1: poller outage fix. If the Director stops answering after an earlier item read succeeded,
+     poll_once probes the Director directly; a failed probe clears director_ok and ends the
+     pass with DirectorDown instead of waiting for every remaining item's timeout.
 aiohttp access logging is off because /ws and /house/ws accept ?token= in the query string.
 """
 from __future__ import annotations
@@ -92,7 +95,7 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 log = logging.getLogger("c4-bridge")
 
 # The Director address used when C4_HOST is unset or blank (the compose passes ${C4_HOST:-}).
