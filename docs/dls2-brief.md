@@ -377,7 +377,7 @@ brain.
 
 | State | Purpose | Persisted | After a brain restart |
 |---|---|---|---|
-| Override per light: level or off, kind (hand, scene, hand-on outside hours, end-fade raise), set time, glide baseline, and for an end-fade raise its end time (none for `stay`) | S4, night glide, end-fade raise (6) | yes | Kept exactly as saved. Reconcile does not touch an overridden light |
+| Override per light: level or off, kind (hand, scene, hand-on outside hours, end-fade raise), set time, glide baseline, and for an end-fade raise its end time (none for `stay`) | S4, night glide, end-fade raise (6) | yes | Kept as saved, except for the after-a-gap hand rules of 9.3. Reconcile does not otherwise touch an overridden light |
 | Colour hold per colour lamp: the hand's kelvin, set time, end time (the next `wake`) | colour hold (6) | yes | Kept until its end time |
 | Last level command per light: start level, target, sent time, fade end, transition type | ours-or-hand, reconcile, expected level, next fade step | yes | Used by the reconcile rule (9.3) |
 | Last colour command per colour lamp: kelvin, sent time | colour drift, colour confirm | yes | Kept |
@@ -1226,13 +1226,13 @@ switch-off is lost only when DLS never read the light on, which looks identical
 to a missed SET. The judged-off state is not saved, so after a restart an
 unjudged `0` does not suppress a later `0`.
 
-**After a restart or reconnect** (the room has saved state):
+**After a restart, a reconnect or Automation off and on** (the room has saved state):
 
 | Light | Then |
 |---|---|
 | has a saved off override (not a scene override) and the light reads on | The off-override rule below applies. |
 | has a saved on override (not a scene override) and the light reads another level or off | The on-override rule below applies. |
-| has any other saved override | Nothing. The override stands as saved, whatever the light reports. |
+| has any other saved override (a scene override) | Nothing, except a scene on hold read off on the first read after the restart, the reconnect or Automation off and on, with no newer command of ours explaining the 0: that is a hand switch-off (the hand rules follow). A scene off hold stands whatever the light reports, and a scene on hold read on stays as saved. |
 | reports `-` | Nothing until a real level arrives; then this table applies. A light whose holds that read settles (a hand, or a raise that ran out) is not also put back in line. |
 | no saved command for this light, in any room type (after a restart; for a first start see above) | Leave it alone and create no override; until it is adopted the brain sends it nothing. The brain adopts it at the room's next vacancy (sensor room: it fades off with the room) or at the next hours end (assumed room: it fades with the hours end). |
 | reports the saved last command's target (Lutron: level; LIFX: target, variable 1110) | The light is where the brain left it. Carry on: the next drift, wake or hours step moves it toward the current target by the normal rules. |
@@ -1255,8 +1255,8 @@ its power returns stays on.
   the override explains where the light reads (the echo rule below, a fade to off included).
   Then the override stays.
 - A hold that ran out while the brain was down is no hold at that moment.
-- A scene override stays, also the Off scene followed by a tap on during the
-  gap: the scene may never have been sent (Automation Off).
+- A scene override stays when the light reads on, also the Off scene followed
+  by a tap on during the gap: the scene may never have been sent (Automation Off).
 - A sensor room that a restart judges `vacant` follows the night spec 4.3
   instead: the holds are cleared, the light fades off, nothing is recorded.
   Not so when the room is dark and a sensor reports presence: its hand-off
@@ -1274,7 +1274,11 @@ level or off.
   and the echo rule below explains the reading. Night-glide and fade steps are
   such commands.
 - The override stays, with its set time, when the light reads the override's
-  level or the level is explained. Scene overrides and shadow are unchanged.
+  level or the level is explained. Shadow is unchanged. A scene override
+  follows the table above: a scene off hold stands whatever the light reports,
+  a scene on hold read on stays as saved, and a scene on hold read off on the
+  first read after a restart, a reconnect or Automation off and on is a hand
+  switch-off unless a newer command of ours explains the 0.
 - A hold that ran out while the brain was down is no hold at that moment.
 - The rule also covers the copy in the vacancy snapshot inside its grace, so a
   return does not bring the old level back. That copy also stays when the light
