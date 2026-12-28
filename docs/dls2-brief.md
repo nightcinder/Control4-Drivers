@@ -1343,6 +1343,12 @@ and commands stay for that read to judge. The sensor wait runs on, and one
 that ran out in the gap ends at that `SNAP`. The unread wait does not count the
 gap: it starts again at that `SNAP` (see the 2 minute limit below). The vacancy
 fade of a room found lit and empty at its start waits for the same `SNAP`.
+A room that becomes vacant while the link or Automation is off also owes its
+vacancy fade: the off delay still counts from when the room became empty, and
+after the reconcile `SNAP` the readable lights fade at once (an unreadable one
+when it is read), unless somebody is back or a hold keeps the light. No fade
+is sent while the sensors are down or in shadow, and a hand made in the gap is
+judged by the rules above.
 
 **A light that stays unreadable.** A light of an enabled room that has been
 unread for 2 minutes in a row, with the link up and a snapshot received, is

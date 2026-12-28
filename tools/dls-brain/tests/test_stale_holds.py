@@ -11,7 +11,7 @@ import pytest
 
 from dls.brain import (
     AutomationEvent, Brain, LightReportEvent, LinkDownEvent, PhoneAlarmEvent, PhoneEvent, SceneEvent, SensorEvent,
-    SensorLinkEvent,
+    SensorLinkEvent, SensorLostEvent,
     SnapEvent,
 )
 from dls.config import SceneConfig
@@ -2858,6 +2858,177 @@ def test_link_drop_keeps_the_fade_owed_to_an_empty_room_found_lit_at_restart(hou
     assert all(house.levels[lid] == 0 for lid in LIVING)
 
 
+def _emptied_link_down(config) -> House:
+    """The living room empties while the actuator link is down; its lamps are still on."""
+    house = _living_evening(config)
+    house.step(LinkDownEvent())
+    house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
+    _wait_link_down(house, seconds=600)
+    assert _room(house, "living_room") == "vacant" and all(house.levels[lid] > 0 for lid in LIVING)
+    return house
+
+
+def _link_back(house: House) -> None:
+    house.sent.clear()
+    house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    house.snapped = house.now
+
+
+def test_a_room_that_empties_while_the_link_is_down_fades_at_the_reconnect(house_config):
+    house = _emptied_link_down(house_config)
+    _link_back(house)
+    house.wait(seconds=1)
+    assert all(house.levels[lid] == 0 for lid in LIVING)
+    connected = list(_sent(house, *LIVING))
+    assert len([c for c in connected if c.value == 0 and c.transition == "vacancy"]) == len(LIVING)
+    house.wait(minutes=5)
+    assert _sent(house, *LIVING) == connected
+
+
+@pytest.mark.parametrize("back_minutes", [10, 40], ids=["before_the_delay_ends", "after_the_delay_ends"])
+def test_the_off_delay_while_the_link_is_down_counts_from_the_empty_moment(house_config, back_minutes):
+    house = _living_evening(house_config, off_delay=timedelta(minutes=30))
+    house.step(LinkDownEvent())
+    house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
+    empty_at = house.now
+    _wait_link_down(house, seconds=back_minutes * 60)
+    assert (_room(house, "living_room") == "vacant") == (back_minutes > 30)
+    house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    house.snapped = house.now
+    house.run(empty_at + timedelta(minutes=20))
+    if back_minutes < 30:
+        assert all(house.levels[lid] > 0 for lid in LIVING)  # still clearing: no fade while the delay runs
+        house.run(empty_at + timedelta(minutes=29))
+        assert all(house.levels[lid] > 0 for lid in LIVING)
+    house.run(empty_at + timedelta(minutes=31))
+    assert all(house.levels[lid] == 0 for lid in LIVING)
+
+
+def test_a_second_link_drop_during_the_owed_fade_finishes_it_at_the_next_reconnect(house_config):
+    house = _emptied_link_down(house_config)
+    house.deaf_to_off.update(LIVING)  # the fade starts but the lamps have not finished when the link drops again
+    _link_back(house)
+    assert len([c for c in _sent(house, *LIVING) if c.value == 0 and c.transition == "vacancy"]) == len(LIVING)
+    house.step(LinkDownEvent())
+    house.deaf_to_off.clear()
+    for lid in LIVING:
+        house.levels[lid] = 25
+    _wait_link_down(house, seconds=30)
+    _link_back(house)
+    house.wait(seconds=1)
+    assert all(house.levels[lid] == 0 for lid in LIVING)
+    assert len([c for c in _sent(house, *LIVING) if c.value == 0 and c.transition == "vacancy"]) == len(LIVING)
+
+
+def test_the_owed_fade_waits_for_the_snapshot_after_the_link_returns(house_config):
+    house = _emptied_link_down(house_config)
+    house.sent.clear()
+    house.step(AutomationEvent(True))
+    for _ in range(5):
+        house.now += TICK
+        house.brain.step(house.now, [])
+    assert not _sent(house, *LIVING) and all(house.levels[lid] > 0 for lid in LIVING)
+    house.step(SnapEvent(house._reports()))
+    house.snapped = house.now
+    house.wait(seconds=1)
+    assert all(house.levels[lid] == 0 for lid in LIVING)
+
+
+def test_an_unreadable_light_in_the_reconnect_snapshot_fades_when_it_is_read(house_config):
+    house = _emptied_link_down(house_config)
+    house.unread = {TV}
+    _link_back(house)
+    house.wait(seconds=1)
+    assert house.levels[LEFT_LAMP] == house.levels[RIGHT_LAMP] == 0 and house.levels[TV] > 0
+    assert not _sent(house, TV)
+    house.wait(seconds=120)
+    assert _unreadable(house) == [f"{house_config.light_name(TV)} not readable"]
+    house.unread.clear()
+    _read(house, TV)
+    house.wait(seconds=1)
+    assert house.levels[TV] == 0
+
+
+@pytest.mark.parametrize("when", ["before", "with"], ids=["before_reconnect", "at_reconnect"])
+def test_a_return_before_or_at_the_reconnect_keeps_the_room_lit(house_config, when):
+    house = _emptied_link_down(house_config)
+    if when == "before":
+        house.step(SensorEvent("bar_epp", occupancy=True, pir=True))
+        _link_back(house)
+    else:
+        house.step(
+            AutomationEvent(True), SnapEvent(house._reports()), SensorEvent("bar_epp", occupancy=True, pir=True),
+        )
+    house.wait(seconds=5)
+    assert _room(house, "living_room") == "people"
+    assert all(house.levels[lid] > 0 for lid in LIVING)
+
+
+@pytest.mark.parametrize("how", ["off", "on"])
+def test_a_hand_switch_while_the_link_is_down_is_judged_by_the_present_rules(house_config, how):
+    house = _emptied_link_down(house_config)
+    house.levels[TV] = 0 if how == "off" else 60
+    _link_back(house)
+    house.wait(seconds=1)
+    if how == "off":
+        assert house.levels[TV] == 0 and house.levels[LEFT_LAMP] == 0 and house.levels[RIGHT_LAMP] == 0
+        assert TV not in house.brain.state.overrides
+    else:
+        assert house.levels[TV] == 0 and house.levels[LEFT_LAMP] == 0 and house.levels[RIGHT_LAMP] == 0
+        assert TV not in house.brain.state.overrides
+
+
+@pytest.mark.parametrize("level", [60, 0], ids=["on", "off"])
+def test_a_hand_switch_while_the_link_is_down_in_an_occupied_room_is_kept(house_config, level):
+    house = _living_evening(house_config)
+    house.step(LinkDownEvent())
+    house.levels[TV] = level
+    _link_back(house)
+    house.wait(seconds=5)
+    ov = house.brain.state.overrides[TV]
+    assert (ov.kind, ov.level, ov.is_off) == ("hand", level, level == 0)
+    assert house.levels[TV] == level
+
+
+def test_a_restart_while_the_link_is_down_and_the_room_is_empty_fades_at_the_reconnect(house_config):
+    house = _emptied_link_down(house_config)
+    saved = PersistedState.from_dict(house.brain.state.to_dict())
+    house.brain = Brain(house.brain.config, state=saved, restarted_at=house.now)
+    house.sent.clear()
+    house.step(
+        AutomationEvent(True), PhoneEvent("p", True),
+        *(e for sid in SENSORS for e in sensor_baseline(sid, occupied=False)), SnapEvent(house._reports()),
+    )
+    house.snapped = house.now
+    house.wait(seconds=1)
+    assert all(house.levels[lid] == 0 for lid in LIVING)
+
+
+def test_presence_unknown_at_the_reconnect_fades_nothing_and_raises_the_sensor_alert(house_config):
+    house = _living_evening(house_config)
+    house.step(LinkDownEvent())
+    house.step(SensorLostEvent("bar_epp"))
+    house.sent.clear()
+    house.step(AutomationEvent(True), SnapEvent(house._reports()))
+    house.snapped = house.now
+    house.wait(seconds=30)
+    assert "presence_sensor_down{sensor=bar_epp}" in house.brain.occupancy.alerts
+    assert all(house.levels[lid] > 0 for lid in LIVING)
+    assert not _sent(house, *LIVING)
+
+
+def test_the_owed_fade_in_shadow_sends_nothing(house_config):
+    house = _living_evening(house_config)
+    house.brain.config = replace(house_config, shadow=True)
+    house.step(LinkDownEvent())
+    house.step(SensorEvent("bar_epp", occupancy=False, pir=False))
+    _wait_link_down(house, seconds=600)
+    _link_back(house)
+    house.wait(seconds=5)
+    assert not house.sent
+    assert all(house.levels[lid] > 0 for lid in LIVING)
+
+
 def _unread_raise(config, how: str) -> tuple[House, datetime]:
     """A raised lamp that reads `-` after a gap; also returns when its raise is given up."""
     house, ended = _raised(config)
@@ -2908,3 +3079,18 @@ def test_a_state_file_without_lapsed_raises_keeps_its_holds(house_config):
     del raw["lapsed_raises"]
     loaded = PersistedState.from_dict(raw)
     assert loaded.lapsed_raises == set() and loaded.overrides == house.brain.state.overrides
+
+
+def test_a_state_file_from_before_the_link_down_fix_keeps_its_holds_and_timers(house_config):
+    """The fix adds no persisted field: an old state file keeps its holds and a saved clearing timer."""
+    house = _living_evening(house_config)
+    house.hand(LEFT_LAMP, 0)
+    hold = house.brain.state.overrides[LEFT_LAMP]
+    raw = house.brain.state.to_dict()
+    raw["rooms"]["living_room"]["occupancy"] = "clearing"
+    raw["rooms"]["living_room"]["since"] = house.now.isoformat()
+    raw["rooms"]["living_room"]["clearing_delay"] = 1800.0
+    loaded = PersistedState.from_dict(raw)
+    assert loaded.overrides[LEFT_LAMP] == hold
+    assert loaded.rooms["living_room"].occupancy == "clearing"
+    assert loaded.rooms["living_room"].clearing_delay == timedelta(seconds=1800)

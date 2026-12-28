@@ -326,7 +326,8 @@ class Brain:
         self._reconcile_next_snapshot = False
         self._started_at: datetime | None = restarted_at
         self._started_rooms: set[str] = set()
-        self._unlit_at_start: set[int] = set()  # lights still owed the vacancy fade of a room found unlit
+        # Lights still owed the vacancy fade of a room that started unlit, or emptied while the link/Automation was off.
+        self._unlit_at_start: set[int] = set()
         # Sensor-room wake (spec 7.3, OR21): rooms the wake drove while `people` this session, and rooms that just
         # started (or returned from fallback) whose live presence is checked once against an open session.
         self._wake_people: set[str] = set()
@@ -1428,6 +1429,8 @@ class Brain:
         if (
             room.id not in self.volatile.rooms_awaiting_sensor_reread
             and not self._reconcile_next_snapshot  # a link drop empties the reconcile, and nothing can be sent
+            and (self.config.shadow or self.volatile.automation_enabled)  # no owed fade while Automation is off
+            and self.occupancy.core.room_down_since(room.id) is None  # no fade on a guess while the sensors are down
         ):
             # Light by light: one that stays unread does not keep the others on (spec 9.3). In a room the sensors hold, an
             # unread light keeps its mark until it reads (`_judge_late_reads`), so its fade is not sent under presence.
@@ -1548,6 +1551,10 @@ class Brain:
             elif oev.new_state == "vacant":
                 self.daylight.reset_on_from_off(room.id)
                 trans = "robot_off" if oev.old_state == "robot" else "vacancy"
+                if not self.config.shadow and not self.volatile.automation_enabled:
+                    # The vacancy fade could not be sent while the link or Automation was off: owe it until the
+                    # reconcile snapshot after the link returns (spec 9.3). The off delay already ran from empty.
+                    self._unlit_at_start.update(lt.id for lt in room.lights)
                 commanded_lights |= self._settle_vacant(room, now, commands, trans)
 
         # A new sensor entry is current evidence. Steady-state commands wait
