@@ -1608,7 +1608,7 @@ rooms:
     source: assumed
     hours: "sunset-60..22:30"
     lights: [{ id: 337, max: 30 }]
-    wake: { days: [mon, tue, wed, thu, fri], ramp: 30m, level: 15, hold_until: "07:45", follow: phone_alarm }
+    wake: { ramp: 30m, level: 15, hold_until: "07:45", follow: phone_alarm }
     end_fade_raise: stay               # bedroom: a raise stays until turned off by hand
     dls_key: Upstairs
   guest_bedroom:
@@ -1638,9 +1638,10 @@ on_evidence: { agree_window: 5s, night_gate: 60s }
 - `phone_alarm` (optional, house level): all three keys are required and others
   are refused; the window start must be before its end, `hold`
   above 0, `packages` not empty. A room's `wake` may say `follow: phone_alarm`
-  (8.3); `days` and `hold_until` stay required: `days`
-  applies only to a room without `follow`, while `hold_until` also ends the
-  wake holds of a `follow` room on a day with no alarm. Any
+  (8.3); `hold_until` is required for every wake, also ending the wake holds
+  of a `follow` room on a day with no alarm. A followed room has no `days`
+  key: `days` applies only to a room without `follow`, and `days` with
+  `follow` refuses the room instead of being ignored. Any
   other `follow` value, or `follow` without the house block, refuses the room.
 - Levels are percent. Values in `curve` and `daylight` are starting points to
   tune by eye. The Living Room evening values (45, then 20 by 23:30, 5 by

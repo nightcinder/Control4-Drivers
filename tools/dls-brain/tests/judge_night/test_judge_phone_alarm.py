@@ -45,7 +45,9 @@ def phone_alarm_document(*, living=False, curtains=False):
         "packages": [PACKAGE],
     }
     doc["profiles"]["judge"].update(curve=[["00:00", 0], ["12:00", 0]], off_delay="20m")
-    doc["rooms"][BEDROOM]["wake"]["follow"] = "phone_alarm"
+    wake = doc["rooms"][BEDROOM]["wake"]
+    wake["follow"] = "phone_alarm"
+    wake.pop("days", None)
     if living:
         profile = dict(doc["profiles"]["judge"])
         profile["curve"] = [["00:00", 0], ["wake-30", 0], ["wake", 30], ["12:00", 30]]
