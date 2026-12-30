@@ -1,4 +1,4 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.23 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.25 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
@@ -50,8 +50,26 @@
 -- through to a true override setting, so the outlet showed ON and an On command was skipped as "already ON".
 -- TOGGLE now inverts the state shown. It inverts the setting (outlet_overrides) instead only within 60 s of
 -- this driver's own successful write to that outlet, while outlet_table may still be lagging.
+--
+-- 1.0.24: power cycles are owned by the parent, where every queued write is visible. UO_POWER_CYCLE from a
+-- child starts a cycle: OFF, then restore ON after Power Cycle Delay Seconds. A failed restore ON is retried
+-- (2, 5, 10, 20 s; five attempts total) and a give-up is kept in the read-only Power Cycle Status property.
+-- Any newer write for the same outlet key (page command, child command, another cycle) cancels the pending
+-- cycle so its restore cannot undo the newer command. UO_POWER_CYCLE_CANCEL with RESTORE=ON cancels and
+-- writes ON to the old key (child property change); without ON it cancels and leaves the outlet OFF
+-- (unbind, child unregister). Console-side changes during the delay are not detected; the restore ON may
+-- override a console-side OFF.
+--
+-- 1.0.25: an OFF write whose PUT result is ambiguous (transport error, timeout, 5xx) still runs the
+-- restore ON phase because the console may have applied it; only failures before the PUT or a definite
+-- 4xx refusal cancel. A newer ON write (page, child CLOSE, toggle resolving ON, property-change restore)
+-- during a cycle keeps retrying ON after a transient failure until it succeeds or five attempts fail;
+-- a newer OFF still cancels. Pending cycles and Power Cycle Status are saved with PersistSetValue and
+-- resumed in OnDriverLateInit after a parent driver reload/restart, and a recorded give-up survives the
+-- reload (Power Cycle Status is restored there, not reset to Idle). Child OnDriverDestroyed no longer cancels a pending restore, so a child update/shutdown cannot
+-- drop it.
 
-local DRIVER_VERSION = "1.0.23"
+local DRIVER_VERSION = "1.0.25"
 -- The UniFi console ships with a self-signed certificate that Control4 cannot verify, so certificate
 -- checks are off for this controller unless "Verify Certificate" is On (see tlsOptions). The options go
 -- last in C4:urlGet / urlPost / urlPut (signature confirmed from the Snap One drivers-common-public
@@ -62,6 +80,13 @@ local UI_BINDING = 5001
 local CONTROLLER_BINDING = 1        -- child-facing connection on this driver
 local MAX_UI_OUTLETS = 32
 local WRITE_LAG_SECONDS = 60        -- how long outlet_table may lag a write (assumed, not measured)
+local CYCLE_DEFAULT_DELAY = 10      -- Power Cycle Delay Seconds default when a child sends none
+local CYCLE_MIN_DELAY = 1
+local CYCLE_MAX_DELAY = 300
+local CYCLE_MAX_ATTEMPTS = 5        -- restore ON attempts before giving up visibly
+local CYCLE_RETRY_SECONDS = { 2, 5, 10, 20 }  -- wait before restore attempt 2..5
+local PERSIST_CYCLES = "UniFi.PowerCycle.Cycles"
+local PERSIST_STATUS = "UniFi.PowerCycle.Status"
 
 local g_mode = nil          -- "unifi_os" or "legacy" after a good login
 local g_prefix = ""         -- "/proxy/network" on UniFi OS, "" on legacy
@@ -77,6 +102,9 @@ local g_children = {}       -- child device id -> outlet key
 local g_writeQueue = {}
 local g_writeBusy = false
 local g_writtenAt = {}      -- outlet key -> os.time() of this driver's last successful write to it
+local g_cycles = {}         -- outlet key -> active power-cycle record owned by this driver
+local g_cycleSeq = 0
+local g_restored = false    -- false until OnDriverLateInit has read persisted cycles/status
 local g_loginWatch = nil
 local g_loginSeq = 0        -- which login owns g_loginWatch; a timer only fails its own login
 local g_timer = nil          -- keeps a reference so Lua does not garbage-collect the timer
@@ -747,20 +775,428 @@ local function reconcileChildren()
 end
 
 -- ============================================================================
--- Writes (serialized) and polling
+-- Writes (serialized), power cycles and polling
 -- ============================================================================
 local processWrites
 local schedulePoll
+local enqueueWrite
+local beginRestoreAttempt
+local armCycleTimer
+
+local function nowMs()
+  local ok, t = pcall(function() return C4:GetTime() end)
+  if ok and type(t) == "number" then return t end
+  return os.time() * 1000
+end
+
+local function persistGet(key)
+  local ok, value = pcall(function() return C4:PersistGetValue(key) end)
+  if ok then return value end
+  return nil
+end
+
+local function persistSet(key, value)
+  if not g_restored then return end
+  pcall(function() C4:PersistSetValue(key, value) end)
+end
+
+local function cycleDeadline(c, now)
+  if c.phase == "waiting" or c.phase == "off" then
+    return (c.nextAt or c.restoreAt or now) - now
+  end
+  return 0
+end
+
+local function persistCycles()
+  if not g_restored then return end
+  local list = {}
+  local now = nowMs()
+  for _, c in pairs(g_cycles) do
+    if c.active then
+      local remaining = cycleDeadline(c, now)
+      if c.phase == "restoring" or c.phase == "paused" or c.restoreDue then remaining = 0 end
+      if remaining < 0 then remaining = 0 end
+      list[#list + 1] = {
+        key = tostring(c.key), phase = tostring(c.phase or "waiting"),
+        attempts = tonumber(c.attempts) or 0, delayMs = tonumber(c.delayMs) or 0,
+        remainingMs = remaining, src = tostring(c.src or ""),
+        newer = c.newer == true, successText = tostring(c.successText or ""),
+        cancelReason = tostring(c.cancelReason or ""),
+      }
+    end
+  end
+  table.sort(list, function(a, b) return a.key < b.key end)
+  local payload = ""
+  if #list > 0 then
+    local ok, enc = pcall(jsonEncode, { savedAt = os.time(), cycles = list })
+    if ok and type(enc) == "string" then payload = enc end
+  end
+  persistSet(PERSIST_CYCLES, payload)
+end
+
+local function setCycleStatus(text)
+  pcall(function() C4:UpdateProperty("Power Cycle Status", text) end)
+  persistSet(PERSIST_STATUS, tostring(text or ""))
+end
+
+local function cycleCurrent(c)
+  return c ~= nil and c.active and g_cycles[c.key] == c
+end
+
+-- A normal job is always live. A cycle job is live only while it still belongs to the current cycle and
+-- its phase/attempt. A cancelled or replaced cycle's queued or in-flight job is dropped without a reply.
+local function cycleJobLive(job)
+  local c = job.cycle
+  if not c then return true end
+  if not cycleCurrent(c) then return false end
+  if job.kind == "off" then return c.phase == "off" end
+  if job.kind == "restore" then return c.phase == "restoring" and c.attemptId == job.attemptId end
+  return false
+end
+
+local function cancelCycleTimer(c)
+  if c and c.timer then
+    pcall(function() c.timer:Cancel() end)
+    c.timer = nil
+  end
+end
+
+local function clearCycle(c)
+  if not c then return end
+  cancelCycleTimer(c)
+  c.active = false
+  c.timer = nil
+  if g_cycles[c.key] == c then g_cycles[c.key] = nil end
+  persistCycles()
+end
+
+enqueueWrite = function(key, on, src, cycle, kind, attemptId, done)
+  g_writeQueue[#g_writeQueue + 1] = {
+    key = key, on = on, src = src, cycle = cycle, kind = kind, attemptId = attemptId, done = done,
+  }
+  processWrites()
+end
+
+-- Arm the next restore action. Called before OFF is sent and before every retry; false means no timer.
+armCycleTimer = function(c, delayMs)
+  delayMs = tonumber(delayMs) or 0
+  if delayMs < 1 then delayMs = 1 end
+  cancelCycleTimer(c)
+  local timer
+  local ok, created = pcall(function()
+    return C4:SetTimer(delayMs, function()
+      if not cycleCurrent(c) or c.timer ~= timer then return end
+      c.timer = nil
+      if c.phase == "off" then
+        -- The OFF write is still queued/in flight: remember that the delay elapsed and restore as soon
+        -- as the OFF write reports. If it is definitely rejected, no ON is sent.
+        c.restoreDue = true
+        persistCycles()
+        return
+      end
+      beginRestoreAttempt(c)
+    end)
+  end)
+  if not ok or not created then return false, created end
+  timer = created
+  c.timer = timer
+  return true
+end
+
+-- Resume any cycle or newer-ON retry saved before a parent driver reload or Director restart.
+local function restorePersistedCycles(raw)
+  if type(raw) ~= "string" or raw == "" then return end
+  local ok, obj = pcall(jsonDecode, raw)
+  if not ok or type(obj) ~= "table" or type(obj.cycles) ~= "table" then
+    persistSet(PERSIST_CYCLES, "")
+    return
+  end
+  local savedAt = tonumber(obj.savedAt) or os.time()
+  local elapsed = os.time() - savedAt
+  if elapsed < 0 then elapsed = 0 end
+  local elapsedMs = elapsed * 1000
+  for _, e in ipairs(obj.cycles) do
+    if type(e) == "table" then
+      local key = tostring(e.key or "")
+      if key ~= "" and not g_cycles[key] then
+        local savedPhase = tostring(e.phase or "waiting")
+        local attempts = tonumber(e.attempts) or 0
+        if savedPhase == "restoring" and attempts > 0 then attempts = attempts - 1 end
+        local remaining = tonumber(e.remainingMs) or 0
+        if savedPhase == "restoring" or savedPhase == "paused" then remaining = 0 end
+        remaining = remaining - elapsedMs
+        if remaining < 1 then remaining = 1 end
+        local now = nowMs()
+        local src = tostring(e.src or "")
+        if src == "" then src = "cycle-restore" end
+        local c = {
+          key = key, active = true, phase = "waiting", attempts = attempts, attemptId = 0,
+          restoreDue = false, delayMs = tonumber(e.delayMs) or (CYCLE_DEFAULT_DELAY * 1000),
+          restoreAt = now + remaining, nextAt = now + remaining, startedAt = now,
+          src = src, newer = e.newer == true,
+          successText = (type(e.successText) == "string" and e.successText ~= "") and e.successText or nil,
+          cancelReason = (type(e.cancelReason) == "string" and e.cancelReason ~= "") and e.cancelReason or nil,
+        }
+        g_cycles[key] = c
+        local armed, err = armCycleTimer(c, remaining)
+        if not armed then
+          clearCycle(c)
+          local text = "Power cycle restore FAILED for " .. key .. ": could not resume after reload (" .. tostring(err) .. ")"
+          setCycleStatus(text)
+          setStatus(text)
+          logv(text, false)
+        else
+          local resumeText
+          if c.newer then
+            resumeText = "Power cycle cancelled for " .. key .. ": newer " .. tostring(c.src) ..
+              " command; retrying ON after reload"
+          else
+            resumeText = "Power cycling " .. key .. ": restore ON resumed after reload in " ..
+              math.floor(remaining / 1000) .. " s"
+          end
+          setCycleStatus(resumeText)
+          logv(resumeText, false)
+        end
+      end
+    end
+  end
+  persistCycles()
+end
+
+local function cycleAttemptLabel(c)
+  if c.newer then return "ON write for newer " .. tostring(c.src or "command") .. " command" end
+  return "restore ON"
+end
+
+beginRestoreAttempt = function(c)
+  if not cycleCurrent(c) then return end
+  c.phase = "restoring"
+  c.attempts = c.attempts + 1
+  c.attemptId = (c.attemptId or 0) + 1
+  c.restoreDue = false
+  if not c.src or c.src == "" then c.src = "cycle-restore" end
+  if c.newer == nil then c.newer = false end
+  local n, attemptId = c.attempts, c.attemptId
+  persistCycles()
+  if n > 1 then
+    setCycleStatus("Power cycling " .. c.key .. ": " .. cycleAttemptLabel(c) ..
+      " (attempt " .. n .. " of " .. CYCLE_MAX_ATTEMPTS .. ")")
+  end
+  logv("power cycle " .. c.key .. ": " .. cycleAttemptLabel(c) .. " attempt " .. n .. " of " .. CYCLE_MAX_ATTEMPTS, false)
+  enqueueWrite(c.key, true, c.src, c, "restore", attemptId, function(success, msg, info)
+    if not cycleCurrent(c) or c.phase ~= "restoring" or c.attemptId ~= attemptId then return end
+    if success then
+      clearCycle(c)
+      local text
+      if c.successText and c.successText ~= "" then
+        text = c.successText
+      elseif c.newer then
+        text = "Power cycle cancelled for " .. c.key .. ": newer " .. tostring(c.src) .. " command; outlet ON"
+      else
+        text = "Power cycle complete: " .. c.key .. " is ON"
+      end
+      setCycleStatus(text)
+      logv(text, false)
+      return
+    end
+    if n >= CYCLE_MAX_ATTEMPTS then
+      clearCycle(c)
+      local text = "Power cycle restore FAILED for " .. c.key .. " after " .. n .. " attempts: " .. tostring(msg)
+      setCycleStatus(text)
+      setStatus(text)
+      logv(text, false)
+      return
+    end
+    local wait = CYCLE_RETRY_SECONDS[n] or CYCLE_RETRY_SECONDS[#CYCLE_RETRY_SECONDS]
+    c.phase = "waiting"
+    c.nextAt = nowMs() + wait * 1000
+    persistCycles()
+    local ok, err = armCycleTimer(c, wait * 1000)
+    if not ok then
+      clearCycle(c)
+      local text = "Power cycle restore FAILED for " .. c.key .. " after attempt " .. n .. ": " ..
+        tostring(msg) .. " (retry timer unavailable)"
+      setCycleStatus(text)
+      setStatus(text)
+      logv(text, false)
+      return
+    end
+    local text = "Power cycling " .. c.key .. ": " .. cycleAttemptLabel(c) .. " failed (" .. tostring(msg) ..
+      "); retrying in " .. wait .. " s (attempt " .. n .. " of " .. CYCLE_MAX_ATTEMPTS .. ")"
+    setCycleStatus(text)
+    logv(text, false)
+  end)
+end
+
+-- Cancel a key's pending cycle. A newer OFF command or unbind calls this, leaving the outlet OFF.
+local function cancelPowerCycle(key, reason)
+  local c = g_cycles[key]
+  if not c then return false end
+  clearCycle(c)
+  local text = "Power cycle cancelled for " .. tostring(key) .. ": " .. tostring(reason)
+  setCycleStatus(text)
+  logv(text, false)
+  return true
+end
+
+-- Resume the cycle that was pending before a repeat cycle, when the repeat's OFF write fails.
+local function resumeCycle(old)
+  if not old or not old.key then return false, "no earlier cycle" end
+  old.active = true
+  old.attemptId = (old.attemptId or 0) + 1
+  g_cycles[old.key] = old
+  local now = nowMs()
+  local waitMs
+  if old.phase == "restoring" or old.phase == "paused" then
+    old.phase = "waiting"
+    waitMs = 1
+  else
+    old.phase = "waiting"
+    waitMs = (old.nextAt or old.restoreAt or now) - now
+    if waitMs < 1 then waitMs = 1 end
+  end
+  local ok, err = armCycleTimer(old, waitMs)
+  if not ok then
+    clearCycle(old)
+    return false, err
+  end
+  persistCycles()
+  return true
+end
+
+local function startPowerCycle(key, delaySec, src)
+  key = tostring(key or "")
+  if key == "" then
+    local text = "Power cycle failed: missing outlet key"
+    setCycleStatus(text)
+    logv(text, false)
+    return false
+  end
+  local delay = tonumber(delaySec)
+  if not delay or delay ~= delay then delay = CYCLE_DEFAULT_DELAY end
+  delay = math.floor(delay)
+  if delay < CYCLE_MIN_DELAY then delay = CYCLE_MIN_DELAY end
+  if delay > CYCLE_MAX_DELAY then delay = CYCLE_MAX_DELAY end
+  local delayMs = delay * 1000
+  local now = nowMs()
+  g_cycleSeq = g_cycleSeq + 1
+  local c = {
+    seq = g_cycleSeq, key = key, active = true, phase = "off", attempts = 0, attemptId = 0,
+    restoreDue = false, delayMs = delayMs, restoreAt = now + delayMs, nextAt = now + delayMs, startedAt = now,
+    src = "cycle-restore", newer = false,
+  }
+  -- Arm the initial restore timer before touching an earlier cycle or sending OFF, so timer failure is
+  -- visible and sends nothing.
+  local ok, err = armCycleTimer(c, delayMs)
+  if not ok then
+    local text = "Power cycle failed for " .. key .. ": restore timer unavailable"
+    setCycleStatus(text)
+    logv(text .. " (" .. tostring(err) .. ")", false)
+    return false
+  end
+  local old = g_cycles[key]
+  if old then
+    cancelCycleTimer(old)
+    old.active = false
+    c.previous = old
+  end
+  g_cycles[key] = c
+  local text = "Power cycling " .. key .. ": OFF, then ON after " .. delay .. " s"
+  setCycleStatus(text)
+  persistCycles()
+  logv(text .. " (from " .. tostring(src) .. ")", false)
+  enqueueWrite(key, false, "cycle-off", c, "off", nil, function(success, msg, info)
+    if not cycleCurrent(c) or c.phase ~= "off" then return end
+    if not success then
+      local ambiguous = info and info.kind == "ambiguous"
+      local prev = c.previous
+      if ambiguous and not prev then
+        -- The console may have applied OFF even though the reply failed. Keep the cycle and restore ON.
+        c.previous = nil
+        if c.restoreDue then
+          setCycleStatus("Power cycling " .. key .. ": OFF result ambiguous (" .. tostring(msg) .. "); restoring ON")
+          logv("power cycle " .. key .. ": OFF result ambiguous (" .. tostring(msg) .. "); restoring ON", false)
+          beginRestoreAttempt(c)
+        else
+          c.phase = "waiting"
+          persistCycles()
+          local atext = "Power cycling " .. key .. ": OFF result ambiguous (" .. tostring(msg) .. "); restore ON still scheduled"
+          setCycleStatus(atext)
+          logv(atext, false)
+        end
+        return
+      end
+      cancelCycleTimer(c)
+      c.previous = nil
+      clearCycle(c)
+      if prev then
+        local resumed, rerr = resumeCycle(prev)
+        if resumed then
+          local rtext = "Power cycling " .. key .. ": repeat OFF failed (" .. tostring(msg) ..
+            "); earlier cycle continues"
+          setCycleStatus(rtext)
+          logv(rtext, false)
+        else
+          local ftext = "Power cycle restore FAILED for " .. key .. ": repeat OFF failed (" .. tostring(msg) ..
+            "); earlier cycle could not resume (" .. tostring(rerr) .. ")"
+          setCycleStatus(ftext)
+          setStatus(ftext)
+          logv(ftext, false)
+        end
+      else
+        local ftext = "Power cycle failed for " .. key .. ": OFF " .. tostring(msg)
+        setCycleStatus(ftext)
+        logv(ftext, false)
+      end
+      return
+    end
+    c.previous = nil
+    if c.restoreDue then
+      beginRestoreAttempt(c)
+    else
+      c.phase = "waiting"
+      persistCycles()
+      logv("power cycle " .. key .. ": OFF set; restore ON in " .. delay .. " s", false)
+    end
+  end)
+  return true
+end
+
+-- A newer ON command after a cycle started replaces the pending restore attempt and keeps retrying ON
+-- on failure, because the cycle may already have turned the outlet OFF. Only a newer OFF cancels it.
+local function supersedeCycleWithOn(c, src, successText, cancelReason)
+  if not cycleCurrent(c) then return false end
+  cancelCycleTimer(c)
+  c.previous = nil
+  c.phase = "paused"
+  c.attemptId = (c.attemptId or 0) + 1
+  c.attempts = 0
+  c.restoreDue = false
+  c.src = src
+  c.newer = true
+  c.successText = successText or ("Power cycle cancelled for " .. c.key .. ": newer " .. tostring(src) .. " command; outlet ON")
+  c.cancelReason = cancelReason or ("newer " .. tostring(src) .. " command")
+  setCycleStatus("Power cycle cancelled for " .. c.key .. ": " .. c.cancelReason)
+  logv("power cycle " .. c.key .. ": superseded by newer " .. tostring(src) .. " ON write", false)
+  persistCycles()
+  beginRestoreAttempt(c)
+  return true
+end
 
 -- Writes one outlet. Re-reads the device first, then sends the FULL outlet array with only the target changed.
+-- The completion info.kind separates failures before the PUT ("before_put"), definite HTTP rejections
+-- ("refused": 4xx), and transport/timeout/5xx failures where the console may have applied the write
+-- ("ambiguous"). info.want is the resolved relay state when known.
 local function doWrite(job, cb)
+  if job.cycle and not cycleJobLive(job) then cb(false, "cancelled", { kind = "before_put" }); return end
   refreshDevices(function(ok, msg)
-    if not ok then cb(false, msg); return end
+    if not ok then cb(false, msg, { kind = "before_put", want = job.on }); return end
+    if job.cycle and not cycleJobLive(job) then cb(false, "cancelled", { kind = "before_put" }); return end
     local o = g_outletByKey[job.key]
-    if not o then cb(false, "outlet not found: " .. tostring(job.key)); return end
+    if not o then cb(false, "outlet not found: " .. tostring(job.key), { kind = "before_put", want = job.on }); return end
     local want = job.on
     local raw = g_raw[o.devId]
-    if not raw then cb(false, "device missing"); return end
+    if not raw then cb(false, "device missing", { kind = "before_put", want = job.on }); return end
     -- outlet_table (o.on) can lag a change by seconds; the setting holds the last command. Skip a write
     -- only when both agree.
     local cur = findEntry(raw.overrides, o.index)
@@ -772,22 +1208,38 @@ local function doWrite(job, cb)
       local at = g_writtenAt[o.key]
       if at and os.time() - at <= WRITE_LAG_SECONDS then want = not setting else want = not o.on end
     end
-    if want == o.on and want == setting then cb(true, "already " .. (o.on and "ON" or "OFF")); return end
+    local info = { want = want }
+    if want == o.on and want == setting then
+      info.kind = "ok"
+      cb(true, "already " .. (o.on and "ON" or "OFF"), info)
+      return
+    end
     local arr = copyTable(raw.overrides)
     local e = findEntry(arr, o.index)
     if not e then
-      if raw.source == "outlet_overrides" then cb(false, "outlet index not in outlet_overrides; refusing partial update"); return end
+      if raw.source == "outlet_overrides" then
+        info.kind = "before_put"
+        cb(false, "outlet index not in outlet_overrides; refusing partial update", info)
+        return
+      end
       e = { index = o.index, name = o.mac or o.name }
       table.insert(arr, e)
     end
     e.relay_state = want
     local body = jsonEncode({ outlet_overrides = arr })
     apiCall("PUT", "/api/s/" .. prop("Site") .. "/rest/device/" .. raw.id, body, function(code)
-      if code == 200 then
+      local n = tonumber(code)
+      if n == 200 then
         g_writtenAt[o.key] = os.time()
-        cb(true, "set " .. (want and "ON" or "OFF"))
+        info.kind = "ok"
+        cb(true, "set " .. (want and "ON" or "OFF"), info)
       else
-        cb(false, "PUT HTTP " .. tostring(code))
+        if n and n >= 400 and n < 500 then
+          info.kind = "refused"
+        else
+          info.kind = "ambiguous"
+        end
+        cb(false, "PUT HTTP " .. tostring(code), info)
       end
     end)
   end)
@@ -795,18 +1247,35 @@ end
 
 processWrites = function()
   if g_writeBusy or #g_writeQueue == 0 then return end
-  g_writeBusy = true
   local job = table.remove(g_writeQueue, 1)
+  if job.cycle and not cycleJobLive(job) then
+    logv("write " .. tostring(job.key) .. " from " .. tostring(job.src) .. ": cancelled before send", false)
+    processWrites()
+    return
+  end
+  g_writeBusy = true
   login(function(ok)
     if not ok then
       g_writeBusy = false
+      logv("write " .. tostring(job.key) .. " from " .. tostring(job.src) .. ": login failed", false)
+      if job.done and cycleJobLive(job) then
+        pcall(job.done, false, "login failed", { kind = "before_put", want = job.on })
+      end
       processWrites()
       return
     end
-    doWrite(job, function(success, msg)
-      logv("write " .. tostring(job.key) .. " from " .. tostring(job.src) .. ": " .. tostring(msg), false)
-      if not success then setStatus("Command failed: " .. tostring(msg)) end
+    if job.cycle and not cycleJobLive(job) then
       g_writeBusy = false
+      logv("write " .. tostring(job.key) .. " from " .. tostring(job.src) .. ": cancelled before send", false)
+      processWrites()
+      return
+    end
+    doWrite(job, function(success, msg, info)
+      local live = cycleJobLive(job)
+      logv("write " .. tostring(job.key) .. " from " .. tostring(job.src) .. ": " .. tostring(msg), false)
+      if live and not success then setStatus("Command failed: " .. tostring(msg)) end
+      g_writeBusy = false
+      if live and job.done then pcall(job.done, success, msg, info) end
       schedulePoll(2)            -- re-poll shortly so the tile shows the real state
       processWrites()
     end)
@@ -814,8 +1283,82 @@ processWrites = function()
 end
 
 local function queueWrite(key, on, src)
-  table.insert(g_writeQueue, { key = key, on = on, src = src })
-  processWrites()
+  key = tostring(key or "")
+  local c = g_cycles[key]
+  if c then
+    if on == true then
+      supersedeCycleWithOn(c, src)
+      return
+    end
+    if on == false then
+      cancelPowerCycle(key, "newer " .. tostring(src) .. " command")
+      enqueueWrite(key, false, src)
+      return
+    end
+    -- TOGGLE: pause the restore until the toggle resolves, then cancel it for OFF or keep retrying ON.
+    cancelCycleTimer(c)
+    c.phase = "paused"
+    c.attemptId = (c.attemptId or 0) + 1
+    local guard = c.attemptId
+    enqueueWrite(key, nil, src, nil, nil, nil, function(success, msg, info)
+      if not cycleCurrent(c) or c.phase ~= "paused" or c.attemptId ~= guard then return end
+      local want = info and info.want
+      if success then
+        if want == false then
+          cancelPowerCycle(key, "newer " .. tostring(src) .. " OFF command")
+        else
+          clearCycle(c)
+          local text = "Power cycle cancelled for " .. key .. ": newer " .. tostring(src) .. " command; outlet ON"
+          setCycleStatus(text)
+          logv(text, false)
+        end
+        return
+      end
+      if want == false then
+        cancelPowerCycle(key, "newer " .. tostring(src) .. " OFF command")
+        return
+      end
+      -- The newer command did not resolve to OFF (resolved ON, or failed before a definite result).
+      -- Keep a retryable ON obligation because the cycle may already have turned the outlet OFF.
+      cancelCycleTimer(c)
+      c.previous = nil
+      c.src = src
+      c.newer = true
+      c.restoreDue = false
+      c.successText = "Power cycle cancelled for " .. key .. ": newer " .. tostring(src) .. " command; outlet ON"
+      c.cancelReason = "newer " .. tostring(src) .. " command"
+      if want == true then
+        -- The failed toggle already tried ON once; schedule the first retry delay.
+        c.phase = "waiting"
+        c.attempts = 1
+        local wait = CYCLE_RETRY_SECONDS[1]
+        c.nextAt = nowMs() + wait * 1000
+        persistCycles()
+        local ok, err = armCycleTimer(c, wait * 1000)
+        if not ok then
+          clearCycle(c)
+          local text = "Power cycle restore FAILED for " .. key .. " after attempt 1: " ..
+            tostring(msg) .. " (retry timer unavailable)"
+          setCycleStatus(text)
+          setStatus(text)
+          logv(text, false)
+          return
+        end
+        local text = "Power cycling " .. key .. ": " .. cycleAttemptLabel(c) .. " failed (" .. tostring(msg) ..
+          "); retrying in " .. wait .. " s (attempt 1 of " .. CYCLE_MAX_ATTEMPTS .. ")"
+        setCycleStatus(text)
+        logv(text, false)
+      else
+        c.phase = "paused"
+        c.attempts = 0
+        setCycleStatus("Power cycle cancelled for " .. key .. ": " .. c.cancelReason)
+        persistCycles()
+        beginRestoreAttempt(c)
+      end
+    end)
+    return
+  end
+  enqueueWrite(key, on, src)
 end
 
 local function pollOnce()
@@ -890,6 +1433,15 @@ end
 function OnDriverDestroyed()
   if g_loginWatch then pcall(function() g_loginWatch:Cancel() end); g_loginWatch = nil end
   if g_timer then pcall(function() g_timer:Cancel() end); g_timer = nil end
+  -- Keep persisted cycles/status so a driver reload or Director restart resumes the restore. Do not call
+  -- clearCycle/cancelPowerCycle here.
+  for _, c in pairs(g_cycles) do
+    cancelCycleTimer(c)
+    c.active = false
+  end
+  g_cycles = {}
+  g_writeQueue = {}
+  g_writeBusy = false
 end
 
 function OnDriverInit()
@@ -898,10 +1450,25 @@ function OnDriverInit()
   ensureVar("Online", "0", "BOOL")
 end
 
+local function restorePersistedState()
+  -- Read before enabling persistence writes, so a reload never overwrites saved state with defaults.
+  local savedStatus = persistGet(PERSIST_STATUS)
+  local rawCycles = persistGet(PERSIST_CYCLES)
+  g_restored = true
+  if type(savedStatus) == "string" and savedStatus ~= "" then
+    -- A recorded give-up or last cycle result survives reload instead of reverting to Idle.
+    pcall(function() C4:UpdateProperty("Power Cycle Status", savedStatus) end)
+  else
+    setCycleStatus("Idle")
+  end
+  restorePersistedCycles(rawCycles)
+end
+
 function OnDriverLateInit()
   pcall(function() C4:UpdateProperty("Driver Version", DRIVER_VERSION) end)
   pcall(function() C4:UpdateProperty("Web Page Status", "Page build " .. PAGE_BUILD .. " (not yet loaded)") end)
   setStatus("Starting")
+  pcall(restorePersistedState)
   publishUi()
   schedulePoll(5)
 end
@@ -924,7 +1491,9 @@ function OnBindingChanged(idBinding, strClass, bIsBound, otherDeviceId, otherBin
     logv("Bound child " .. cid .. "; requesting registration", false)
     helloChild(cid)
   elseif g_children[tostring(cid)] ~= nil then
+    local key = g_children[tostring(cid)]
     g_children[tostring(cid)] = nil
+    cancelPowerCycle(key, "child " .. cid .. " unbound")
     logv("Child " .. cid .. " unbound", false)
   end
 end
@@ -960,6 +1529,9 @@ function ExecuteCommand(strCommand, tParams)
   end
   if strCommand == "UO_UNREGISTER" then
     local childId = tostring(tParams.CHILD_ID or "")
+    local key = tParams.KEY and tostring(tParams.KEY) or ""
+    if key == "" and childId ~= "" then key = g_children[childId] or "" end
+    if key ~= "" then cancelPowerCycle(key, "child unregistered") end
     if childId ~= "" and g_children[childId] ~= nil then
       g_children[childId] = nil
       logv("Child " .. childId .. " unregistered", false)
@@ -969,8 +1541,28 @@ function ExecuteCommand(strCommand, tParams)
   if strCommand == "UO_COMMAND" then
     local action = tostring(tParams.ACTION or "")
     local on = nil
-    if action == "ON" then on = true elseif action == "OFF" then on = false end
+    if action == "ON" or action == "CLOSE" then on = true
+    elseif action == "OFF" or action == "OPEN" then on = false end
     queueWrite(tostring(tParams.KEY or ""), on, "child")
+    return
+  end
+  if strCommand == "UO_POWER_CYCLE" then
+    startPowerCycle(tostring(tParams.KEY or ""), tParams.DELAY, "child")
+    return
+  end
+  if strCommand == "UO_POWER_CYCLE_CANCEL" then
+    local key = tostring(tParams.KEY or "")
+    if key ~= "" then
+      if tostring(tParams.RESTORE or "") == "ON" then
+        local c = g_cycles[key]
+        if c then
+          supersedeCycleWithOn(c, "property change",
+            "Power cycle cancelled for " .. key .. ": restored old outlet ON", "child property changed")
+        end
+      else
+        cancelPowerCycle(key, "child cancelled")
+      end
+    end
     return
   end
   logv("Unhandled ExecuteCommand: " .. tostring(strCommand), false)

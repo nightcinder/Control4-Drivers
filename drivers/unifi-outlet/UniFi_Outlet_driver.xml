@@ -5,8 +5,8 @@
 	<name>UniFi_Outlet</name>
 	<model>UniFi Outlet</model>
 	<created>11/11/2026 12:00 PM</created>
-	<modified>12/21/2026 09:05 AM</modified>
-	<version>10</version>
+	<modified>12/30/2026 04:09 PM</modified>
+	<version>15</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
 	<control>lua_gen</control>
@@ -64,6 +64,10 @@
 				<name>Refresh Status</name>
 				<command>UO_REFRESH</command>
 			</action>
+			<action>
+				<name>Power Cycle</name>
+				<command>UO_POWER_CYCLE</command>
+			</action>
 		</actions>
 
 		<properties>
@@ -82,6 +86,14 @@
 				<default>1</default>
 			</property>
 			<property>
+				<name>Power Cycle Delay Seconds</name>
+				<type>RANGED_INTEGER</type>
+				<minimum>1</minimum>
+				<maximum>300</maximum>
+				<readonly>false</readonly>
+				<default>10</default>
+			</property>
+			<property>
 				<name>Outlet State</name>
 				<type>STRING</type>
 				<readonly>true</readonly>
@@ -91,7 +103,7 @@
 				<name>Driver Version</name>
 				<type>STRING</type>
 				<readonly>true</readonly>
-				<default>1.0.7</default>
+				<default>1.0.10</default>
 			</property>
 		</properties>
 	</config>
