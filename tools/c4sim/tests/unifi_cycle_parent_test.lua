@@ -348,6 +348,111 @@ t.test("unifi controller power cycle: repeat OFF fail keeps the earlier pending 
   end)
 end)
 
+t.test("unifi controller power cycle: reload before a repeat OFF is sent still restores ON", function()
+  -- The first cycle sent OFF. The repeat replaces it, then the parent reloads before the repeat's OFF
+  -- is sent. The repeat inherits offSent so the restore stays scheduled and survives reload.
+  with_cycle_console({ start_on = true }, function(con)
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.advance(0)
+    t.eq(con.puts, 1, "first OFF PUT sent")
+    t.eq(con.override, false, "outlet OFF")
+    local first = C4:JsonDecode(sim.persist["UniFi.PowerCycle.Cycles"] or "")
+    t.ok(type(first) == "table" and first.cycles and first.cycles[1] and
+         first.cycles[1].offSent == true, "first cycle persisted offSent")
+
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    t.eq(con.puts, 1, "repeat OFF not sent yet")
+    local saved = C4:JsonDecode(sim.persist["UniFi.PowerCycle.Cycles"] or "")
+    t.ok(type(saved) == "table" and saved.cycles and saved.cycles[1] and
+         saved.cycles[1].offSent == true,
+         "repeat cycle inherits offSent before its OFF is sent")
+    sim.call("OnDriverDestroyed")
+    t.ok(con.reload(), "parent reloaded before repeat OFF sent")
+    local st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "resumed after reload"), "restore resumed after reload: " .. st)
+    sim.advance(9999)
+    t.eq(con.puts, 1, "no restore before repeat deadline")
+    sim.advance(1)
+    t.eq(con.puts, 2, "restore ON sent after reload")
+    t.eq(con.attempts[2].states[1], true, "restore writes ON")
+    t.eq(con.override, true, "outlet ON")
+    st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "Power cycle complete: dev1:1"), "cycle completes: " .. st)
+  end)
+end)
+
+t.test("unifi controller power cycle: 4xx repeat OFF resumes an earlier cycle that sent OFF", function()
+  -- First OFF reached the console, but outlet_table still lags ON. Two repeats: the middle cycle's
+  -- queued OFF is dropped, the last repeat OFF gets HTTP 400. The middle cycle inherited offSent
+  -- from the first, so resuming it still restores ON instead of reporting did not happen.
+  with_cycle_console({
+    start_on = true, lag_ms = 60000,
+    fail_puts = { [2] = 400 },
+  }, function(con)
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.advance(0)
+    t.eq(con.puts, 1, "first OFF PUT sent")
+    t.eq(con.override, false, "outlet OFF")
+    t.eq(con.relay, true, "outlet_table still lags ON")
+    sim.advance(2000)
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.advance(0)
+    t.eq(con.puts, 2, "middle cycle OFF job dropped; last repeat PUT attempted")
+    t.eq(con.attempts[2].states[1], false, "last repeat PUT asks OFF")
+    t.eq(con.override, false, "outlet remains OFF")
+    local st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "repeat OFF failed") and has(st, "earlier cycle continues"),
+         "refused repeat OFF resumes earlier cycle: " .. st)
+
+    -- The middle cycle was created at t+2 with a 10 s delay, so restore is due at t+12 (10 s later).
+    sim.advance(9999)
+    t.eq(con.puts, 2, "no restore before resumed deadline")
+    sim.advance(1)
+    t.eq(con.puts, 3, "resumed earlier cycle restores ON")
+    t.eq(con.attempts[3].states[1], true, "restore writes ON")
+    t.eq(con.override, true, "outlet ON")
+    st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "Power cycle complete: dev1:1"), "resumed cycle completes: " .. st)
+    sim.advance(60000)
+    t.eq(con.puts, 3, "no later writes")
+  end)
+end)
+
+t.test("unifi controller power cycle: ambiguous repeat OFF keeps its own restore across reload", function()
+  -- Two presses before the first OFF is sent: the first job is dropped. The second cycle's PUT is
+  -- applied by the console but replies HTTP 500. The replaced cycle never sent OFF, so the repeat
+  -- itself must keep its restore (not report did not happen) and survive a parent reload.
+  with_cycle_console({
+    start_on = true,
+    fail_puts = { [1] = { code = 500, apply = true } },
+  }, function(con)
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.advance(0)
+    t.eq(con.puts, 1, "first OFF job dropped; repeat PUT sent")
+    t.eq(con.override, false, "console applied repeat OFF despite HTTP 500")
+    local st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "OFF result ambiguous") and has(st, "restore ON still scheduled"),
+         "ambiguous repeat OFF keeps restore scheduled: " .. st)
+    local saved = C4:JsonDecode(sim.persist["UniFi.PowerCycle.Cycles"] or "")
+    t.ok(type(saved) == "table" and saved.cycles and saved.cycles[1] and
+         saved.cycles[1].offSent == true, "repeat cycle persisted offSent")
+
+    sim.call("OnDriverDestroyed")
+    sim.advance(1000)
+    t.ok(con.reload(), "parent reloaded after ambiguous repeat OFF")
+    st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "resumed after reload"), "repeat restore resumed after reload: " .. st)
+    sim.advance(10000)
+    t.eq(con.puts, 2, "restore ON sent after reload")
+    t.eq(con.attempts[2].states[1], true, "restore writes ON")
+    t.eq(con.override, true, "outlet ON")
+    st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "Power cycle complete: dev1:1"), "repeat cycle completes: " .. st)
+  end)
+end)
+
 t.test("unifi controller power cycle: definite 4xx OFF refusal cancels the timer", function()
   with_cycle_console({ start_on = true, fail_puts = { [1] = 400 } }, function(con)
     sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })

@@ -1,4 +1,4 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.26 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.27 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
@@ -76,8 +76,13 @@
 -- (or when OFF is skipped as already OFF), so a cycle whose OFF was never sent is reported as not
 -- having happened instead of being restored and reported complete. A reload while a restore attempt
 -- is in flight keeps that attempt counted, so the five-attempt cap holds across reloads.
+--
+-- 1.0.27: a repeat Power Cycle inherits offSent/newer from the cycle it replaces, so a reload before
+-- the repeat's OFF is sent still restores ON when an earlier cycle may have turned the outlet OFF.
+-- An ambiguous repeat OFF keeps the new cycle and its restore when the replaced cycle never sent its
+-- OFF (so there is no earlier cycle restore to resume).
 
-local DRIVER_VERSION = "1.0.26"
+local DRIVER_VERSION = "1.0.27"
 -- The UniFi console ships with a self-signed certificate that Control4 cannot verify, so certificate
 -- checks are off for this controller unless "Verify Certificate" is On (see tlsOptions). The options go
 -- last in C4:urlGet / urlPost / urlPut (signature confirmed from the Snap One drivers-common-public
@@ -1139,6 +1144,9 @@ local function startPowerCycle(key, delaySec, src)
     cancelCycleTimer(old)
     old.active = false
     c.previous = old
+    -- Keep any obligation from the replaced cycle: its OFF may have reached the console, or a
+    -- newer-ON retry may still be pending. Inheriting offSent also lets resumeCycle resume it.
+    c.offSent = old.offSent == true or old.newer == true
   end
   g_cycles[key] = c
   local text = "Power cycling " .. key .. ": OFF, then ON after " .. delay .. " s"
@@ -1150,8 +1158,9 @@ local function startPowerCycle(key, delaySec, src)
     if not success then
       local ambiguous = info and info.kind == "ambiguous"
       local prev = c.previous
-      if ambiguous and not prev then
-        -- The console may have applied OFF even though the reply failed. Keep the cycle and restore ON.
+      if ambiguous and not (prev and (prev.offSent or prev.newer)) then
+        -- The console may have applied OFF even though the reply failed. Keep the cycle and restore ON,
+        -- unless an earlier cycle that may have turned the outlet OFF can be resumed instead.
         c.previous = nil
         if c.restoreDue then
           setCycleStatus("Power cycling " .. key .. ": OFF result ambiguous (" .. tostring(msg) .. "); restoring ON")
