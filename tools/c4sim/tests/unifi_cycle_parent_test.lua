@@ -453,6 +453,49 @@ t.test("unifi controller power cycle: ambiguous repeat OFF keeps its own restore
   end)
 end)
 
+t.test("unifi controller power cycle: repeat keeps a pending newer ON across reload", function()
+  -- The outlet starts OFF. Press, child CLOSE and press again all land before any OFF is sent, so the
+  -- CLOSE's ON job is dropped with the first cycle. The repeat must inherit that ON obligation.
+  with_cycle_console({ start_on = false }, function(con)
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "ON" })
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    t.eq(con.puts, 0, "nothing sent yet")
+
+    sim.call("OnDriverDestroyed")
+    t.ok(con.reload(), "parent reloaded before repeat OFF sent")
+    local st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "resumed after reload"), "restore resumed after reload: " .. st)
+    sim.advance(10000)
+    t.eq(con.puts, 1, "restore ON sent after reload")
+    t.eq(con.override, true, "outlet ON")
+  end)
+end)
+
+t.test("unifi controller power cycle: ambiguous repeat OFF resumes a pending newer ON", function()
+  -- As above, but the repeat OFF is sent, applied and answered with HTTP 500. The earlier cycle's ON
+  -- is still owed, so it is retried at once instead of after the repeat's delay.
+  with_cycle_console({
+    start_on = true,
+    fail_puts = { [1] = { code = 500, apply = true } },
+  }, function(con)
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "ON" })
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.advance(0)
+    t.eq(con.puts, 1, "only the repeat OFF sent")
+    t.eq(con.override, false, "console applied repeat OFF despite HTTP 500")
+    local st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "earlier cycle continues"), "earlier cycle resumed: " .. st)
+
+    sim.advance(1)
+    t.eq(con.puts, 2, "newer ON retried")
+    t.eq(con.override, true, "outlet ON")
+    st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "newer child command; outlet ON"), "newer ON completes: " .. st)
+  end)
+end)
+
 t.test("unifi controller power cycle: definite 4xx OFF refusal cancels the timer", function()
   with_cycle_console({ start_on = true, fail_puts = { [1] = 400 } }, function(con)
     sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
