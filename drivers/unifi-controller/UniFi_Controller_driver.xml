@@ -5,8 +5,8 @@
 	<name>UniFi PDU Controls</name>
 	<model>UniFi PDU Controls</model>
 	<created>11/11/2026 12:00 PM</created>
-	<modified>12/30/2026 08:56 PM</modified>
-	<version>31</version>
+	<modified>12/31/2026 06:45 AM</modified>
+	<version>32</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
 	<control>lua_gen</control>
@@ -178,7 +178,7 @@
 				<name>Driver Version</name>
 				<type>STRING</type>
 				<readonly>true</readonly>
-				<default>1.0.24</default>
+				<default>1.0.25</default>
 			</property>
 		</properties>
 	</config>

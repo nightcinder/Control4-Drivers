@@ -399,6 +399,31 @@ t.test("unifi login: changing Host cancels an in-flight login and ignores its la
   end)
 end)
 
+t.test("unifi login: changing Host keeps pending waiters for the fresh login to resolve", function()
+  loadForLogin()
+  withLoginPostControl(function(held, gets)
+    sim.advance(2000)
+    t.eq(#held, 1, "login A request sent")
+    sim.Properties.Host = "unifi-new.example.test"
+    sim.call("OnPropertyChanged", "Host")
+    sim.advance(2000)   -- t=4 s: the 2 s poll starts login B for the new host
+    t.eq(#held, 2, "fresh login B started for the new host")
+    t.eq(#gets, 0, "no device read before the fresh login succeeds")
+    sim.queue_http("/stat/device", DEVICES_JSON, 200)
+    sim.queue_http("/stat/device", DEVICES_JSON, 200)
+    sim.queue_http("/rest/user", USERS_JSON, 200)
+    deliverLogin(held[2], '{"unique_id":"u2"}', 200, { ["Set-Cookie"] = "TOKEN=fresh-b; Path=/" })
+    t.eq(#gets, 2, "the kept old poll waiter and the new poll waiter both read devices")
+    for i, g in ipairs(gets) do
+      t.ok(string.find(g.url, "https://unifi-new.example.test:443/", 1, true) == 1,
+           "request " .. i .. " targets the new host: " .. g.url)
+      t.eq(g.headers and g.headers.Cookie, "TOKEN=fresh-b", "request " .. i .. " uses only the fresh cookie")
+    end
+    sim.advance(0)
+    t.eq(sim._store["Connection Status"], "Connected: 2 outlet(s)", "kept waiters resolved by the fresh login")
+  end)
+end)
+
 t.test("unifi login: driver destroy drops waiters and rejects a late login reply", function()
   loadForLogin()
   withLoginPostControl(function(held, gets)
@@ -615,7 +640,7 @@ t.test("unifi controller: OnBindingChanged sends UO_REFRESH on bind and drops ch
     },
   })
   t.ok(ok, "controller loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "1.0.24", "controller version 1.0.24")
+  t.eq(sim._store["Driver Version"], "1.0.25", "controller version 1.0.25")
 
   -- Unrelated binding change is ignored.
   sim.sent = {}
@@ -795,7 +820,11 @@ t.test("unifi controller: UO_COMMAND rejects missing, empty and unknown ACTION w
     { "empty", "" },
     { "unknown", "PULSE" },
     { "trailing space", "ON " },
+    { "leading space", " ON" },
+    { "padded both sides", " OFF " },
+    { "tab padded", "\tTOGGLE\t" },
     { "lowercase", "on" },
+    { "mixed case", "On" },
     { "whitespace", " " },
   }
   for _, on in ipairs({ true, false }) do
@@ -1067,6 +1096,7 @@ local function loadControllerForApi()
   sim.advance(5000)
   t.eq(sim._store["Connection Status"], "Connected: 2 outlet(s)", "initial poll succeeded")
   sim.http = {}
+  sim.http_cancels = {}
 end
 
 local function countRequests(method, pattern)
@@ -1081,11 +1111,13 @@ t.test("unifi API deadline: timed-out refresh GET fails the write, advances the 
   local C4 = sim.C4
   loadControllerForApi()
   local origGet = C4.urlGet
-  local lateHandler
+  local lateHandler, ticket
   C4.urlGet = function(self, url, headers, a, cb, opts)
     if not lateHandler and string.find(url, "/stat/device", 1, true) then
       lateHandler = cb
-      return origGet(self, url, headers, a, function() end, opts)
+      local returned = origGet(self, url, headers, a, function() end, opts)
+      ticket = returned
+      return returned
     end
     return origGet(self, url, headers, a, cb, opts)
   end
@@ -1103,9 +1135,12 @@ t.test("unifi API deadline: timed-out refresh GET fails the write, advances the 
     sim.advance(19999)
     t.eq(sim._store["Connection Status"], "Connected: 2 outlet(s)", "still waiting before 20 s")
     t.eq(countRequests("PUT", "/rest/device/"), 0, "queued write waits behind the hung refresh GET")
+    t.eq(#sim.http_cancels, 0, "no transfer cancelled before the deadline")
     sim.advance(1)
     t.eq(sim._store["Connection Status"], "Command failed: device read failed (request timed out after 20 s)",
          "refresh GET timeout fails the command with a visible reason")
+    t.eq(#sim.http_cancels, 1, "timed-out refresh GET cancelled its in-flight transfer")
+    t.eq(sim.http_cancels[1].ticket, ticket, "cancelled the ticket returned by urlGet")
     t.eq(countRequests("PUT", "/rest/device/"), 1, "queued write proceeds after the refresh GET deadline")
     t.eq(countRequests("GET", "/stat/device"), 2, "queued write issued its own refresh GET")
 
@@ -1134,13 +1169,20 @@ t.test("unifi API deadline: timed-out PUT releases the queue and ignores its lat
   local C4 = sim.C4
   loadControllerForApi()
   local origPut = C4.urlPut
-  local latePut
+  local origCancel = C4.urlCancel
+  local latePut, ticket, cancelSawStatus
   C4.urlPut = function(self, url, body, headers, a, cb, opts)
     if not latePut and string.find(url, "/rest/device/", 1, true) then
       latePut = cb
-      return origPut(self, url, body, headers, a, function() end, opts)
+      local returned = origPut(self, url, body, headers, a, function() end, opts)
+      ticket = returned
+      return returned
     end
     return origPut(self, url, body, headers, a, cb, opts)
+  end
+  C4.urlCancel = function(self, t)
+    cancelSawStatus = sim._store["Connection Status"]
+    return origCancel(self, t)
   end
   local ok, err = pcall(function()
     sim.queue_http("/stat/device", DEVICES_JSON, 200)
@@ -1155,9 +1197,13 @@ t.test("unifi API deadline: timed-out PUT releases the queue and ignores its lat
     sim.queue_http("/rest/device/dev1", '{"meta":{"rc":"ok"}}', 200)
     sim.advance(19999)
     t.eq(countRequests("PUT", "/rest/device/"), 1, "queued write waits while the first PUT is in flight")
+    t.eq(#sim.http_cancels, 0, "no transfer cancelled before the PUT deadline")
     sim.advance(1)
     t.eq(sim._store["Connection Status"], "Command failed: PUT request timed out after 20 s",
          "PUT timeout fails the command with a visible reason")
+    t.eq(#sim.http_cancels, 1, "timed-out PUT cancelled its in-flight transfer")
+    t.eq(sim.http_cancels[1].ticket, ticket, "cancelled the ticket returned by urlPut")
+    t.eq(cancelSawStatus, "Connected: 2 outlet(s)", "urlCancel ran before the timeout failure callback")
     t.eq(countRequests("PUT", "/rest/device/"), 2, "queued write proceeds after the PUT deadline")
 
     -- A late PUT reply must not run the abandoned write's completion again.
@@ -1178,6 +1224,80 @@ t.test("unifi API deadline: timed-out PUT releases the queue and ignores its lat
          "late PUT Set-Cookie was ignored: " .. cookie)
   end)
   C4.urlPut = origPut
+  C4.urlCancel = origCancel
+  if not ok then error(err, 0) end
+end)
+
+t.test("unifi API deadline: timeout still settles when C4:urlCancel is unavailable", function()
+  local C4 = sim.C4
+  loadControllerForApi()
+  local origCancel = C4.urlCancel
+  C4.urlCancel = nil
+  local ok, err = pcall(function()
+    sim.queue_http("/stat/device", DEVICES_JSON, 200)
+    sim.queue_http("/rest/device/dev1", "", 200, nil, "__HANG__")
+    sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "ON" })
+    sim.advance(0)
+    sim.advance(20000)
+    t.eq(sim._store["Connection Status"], "Command failed: PUT request timed out after 20 s",
+         "PUT timeout still fails the command without urlCancel")
+    t.eq(#sim.http_cancels, 0, "nothing recorded without urlCancel")
+    sim.queue_http("/stat/device", DEVICES_JSON, 200)
+    sim.queue_http("/rest/device/dev1", '{"meta":{"rc":"ok"}}', 200)
+    sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "ON" })
+    sim.advance(0)
+    t.eq(countRequests("PUT", "/rest/device/"), 2, "write queue was released without urlCancel")
+  end)
+  C4.urlCancel = origCancel
+  if not ok then error(err, 0) end
+end)
+
+t.test("unifi API settings change: in-flight request is cancelled and its late reply is ignored", function()
+  local C4 = sim.C4
+  loadControllerForApi()
+  local origGet = C4.urlGet
+  local lateHandler, ticket
+  C4.urlGet = function(self, url, headers, a, cb, opts)
+    if not lateHandler and string.find(url, "/stat/device", 1, true) then
+      lateHandler = cb
+      local returned = origGet(self, url, headers, a, function() end, opts)
+      ticket = returned
+      return returned
+    end
+    return origGet(self, url, headers, a, cb, opts)
+  end
+  local ok, err = pcall(function()
+    sim.queue_http("/stat/device", "", 200, nil, "__HANG__")
+    sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "ON" })
+    sim.advance(0)
+    t.ok(lateHandler ~= nil and ticket ~= nil, "in-flight API GET handler and ticket captured")
+    sim.Properties.Host = "198.51.100.11"
+    sim.call("OnPropertyChanged", "Host")
+    t.eq(#sim.http_cancels, 1, "settings change cancelled the in-flight API GET")
+    t.eq(sim.http_cancels[1].ticket, ticket, "cancelled the ticket returned by urlGet")
+    t.eq(sim._store["Connection Status"], "Command failed: device read failed (settings changed)",
+         "invalidated command settled and released the write queue")
+    t.eq(countRequests("PUT", "/rest/device/"), 0, "cancelled command sent no PUT")
+
+    lateHandler(nil, DEVICES_JSON, 200,
+      { ["Set-Cookie"] = "TOKEN=late; Path=/", ["X-CSRF-Token"] = "late-csrf" }, nil)
+    t.eq(sim._store["Connection Status"], "Command failed: device read failed (settings changed)",
+         "late pre-change reply did not change status")
+    t.eq(countRequests("PUT", "/rest/device/"), 0, "late pre-change reply resumed no write")
+
+    sim.queue_http("/api/auth/login", '{"unique_id":"u2"}', 200,
+      { ["Set-Cookie"] = "TOKEN=fresh-new; Path=/" })
+    sim.queue_http("/stat/device", DEVICES_JSON, 200)
+    sim.queue_http("/rest/user", USERS_JSON, 200)
+    sim.advance(2000)
+    t.eq(sim._store["Connection Status"], "Connected: 2 outlet(s)", "fresh settings poll succeeded")
+    local dev = lastRequest("/stat/device")
+    local cookie = (dev and dev.headers and dev.headers.Cookie) or ""
+    t.ok(string.find(cookie, "TOKEN=fresh-new", 1, true) ~= nil and
+         string.find(cookie, "TOKEN=late", 1, true) == nil,
+         "late Set-Cookie was ignored: " .. cookie)
+  end)
+  C4.urlGet = origGet
   if not ok then error(err, 0) end
 end)
 

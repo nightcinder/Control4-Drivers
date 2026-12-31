@@ -1,4 +1,4 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.24 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.25 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
@@ -62,8 +62,15 @@
 -- next poll logs in with the new settings instead of waiting for the old login's watchdog.
 -- 1.0.24: UO_COMMAND rejects a missing, empty or unknown ACTION instead of treating it as TOGGLE. Only the
 -- exact actions ON, OFF and TOGGLE are accepted; any other value is logged and dropped without a write.
+--
+-- 1.0.25: a timed-out API request now cancels its in-flight DriverWorks transfer with C4:urlCancel(ticket)
+-- before failing its callback (guarded so a runtime without urlCancel still times out cleanly). A property
+-- change that invalidates the session now also cancels every in-flight API request and settles its
+-- callback with "settings changed", so a late reply cannot capture cookies or complete abandoned work.
+-- Changing a login property keeps the login waiters (the scheduled fresh login resolves them), while
+-- driver destroy still drops them; 1.0.24 had failed waiters immediately on a settings change.
 
-local DRIVER_VERSION = "1.0.24"
+local DRIVER_VERSION = "1.0.25"
 -- The UniFi console ships with a self-signed certificate that Control4 cannot verify, so certificate
 -- checks are off for this controller unless "Verify Certificate" is On (see tlsOptions). The options go
 -- last in C4:urlGet / urlPost / urlPut (signature confirmed from the Snap One drivers-common-public
@@ -78,6 +85,7 @@ local API_TIMEOUT_SECONDS = 20      -- every API request has its own deadline (s
 local API_TIMEOUT_MS = API_TIMEOUT_SECONDS * 1000
 local API_TIMEOUT_ERR = "request timed out after " .. API_TIMEOUT_SECONDS .. " s"
 local API_TIMER_ERR = "request timer unavailable"
+local API_SETTINGS_ERR = "settings changed"
 
 local g_mode = nil          -- "unifi_os" or "legacy" after a good login
 local g_prefix = ""         -- "/proxy/network" on UniFi OS, "" on legacy
@@ -96,7 +104,7 @@ local g_writtenAt = {}      -- outlet key -> os.time() of this driver's last suc
 local g_loginWatch = nil
 local g_loginSeq = 0        -- login generation: its watchdog, HTTP callbacks and try chain only act for it
 local g_apiSeq = 0          -- request generation; a callback only settles its own live request
-local g_apiLive = {}        -- generation -> { timer = ... } for in-flight controller API requests
+local g_apiLive = {}        -- generation -> live request { timer, ticket, done, ... } for in-flight API calls
 local g_timer = nil          -- keeps a reference so Lua does not garbage-collect the timer
 local g_gen = 0             -- poll timer generation
 local g_uiSeq = 0
@@ -424,17 +432,24 @@ local function currentLogin(seq)
 end
 
 -- Cancels an in-flight login for something that changes its target (settings, driver destroy):
--- advancing the sequence invalidates its HTTP callbacks and try-chain continuations. notify=false
--- drops waiters without running them, for driver destroy.
-local function cancelLogin(msg, notify)
-  if not g_loginInFlight then return end
-  g_loginSeq = g_loginSeq + 1
+-- advancing the sequence invalidates its HTTP callbacks and try-chain continuations. keepWaiters
+-- leaves g_loginWaiters in place so the next login (the scheduled poll after a settings change)
+-- resolves them; otherwise notify runs them as failed, or they are dropped silently (destroy).
+local function cancelLogin(msg, notify, keepWaiters)
+  local hadLogin = g_loginInFlight
+  if hadLogin then
+    g_loginSeq = g_loginSeq + 1
+    g_loginInFlight = false
+    clearLoginWatch()
+  end
+  if keepWaiters then
+    if hadLogin and msg then setStatus(msg) end
+    return
+  end
   if notify then
     finishLogin(false, msg)
   else
-    g_loginInFlight = false
     g_loginWaiters = {}
-    clearLoginWatch()
   end
 end
 
@@ -530,9 +545,29 @@ local function login(cb)
 end
 
 -- Sends one API request. path is relative to the base path, for example "/api/s/default/stat/device".
--- Each call has a generation and its own watchdog, so concurrent requests (poll, write refresh, client
--- names) cannot cancel each other. Only the live request may settle; a callback after timeout or destroy
--- is ignored, including its session headers.
+-- Each call has a generation, a per-request done flag, its own watchdog, and the DriverWorks ticket id
+-- returned by C4:urlGet/urlPost/urlPut (also passed as the callback's first argument). Concurrent
+-- requests (poll, write refresh, client names) cannot cancel each other. Only the live request may
+-- settle; timeout and settings-change cancellation call C4:urlCancel(ticket) when the runtime provides it
+-- (DriverWorks 2.7+, guarded for older/missing stubs), and a late reply after timeout, settings change
+-- or destroy is ignored, including its session headers.
+
+-- Cancels an in-flight url* transfer when the runtime exposes C4:urlCancel. A cancelled transfer gets
+-- no callback in DriverWorks, so the caller still settles the request itself. Returns true only when the
+-- runtime reported a successful cancel; never raises.
+local function cancelTransfer(ticket)
+  if ticket == nil or ticket == 0 then return false end
+  local ok, res = pcall(function()
+    if type(C4.urlCancel) == "function" then return C4:urlCancel(ticket) end
+    return false
+  end)
+  if not ok then
+    logv("urlCancel(" .. tostring(ticket) .. ") failed: " .. mask(tostring(res)), true)
+    return false
+  end
+  return res == true
+end
+
 local function apiCall(method, path, body, cb, isRetry)
   local url = baseUrl() .. g_prefix .. path
   local headers = { Accept = "application/json", ["Content-Type"] = "application/json" }
@@ -541,7 +576,10 @@ local function apiCall(method, path, body, cb, isRetry)
 
   g_apiSeq = g_apiSeq + 1
   local mySeq = g_apiSeq
-  local live = { timer = nil }
+  -- Per-request state. done is this request's own flag; g_apiLive keeps timers and tickets referenced
+  -- until it settles. In real DriverWorks the transfer ticket comes from the url* return value; the
+  -- callback's first argument is the same ticket id, so handler ignores it.
+  local live = { timer = nil, ticket = nil, done = false }
   g_apiLive[mySeq] = live
 
   local function cancelTimer()
@@ -552,12 +590,19 @@ local function apiCall(method, path, body, cb, isRetry)
     end
   end
 
-  local function finish(code, data, hdrs, err)
-    if g_apiLive[mySeq] ~= live then return end
-    g_apiLive[mySeq] = nil
+  local function release()
+    if live.done then return false end
+    live.done = true
+    if g_apiLive[mySeq] == live then g_apiLive[mySeq] = nil end
     cancelTimer()
-    -- Timeout and timer-failure lines are logged by their caller so a loss logs exactly once.
-    if err ~= API_TIMEOUT_ERR and err ~= API_TIMER_ERR then
+    return true
+  end
+
+  -- synthetic=true means the caller already logged or cancelled the request (timeout, timer failure,
+  -- settings change), so finish skips captureSession and the normal HTTP log line.
+  local function finish(code, data, hdrs, err, synthetic)
+    if not release() then return end
+    if not synthetic then
       captureSession(hdrs)
       logv(method .. " " .. path .. " -> HTTP " .. tostring(code), false)
       logv("raw: " .. mask(string.sub(tostring(data or ""), 1, 2000)), true)
@@ -573,45 +618,90 @@ local function apiCall(method, path, body, cb, isRetry)
     cb(c, data, err)
   end
 
+  local function abandon(err)
+    if live.done then return end
+    local ticket = live.ticket
+    live.ticket = nil
+    cancelTransfer(ticket)
+    finish(0, nil, nil, err, true)
+  end
+
+  live.abandon = abandon
+
   local function handler(_, data, code, hdrs, err)
-    if g_apiLive[mySeq] ~= live then
-      logv(method .. " " .. path .. " ignored late response after timeout", true)
+    if live.done then
+      logv(method .. " " .. path .. " ignored late response after timeout or settings change", true)
       return
     end
-    finish(code, data, hdrs, err)
+    finish(code, data, hdrs, err, false)
   end
 
   -- Arm the deadline before starting the network operation.
   local okTimer, timerOrErr = pcall(function()
     return C4:SetTimer(API_TIMEOUT_MS, function()
-      if g_apiLive[mySeq] ~= live then return end
+      if live.done then return end
       logv(method .. " " .. path .. " " .. API_TIMEOUT_ERR, false)
-      finish(0, nil, nil, API_TIMEOUT_ERR)
+      abandon(API_TIMEOUT_ERR)
     end)
   end)
   if not okTimer or not timerOrErr then
     logv(method .. " " .. path .. " " .. API_TIMER_ERR .. ": " .. mask(tostring(timerOrErr)), false)
-    finish(0, nil, nil, API_TIMER_ERR)
+    finish(0, nil, nil, API_TIMER_ERR, true)
     return
   end
-  if g_apiLive[mySeq] == live then
+  if not live.done then
     live.timer = timerOrErr
   else
     pcall(function() timerOrErr:Cancel() end)
     return
   end
 
-  local ok, e = pcall(function()
+  local ok, ticketOrErr = pcall(function()
     if method == "GET" then
-      C4:urlGet(url, headers, false, handler, tlsOptions())
+      return C4:urlGet(url, headers, false, handler, tlsOptions())
     elseif method == "POST" then
-      C4:urlPost(url, body or "", headers, false, handler, tlsOptions())
+      return C4:urlPost(url, body or "", headers, false, handler, tlsOptions())
     else
       -- PUT. C4:urlPut exists with the same signature as urlPost (confirmed from drivers-common-public url.lua).
-      C4:urlPut(url, body or "", headers, false, handler, tlsOptions())
+      return C4:urlPut(url, body or "", headers, false, handler, tlsOptions())
     end
   end)
-  if not ok then finish(0, nil, nil, mask(tostring(e))) end
+  if not ok then
+    finish(0, nil, nil, mask(tostring(ticketOrErr)), false)
+    return
+  end
+  if live.done then return end   -- synchronous callback already settled the request
+  if ticketOrErr ~= nil and ticketOrErr ~= 0 then live.ticket = ticketOrErr end
+end
+
+-- Abandons every in-flight API request (a connection setting changed): cancels each transfer and timer,
+-- and settles its callback with err so polls and the serialized write queue do not stay busy. A snapshot
+-- is used so requests started by those callbacks belong to the new settings and are left alone.
+local function invalidateApi(err)
+  local entries = {}
+  for _, entry in pairs(g_apiLive) do entries[#entries + 1] = entry end
+  for _, entry in ipairs(entries) do
+    if not entry.done and entry.abandon then entry.abandon(err) end
+  end
+end
+
+-- Driver destroy drops in-flight API requests without running their callbacks, cancelling timers and
+-- transfers and marking each done so a late reply cannot touch the destroyed driver.
+local function destroyApi()
+  local entries = {}
+  for _, entry in pairs(g_apiLive) do entries[#entries + 1] = entry end
+  g_apiLive = {}
+  for _, entry in ipairs(entries) do
+    entry.done = true
+    if entry.timer then
+      local timer = entry.timer
+      entry.timer = nil
+      pcall(function() timer:Cancel() end)
+    end
+    local ticket = entry.ticket
+    entry.ticket = nil
+    cancelTransfer(ticket)
+  end
 end
 
 -- ============================================================================
@@ -714,7 +804,7 @@ local function fetchClients(done)
   local ok, e = pcall(function()
     apiCall("GET", "/api/s/" .. prop("Site") .. "/rest/user", nil, function(code, data, err)
       if code ~= 200 then
-        local detail = (err == API_TIMEOUT_ERR) and err or ("HTTP " .. tostring(code))
+        local detail = (err ~= nil and err ~= "") and err or ("HTTP " .. tostring(code))
         logv("client names: " .. detail .. ", keeping previous names", false)
       end
       pcall(function()
@@ -759,7 +849,7 @@ local function refreshDevices(cb)
   apiCall("GET", "/api/s/" .. prop("Site") .. "/stat/device", nil, function(code, data, err)
     local obj = (code == 200) and jsonDecode(data or "") or nil
     if type(obj) ~= "table" or type(obj.data) ~= "table" then
-      local detail = (err == API_TIMEOUT_ERR) and err or ("HTTP " .. tostring(code))
+      local detail = (err ~= nil and err ~= "") and err or ("HTTP " .. tostring(code))
       cb(false, "device read failed (" .. detail .. ")")
       return
     end
@@ -886,7 +976,7 @@ local function doWrite(job, cb)
         cb(true, "set " .. (want and "ON" or "OFF"))
       else
         -- A timed-out PUT is ambiguous: the console may still apply it. The next poll reconciles the state.
-        local detail = (err == API_TIMEOUT_ERR) and err or ("HTTP " .. tostring(code))
+        local detail = (err ~= nil and err ~= "") and err or ("HTTP " .. tostring(code))
         cb(false, "PUT " .. detail)
       end
     end)
@@ -988,13 +1078,10 @@ local function helloCheck(build)
 end
 
 function OnDriverDestroyed()
-  cancelLogin(nil, false)   -- drop waiters and reject a late HTTP callback after destroy
+  cancelLogin(nil, false, false)   -- drop waiters and reject a late HTTP callback after destroy
   if g_loginWatch then pcall(function() g_loginWatch:Cancel() end); g_loginWatch = nil end
   if g_timer then pcall(function() g_timer:Cancel() end); g_timer = nil end
-  for _, live in pairs(g_apiLive) do
-    if live.timer then pcall(function() live.timer:Cancel() end) end
-  end
-  g_apiLive = {}
+  destroyApi()
 end
 
 function OnDriverInit()
@@ -1017,7 +1104,8 @@ function OnPropertyChanged(strProperty)
      strProperty == "Verify Certificate" then
     g_loggedIn = false
     g_cookies, g_csrf = {}, nil
-    cancelLogin("Login cancelled: settings changed", true)
+    invalidateApi(API_SETTINGS_ERR)
+    cancelLogin("Login cancelled: settings changed", false, true)
     schedulePoll(2)
   end
 end

@@ -136,18 +136,40 @@ t.test("C4:url() supports success, transfer error, and __HANG__", function()
   t.eq(hungCalled, false, "__HANG__ suppresses OnDone")
 end)
 
-t.test("C4:urlGet/urlPost/urlPut accept DriverWorks bNoCache signature", function()
+t.test("C4:urlGet/urlPost/urlPut accept DriverWorks bNoCache signature and pass the ticket first", function()
   sim.reset()
   sim.queue_http("/p$", "ok-put", 200)
   local got
-  C4:urlPut("http://example.test/p", '{"a":1}', { ["X-A"] = "1" }, false, function(_, data, code)
-    got = { data = data, code = code }
+  local ticket = C4:urlPut("http://example.test/p", '{"a":1}', { ["X-A"] = "1" }, false, function(ticketId, data, code)
+    got = { ticket = ticketId, data = data, code = code }
   end, { ssl_verifypeer = 0 })
   sim.advance(0)
+  t.eq(ticket, 1, "urlPut returns ticket")
+  t.eq(got.ticket, ticket, "callback first argument is the ticket id")
   t.eq(got.code, 200, "urlPut code")
   t.eq(got.data, "ok-put", "urlPut body")
   t.eq(sim.http[1].method, "PUT", "method PUT")
   t.eq(sim.http[1].options.ssl_verifypeer, 0, "options saved")
+end)
+
+t.test("C4:urlCancel records cancellation, removes a pending transfer, and reports whether it was active", function()
+  sim.reset()
+  sim.queue_http("/hang$", nil, 0, nil, "__HANG__")
+  local called = false
+  local ticket = C4:urlGet("http://example.test/hang", {}, false, function() called = true end)
+  sim.advance(0) -- __HANG__ leaves the transfer unanswered
+  t.eq(ticket, 1, "returned ticket")
+  t.eq(C4:urlCancel(ticket), true, "active hung transfer cancels")
+  t.eq(sim.http_cancels[1].ticket, ticket, "cancel recorded")
+  t.eq(C4:urlCancel(ticket), false, "second cancel reports inactive")
+  t.eq(sim.http_cancels[2].ticket, ticket, "second cancel recorded")
+  sim.advance(1000)
+  t.eq(called, false, "cancelled transfer received no callback")
+
+  sim.queue_http("/done$", "ok", 200)
+  local doneTicket = C4:urlGet("http://example.test/done", {}, false, function() end)
+  sim.advance(0)
+  t.eq(C4:urlCancel(doneTicket), false, "completed transfer is not active")
 end)
 
 t.test("driver env._G points to sandbox env, not host _G", function()

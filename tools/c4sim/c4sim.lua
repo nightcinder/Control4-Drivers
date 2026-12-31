@@ -107,6 +107,7 @@ function sim.reset(deviceId)
   sim._http_queue = {}            -- responses queued by sim.queue_http
   sim._http_pending = {}          -- requests waiting for the next advance
   sim.http_timeouts = {}
+  sim.http_cancels = {}          -- tickets cancelled through urlCancel
   sim.net = { sent = {}, connects = {}, disconnects = {}, connections = {}, servers = {},
     server_sent = {}, server_closed = {} }
   sim.tcp_clients = {}
@@ -728,15 +729,20 @@ function Base64Decode(s)
 end
 
 -- ---- HTTP: url* and C4:url() calls are recorded in sim.http and answered on advance() ----
--- Callback shape: callback(context, data, code, headers, err) for url*,
+-- Callback shape: callback(ticket, data, code, headers, err) for the DriverWorks bNoCache url*
+-- signature (callback's first argument is the same ticket returned by urlGet/urlPost/urlPut), or
+-- callback(context, data, code, headers, err) for the legacy (url, headers, callback, context) form,
 -- or transfer:OnDone(transfer, responses, errCode, errMsg) for C4:url().
-local function http_request(method, url, headers, body, callback, context, options)
-  local req = { method = method, url = tostring(url), headers = headers, body = body, options = options, t = sim.now_ms }
+local function http_request(method, url, headers, body, callback, context, options, ticket_as_context)
+  local req = { method = method, url = tostring(url), headers = headers, body = body, options = options,
+                t = sim.now_ms, completed = false, cancelled = false }
   sim.http[#sim.http + 1] = req
+  local ticket = #sim.http
+  if ticket_as_context then context = ticket end
   sim._http_pending[#sim._http_pending + 1] = {
-    req = req, callback = callback, context = context, ticket = #sim.http,
+    req = req, callback = callback, context = context, ticket = ticket,
   }
-  return #sim.http
+  return ticket
 end
 
 -- queue_http(pattern, body, code, headers, err, errCode): the next request whose URL matches the Lua pattern gets this reply.
@@ -763,6 +769,7 @@ function sim._pump_http()
       end
     end
     if not (resp and resp.err == "__HANG__") then
+      job.req.completed = true
       local data, code, headers, err, errCode = nil, 0, nil, nil, 0
       if resp then
         data, code, headers, err, errCode = resp.body, resp.code, resp.headers, resp.err, resp.errCode
@@ -794,23 +801,37 @@ end
 
 function urlGet(url, headers, a, b, c)
   if type(a) == "boolean" then
-    return http_request("GET", url, headers, nil, b, 0, c)
+    return http_request("GET", url, headers, nil, b, 0, c, true)
   end
   return http_request("GET", url, headers, nil, a, b, c)
 end
 
 function urlPost(url, body, headers, a, b, c)
   if type(a) == "boolean" then
-    return http_request("POST", url, headers, body, b, 0, c)
+    return http_request("POST", url, headers, body, b, 0, c, true)
   end
   return http_request("POST", url, headers, body, a, b, c)
 end
 
 function urlPut(url, body, headers, a, b, c)
   if type(a) == "boolean" then
-    return http_request("PUT", url, headers, body, b, 0, c)
+    return http_request("PUT", url, headers, body, b, 0, c, true)
   end
   return http_request("PUT", url, headers, body, a, b, c)
+end
+
+-- C4:urlCancel(ticket): records the cancel in sim.http_cancels and removes a pending transfer, matching
+-- DriverWorks (a cancelled transfer receives no callback). Returns true when the ticket was still active.
+function urlCancel(ticket)
+  local index = tonumber(ticket)
+  local req = index and sim.http[index] or nil
+  local active = req ~= nil and not req.completed and not req.cancelled
+  if req then req.cancelled = true end
+  for i = #sim._http_pending, 1, -1 do
+    if sim._http_pending[i].ticket == ticket then table.remove(sim._http_pending, i) end
+  end
+  sim.http_cancels[#sim.http_cancels + 1] = { ticket = ticket, t = sim.now_ms, ok = active }
+  return active
 end
 
 -- C4:urlGetCookies(): url -> cookie name -> { value = ... }. Tests fill sim.cookie_jar.
@@ -844,6 +865,8 @@ local function url_obj_send(self, method, url, body, headers)
     body = body,
     options = self._options,
     t = sim.now_ms,
+    completed = false,
+    cancelled = false,
   }
   sim.http[#sim.http + 1] = req
   sim._http_pending[#sim._http_pending + 1] = {
@@ -1032,7 +1055,7 @@ end
 -- Drivers call most of these as C4:Name(...) and some as globals. Both forms reach the same stub.
 do
   local names = { "JsonEncode", "JsonDecode", "Base64Encode", "Base64Decode", "urlGet", "urlPost", "urlPut", "urlDo",
-    "urlSetTimeout", "urlGetCookies", "CreateNetworkConnection", "NetConnect", "SendToNetwork", "NetDisconnect", "CreateServer",
+    "urlCancel", "urlSetTimeout", "urlGetCookies", "CreateNetworkConnection", "NetConnect", "SendToNetwork", "NetDisconnect", "CreateServer",
     "DestroyServer", "SendDataToUI", "UpdatePropertyList", "GetControllerNetworkAddress" }
   for _, n in ipairs(names) do
     local fn = _G[n]
