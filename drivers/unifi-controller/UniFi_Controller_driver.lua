@@ -1,4 +1,4 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.25 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.26 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
@@ -68,8 +68,12 @@
 -- resumed in OnDriverLateInit after a parent driver reload/restart, and a recorded give-up survives the
 -- reload (Power Cycle Status is restored there, not reset to Idle). Child OnDriverDestroyed no longer cancels a pending restore, so a child update/shutdown cannot
 -- drop it.
+--
+-- 1.0.26: a TOGGLE that pauses a pending cycle persists its phase and generation before the toggle PUT is
+-- queued/sent. A reload while that toggle is queued or in flight sees the saved paused phase and cancels
+-- the old restore instead of resurrecting its wait deadline; the non-idempotent toggle is not replayed.
 
-local DRIVER_VERSION = "1.0.25"
+local DRIVER_VERSION = "1.0.26"
 -- The UniFi console ships with a self-signed certificate that Control4 cannot verify, so certificate
 -- checks are off for this controller unless "Verify Certificate" is On (see tlsOptions). The options go
 -- last in C4:urlGet / urlPost / urlPut (signature confirmed from the Snap One drivers-common-public
@@ -818,6 +822,7 @@ local function persistCycles()
       if remaining < 0 then remaining = 0 end
       list[#list + 1] = {
         key = tostring(c.key), phase = tostring(c.phase or "waiting"),
+        seq = tonumber(c.seq) or 0, attemptId = tonumber(c.attemptId) or 0,
         attempts = tonumber(c.attempts) or 0, delayMs = tonumber(c.delayMs) or 0,
         remainingMs = remaining, src = tostring(c.src or ""),
         newer = c.newer == true, successText = tostring(c.successText or ""),
@@ -920,42 +925,53 @@ local function restorePersistedCycles(raw)
       local key = tostring(e.key or "")
       if key ~= "" and not g_cycles[key] then
         local savedPhase = tostring(e.phase or "waiting")
-        local attempts = tonumber(e.attempts) or 0
-        if savedPhase == "restoring" and attempts > 0 then attempts = attempts - 1 end
-        local remaining = tonumber(e.remainingMs) or 0
-        if savedPhase == "restoring" or savedPhase == "paused" then remaining = 0 end
-        remaining = remaining - elapsedMs
-        if remaining < 1 then remaining = 1 end
-        local now = nowMs()
-        local src = tostring(e.src or "")
-        if src == "" then src = "cycle-restore" end
-        local c = {
-          key = key, active = true, phase = "waiting", attempts = attempts, attemptId = 0,
-          restoreDue = false, delayMs = tonumber(e.delayMs) or (CYCLE_DEFAULT_DELAY * 1000),
-          restoreAt = now + remaining, nextAt = now + remaining, startedAt = now,
-          src = src, newer = e.newer == true,
-          successText = (type(e.successText) == "string" and e.successText ~= "") and e.successText or nil,
-          cancelReason = (type(e.cancelReason) == "string" and e.cancelReason ~= "") and e.cancelReason or nil,
-        }
-        g_cycles[key] = c
-        local armed, err = armCycleTimer(c, remaining)
-        if not armed then
-          clearCycle(c)
-          local text = "Power cycle restore FAILED for " .. key .. ": could not resume after reload (" .. tostring(err) .. ")"
+        if savedPhase == "paused" then
+          -- A TOGGLE was queued or in flight when the parent stopped. Its reply is gone, and replaying a
+          -- toggle is not idempotent; resuming the old wait could also undo a toggle that resolved OFF.
+          -- Resolve the saved pause by cancelling the old restore and leaving the outlet as-is.
+          local text = "Power cycle cancelled for " .. key ..
+            ": toggle was in progress when the parent reloaded; outlet left as-is"
           setCycleStatus(text)
-          setStatus(text)
-          logv(text, false)
+          logv(text .. " (generation " .. tostring(tonumber(e.attemptId) or 0) .. ")", false)
         else
-          local resumeText
-          if c.newer then
-            resumeText = "Power cycle cancelled for " .. key .. ": newer " .. tostring(c.src) ..
-              " command; retrying ON after reload"
+          local attempts = tonumber(e.attempts) or 0
+          if savedPhase == "restoring" and attempts > 0 then attempts = attempts - 1 end
+          local remaining = tonumber(e.remainingMs) or 0
+          if savedPhase == "restoring" then remaining = 0 end
+          remaining = remaining - elapsedMs
+          if remaining < 1 then remaining = 1 end
+          local now = nowMs()
+          local src = tostring(e.src or "")
+          if src == "" then src = "cycle-restore" end
+          local c = {
+            key = key, seq = tonumber(e.seq) or 0, active = true, phase = "waiting",
+            attempts = attempts, attemptId = tonumber(e.attemptId) or 0,
+            restoreDue = false, delayMs = tonumber(e.delayMs) or (CYCLE_DEFAULT_DELAY * 1000),
+            restoreAt = now + remaining, nextAt = now + remaining, startedAt = now,
+            src = src, newer = e.newer == true,
+            successText = (type(e.successText) == "string" and e.successText ~= "") and e.successText or nil,
+            cancelReason = (type(e.cancelReason) == "string" and e.cancelReason ~= "") and e.cancelReason or nil,
+          }
+          g_cycles[key] = c
+          local armed, err = armCycleTimer(c, remaining)
+          if not armed then
+            clearCycle(c)
+            local text = "Power cycle restore FAILED for " .. key .. ": could not resume after reload (" .. tostring(err) .. ")"
+            setCycleStatus(text)
+            setStatus(text)
+            logv(text, false)
           else
-            resumeText = "Power cycling " .. key .. ": restore ON resumed after reload in " ..
-              math.floor(remaining / 1000) .. " s"
+            local resumeText
+            if c.newer then
+              resumeText = "Power cycle cancelled for " .. key .. ": newer " .. tostring(c.src) ..
+                " command; retrying ON after reload"
+            else
+              resumeText = "Power cycling " .. key .. ": restore ON resumed after reload in " ..
+                math.floor(remaining / 1000) .. " s"
+            end
+            setCycleStatus(resumeText)
+            logv(resumeText, false)
           end
-          setCycleStatus(resumeText)
-          logv(resumeText, false)
         end
       end
     end
@@ -1296,10 +1312,16 @@ local function queueWrite(key, on, src)
       return
     end
     -- TOGGLE: pause the restore until the toggle resolves, then cancel it for OFF or keep retrying ON.
+    -- Persist the paused intent and generation before queueing/sending the PUT so a reload cannot resume
+    -- the old waiting restore and undo a toggle that resolved OFF.
     cancelCycleTimer(c)
     c.phase = "paused"
+    c.restoreDue = false
     c.attemptId = (c.attemptId or 0) + 1
     local guard = c.attemptId
+    persistCycles()
+    setCycleStatus("Power cycle paused for " .. key .. ": toggle in progress")
+    logv("power cycle " .. key .. ": paused for newer " .. tostring(src) .. " toggle (generation " .. guard .. ")", false)
     enqueueWrite(key, nil, src, nil, nil, nil, function(success, msg, info)
       if not cycleCurrent(c) or c.phase ~= "paused" or c.attemptId ~= guard then return end
       local want = info and info.want

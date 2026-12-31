@@ -613,6 +613,44 @@ t.test("unifi controller power cycle: toggle resolving ON retries; toggle resolv
   end)
 end)
 
+t.test("unifi controller power cycle: reload during in-flight toggle does not resurrect old restore ON", function()
+  -- The console applied the toggle OFF, but its reply is still pending when the parent is destroyed and
+  -- reloaded. The saved paused toggle generation must prevent the old restore timer/PUT from resuming.
+  with_cycle_console({
+    start_on = true,
+    fail_puts = { [2] = { code = 200, delay_ms = 3000 } },
+  }, function(con)
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.advance(0)
+    t.eq(con.puts, 1, "cycle OFF PUT sent")
+    sim.advance(2000)
+    con.override, con.relay = true, true   -- console-side ON makes TOGGLE resolve OFF
+    sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "TOGGLE" })
+    sim.advance(0)
+    t.eq(con.puts, 2, "toggle PUT sent")
+    t.eq(con.override, false, "console applied toggle OFF")
+    local saved = C4:JsonDecode(sim.persist["UniFi.PowerCycle.Cycles"] or "")
+    t.ok(type(saved) == "table" and type(saved.cycles) == "table" and saved.cycles[1],
+         "paused cycle persisted before toggle reply")
+    t.eq(saved.cycles[1].phase, "paused", "persisted phase is paused")
+    local generation = tonumber(saved.cycles[1].attemptId) or 0
+    t.ok(generation >= 1, "persisted toggle generation: " .. tostring(generation))
+
+    sim.call("OnDriverDestroyed")
+    sim.advance(500)                       -- reload at t+2.5 s, before the delayed toggle reply
+    t.ok(con.reload(), "parent reloaded while toggle was in flight")
+    local st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "Power cycle cancelled for dev1:1") and has(st, "toggle was in progress"),
+         "reload resolves the paused toggle visibly: " .. st)
+    t.eq(sim.persist["UniFi.PowerCycle.Cycles"], "", "paused cycle cleared from persistence")
+
+    sim.advance(20000)                     -- past the 3 s reply and the original 10 s restore deadline
+    t.eq(con.puts, 2, "no old restore ON or other PUT after reload")
+    t.eq(con.override, false, "outlet remains OFF after toggle OFF")
+    t.eq(con.relay, false, "relay reports OFF")
+  end)
+end)
+
 t.test("unifi controller power cycle: property-change RESTORE=ON retries after transient failure", function()
   with_cycle_console({ start_on = true, fail_puts = { [2] = 500 } }, function(con)
     sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })

@@ -461,7 +461,7 @@ t.test("unifi controller: OnBindingChanged sends UO_REFRESH on bind and drops ch
     },
   })
   t.ok(ok, "controller loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "1.0.25", "controller version 1.0.25")
+  t.eq(sim._store["Driver Version"], "1.0.26", "controller version 1.0.26")
 
   -- Unrelated binding change is ignored.
   sim.sent = {}
