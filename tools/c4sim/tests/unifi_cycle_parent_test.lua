@@ -613,9 +613,9 @@ t.test("unifi controller power cycle: toggle resolving ON retries; toggle resolv
   end)
 end)
 
-t.test("unifi controller power cycle: reload during in-flight toggle does not resurrect old restore ON", function()
-  -- The console applied the toggle OFF, but its reply is still pending when the parent is destroyed and
-  -- reloaded. The saved paused toggle generation must prevent the old restore timer/PUT from resuming.
+t.test("unifi controller power cycle: toggle resolving OFF cancels before PUT; reload during PUT does not restore ON", function()
+  -- Console-side ON makes the toggle resolve to OFF. Its job cancels the cycle and persists the
+  -- removal before the toggle PUT; reloading while that PUT is in flight must send no restore ON.
   with_cycle_console({
     start_on = true,
     fail_puts = { [2] = { code = 200, delay_ms = 3000 } },
@@ -628,26 +628,186 @@ t.test("unifi controller power cycle: reload during in-flight toggle does not re
     sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "TOGGLE" })
     sim.advance(0)
     t.eq(con.puts, 2, "toggle PUT sent")
+    t.eq(con.attempts[2].states[1], false, "toggle resolved to OFF")
     t.eq(con.override, false, "console applied toggle OFF")
-    local saved = C4:JsonDecode(sim.persist["UniFi.PowerCycle.Cycles"] or "")
-    t.ok(type(saved) == "table" and type(saved.cycles) == "table" and saved.cycles[1],
-         "paused cycle persisted before toggle reply")
-    t.eq(saved.cycles[1].phase, "paused", "persisted phase is paused")
-    local generation = tonumber(saved.cycles[1].attemptId) or 0
-    t.ok(generation >= 1, "persisted toggle generation: " .. tostring(generation))
+    local st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "Power cycle cancelled for dev1:1") and has(st, "newer child OFF command"),
+         "toggle cancels the cycle before the PUT reply: " .. st)
+    t.eq(sim.persist["UniFi.PowerCycle.Cycles"], "", "cycle removed from persistence before PUT reply")
 
     sim.call("OnDriverDestroyed")
-    sim.advance(500)                       -- reload at t+2.5 s, before the delayed toggle reply
-    t.ok(con.reload(), "parent reloaded while toggle was in flight")
-    local st = sim._store["Power Cycle Status"] or ""
-    t.ok(has(st, "Power cycle cancelled for dev1:1") and has(st, "toggle was in progress"),
-         "reload resolves the paused toggle visibly: " .. st)
-    t.eq(sim.persist["UniFi.PowerCycle.Cycles"], "", "paused cycle cleared from persistence")
+    sim.advance(500)                       -- reload before the delayed toggle reply
+    t.ok(con.reload(), "parent reloaded while toggle PUT was in flight")
+    st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "Power cycle cancelled for dev1:1") and not has(st, "toggle was in progress"),
+         "reload keeps the pre-PUT cancellation, not a paused cycle: " .. st)
 
-    sim.advance(20000)                     -- past the 3 s reply and the original 10 s restore deadline
-    t.eq(con.puts, 2, "no old restore ON or other PUT after reload")
+    sim.advance(20000)                     -- past the delayed reply and the original 10 s deadline
+    t.eq(con.puts, 2, "no restore ON or other PUT after reload")
     t.eq(con.override, false, "outlet remains OFF after toggle OFF")
     t.eq(con.relay, false, "relay reports OFF")
+  end)
+end)
+
+t.test("unifi controller power cycle: toggle failing before direction resolves sends ON at once", function()
+  with_cycle_console({ start_on = true }, function(con)
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.advance(0)
+    t.eq(con.puts, 1, "cycle OFF PUT sent")
+    sim.advance(2000)
+    local innerGet = C4.urlGet
+    local failNext = true
+    C4.urlGet = function(self, url, ...)
+      if failNext and string.find(url, "/stat/device", 1, true) then
+        failNext = false
+        sim.queue_http("/stat/device", "", 500)
+      end
+      return innerGet(self, url, ...)
+    end
+    sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "TOGGLE" })
+    sim.advance(0)
+    C4.urlGet = innerGet
+    t.eq(con.puts, 2, "failed-before-resolve toggle sends ON immediately, no toggle PUT")
+    t.eq(con.attempts[2].states[1], true, "immediate restore writes ON")
+    t.eq(con.override, true, "outlet ON")
+    local st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "newer child command; outlet ON"), "failed-before-resolve toggle ends ON: " .. st)
+    sim.advance(20000)
+    t.eq(con.puts, 2, "no later writes")
+    t.eq(con.override, true, "outlet stays ON")
+  end)
+end)
+
+t.test("unifi controller power cycle: reload during newer-ON retry keeps the retry schedule", function()
+  with_cycle_console({ start_on = true, fail_puts = { [2] = 500 } }, function(con)
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.advance(0)
+    t.eq(con.puts, 1, "cycle OFF PUT")
+    sim.advance(2000)
+    sim.exec("UI_OUTLET_1_ON", {})
+    sim.advance(0)
+    t.eq(con.puts, 2, "newer page ON failed")
+    local st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "ON write for newer page command failed") and has(st, "retrying in 2 s"),
+         "newer ON retry pending: " .. st)
+    sim.advance(1000)
+    sim.call("OnDriverDestroyed")
+    sim.advance(0)
+    t.ok(con.reload(), "parent reloaded during newer-ON retry")
+    st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "newer page command; retrying ON after reload"), "resumed newer-ON retry: " .. st)
+    sim.advance(999)
+    t.eq(con.puts, 2, "no retry before remaining 1 s")
+    sim.advance(1)
+    t.eq(con.puts, 3, "newer ON retry runs after reload")
+    t.eq(con.attempts[3].states[1], true, "retry writes ON")
+    t.eq(con.override, true, "outlet ON")
+    st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "newer page command; outlet ON"), "newer ON completes after reload: " .. st)
+    sim.advance(20000)
+    t.eq(con.puts, 3, "no later writes")
+  end)
+end)
+
+t.test("unifi controller power cycle: double cycle failing login with no OFF PUT reports not happened", function()
+  with_cycle_console({ start_on = true }, function(con)
+    sim.call("OnPropertyChanged", "Host")   -- clear the cached session
+    con.login_fail = true
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.advance(0)
+    t.eq(con.puts, 0, "no OFF PUT was sent while login failed")
+    local st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "Power cycle did not happen for dev1:1") and not has(st, "complete"),
+         "status says the cycle did not happen: " .. st)
+    t.eq(sim.persist["UniFi.PowerCycle.Cycles"], "", "no cycle persisted")
+
+    con.login_fail = false
+    sim.advance(30000)                     -- login recovers and polls resume
+    t.eq(con.puts, 0, "zero PUTs after login recovers")
+    t.eq(con.override, true, "outlet stays ON")
+    st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "Power cycle did not happen for dev1:1") and not has(st, "complete"),
+         "status still says did not happen, never complete: " .. st)
+  end)
+end)
+
+t.test("unifi controller power cycle: reload before OFF is sent reports not happened; reload with OFF in flight restores", function()
+  -- Reload before the OFF request even leaves: the cycle must not be resumed and reported complete.
+  with_cycle_console({ start_on = true }, function(con)
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    t.eq(con.puts, 0, "OFF request still pending before reload")
+    sim.call("OnDriverDestroyed")
+    t.ok(con.reload(), "parent reloaded before OFF was sent")
+    local st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "Power cycle did not happen for dev1:1") and not has(st, "complete"),
+         "reload before OFF reports did not happen: " .. st)
+    t.eq(sim.persist["UniFi.PowerCycle.Cycles"], "", "unsent cycle cleared from persistence")
+    sim.advance(20000)
+    t.eq(con.puts, 0, "no restore ON after reload before OFF")
+    t.eq(con.override, true, "outlet stays ON")
+  end)
+
+  -- The OFF PUT is in flight (and may have reached the console) when the parent reloads: restore.
+  with_cycle_console({
+    start_on = true,
+    fail_puts = { [1] = { code = 200, delay_ms = 3000 } },
+  }, function(con)
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.advance(0)
+    t.eq(con.puts, 1, "OFF PUT sent, reply still pending")
+    t.eq(con.override, false, "console applied OFF")
+    local saved = C4:JsonDecode(sim.persist["UniFi.PowerCycle.Cycles"] or "")
+    t.ok(type(saved) == "table" and saved.cycles and saved.cycles[1] and
+         saved.cycles[1].offSent == true, "offSent persisted before the OFF PUT")
+    sim.call("OnDriverDestroyed")
+    sim.advance(2000)
+    t.ok(con.reload(), "parent reloaded while OFF PUT was in flight")
+    local st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "resumed after reload"), "cycle restored after reload: " .. st)
+    sim.advance(7999)
+    t.eq(con.puts, 1, "no restore before remaining deadline")
+    sim.advance(1)
+    t.eq(con.puts, 2, "restore ON runs after reload")
+    t.eq(con.attempts[2].states[1], true, "restore writes ON")
+    t.eq(con.override, true, "outlet ON")
+  end)
+end)
+
+t.test("unifi controller power cycle: reload while fifth restore attempt is in flight does not send a sixth", function()
+  with_cycle_console({
+    start_on = true,
+    fail_puts = {
+      [2] = 500, [3] = 500, [4] = 500, [5] = 500,
+      [6] = { code = 500, apply = false, delay_ms = 5000 },
+    },
+  }, function(con)
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "1" })
+    sim.advance(0)
+    t.eq(con.puts, 1, "OFF PUT")
+    sim.advance(1000)   -- restore attempt 1 fails
+    sim.advance(2000)   -- attempt 2 fails
+    sim.advance(5000)   -- attempt 3 fails
+    sim.advance(10000)  -- attempt 4 fails
+    sim.advance(20000)  -- attempt 5 PUT sent, reply delayed
+    t.eq(con.puts, 6, "five restore attempts sent (one OFF plus five ON)")
+    t.eq(con.override, false, "outlet still OFF")
+    local saved = C4:JsonDecode(sim.persist["UniFi.PowerCycle.Cycles"] or "")
+    t.ok(type(saved) == "table" and saved.cycles and saved.cycles[1] and
+         saved.cycles[1].phase == "restoring" and tonumber(saved.cycles[1].attempts) == 5,
+         "fifth restoring attempt persisted")
+
+    sim.call("OnDriverDestroyed")
+    sim.advance(1000)
+    t.ok(con.reload(), "parent reloaded during fifth restore attempt")
+    local st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "Power cycle restore FAILED for dev1:1 after 5 attempts") and
+         has(st, "reloaded while the last attempt was in flight"),
+         "reload during fifth attempt gives up instead of retrying: " .. st)
+    t.eq(sim.persist["UniFi.PowerCycle.Cycles"], "", "finished cycle cleared from persistence")
+    sim.advance(30000)
+    t.eq(con.puts, 6, "no sixth restore PUT after reload")
+    t.eq(con.override, false, "outlet remains OFF")
   end)
 end)
 

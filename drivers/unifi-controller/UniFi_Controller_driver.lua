@@ -69,9 +69,13 @@
 -- reload (Power Cycle Status is restored there, not reset to Idle). Child OnDriverDestroyed no longer cancels a pending restore, so a child update/shutdown cannot
 -- drop it.
 --
--- 1.0.26: a TOGGLE that pauses a pending cycle persists its phase and generation before the toggle PUT is
--- queued/sent. A reload while that toggle is queued or in flight sees the saved paused phase and cancels
--- the old restore instead of resurrecting its wait deadline; the non-idempotent toggle is not replayed.
+-- 1.0.26: a TOGGLE that resolves to OFF cancels a pending cycle before its PUT is sent, so a reload
+-- while that PUT is in flight cannot restore the outlet ON. A reload before the toggle's direction is
+-- known, or during an ON toggle, still restores ON (safer than leaving the outlet OFF); the
+-- non-idempotent toggle is not replayed. Cycles persist an offSent flag, set just before the OFF PUT
+-- (or when OFF is skipped as already OFF), so a cycle whose OFF was never sent is reported as not
+-- having happened instead of being restored and reported complete. A reload while a restore attempt
+-- is in flight keeps that attempt counted, so the five-attempt cap holds across reloads.
 
 local DRIVER_VERSION = "1.0.26"
 -- The UniFi console ships with a self-signed certificate that Control4 cannot verify, so certificate
@@ -107,7 +111,6 @@ local g_writeQueue = {}
 local g_writeBusy = false
 local g_writtenAt = {}      -- outlet key -> os.time() of this driver's last successful write to it
 local g_cycles = {}         -- outlet key -> active power-cycle record owned by this driver
-local g_cycleSeq = 0
 local g_restored = false    -- false until OnDriverLateInit has read persisted cycles/status
 local g_loginWatch = nil
 local g_loginSeq = 0        -- which login owns g_loginWatch; a timer only fails its own login
@@ -822,7 +825,7 @@ local function persistCycles()
       if remaining < 0 then remaining = 0 end
       list[#list + 1] = {
         key = tostring(c.key), phase = tostring(c.phase or "waiting"),
-        seq = tonumber(c.seq) or 0, attemptId = tonumber(c.attemptId) or 0,
+        offSent = c.offSent == true,
         attempts = tonumber(c.attempts) or 0, delayMs = tonumber(c.delayMs) or 0,
         remainingMs = remaining, src = tostring(c.src or ""),
         newer = c.newer == true, successText = tostring(c.successText or ""),
@@ -846,6 +849,14 @@ end
 
 local function cycleCurrent(c)
   return c ~= nil and c.active and g_cycles[c.key] == c
+end
+
+-- The OFF write is about to be sent, or was skipped because the console already reports OFF. Record
+-- that the cycle's OFF may have taken effect so a reload or a repeat cycle's failure still restores ON.
+local function markOffSent(c)
+  if not c or c.offSent then return end
+  c.offSent = true
+  persistCycles()
 end
 
 -- A normal job is always live. A cycle job is live only while it still belongs to the current cycle and
@@ -875,9 +886,10 @@ local function clearCycle(c)
   persistCycles()
 end
 
-enqueueWrite = function(key, on, src, cycle, kind, attemptId, done)
+enqueueWrite = function(key, on, src, cycle, kind, attemptId, done, resolved)
   g_writeQueue[#g_writeQueue + 1] = {
     key = key, on = on, src = src, cycle = cycle, kind = kind, attemptId = attemptId, done = done,
+    resolved = resolved,
   }
   processWrites()
 end
@@ -925,27 +937,35 @@ local function restorePersistedCycles(raw)
       local key = tostring(e.key or "")
       if key ~= "" and not g_cycles[key] then
         local savedPhase = tostring(e.phase or "waiting")
-        if savedPhase == "paused" then
-          -- A TOGGLE was queued or in flight when the parent stopped. Its reply is gone, and replaying a
-          -- toggle is not idempotent; resuming the old wait could also undo a toggle that resolved OFF.
-          -- Resolve the saved pause by cancelling the old restore and leaving the outlet as-is.
-          local text = "Power cycle cancelled for " .. key ..
-            ": toggle was in progress when the parent reloaded; outlet left as-is"
+        local attempts = tonumber(e.attempts) or 0
+        local remaining = tonumber(e.remainingMs) or 0
+        if savedPhase == "restoring" or savedPhase == "paused" then remaining = 0 end
+        -- A cycle saved in phase "off" without offSent never had its OFF PUT reach the console. Records
+        -- from older drivers (no offSent field) keep the old conservative behavior outside phase "off".
+        -- A newer ON retry (newer = true) is always kept, since the user asked for ON.
+        local offMayHaveReached = e.offSent == true or e.newer == true or
+          (e.offSent == nil and savedPhase ~= "off")
+        if not offMayHaveReached then
+          local text = "Power cycle did not happen for " .. key ..
+            ": parent reloaded before the OFF was sent"
           setCycleStatus(text)
-          logv(text .. " (generation " .. tostring(tonumber(e.attemptId) or 0) .. ")", false)
+          logv(text, false)
+        elseif savedPhase == "restoring" and attempts >= CYCLE_MAX_ATTEMPTS then
+          -- The last attempt was in flight when the parent stopped; it still counts toward the cap.
+          local text = "Power cycle restore FAILED for " .. key .. " after " .. attempts ..
+            " attempts: parent reloaded while the last attempt was in flight"
+          setCycleStatus(text)
+          setStatus(text)
+          logv(text, false)
         else
-          local attempts = tonumber(e.attempts) or 0
-          if savedPhase == "restoring" and attempts > 0 then attempts = attempts - 1 end
-          local remaining = tonumber(e.remainingMs) or 0
-          if savedPhase == "restoring" then remaining = 0 end
           remaining = remaining - elapsedMs
           if remaining < 1 then remaining = 1 end
           local now = nowMs()
           local src = tostring(e.src or "")
           if src == "" then src = "cycle-restore" end
           local c = {
-            key = key, seq = tonumber(e.seq) or 0, active = true, phase = "waiting",
-            attempts = attempts, attemptId = tonumber(e.attemptId) or 0,
+            key = key, active = true, phase = "waiting", attempts = attempts, attemptId = 0,
+            offSent = e.offSent == true,
             restoreDue = false, delayMs = tonumber(e.delayMs) or (CYCLE_DEFAULT_DELAY * 1000),
             restoreAt = now + remaining, nextAt = now + remaining, startedAt = now,
             src = src, newer = e.newer == true,
@@ -1058,6 +1078,10 @@ end
 -- Resume the cycle that was pending before a repeat cycle, when the repeat's OFF write fails.
 local function resumeCycle(old)
   if not old or not old.key then return false, "no earlier cycle" end
+  if old.offSent ~= true and old.newer ~= true then
+    old.active = false
+    return false, "OFF was never sent"
+  end
   old.active = true
   old.attemptId = (old.attemptId or 0) + 1
   g_cycles[old.key] = old
@@ -1095,9 +1119,9 @@ local function startPowerCycle(key, delaySec, src)
   if delay > CYCLE_MAX_DELAY then delay = CYCLE_MAX_DELAY end
   local delayMs = delay * 1000
   local now = nowMs()
-  g_cycleSeq = g_cycleSeq + 1
   local c = {
-    seq = g_cycleSeq, key = key, active = true, phase = "off", attempts = 0, attemptId = 0,
+    key = key, active = true, phase = "off", offSent = false,
+    attempts = 0, attemptId = 0,
     restoreDue = false, delayMs = delayMs, restoreAt = now + delayMs, nextAt = now + delayMs, startedAt = now,
     src = "cycle-restore", newer = false,
   }
@@ -1152,6 +1176,11 @@ local function startPowerCycle(key, delaySec, src)
             "); earlier cycle continues"
           setCycleStatus(rtext)
           logv(rtext, false)
+        elseif prev.offSent ~= true and prev.newer ~= true then
+          local ntext = "Power cycle did not happen for " .. key .. ": repeat OFF failed (" ..
+            tostring(msg) .. "); earlier cycle's OFF was never sent"
+          setCycleStatus(ntext)
+          logv(ntext, false)
         else
           local ftext = "Power cycle restore FAILED for " .. key .. ": repeat OFF failed (" .. tostring(msg) ..
             "); earlier cycle could not resume (" .. tostring(rerr) .. ")"
@@ -1225,7 +1254,11 @@ local function doWrite(job, cb)
       if at and os.time() - at <= WRITE_LAG_SECONDS then want = not setting else want = not o.on end
     end
     local info = { want = want }
+    -- A TOGGLE job can react to the direction before any PUT. The toggle cancels a paused power
+    -- cycle here when it resolves OFF, persisting the removal before its PUT is sent.
+    if job.resolved then pcall(job.resolved, want) end
     if want == o.on and want == setting then
+      if job.cycle and job.kind == "off" then markOffSent(job.cycle) end
       info.kind = "ok"
       cb(true, "already " .. (o.on and "ON" or "OFF"), info)
       return
@@ -1242,6 +1275,7 @@ local function doWrite(job, cb)
       table.insert(arr, e)
     end
     e.relay_state = want
+    if job.cycle and job.kind == "off" then markOffSent(job.cycle) end
     local body = jsonEncode({ outlet_overrides = arr })
     apiCall("PUT", "/api/s/" .. prop("Site") .. "/rest/device/" .. raw.id, body, function(code)
       local n = tonumber(code)
@@ -1312,16 +1346,18 @@ local function queueWrite(key, on, src)
       return
     end
     -- TOGGLE: pause the restore until the toggle resolves, then cancel it for OFF or keep retrying ON.
-    -- Persist the paused intent and generation before queueing/sending the PUT so a reload cannot resume
-    -- the old waiting restore and undo a toggle that resolved OFF.
+    -- The write job's resolved hook cancels the cycle as soon as the device refresh proves the toggle
+    -- resolves OFF, before its PUT is sent, so a reload while that PUT is in flight cannot restore ON.
     cancelCycleTimer(c)
     c.phase = "paused"
     c.restoreDue = false
     c.attemptId = (c.attemptId or 0) + 1
     local guard = c.attemptId
-    persistCycles()
-    setCycleStatus("Power cycle paused for " .. key .. ": toggle in progress")
-    logv("power cycle " .. key .. ": paused for newer " .. tostring(src) .. " toggle (generation " .. guard .. ")", false)
+    local function onResolved(want)
+      if want == false and cycleCurrent(c) and c.phase == "paused" and c.attemptId == guard then
+        cancelPowerCycle(key, "newer " .. tostring(src) .. " OFF command")
+      end
+    end
     enqueueWrite(key, nil, src, nil, nil, nil, function(success, msg, info)
       if not cycleCurrent(c) or c.phase ~= "paused" or c.attemptId ~= guard then return end
       local want = info and info.want
@@ -1377,7 +1413,7 @@ local function queueWrite(key, on, src)
         persistCycles()
         beginRestoreAttempt(c)
       end
-    end)
+    end, onResolved)
     return
   end
   enqueueWrite(key, on, src)
