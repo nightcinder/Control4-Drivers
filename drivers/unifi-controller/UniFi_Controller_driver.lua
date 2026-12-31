@@ -1,4 +1,4 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.23 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.24 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
@@ -50,8 +50,20 @@
 -- through to a true override setting, so the outlet showed ON and an On command was skipped as "already ON".
 -- TOGGLE now inverts the state shown. It inverts the setting (outlet_overrides) instead only within 60 s of
 -- this driver's own successful write to that outlet, while outlet_table may still be lagging.
+--
+-- 1.0.24: every controller API request now owns a 20 s deadline and a request generation. A lost GET or PUT
+-- callback no longer leaves the write queue permanently busy: on timeout the request is abandoned, the
+-- blocked operation fails or advances, and a late reply is ignored (including its cookies) so it cannot
+-- complete the abandoned operation twice or overwrite newer state.
+-- 1.0.24: a login's HTTP callback and every login try-chain continuation belong to the login sequence
+-- that started them. A late response from a login that timed out, was superseded, or was cancelled by a
+-- Host/credential change or driver destroy is ignored: it cannot write cookies, mode, status or log in.
+-- Changing a login property now cancels an in-flight login and resolves its waiters as failed, so the
+-- next poll logs in with the new settings instead of waiting for the old login's watchdog.
+-- 1.0.24: UO_COMMAND rejects a missing, empty or unknown ACTION instead of treating it as TOGGLE. Only the
+-- exact actions ON, OFF and TOGGLE are accepted; any other value is logged and dropped without a write.
 
-local DRIVER_VERSION = "1.0.23"
+local DRIVER_VERSION = "1.0.24"
 -- The UniFi console ships with a self-signed certificate that Control4 cannot verify, so certificate
 -- checks are off for this controller unless "Verify Certificate" is On (see tlsOptions). The options go
 -- last in C4:urlGet / urlPost / urlPut (signature confirmed from the Snap One drivers-common-public
@@ -62,6 +74,10 @@ local UI_BINDING = 5001
 local CONTROLLER_BINDING = 1        -- child-facing connection on this driver
 local MAX_UI_OUTLETS = 32
 local WRITE_LAG_SECONDS = 60        -- how long outlet_table may lag a write (assumed, not measured)
+local API_TIMEOUT_SECONDS = 20      -- every API request has its own deadline (same as the login watchdog)
+local API_TIMEOUT_MS = API_TIMEOUT_SECONDS * 1000
+local API_TIMEOUT_ERR = "request timed out after " .. API_TIMEOUT_SECONDS .. " s"
+local API_TIMER_ERR = "request timer unavailable"
 
 local g_mode = nil          -- "unifi_os" or "legacy" after a good login
 local g_prefix = ""         -- "/proxy/network" on UniFi OS, "" on legacy
@@ -78,7 +94,9 @@ local g_writeQueue = {}
 local g_writeBusy = false
 local g_writtenAt = {}      -- outlet key -> os.time() of this driver's last successful write to it
 local g_loginWatch = nil
-local g_loginSeq = 0        -- which login owns g_loginWatch; a timer only fails its own login
+local g_loginSeq = 0        -- login generation: its watchdog, HTTP callbacks and try chain only act for it
+local g_apiSeq = 0          -- request generation; a callback only settles its own live request
+local g_apiLive = {}        -- generation -> { timer = ... } for in-flight controller API requests
 local g_timer = nil          -- keeps a reference so Lua does not garbage-collect the timer
 local g_gen = 0             -- poll timer generation
 local g_uiSeq = 0
@@ -400,6 +418,26 @@ local function finishLogin(ok, msg)
   for _, cb in ipairs(waiters) do pcall(cb, ok) end
 end
 
+-- True only while the login that captured seq still owns the login state.
+local function currentLogin(seq)
+  return g_loginInFlight and seq == g_loginSeq
+end
+
+-- Cancels an in-flight login for something that changes its target (settings, driver destroy):
+-- advancing the sequence invalidates its HTTP callbacks and try-chain continuations. notify=false
+-- drops waiters without running them, for driver destroy.
+local function cancelLogin(msg, notify)
+  if not g_loginInFlight then return end
+  g_loginSeq = g_loginSeq + 1
+  if notify then
+    finishLogin(false, msg)
+  else
+    g_loginInFlight = false
+    g_loginWaiters = {}
+    clearLoginWatch()
+  end
+end
+
 local function login(cb)
   if g_loggedIn then cb(true); return end
   table.insert(g_loginWaiters, cb)
@@ -410,7 +448,7 @@ local function login(cb)
   local mySeq = g_loginSeq
   pcall(function()
     g_loginWatch = C4:SetTimer(20000, function()
-      if g_loginInFlight and mySeq == g_loginSeq then
+      if currentLogin(mySeq) then
         logv("login watchdog fired: no response in 20 s from " .. baseUrl(), false)
         finishLogin(false, "Login timed out: no response from " .. baseUrl())
       end
@@ -439,6 +477,8 @@ local function login(cb)
   -- cookie in the response headers. Not used on the first try, because the jar would send an old
   -- TOKEN with the login and some consoles answer that with 403.
   local function try(i, useJar)
+    -- A continuation of a timed-out, superseded or cancelled login must not touch the current one.
+    if not currentLogin(mySeq) then return end
     if i > #candidates then finishLogin(false, failMsg()); return end
     local c = candidates[i]
     g_cookies, g_csrf = {}, nil
@@ -450,6 +490,7 @@ local function login(cb)
     logv("login attempt " .. c.mode .. (useJar and " (cookie jar)" or "") .. " " .. baseUrl() .. c.login, false)
     local ok, err = pcall(function()
       C4:urlPost(baseUrl() .. c.login, body, headers, false, function(_, data, code, hdrs, e)
+        if not currentLogin(mySeq) then return end
         logv("login " .. c.mode .. " HTTP " .. tostring(code) .. " " .. mask(e or ""), false)
         if tonumber(code) == 200 then
           captureSession(hdrs)
@@ -479,6 +520,7 @@ local function login(cb)
       end, options)
     end)
     if not ok then
+      if not currentLogin(mySeq) then return end
       logv("login call error: " .. mask(err), false)
       reasons[#reasons + 1] = label(c) .. " request error " .. string.sub(mask(err), 1, 60)
       try(i + 1)
@@ -488,15 +530,38 @@ local function login(cb)
 end
 
 -- Sends one API request. path is relative to the base path, for example "/api/s/default/stat/device".
+-- Each call has a generation and its own watchdog, so concurrent requests (poll, write refresh, client
+-- names) cannot cancel each other. Only the live request may settle; a callback after timeout or destroy
+-- is ignored, including its session headers.
 local function apiCall(method, path, body, cb, isRetry)
   local url = baseUrl() .. g_prefix .. path
   local headers = { Accept = "application/json", ["Content-Type"] = "application/json" }
   if next(g_cookies) ~= nil then headers.Cookie = cookieHeader() end
   if g_csrf then headers["X-CSRF-Token"] = g_csrf end
-  local function handler(_, data, code, hdrs, err)
-    captureSession(hdrs)
-    logv(method .. " " .. path .. " -> HTTP " .. tostring(code), false)
-    logv("raw: " .. mask(string.sub(tostring(data or ""), 1, 2000)), true)
+
+  g_apiSeq = g_apiSeq + 1
+  local mySeq = g_apiSeq
+  local live = { timer = nil }
+  g_apiLive[mySeq] = live
+
+  local function cancelTimer()
+    if live.timer then
+      local timer = live.timer
+      live.timer = nil
+      pcall(function() timer:Cancel() end)
+    end
+  end
+
+  local function finish(code, data, hdrs, err)
+    if g_apiLive[mySeq] ~= live then return end
+    g_apiLive[mySeq] = nil
+    cancelTimer()
+    -- Timeout and timer-failure lines are logged by their caller so a loss logs exactly once.
+    if err ~= API_TIMEOUT_ERR and err ~= API_TIMER_ERR then
+      captureSession(hdrs)
+      logv(method .. " " .. path .. " -> HTTP " .. tostring(code), false)
+      logv("raw: " .. mask(string.sub(tostring(data or ""), 1, 2000)), true)
+    end
     local c = tonumber(code) or 0
     if (c == 401 or c == 403) and not isRetry then
       g_loggedIn = false
@@ -507,6 +572,35 @@ local function apiCall(method, path, body, cb, isRetry)
     end
     cb(c, data, err)
   end
+
+  local function handler(_, data, code, hdrs, err)
+    if g_apiLive[mySeq] ~= live then
+      logv(method .. " " .. path .. " ignored late response after timeout", true)
+      return
+    end
+    finish(code, data, hdrs, err)
+  end
+
+  -- Arm the deadline before starting the network operation.
+  local okTimer, timerOrErr = pcall(function()
+    return C4:SetTimer(API_TIMEOUT_MS, function()
+      if g_apiLive[mySeq] ~= live then return end
+      logv(method .. " " .. path .. " " .. API_TIMEOUT_ERR, false)
+      finish(0, nil, nil, API_TIMEOUT_ERR)
+    end)
+  end)
+  if not okTimer or not timerOrErr then
+    logv(method .. " " .. path .. " " .. API_TIMER_ERR .. ": " .. mask(tostring(timerOrErr)), false)
+    finish(0, nil, nil, API_TIMER_ERR)
+    return
+  end
+  if g_apiLive[mySeq] == live then
+    live.timer = timerOrErr
+  else
+    pcall(function() timerOrErr:Cancel() end)
+    return
+  end
+
   local ok, e = pcall(function()
     if method == "GET" then
       C4:urlGet(url, headers, false, handler, tlsOptions())
@@ -517,7 +611,7 @@ local function apiCall(method, path, body, cb, isRetry)
       C4:urlPut(url, body or "", headers, false, handler, tlsOptions())
     end
   end)
-  if not ok then cb(0, nil, mask(tostring(e))) end
+  if not ok then finish(0, nil, nil, mask(tostring(e))) end
 end
 
 -- ============================================================================
@@ -618,8 +712,11 @@ local function fetchClients(done)
     end
   end
   local ok, e = pcall(function()
-    apiCall("GET", "/api/s/" .. prop("Site") .. "/rest/user", nil, function(code, data)
-      if code ~= 200 then logv("client names: HTTP " .. tostring(code) .. ", keeping previous names", false) end
+    apiCall("GET", "/api/s/" .. prop("Site") .. "/rest/user", nil, function(code, data, err)
+      if code ~= 200 then
+        local detail = (err == API_TIMEOUT_ERR) and err or ("HTTP " .. tostring(code))
+        logv("client names: " .. detail .. ", keeping previous names", false)
+      end
       pcall(function()
         local obj = (code == 200) and jsonDecode(data or "") or nil
         if type(obj) ~= "table" or type(obj.data) ~= "table" then return end
@@ -659,10 +756,11 @@ local function applyClientNames()
 end
 
 local function refreshDevices(cb)
-  apiCall("GET", "/api/s/" .. prop("Site") .. "/stat/device", nil, function(code, data)
+  apiCall("GET", "/api/s/" .. prop("Site") .. "/stat/device", nil, function(code, data, err)
     local obj = (code == 200) and jsonDecode(data or "") or nil
     if type(obj) ~= "table" or type(obj.data) ~= "table" then
-      cb(false, "device read failed (HTTP " .. tostring(code) .. ")")
+      local detail = (err == API_TIMEOUT_ERR) and err or ("HTTP " .. tostring(code))
+      cb(false, "device read failed (" .. detail .. ")")
       return
     end
     buildFromDevices(obj.data)
@@ -782,12 +880,14 @@ local function doWrite(job, cb)
     end
     e.relay_state = want
     local body = jsonEncode({ outlet_overrides = arr })
-    apiCall("PUT", "/api/s/" .. prop("Site") .. "/rest/device/" .. raw.id, body, function(code)
+    apiCall("PUT", "/api/s/" .. prop("Site") .. "/rest/device/" .. raw.id, body, function(code, data, err)
       if code == 200 then
         g_writtenAt[o.key] = os.time()
         cb(true, "set " .. (want and "ON" or "OFF"))
       else
-        cb(false, "PUT HTTP " .. tostring(code))
+        -- A timed-out PUT is ambiguous: the console may still apply it. The next poll reconciles the state.
+        local detail = (err == API_TIMEOUT_ERR) and err or ("HTTP " .. tostring(code))
+        cb(false, "PUT " .. detail)
       end
     end)
   end)
@@ -888,8 +988,13 @@ local function helloCheck(build)
 end
 
 function OnDriverDestroyed()
+  cancelLogin(nil, false)   -- drop waiters and reject a late HTTP callback after destroy
   if g_loginWatch then pcall(function() g_loginWatch:Cancel() end); g_loginWatch = nil end
   if g_timer then pcall(function() g_timer:Cancel() end); g_timer = nil end
+  for _, live in pairs(g_apiLive) do
+    if live.timer then pcall(function() live.timer:Cancel() end) end
+  end
+  g_apiLive = {}
 end
 
 function OnDriverInit()
@@ -912,6 +1017,7 @@ function OnPropertyChanged(strProperty)
      strProperty == "Verify Certificate" then
     g_loggedIn = false
     g_cookies, g_csrf = {}, nil
+    cancelLogin("Login cancelled: settings changed", true)
     schedulePoll(2)
   end
 end
@@ -969,7 +1075,16 @@ function ExecuteCommand(strCommand, tParams)
   if strCommand == "UO_COMMAND" then
     local action = tostring(tParams.ACTION or "")
     local on = nil
-    if action == "ON" then on = true elseif action == "OFF" then on = false end
+    if action == "ON" then
+      on = true
+    elseif action == "OFF" then
+      on = false
+    elseif action == "TOGGLE" then
+      on = nil
+    else
+      logv("UO_COMMAND ignored invalid ACTION: " .. string.format("%q", action), false)
+      return
+    end
     queueWrite(tostring(tParams.KEY or ""), on, "child")
     return
   end
