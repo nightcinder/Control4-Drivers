@@ -1,4 +1,4 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.27 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.28 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
@@ -81,8 +81,12 @@
 -- the repeat's OFF is sent still restores ON when an earlier cycle may have turned the outlet OFF.
 -- An ambiguous repeat OFF keeps the new cycle and its restore when the replaced cycle never sent its
 -- OFF (so there is no earlier cycle restore to resume).
+--
+-- 1.0.28: the delay restarts when the OFF write reports success or an ambiguous result, so time spent
+-- queued or in flight no longer shortens the off period. A repeat cycle that fails no longer resumes an
+-- earlier cycle past the five-attempt cap.
 
-local DRIVER_VERSION = "1.0.27"
+local DRIVER_VERSION = "1.0.28"
 -- The UniFi console ships with a self-signed certificate that Control4 cannot verify, so certificate
 -- checks are off for this controller unless "Verify Certificate" is On (see tlsOptions). The options go
 -- last in C4:urlGet / urlPost / urlPut (signature confirmed from the Snap One drivers-common-public
@@ -826,7 +830,7 @@ local function persistCycles()
   for _, c in pairs(g_cycles) do
     if c.active then
       local remaining = cycleDeadline(c, now)
-      if c.phase == "restoring" or c.phase == "paused" or c.restoreDue then remaining = 0 end
+      if c.phase == "restoring" or c.phase == "paused" then remaining = 0 end
       if remaining < 0 then remaining = 0 end
       list[#list + 1] = {
         key = tostring(c.key), phase = tostring(c.phase or "waiting"),
@@ -858,9 +862,12 @@ end
 
 -- The OFF write is about to be sent, or was skipped because the console already reports OFF. Record
 -- that the cycle's OFF may have taken effect so a reload or a repeat cycle's failure still restores ON.
+-- The saved delay counts from here, so a reload before the reply does not restore ON early.
 local function markOffSent(c)
-  if not c or c.offSent then return end
+  if not c then return end
   c.offSent = true
+  c.restoreAt = nowMs() + c.delayMs
+  c.nextAt = c.restoreAt
   persistCycles()
 end
 
@@ -909,13 +916,8 @@ armCycleTimer = function(c, delayMs)
     return C4:SetTimer(delayMs, function()
       if not cycleCurrent(c) or c.timer ~= timer then return end
       c.timer = nil
-      if c.phase == "off" then
-        -- The OFF write is still queued/in flight: remember that the delay elapsed and restore as soon
-        -- as the OFF write reports. If it is definitely rejected, no ON is sent.
-        c.restoreDue = true
-        persistCycles()
-        return
-      end
+      -- The OFF write is still queued/in flight: the delay starts again when it reports.
+      if c.phase == "off" then return end
       beginRestoreAttempt(c)
     end)
   end)
@@ -971,7 +973,7 @@ local function restorePersistedCycles(raw)
           local c = {
             key = key, active = true, phase = "waiting", attempts = attempts, attemptId = 0,
             offSent = e.offSent == true,
-            restoreDue = false, delayMs = tonumber(e.delayMs) or (CYCLE_DEFAULT_DELAY * 1000),
+            delayMs = tonumber(e.delayMs) or (CYCLE_DEFAULT_DELAY * 1000),
             restoreAt = now + remaining, nextAt = now + remaining, startedAt = now,
             src = src, newer = e.newer == true,
             successText = (type(e.successText) == "string" and e.successText ~= "") and e.successText or nil,
@@ -1014,7 +1016,6 @@ beginRestoreAttempt = function(c)
   c.phase = "restoring"
   c.attempts = c.attempts + 1
   c.attemptId = (c.attemptId or 0) + 1
-  c.restoreDue = false
   if not c.src or c.src == "" then c.src = "cycle-restore" end
   if c.newer == nil then c.newer = false end
   local n, attemptId = c.attempts, c.attemptId
@@ -1080,6 +1081,20 @@ local function cancelPowerCycle(key, reason)
   return true
 end
 
+-- The OFF write reported success or an ambiguous result: keep the outlet OFF for the full delay from now.
+-- Without a timer, restore ON at once rather than leave the outlet OFF.
+local function startOffDelay(c)
+  c.phase = "waiting"
+  c.restoreAt = nowMs() + c.delayMs
+  c.nextAt = c.restoreAt
+  persistCycles()
+  local ok, err = armCycleTimer(c, c.delayMs)
+  if ok then return end
+  logv("power cycle " .. c.key .. ": delay timer unavailable (" .. tostring(err) .. "); restoring ON now", false)
+  c.successText = "Power cycle cut short for " .. c.key .. ": delay timer unavailable; outlet ON"
+  beginRestoreAttempt(c)
+end
+
 -- Resume the cycle that was pending before a repeat cycle, when the repeat's OFF write fails.
 local function resumeCycle(old)
   if not old or not old.key then return false, "no earlier cycle" end
@@ -1087,19 +1102,24 @@ local function resumeCycle(old)
     old.active = false
     return false, "OFF was never sent"
   end
+  if old.attempts >= CYCLE_MAX_ATTEMPTS then return false, "no restore attempts left" end
   old.active = true
   old.attemptId = (old.attemptId or 0) + 1
   g_cycles[old.key] = old
   local now = nowMs()
   local waitMs
   if old.phase == "restoring" or old.phase == "paused" then
-    old.phase = "waiting"
     waitMs = 1
+  elseif old.phase == "off" then
+    -- Its own OFF reply was dropped when it was replaced, so its full delay starts again here.
+    waitMs = old.delayMs
+    old.restoreAt = now + waitMs
+    old.nextAt = old.restoreAt
   else
-    old.phase = "waiting"
     waitMs = (old.nextAt or old.restoreAt or now) - now
     if waitMs < 1 then waitMs = 1 end
   end
+  old.phase = "waiting"
   local ok, err = armCycleTimer(old, waitMs)
   if not ok then
     clearCycle(old)
@@ -1127,7 +1147,7 @@ local function startPowerCycle(key, delaySec, src)
   local c = {
     key = key, active = true, phase = "off", offSent = false,
     attempts = 0, attemptId = 0,
-    restoreDue = false, delayMs = delayMs, restoreAt = now + delayMs, nextAt = now + delayMs, startedAt = now,
+    delayMs = delayMs, restoreAt = now + delayMs, nextAt = now + delayMs, startedAt = now,
     src = "cycle-restore", newer = false,
   }
   -- Arm the initial restore timer before touching an earlier cycle or sending OFF, so timer failure is
@@ -1158,21 +1178,15 @@ local function startPowerCycle(key, delaySec, src)
     if not success then
       local ambiguous = info and info.kind == "ambiguous"
       local prev = c.previous
-      if ambiguous and not (prev and (prev.offSent or prev.newer)) then
+      local resumable = prev and (prev.offSent or prev.newer) and prev.attempts < CYCLE_MAX_ATTEMPTS
+      if ambiguous and not resumable then
         -- The console may have applied OFF even though the reply failed. Keep the cycle and restore ON,
         -- unless an earlier cycle that may have turned the outlet OFF can be resumed instead.
         c.previous = nil
-        if c.restoreDue then
-          setCycleStatus("Power cycling " .. key .. ": OFF result ambiguous (" .. tostring(msg) .. "); restoring ON")
-          logv("power cycle " .. key .. ": OFF result ambiguous (" .. tostring(msg) .. "); restoring ON", false)
-          beginRestoreAttempt(c)
-        else
-          c.phase = "waiting"
-          persistCycles()
-          local atext = "Power cycling " .. key .. ": OFF result ambiguous (" .. tostring(msg) .. "); restore ON still scheduled"
-          setCycleStatus(atext)
-          logv(atext, false)
-        end
+        local atext = "Power cycling " .. key .. ": OFF result ambiguous (" .. tostring(msg) .. "); restore ON still scheduled"
+        setCycleStatus(atext)
+        logv(atext, false)
+        startOffDelay(c)
         return
       end
       cancelCycleTimer(c)
@@ -1205,13 +1219,8 @@ local function startPowerCycle(key, delaySec, src)
       return
     end
     c.previous = nil
-    if c.restoreDue then
-      beginRestoreAttempt(c)
-    else
-      c.phase = "waiting"
-      persistCycles()
-      logv("power cycle " .. key .. ": OFF set; restore ON in " .. delay .. " s", false)
-    end
+    logv("power cycle " .. key .. ": OFF set; restore ON in " .. delay .. " s", false)
+    startOffDelay(c)
   end)
   return true
 end
@@ -1225,7 +1234,6 @@ local function supersedeCycleWithOn(c, src, successText, cancelReason)
   c.phase = "paused"
   c.attemptId = (c.attemptId or 0) + 1
   c.attempts = 0
-  c.restoreDue = false
   c.src = src
   c.newer = true
   c.successText = successText or ("Power cycle cancelled for " .. c.key .. ": newer " .. tostring(src) .. " command; outlet ON")
@@ -1359,7 +1367,6 @@ local function queueWrite(key, on, src)
     -- resolves OFF, before its PUT is sent, so a reload while that PUT is in flight cannot restore ON.
     cancelCycleTimer(c)
     c.phase = "paused"
-    c.restoreDue = false
     c.attemptId = (c.attemptId or 0) + 1
     local guard = c.attemptId
     local function onResolved(want)
@@ -1391,7 +1398,6 @@ local function queueWrite(key, on, src)
       c.previous = nil
       c.src = src
       c.newer = true
-      c.restoreDue = false
       c.successText = "Power cycle cancelled for " .. key .. ": newer " .. tostring(src) .. " command; outlet ON"
       c.cancelReason = "newer " .. tostring(src) .. " command"
       if want == true then

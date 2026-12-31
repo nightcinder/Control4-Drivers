@@ -1,4 +1,4 @@
--- UniFi Outlet (child) driver for Control4 OS 3.4.x. Version 1.0.10 (UNTESTED on hardware).
+-- UniFi Outlet (child) driver for Control4 OS 3.4.x. Version 1.0.11 (UNTESTED on hardware).
 -- One instance per outlet. Bound to the UniFi Controller parent over connection 1. The relay proxy (5001)
 -- sends CLOSE (= outlet ON), OPEN (= outlet OFF) and TOGGLE to the parent; the parent polls state and pushes
 -- it back as UO_STATUS. Relay notifications: CLOSED = ON, OPENED = OFF.
@@ -13,7 +13,8 @@
 -- 1.0.8: add the "Power Cycle" action (UO_POWER_CYCLE). 1.0.9 moves cycle timing, restore retries and
 -- cancellation into the parent controller (1.0.24), where every write is visible. The child sends
 -- UO_POWER_CYCLE {KEY, DELAY} using Power Cycle Delay Seconds (default 10, range 1..300). A repeat sends a
--- new request; the parent keeps an earlier pending cycle alive if the repeat's OFF write fails. Manual
+-- new request; if the repeat's OFF write fails, the parent resumes an earlier cycle that may have turned
+-- the outlet OFF or still owes a newer ON, while that cycle has restore attempts left. Manual
 -- relay commands still send UO_COMMAND and the parent cancels any pending restore. Unbind sends
 -- UO_UNREGISTER and leaves the outlet OFF. 1.0.10: OnDriverDestroyed no longer sends a cancel, because
 -- Director may call it on a child driver update or shutdown while the parent's persisted restore should
@@ -21,7 +22,7 @@
 -- Index change sends UO_POWER_CYCLE_CANCEL with RESTORE=ON to restore the old outlet at once when the
 -- parent is still bound (the parent retries that ON), then registers the new outlet.
 
-local DRIVER_VERSION = "1.0.10"
+local DRIVER_VERSION = "1.0.11"
 local CONTROLLER_BINDING = 1
 local PROXY_BINDING = 5001
 local DEFAULT_CYCLE_DELAY = 10

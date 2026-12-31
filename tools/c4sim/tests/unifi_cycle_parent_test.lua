@@ -1077,7 +1077,7 @@ t.test("unifi controller power cycle: login failure during restore is retried", 
   end)
 end)
 
-t.test("unifi controller power cycle: delay elapsing while OFF is in flight restores after its reply", function()
+t.test("unifi controller power cycle: delay elapsing while OFF is in flight starts again at its reply", function()
   with_cycle_console({
     start_on = true,
     fail_puts = { [1] = { code = 200, delay_ms = 5000 } },
@@ -1091,7 +1091,11 @@ t.test("unifi controller power cycle: delay elapsing while OFF is in flight rest
     sim.advance(1999)
     t.eq(con.puts, 1, "still waiting just before the OFF reply")
     sim.advance(1)
-    t.eq(con.puts, 2, "restore sent as soon as the delayed OFF reply succeeds")
+    t.eq(con.puts, 1, "no restore at the delayed OFF reply")
+    sim.advance(2999)
+    t.eq(con.puts, 1, "outlet stays OFF for the full delay after the reply")
+    sim.advance(1)
+    t.eq(con.puts, 2, "restore sent after the full delay")
     t.eq(con.attempts[2].states[1], true, "restore writes ON")
     t.eq(con.override, true, "outlet ON")
     local st = sim._store["Power Cycle Status"] or ""
@@ -1157,6 +1161,130 @@ t.test("unifi controller power cycle: shared Power Cycle Status is overwritten b
     t.ok(has(st, "Power cycle complete: dev1:2") and not has(st, "FAILED"),
          "later cycle overwrote the earlier outlet's give-up message: " .. st)
     t.eq(con.override, false, "dev1:1 remains OFF")
+  end)
+end)
+
+t.test("unifi controller power cycle: time queued behind another write does not shorten the off period", function()
+  for _, reload in ipairs({ false, true }) do
+    with_cycle_console({
+      start_on = true,
+      fail_puts = {
+        [1] = { code = 200, delay_ms = 12000 },                     -- another outlet's slow write
+        [2] = reload and { code = 200, delay_ms = 3000 } or nil,    -- the cycle's OFF
+      },
+    }, function(con)
+      sim.exec("UO_COMMAND", { KEY = "dev1:2", ACTION = "OFF" })
+      sim.advance(0)
+      sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+      sim.advance(12000)
+      t.eq(con.puts, 2, "cycle OFF sent after the slow write")
+      t.eq(con.override, false, "outlet OFF")
+      if reload then
+        sim.call("OnDriverDestroyed")
+        t.ok(con.reload(), "parent reloaded while the OFF PUT was in flight")
+      end
+      sim.advance(9999)
+      t.eq(con.puts, 2, "no restore before the full delay")
+      sim.advance(1)
+      t.eq(con.puts, 3, "restore after the full delay")
+      t.eq(con.override, true, "outlet ON")
+    end)
+  end
+end)
+
+t.test("unifi controller power cycle: refused repeat restarts the delay of an unreported earlier OFF", function()
+  with_cycle_console({
+    start_on = true, lag_ms = 60000,
+    fail_puts = { [1] = { code = 200, delay_ms = 12000 }, [2] = 400 },
+  }, function(con)
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.advance(2000)
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.advance(10000)   -- first OFF reply, then the repeat OFF is refused
+    t.eq(con.puts, 2, "repeat OFF attempted")
+    sim.advance(9999)
+    t.eq(con.puts, 2, "no restore before the earlier cycle's full delay")
+    sim.advance(1)
+    t.eq(con.puts, 3, "earlier cycle restores ON")
+    t.eq(con.override, true, "outlet ON")
+  end)
+end)
+
+t.test("unifi controller power cycle: refused repeat during the fifth attempt sends no sixth", function()
+  with_cycle_console({
+    start_on = true,
+    fail_puts = {
+      [2] = 500, [3] = 500, [4] = 500, [5] = 500,
+      [6] = { code = 500, delay_ms = 5000 },
+      [7] = 400,
+    },
+  }, function(con)
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "1" })
+    sim.advance(0)
+    sim.advance(1000)
+    sim.advance(2000)
+    sim.advance(5000)
+    sim.advance(10000)
+    sim.advance(20000)   -- attempt 5 PUT sent, reply delayed
+    t.eq(con.puts, 6, "one OFF and five restore attempts")
+    con.override, con.relay = true, true   -- so the repeat OFF sends a PUT
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "1" })
+    sim.advance(5000)
+    t.eq(con.puts, 7, "repeat OFF refused")
+    local st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "Power cycle restore FAILED") and has(st, "no restore attempts left"), "gives up: " .. st)
+    sim.advance(60000)
+    t.eq(con.puts, 7, "no sixth restore attempt")
+  end)
+end)
+
+t.test("unifi controller power cycle: delay timer failure after OFF restores ON at once", function()
+  with_cycle_console({ start_on = true }, function(con)
+    local orig_timer = C4.SetTimer
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    C4.SetTimer = function(self, ms, callback, repeating)
+      if ms == 10000 then return nil end
+      return orig_timer(self, ms, callback, repeating)
+    end
+    sim.advance(0)
+    C4.SetTimer = orig_timer
+    t.eq(con.puts, 2, "OFF then immediate ON")
+    t.eq(con.override, true, "outlet ON")
+    local st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "cut short") and not has(st, "complete"), "status says cut short: " .. st)
+  end)
+end)
+
+t.test("unifi controller power cycle: resume after reload without a timer gives up visibly", function()
+  with_cycle_console({ start_on = true }, function(con)
+    sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "10" })
+    sim.advance(0)
+    sim.call("OnDriverDestroyed")
+    local orig_timer = C4.SetTimer
+    C4.SetTimer = function(self, ms, callback, repeating)
+      if ms == 10000 then return nil end
+      return orig_timer(self, ms, callback, repeating)
+    end
+    t.ok(con.reload(), "parent reloaded")
+    C4.SetTimer = orig_timer
+    local st = sim._store["Power Cycle Status"] or ""
+    t.ok(has(st, "Power cycle restore FAILED for dev1:1") and has(st, "could not resume after reload"),
+         "give-up visible: " .. st)
+    t.eq(sim.persist["UniFi.PowerCycle.Cycles"], "", "cycle cleared from persistence")
+    sim.advance(20000)
+    t.eq(con.puts, 1, "no restore")
+  end)
+end)
+
+t.test("unifi controller: UO_COMMAND accepts OPEN and CLOSE", function()
+  with_cycle_console({ start_on = true }, function(con)
+    sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "OPEN" })
+    sim.advance(0)
+    t.eq(con.override, false, "OPEN = OFF")
+    sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "CLOSE" })
+    sim.advance(0)
+    t.eq(con.puts, 2, "two writes")
+    t.eq(con.override, true, "CLOSE = ON")
   end)
 end)
 

@@ -5,8 +5,8 @@
 	<name>UniFi_Outlet</name>
 	<model>UniFi Outlet</model>
 	<created>11/11/2026 12:00 PM</created>
-	<modified>12/30/2026 04:09 PM</modified>
-	<version>15</version>
+	<modified>12/31/2026 04:58 PM</modified>
+	<version>16</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
 	<control>lua_gen</control>
@@ -103,7 +103,7 @@
 				<name>Driver Version</name>
 				<type>STRING</type>
 				<readonly>true</readonly>
-				<default>1.0.10</default>
+				<default>1.0.11</default>
 			</property>
 		</properties>
 	</config>
