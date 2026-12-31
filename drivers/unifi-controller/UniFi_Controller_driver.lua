@@ -1,4 +1,4 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.25 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.26 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
@@ -69,8 +69,17 @@
 -- callback with "settings changed", so a late reply cannot capture cookies or complete abandoned work.
 -- Changing a login property keeps the login waiters (the scheduled fresh login resolves them), while
 -- driver destroy still drops them; 1.0.24 had failed waiters immediately on a settings change.
+--
+-- 1.0.26: a connection setting change now bumps a settings generation before cancelling anything. A
+-- device refresh that was invalidated while its optional /rest/user fetch was pending fails with
+-- "settings changed" instead of reporting success with old device data, so no write is built from the
+-- old console and the next poll does not publish Connected/Online=1 from it. A 401/403 re-login waiter
+-- keeps the request generation it started with, so it fails with "settings changed" after a Site or Host
+-- change instead of resending the old path/body. The in-flight login is cancelled before API invalidation
+-- callbacks run, so a queued write that advances during invalidation starts one fresh login instead of
+-- having it cancelled immediately.
 
-local DRIVER_VERSION = "1.0.25"
+local DRIVER_VERSION = "1.0.26"
 -- The UniFi console ships with a self-signed certificate that Control4 cannot verify, so certificate
 -- checks are off for this controller unless "Verify Certificate" is On (see tlsOptions). The options go
 -- last in C4:urlGet / urlPost / urlPut (signature confirmed from the Snap One drivers-common-public
@@ -105,6 +114,7 @@ local g_loginWatch = nil
 local g_loginSeq = 0        -- login generation: its watchdog, HTTP callbacks and try chain only act for it
 local g_apiSeq = 0          -- request generation; a callback only settles its own live request
 local g_apiLive = {}        -- generation -> live request { timer, ticket, done, ... } for in-flight API calls
+local g_settingsGen = 0     -- connection settings generation; stale API retries and refreshes fail
 local g_timer = nil          -- keeps a reference so Lua does not garbage-collect the timer
 local g_gen = 0             -- poll timer generation
 local g_uiSeq = 0
@@ -568,7 +578,13 @@ local function cancelTransfer(ticket)
   return res == true
 end
 
-local function apiCall(method, path, body, cb, isRetry)
+local function apiCall(method, path, body, cb, isRetry, expectedGen)
+  local settingsGen = expectedGen or g_settingsGen
+  if settingsGen ~= g_settingsGen then
+    logv(method .. " " .. path .. " ignored request from older settings", true)
+    cb(0, nil, API_SETTINGS_ERR)
+    return
+  end
   local url = baseUrl() .. g_prefix .. path
   local headers = { Accept = "application/json", ["Content-Type"] = "application/json" }
   if next(g_cookies) ~= nil then headers.Cookie = cookieHeader() end
@@ -611,7 +627,13 @@ local function apiCall(method, path, body, cb, isRetry)
     if (c == 401 or c == 403) and not isRetry then
       g_loggedIn = false
       login(function(ok)
-        if ok then apiCall(method, path, body, cb, true) else cb(c, data, err) end
+        if not ok then
+          cb(c, data, err)
+        elseif settingsGen ~= g_settingsGen then
+          cb(0, nil, API_SETTINGS_ERR)
+        else
+          apiCall(method, path, body, cb, true, settingsGen)
+        end
       end)
       return
     end
@@ -676,7 +698,8 @@ end
 
 -- Abandons every in-flight API request (a connection setting changed): cancels each transfer and timer,
 -- and settles its callback with err so polls and the serialized write queue do not stay busy. A snapshot
--- is used so requests started by those callbacks belong to the new settings and are left alone.
+-- is used so fresh work started by those callbacks (for example the next queued write's login) belongs
+-- to the new settings and is left alone; work that already read old data checks g_settingsGen and fails.
 local function invalidateApi(err)
   local entries = {}
   for _, entry in pairs(g_apiLive) do entries[#entries + 1] = entry end
@@ -792,7 +815,9 @@ end
 
 -- Loads GET rest/user into g_clientNames (lowercase MAC -> name, else hostname). Calls done() exactly once,
 -- even on failure, so outlet refresh never depends on it. A failed or empty response keeps the previous names.
-local function fetchClients(done)
+local function fetchClients(done, settingsGen)
+  local gen = settingsGen or g_settingsGen
+  if gen ~= g_settingsGen then done(); return end
   g_clientsAt = os.time()
   local finished = false
   local function finish()
@@ -829,7 +854,7 @@ local function fetchClients(done)
         logv("client names: " .. count .. " loaded", false)
       end)
       finish()
-    end)
+    end, false, gen)
   end)
   if not ok then
     logv("client names: request error " .. mask(tostring(e)), false)
@@ -846,7 +871,20 @@ local function applyClientNames()
 end
 
 local function refreshDevices(cb)
+  local settingsGen = g_settingsGen
+  local function finishClientStep()
+    if settingsGen ~= g_settingsGen then
+      cb(false, "device read failed (" .. API_SETTINGS_ERR .. ")")
+      return
+    end
+    applyClientNames()
+    cb(true)
+  end
   apiCall("GET", "/api/s/" .. prop("Site") .. "/stat/device", nil, function(code, data, err)
+    if settingsGen ~= g_settingsGen then
+      cb(false, "device read failed (" .. API_SETTINGS_ERR .. ")")
+      return
+    end
     local obj = (code == 200) and jsonDecode(data or "") or nil
     if type(obj) ~= "table" or type(obj.data) ~= "table" then
       local detail = (err ~= nil and err ~= "") and err or ("HTTP " .. tostring(code))
@@ -857,15 +895,11 @@ local function refreshDevices(cb)
     -- Client names are loaded before this poll's names are applied when a fetch is due, so the first poll
     -- already shows them. The fetch is skipped unless an outlet is MAC-named and the list is stale.
     if anyMacOutlet() and clientsStale() then
-      fetchClients(function()
-        applyClientNames()
-        cb(true)
-      end)
+      fetchClients(finishClientStep, settingsGen)
     else
-      applyClientNames()
-      cb(true)
+      finishClientStep()
     end
-  end)
+  end, false, settingsGen)
 end
 
 local function discoveredText()
@@ -942,7 +976,12 @@ local schedulePoll
 
 -- Writes one outlet. Re-reads the device first, then sends the FULL outlet array with only the target changed.
 local function doWrite(job, cb)
+  local settingsGen = g_settingsGen
   refreshDevices(function(ok, msg)
+    if settingsGen ~= g_settingsGen then
+      cb(false, "device read failed (" .. API_SETTINGS_ERR .. ")")
+      return
+    end
     if not ok then cb(false, msg); return end
     local o = g_outletByKey[job.key]
     if not o then cb(false, "outlet not found: " .. tostring(job.key)); return end
@@ -979,7 +1018,7 @@ local function doWrite(job, cb)
         local detail = (err ~= nil and err ~= "") and err or ("HTTP " .. tostring(code))
         cb(false, "PUT " .. detail)
       end
-    end)
+    end, false, settingsGen)
   end)
 end
 
@@ -1102,10 +1141,13 @@ function OnPropertyChanged(strProperty)
   if strProperty == "Host" or strProperty == "Port" or strProperty == "Username" or
      strProperty == "Password" or strProperty == "Site" or strProperty == "Controller Type" or
      strProperty == "Verify Certificate" then
+    g_settingsGen = g_settingsGen + 1
     g_loggedIn = false
     g_cookies, g_csrf = {}, nil
-    invalidateApi(API_SETTINGS_ERR)
+    g_clientNames, g_clientsAt = {}, nil
+    g_writtenAt = {}
     cancelLogin("Login cancelled: settings changed", false, true)
+    invalidateApi(API_SETTINGS_ERR)
     schedulePoll(2)
   end
 end

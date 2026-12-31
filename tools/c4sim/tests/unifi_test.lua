@@ -640,7 +640,7 @@ t.test("unifi controller: OnBindingChanged sends UO_REFRESH on bind and drops ch
     },
   })
   t.ok(ok, "controller loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "1.0.25", "controller version 1.0.25")
+  t.eq(sim._store["Driver Version"], "1.0.26", "controller version 1.0.26")
 
   -- Unrelated binding change is ignored.
   sim.sent = {}
@@ -1333,6 +1333,229 @@ t.test("unifi API deadline: a hung optional /rest/user GET times out without blo
   sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "ON" })
   sim.advance(0)
   t.eq(countRequests("PUT", "/rest/device/"), 1, "write proceeds after the optional GET timeout")
+end)
+
+
+-- ---------- 1.0.26: stale data/path from before a settings change is never sent ----------
+local function makeClientsStale()
+  sim.C4:KillAllTimers()
+  sim.now_ms = sim.now_ms + 600000
+end
+
+t.test("unifi API settings change: cancelling /rest/user during a write fails it without a stale PUT", function()
+  loadControllerForApi()
+  makeClientsStale()
+  local ok, err = pcall(function()
+    sim.queue_http("/stat/device", DEVICES_JSON, 200)
+    sim.queue_http("/rest/user", "", 200, nil, "__HANG__")
+    sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "ON" })
+    sim.advance(0)
+    t.eq(countRequests("GET", "/rest/user"), 1, "write refresh started /rest/user")
+    t.eq(countRequests("PUT", "/rest/device/"), 0, "PUT waits for /rest/user")
+
+    local restReq, restTicket
+    for i, req in ipairs(sim.http) do
+      if req.method == "GET" and string.find(req.url, "/rest/user", 1, true) then
+        restReq, restTicket = req, i
+      end
+    end
+    t.ok(restReq ~= nil and not restReq.completed, "old-site /rest/user is in flight")
+    t.ok(restReq ~= nil and string.find(restReq.url, "/api/s/default/rest/user", 1, true) ~= nil,
+         "request targets the old site")
+
+    sim.Properties.Site = "lab"
+    sim.call("OnPropertyChanged", "Site")
+    t.eq(#sim.http_cancels, 1, "settings change cancelled the pending /rest/user")
+    t.eq(sim.http_cancels[1].ticket, restTicket, "cancelled the ticket returned for /rest/user")
+    t.eq(sim._store["Connection Status"], "Command failed: device read failed (settings changed)",
+         "cancelled client fetch fails the write visibly")
+    t.eq(countRequests("PUT", "/rest/device/"), 0, "no PUT built from the old device read")
+    t.eq(countRequests("POST", "/api/auth/login"), 0, "no login starts before the next poll")
+
+    sim.queue_http("/api/auth/login", '{"unique_id":"u2"}', 200,
+      { ["Set-Cookie"] = "TOKEN=fresh-site; Path=/" })
+    sim.queue_http("/stat/device", DEVICES_JSON, 200)
+    sim.queue_http("/rest/user", USERS_JSON, 200)
+    sim.advance(2000)
+    t.eq(sim._store["Connection Status"], "Connected: 2 outlet(s)", "fresh settings poll succeeded")
+    local dev = lastRequest("/stat/device")
+    t.ok(dev ~= nil and string.find(dev.url,
+           "https://198.51.100.10:443/proxy/network/api/s/lab/stat/device", 1, true) == 1,
+         "fresh poll uses the new Site: " .. tostring(dev and dev.url))
+    t.eq(countRequests("PUT", "/rest/device/"), 0, "no stale write is sent after the new poll")
+  end)
+  if not ok then error(err, 0) end
+end)
+
+t.test("unifi API settings change: cancelling /rest/user during a poll does not publish Connected from old data", function()
+  loadControllerForApi()
+  makeClientsStale()
+  t.eq(sim.dvars.Online, "1", "initial Online is 1")
+  local ok, err = pcall(function()
+    sim.queue_http("/stat/device", DEVICES_JSON, 200)
+    sim.queue_http("/rest/user", "", 200, nil, "__HANG__")
+    sim.exec("UI_REFRESH")
+    sim.advance(1000)
+    t.eq(countRequests("GET", "/rest/user"), 1, "poll refresh started /rest/user")
+    t.eq(#sim.http_cancels, 0, "old /rest/user still pending before the settings change")
+
+    sim.Properties.Site = "lab"
+    sim.call("OnPropertyChanged", "Site")
+    t.eq(#sim.http_cancels, 1, "settings change cancelled the pending /rest/user")
+    t.eq(sim._store["Connection Status"], "device read failed (settings changed)",
+         "cancelled poll fails with settings changed, not Connected")
+    t.eq(sim.dvars.Online, "0", "stopped poll sets Online to 0")
+    local ui = sim.ui[#sim.ui] and sim.ui[#sim.ui][1] or ""
+    t.ok(string.find(ui, '"online":false', 1, true) ~= nil,
+         "last UI snapshot is offline: " .. ui)
+    t.ok(string.find(ui, '"status":"Connected', 1, true) == nil,
+         "last UI snapshot does not claim Connected: " .. ui)
+  end)
+  if not ok then error(err, 0) end
+end)
+
+local REAUTH_SETTINGS_CHANGES = {
+  { name = "Site", prop = "Site", value = "lab",
+    target = "https://198.51.100.10:443/proxy/network/api/s/lab/" },
+  { name = "Host", prop = "Host", value = "198.51.100.11",
+    target = "https://198.51.100.11:443/proxy/network/api/s/default/" },
+}
+for _, change in ipairs(REAUTH_SETTINGS_CHANGES) do
+  t.test("unifi API settings change: changing " .. change.name .. " during 401 re-login does not retry the old PUT", function()
+    loadControllerForApi()
+    withLoginPostControl(function(held, gets)
+      sim.queue_http("/stat/device", DEVICES_JSON, 200)
+      sim.queue_http("/rest/device/dev1", '{"meta":{"rc":"error"}}', 401)
+      sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "ON" })
+      sim.advance(0)
+      t.eq(countRequests("PUT", "/rest/device/"), 1, "initial PUT was attempted")
+      t.eq(#held, 1, "HTTP 401 started a re-login")
+      local priorGets = #gets
+      t.ok(priorGets == 1 and string.find(gets[1].url, "/api/s/default/stat/device", 1, true) ~= nil,
+           "initial refresh used the old settings: " .. tostring(gets[1] and gets[1].url))
+
+      -- A second command waits behind the busy first write; it has not read anything at the change.
+      sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "ON" })
+      sim.Properties[change.prop] = change.value
+      sim.call("OnPropertyChanged", change.prop)
+      t.ok(string.find(sim._store["Connection Status"] or "", "Login cancelled: settings changed", 1, true) ~= nil,
+           "in-flight re-login was cancelled: " .. tostring(sim._store["Connection Status"]))
+      t.eq(#held, 1, "no login request until the fresh poll")
+      t.eq(countRequests("PUT", "/rest/device/"), 1, "old PUT was not retried after the settings change")
+
+      sim.advance(2000)
+      t.eq(#held, 2, "fresh poll started the new-settings login")
+      local wantHost = change.prop == "Host" and "198.51.100.11" or "198.51.100.10"
+      t.ok(string.find(held[2].url, "https://" .. wantHost .. ":443/api/auth/login", 1, true) == 1,
+           "fresh login targets the new settings: " .. held[2].url)
+
+      deliverLogin(held[2], '{"unique_id":"u2"}', 200,
+        { ["Set-Cookie"] = "TOKEN=fresh-reauth; Path=/" })
+      t.eq(sim._store["Connection Status"], "Command failed: PUT settings changed",
+           "stale 401 waiter fails the affected write visibly")
+      t.eq(countRequests("PUT", "/rest/device/"), 1, "no request built from the old PUT path/body was sent")
+      t.eq(#gets, priorGets + 2, "queued write and fresh poll both read devices under the new settings")
+      for i = priorGets + 1, #gets do
+        t.ok(string.find(gets[i].url, change.target, 1, true) == 1,
+             "device read " .. i .. " targets the new settings: " .. gets[i].url)
+        t.eq(gets[i].headers and gets[i].headers.Cookie, "TOKEN=fresh-reauth",
+             "device read " .. i .. " uses only the fresh session")
+      end
+    end)
+  end)
+end
+
+t.test("unifi API settings change: invalidating a pending write leaves the next queued write's fresh login running", function()
+  loadControllerForApi()
+  withLoginPostControl(function(held, gets)
+    sim.queue_http("/stat/device", "", 200, nil, "__HANG__")
+    sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "ON" })
+    sim.advance(0)
+    t.eq(#gets, 1, "first write has a refresh GET in flight")
+    sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "ON" })
+    t.eq(#gets, 1, "second write waits in the queue")
+
+    sim.Properties.Host = "198.51.100.11"
+    sim.call("OnPropertyChanged", "Host")
+    t.eq(#sim.http_cancels, 1, "settings change cancelled only the old GET")
+    t.eq(#held, 1, "queued write started one login under the new settings")
+    t.ok(string.find(held[1].url, "https://198.51.100.11:443/api/auth/login", 1, true) == 1,
+         "new login targets the new Host: " .. held[1].url)
+    t.ok(string.find(sim._store["Connection Status"] or "", "Logging in (unifi_os)", 1, true) ~= nil,
+         "new login stays in flight instead of being cancelled: " .. tostring(sim._store["Connection Status"]))
+    t.ok(string.find(sim._store["Connection Status"] or "", "Login cancelled: settings changed", 1, true) == nil,
+         "new login was not immediately cancelled")
+
+    sim.queue_http("/stat/device", DEVICES_JSON, 200)
+    sim.queue_http("/rest/user", USERS_JSON, 200)
+    sim.queue_http("/rest/device/dev1", '{"meta":{"rc":"ok"}}', 200)
+    deliverLogin(held[1], '{"unique_id":"u2"}', 200,
+      { ["Set-Cookie"] = "TOKEN=fresh-order; Path=/" })
+    t.eq(#held, 1, "no second login was needed for the queued write")
+    t.eq(#gets, 2, "queued write issued its refresh after the fresh login")
+    local g = gets[2]
+    t.ok(string.find(g.url,
+           "https://198.51.100.11:443/proxy/network/api/s/default/stat/device", 1, true) == 1,
+         "queued write read targets the new Host: " .. g.url)
+    t.eq(g.headers and g.headers.Cookie, "TOKEN=fresh-order", "queued write uses the fresh session")
+
+    sim.advance(0)
+    t.eq(countRequests("PUT", "/rest/device/"), 1, "queued write ran under the new settings")
+    local put = lastRequest("/rest/device/")
+    t.ok(put ~= nil and string.find(put.url,
+           "https://198.51.100.11:443/proxy/network/api/s/default/rest/device/dev1", 1, true) == 1,
+         "queued PUT targets the new Host: " .. tostring(put and put.url))
+    t.eq(put and put.headers and put.headers.Cookie, "TOKEN=fresh-order", "queued PUT uses the fresh session")
+  end)
+end)
+
+t.test("unifi driver destroy: cancels in-flight API transfer and timers and ignores a late API reply", function()
+  local C4 = sim.C4
+  loadControllerForApi()
+  local origGet = C4.urlGet
+  local lateHandler, ticket
+  C4.urlGet = function(self, url, headers, a, cb, opts)
+    if not lateHandler and string.find(url, "/stat/device", 1, true) then
+      lateHandler = cb
+      local returned = origGet(self, url, headers, a, function() end, opts)
+      ticket = returned
+      return returned
+    end
+    return origGet(self, url, headers, a, cb, opts)
+  end
+  local ok, err = pcall(function()
+    sim.queue_http("/stat/device", "", 200, nil, "__HANG__")
+    sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "ON" })
+    sim.advance(0)
+    t.ok(lateHandler ~= nil and ticket ~= nil, "in-flight API GET handler and ticket captured")
+    local beforeStatus = sim._store["Connection Status"]
+    local beforeHttp = #sim.http
+    local activeTimers = 0
+    for _, tm in ipairs(sim.timers) do
+      if not tm.cancelled then activeTimers = activeTimers + 1 end
+    end
+    t.ok(activeTimers >= 2, "API deadline and poll timers are active before destroy: " .. activeTimers)
+
+    sim.call("OnDriverDestroyed")
+    t.eq(#sim.http_cancels, 1, "destroy cancelled the in-flight API transfer")
+    t.eq(sim.http_cancels[1].ticket, ticket, "cancelled the ticket returned by urlGet")
+    t.eq(sim.http[ticket].cancelled, true, "in-flight request is marked cancelled")
+    for i, tm in ipairs(sim.timers) do
+      t.ok(tm.cancelled == true, "no uncancelled timer remains after destroy (index " .. i .. ")")
+    end
+
+    lateHandler(nil, DEVICES_JSON, 200,
+      { ["Set-Cookie"] = "TOKEN=late-destroy; Path=/", ["X-CSRF-Token"] = "late-csrf" }, nil)
+    t.eq(sim._store["Connection Status"], beforeStatus, "late API reply after destroy did not change status")
+    t.eq(#sim.http, beforeHttp, "late API reply after destroy sent no request")
+
+    sim.advance(60000)
+    t.eq(#sim.http, beforeHttp, "no request or timer work after destroy")
+    t.eq(sim._store["Connection Status"], beforeStatus, "status unchanged after destroy")
+    t.eq(countRequests("PUT", "/rest/device/"), 0, "the in-flight write never sent a PUT")
+  end)
+  C4.urlGet = origGet
+  if not ok then error(err, 0) end
 end)
 
 t.finish("unifi")
