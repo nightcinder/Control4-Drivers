@@ -98,13 +98,19 @@ jobs:
           for svc in $all; do
             # A push compares with the commit latest was built from, not with the previous push:
             # a failed or cancelled run is then made up by the next one. A pull request compares with
-            # its base. If there is nothing to compare with, build.
+            # its base. If there is nothing to compare with, build. This file is in every list, so a
+            # change to it rebuilds every bridge.
             base="$BASE"
             if [ "$EVENT" = "push" ]; then
               base=""
               image="ghcr.io/${OWNER,,}/$svc:latest"
-              if docker pull -q "$image" >/dev/null; then
+              # Only a missing latest builds without comparing. Any other pull error stops the run, so
+              # that a registry hiccup does not push, and restart, unchanged code.
+              if found="$(docker pull -q "$image" 2>&1)"; then
                 base="$(docker image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")"
+              elif ! grep -qiE 'manifest unknown|name unknown|not found' <<<"$found"; then
+                echo "::error::could not read $image: $found"
+                exit 1
               fi
             fi
             mapfile -t paths < <(files "$svc")
@@ -184,6 +190,8 @@ jobs:
             # Fetch main here: on a re-run the checkout points origin/main at the old commit.
             auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
             git -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q origin +refs/heads/main:refs/remotes/origin/main
+            # The tip of this ref now (FETCH_HEAD): an older run on a branch must not move latest either.
+            git -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q origin "$GITHUB_REF"
             # The same files as in the pick step.
             case "$svc" in
               shield-bridge) copied="bridge.py art.py" ;;
@@ -192,12 +200,13 @@ jobs:
             esac
             paths=(.github/workflows/publish-images.yml)
             for f in Dockerfile requirements.txt $copied; do paths+=("$dir/$f"); done
-            if git merge-base --is-ancestor origin/main HEAD || git diff --quiet HEAD origin/main -- "${paths[@]}"; then
+            if git diff --quiet HEAD FETCH_HEAD -- "${paths[@]}" \
+                && { git merge-base --is-ancestor origin/main HEAD || git diff --quiet HEAD origin/main -- "${paths[@]}"; }; then
               docker tag "$image:sha-$short" "$image:latest"
               docker push "$image:latest"
               result="$result, latest pushed"
             else
-              result="$result, latest not moved (main is newer)"
+              result="$result, latest not moved (a newer commit exists)"
             fi
             echo "| \`$svc\` | $version | $result |" >> "$GITHUB_STEP_SUMMARY"
           done
