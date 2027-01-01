@@ -30,8 +30,8 @@ Enter the account email, then the code from the email. The file /data/roborock.j
 ## Update a running bridge
 Token support starts at 0.2.7. An older image ignores `ROBOROCK_BRIDGE_TOKEN`, so the API stays open although a token is configured.
 
-1. Copy the new app.py and requirements.txt to the build folder and rebuild: `docker build -t roborock-bridge:0.2.7 <folder>`.
-2. Set the image line of the roborock-bridge service to `roborock-bridge:0.2.7`. Keep the `ROBOROCK_BRIDGE_TOKEN` environment line from compose.roborock.yml. Recreate the container. The data volume and login file are unchanged.
+1. Merge the change. `publish-images` pushes `ghcr.io/nightcinder/roborock-bridge:latest`.
+2. Wait: the stack runs `latest` and recreates the container within about 5 minutes. The data volume and login file are unchanged. To go back, set a `sha-<commit>` or version tag in the stack.
 3. Check `curl -s http://liesa:8788/health`: `"version"` must be `"0.2.7"`.
 4. Once the token is set (see "Access"), confirm that a request without it is refused. This must print 401:
 
@@ -89,7 +89,7 @@ Give the token to every caller **before** you set it on the bridge: the Control4
 - `room_progress_pct` is null. The v1 map parser gives room bounding boxes but no per-room pixel counts, and it never fills `MapData.cleaned_rooms`, so a per-room percentage cannot be derived from the library.
 - `run_progress_pct` is null for the same reason (it needs the room area in pixels).
 - The map fetch is a separate task (`map_loop`) so it runs on its own 15 s / 300 s schedule, not on the 60 s status poll.
-- Image tag: roborock-bridge:0.2.0. Stack change: the compose file image line. Run `docker build` on liesa, then recreate the container (see the Portainer stack steps in docs/roborock.md).
+- Image version: 0.2.0. To deploy, follow "Update a running bridge" above.
 
 ## Bridge 0.1.0 notes (v0.4.0 driver)
 

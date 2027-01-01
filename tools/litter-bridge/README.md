@@ -6,7 +6,7 @@ robot about every 30 s, counts cat visits, and serves JSON on port 8793.
 ## Setup
 
 1. Put `LITTERROBOT_EMAIL` and `LITTERROBOT_PASSWORD` in the service's environment file and keep it mode 600.
-2. `publish-images` publishes `ghcr.io/nightcinder/litter-bridge:<VERSION>` on merge; pin that tag in the `litter-bridge` service of the stack. `compose.litter.yml` holds the service definition.
+2. On a merge, `publish-images` publishes `ghcr.io/nightcinder/litter-bridge:latest` (plus `sha-<commit>`, and `<VERSION>` when new). The stack runs `latest`, which updates by itself. `compose.litter.yml` holds the service definition.
 
 ## Endpoints
 
