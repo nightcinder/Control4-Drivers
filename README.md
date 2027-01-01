@@ -1,6 +1,6 @@
 # Control4-Drivers
 
-[![CI](https://github.com/nightcinder/Control4-Drivers/actions/workflows/ci.yml/badge.svg)](https://github.com/nightcinder/Control4-Drivers/actions/workflows/ci.yml)
+[![tests and images](https://github.com/nightcinder/Control4-Drivers/actions/workflows/publish-images.yml/badge.svg?branch=main&event=push)](https://github.com/nightcinder/Control4-Drivers/actions/workflows/publish-images.yml)
 [![security](https://github.com/nightcinder/Control4-Drivers/actions/workflows/security.yml/badge.svg)](https://github.com/nightcinder/Control4-Drivers/actions/workflows/security.yml)
 
 This repository holds custom drivers for Control4. Each driver is Lua source (`.lua`) plus a Composer definition (`.xml`) in its own folder under `drivers/`. Icons, where a driver has them, are in that folder's `www/` directory. Ready-to-import `.c4z` packages are committed in `c4z/`. Rebuild them with `tools/build_c4z.py` (see [Building](#building)).

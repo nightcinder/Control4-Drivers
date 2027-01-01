@@ -12,11 +12,12 @@ name: publish-images
 # Only main pushes anything, and latest never goes back. workflow_dispatch does the same
 # for the chosen services; from a branch it only builds.
 #
-# This repository is public, so the packages it publishes expose no code that
-# is not already here. Pulls are anonymous: no registry credential on the host.
+# The repository is public, but the packages are private: a host needs a ghcr.io
+# login to pull them.
 #
 # Pull requests build the changed images without pushing, so a broken Dockerfile
-# fails before merge.
+# fails before merge. That job's token is read-only; only the publish job, on
+# main, can push packages.
 
 on:
   pull_request:
@@ -39,24 +40,33 @@ concurrency:
 
 jobs:
   # In its own job, so that test packages never run next to the push login. A pull request has its own CI run.
+  # This is the only CI run of a push to main.
   tests:
     if: github.event_name != 'pull_request'
     uses: ./.github/workflows/ci.yml
 
-  publish:
-    name: publish images
+  # Everything that must not push: pull requests, and a manual run from a branch.
+  build:
+    name: build images
     needs: tests
-    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.tests.result == 'success') }}
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'pull_request' ||
+      (github.ref != 'refs/heads/main' && needs.tests.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: write
-    steps:
+    # Shared with publish below. What differs is the job's token and PUBLISH.
+    steps: &steps
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      # The security workflow reports this scan on every push. Here it also stops a publish.
+      - name: Public repo scan before publishing
+        if: github.event_name != 'pull_request'
+        run: python3 tools/check_public.py
 
       - name: Choose the services to build
         id: pick
@@ -199,3 +209,14 @@ jobs:
             fi
             echo "| \`$svc\` | $version | $result, $note |" >> "$GITHUB_STEP_SUMMARY"
           done
+
+  publish:
+    name: publish images
+    needs: tests
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps: *steps

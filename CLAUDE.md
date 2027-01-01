@@ -15,7 +15,7 @@ Checks you can run on their own:
 - `python tools/check_c4z.py --all` (pre-flight: Lua 5.1 syntax, sandbox APIs, duplicate handlers, command and event params, and that the committed `.c4z` matches the source at HEAD).
 - `python tools/test_check_c4z.py`, `python tools/test_check_public.py`.
 - `python tools/c4sim/run.py smoke|commands|props|test all` (see `docs/c4sim.md`). c4sim needs `lua` on PATH; the syntax check needs `luac` (`luac5.1` is also used when present). Without them the build prints "c4sim skipped" / a `luac is not on PATH` warning and does not refuse, so a local pass without Lua is not a full pass. `C4SIM_SKIP=1` bypasses the c4sim hook.
-- CI (`.github/workflows/ci.yml`) runs all of the above plus the bridge helper tests on every push and PR, with `TZ=America/New_York` (the DLS tests pin local-clock times). On Windows do NOT set `TZ` yourself: the C runtime misreads it and DLS tests fail. The Windows clock is already Eastern.
+- CI (`.github/workflows/ci.yml`) runs all of the above except the public scan, plus the bridge helper tests, on every PR and (called by `publish-images.yml`) on every push to `main`; a branch without a PR gets no tests. The public scan runs in the `betterleaks` job (`security.yml`) on every push and PR. CI runs with `TZ=America/New_York` (the DLS tests pin local-clock times). On Windows do NOT set `TZ` yourself: the C runtime misreads it and DLS tests fail. The Windows clock is already Eastern.
 
 ## Driver conventions
 - Filenames stay stable across versions. Composer updates a driver in place only when the new `.c4z` has the same file name and a higher XML `<version>`. `PACKAGE_NAMES` in `tools/build_c4z.py` maps folder to package name.
