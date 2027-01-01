@@ -22,7 +22,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from io import BytesIO
 
-from check_public import is_text, scan_text
+from check_public import decode_text, is_text, scan_text
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DRIVERS = os.path.join(ROOT, "drivers")
@@ -304,7 +304,7 @@ def check_folder(path, xml_override=None, version_check=True, *, overrides=None)
     for rel, data in files.items():
         if not is_text(rel, data):
             continue
-        for lineno, kind, text in scan_text(data.decode("utf-8", "replace")):
+        for lineno, kind, text in scan_text(decode_text(data)):
             detail = f" ({text})" if text else ""
             fail("S001", f"{rel}:{lineno} {kind}{detail}")
 
