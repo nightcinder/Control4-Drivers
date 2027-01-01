@@ -38,8 +38,15 @@ concurrency:
   queue: max
 
 jobs:
+  # In its own job, so that test packages never run next to the push login. A pull request has its own CI run.
+  tests:
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/ci.yml
+
   publish:
     name: publish images
+    needs: tests
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.tests.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
