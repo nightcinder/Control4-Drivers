@@ -52,8 +52,9 @@ jobs:
       - name: Checker regression tests
         run: python tools/test_check_c4z.py
 
+      # The bridges' pins come from their requirements files, so a Dependabot bump is what gets tested.
       - name: Helper test dependencies
-        run: python -m pip install --quiet -c tools/dls-presence/requirements.txt pillow astral PyYAML pylitterbot==2025.8.0 pyControl4==2.0.2 aiohttp==3.14.5 pytest pytest-asyncio
+        run: python -m pip install --quiet -c tools/dls-presence/requirements.txt -r tools/c4-bridge/requirements.txt -r tools/litter-bridge/requirements.txt pillow astral PyYAML aiohttp pytest pytest-asyncio
 
       - name: Bridge helper tests
         run: |
