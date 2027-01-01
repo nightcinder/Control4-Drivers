@@ -5,11 +5,12 @@ name: publish-images
 # fails. Deployments run `latest` and pick up a new one by themselves.
 #
 # One package per bridge: ghcr.io/<owner>/<service>.
-# A push to main that changes what goes into a bridge's image pushes sha-<commit>
-# and latest for that bridge. It also pushes the VERSION tag from the source when
-# that tag is new; a version tag is immutable. Version and sha tags are for rolling
-# back. latest never goes back to an older commit, also on a re-run.
-# workflow_dispatch does the same for the chosen services, from the chosen ref.
+# A push to main that changes what goes into a bridge's image runs its tests, then pushes
+# sha-<commit> and latest, and the VERSION tag from the source when that is new.
+# A push to main deploys however it got there; the branch ruleset asks for a pull request.
+# A published sha- or version tag is never replaced; they are for rolling back.
+# latest moves only on main and never back. workflow_dispatch does the same for the
+# chosen services.
 #
 # This repository is public, so the packages it publishes expose no code that
 # is not already here. Pulls are anonymous: no registry credential on the host.
@@ -34,6 +35,7 @@ permissions:
 concurrency:
   group: publish-images-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   publish:
@@ -62,6 +64,17 @@ jobs:
           set -euo pipefail
           all="c4-bridge litter-bridge roborock-bridge smarthq-bridge shield-bridge"
 
+          # What each Dockerfile copies, plus this file. A new COPY needs an entry here.
+          for svc in $all; do
+            case "$svc" in
+              shield-bridge) copied="bridge.py art.py" ;;
+              smarthq-bridge) copied=".dockerignore app.py" ;;
+              *) copied="app.py" ;;
+            esac
+            echo .github/workflows/publish-images.yml > "$RUNNER_TEMP/$svc.paths"
+            for f in Dockerfile requirements.txt $copied; do echo "tools/$svc/$f" >> "$RUNNER_TEMP/$svc.paths"; done
+          done
+
           if [ "$EVENT" = "workflow_dispatch" ] && [ -n "$INPUT" ] && [ "$INPUT" != "all" ]; then
             selected=""
             for svc in ${INPUT//,/ }; do
@@ -79,33 +92,19 @@ jobs:
             exit 0
           fi
 
-          # What each Dockerfile copies, plus this file. A new COPY needs an entry here.
-          files() {
-            case "$1" in
-              shield-bridge) set -- "$1" Dockerfile requirements.txt bridge.py art.py ;;
-              smarthq-bridge) set -- "$1" Dockerfile .dockerignore requirements.txt app.py ;;
-              *) set -- "$1" Dockerfile requirements.txt app.py ;;
-            esac
-            local dir="tools/$1"; shift
-            printf '%s\n' .github/workflows/publish-images.yml "${@/#/$dir/}"
-          }
-
           if [ "$EVENT" = "push" ]; then
             printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
           fi
 
           selected=""
           for svc in $all; do
-            # A push compares with the commit latest was built from, not with the previous push:
-            # a failed or cancelled run is then made up by the next one. A pull request compares with
-            # its base. If there is nothing to compare with, build. This file is in every list, so a
-            # change to it rebuilds every bridge.
+            # A push compares with the commit latest was built from, so the next push makes up a
+            # failed run. A pull request compares with its base. Nothing to compare with: build.
             base="$BASE"
             if [ "$EVENT" = "push" ]; then
               base=""
               image="ghcr.io/${OWNER,,}/$svc:latest"
-              # Only a missing latest builds without comparing. Any other pull error stops the run, so
-              # that a registry hiccup does not push, and restart, unchanged code.
+              # Only a missing latest builds without comparing; a registry hiccup must not restart a bridge.
               if found="$(docker pull -q "$image" 2>&1)"; then
                 base="$(docker image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")"
               elif ! grep -qiE 'manifest unknown|name unknown|not found' <<<"$found"; then
@@ -113,13 +112,25 @@ jobs:
                 exit 1
               fi
             fi
-            mapfile -t paths < <(files "$svc")
+            mapfile -t paths < "$RUNNER_TEMP/$svc.paths"
             if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null \
                 || ! git diff --quiet "$base" HEAD -- "${paths[@]}"; then
               selected="$selected $svc"
             fi
           done
           echo "services=${selected# }" >> "$GITHUB_OUTPUT"
+
+      - name: Unit tests
+        if: steps.pick.outputs.services != ''
+        env:
+          SERVICES: ${{ steps.pick.outputs.services }}
+        run: |
+          set -euo pipefail
+          for svc in $SERVICES; do
+            python3 -m venv "$RUNNER_TEMP/venv-$svc"
+            "$RUNNER_TEMP/venv-$svc/bin/pip" install -q -r "tools/$svc/requirements.txt" pytest pytest-asyncio
+            "$RUNNER_TEMP/venv-$svc/bin/python" -m pytest -q "tools/$svc"
+          done
 
       - name: Build and publish
         if: steps.pick.outputs.services != ''
@@ -163,7 +174,6 @@ jobs:
               --label "org.opencontainers.image.version=$version" \
               --label "org.opencontainers.image.title=$svc" \
               --label "org.opencontainers.image.description=Control4 driver bridge image" \
-              -t "$image:$version" \
               -t "$image:sha-$short" \
               "$dir"
             echo "::endgroup::"
@@ -173,40 +183,24 @@ jobs:
               continue
             fi
 
-            # Push the version tag only when the registry says it is missing. Any other error stops here.
-            if found=$(docker manifest inspect "$image:$version" 2>&1); then
-              result="version already published"
-            elif grep -qiE 'manifest unknown|no such manifest|name unknown' <<<"$found"; then
+            # Any registry error but "missing" stops the run. A sha- tag is never replaced.
+            missing() { grep -qiE 'manifest unknown|no such manifest|name unknown|: not found' <<<"$found" || { echo "::error::registry: $found"; exit 1; }; }
+            result="version already published"
+            found=$(docker manifest inspect "$image:$version" 2>&1) || { missing; result="version pushed"; }
+            found=$(docker pull -q "$image:sha-$short" 2>&1) || { missing; docker push "$image:sha-$short"; }
+            if [ "$result" = "version pushed" ]; then
+              docker tag "$image:sha-$short" "$image:$version"
               docker push "$image:$version"
-              result="version pushed"
-            else
-              echo "::error::could not check $image:$version: $found"
-              exit 1
             fi
-            docker push "$image:sha-$short"
 
-            # latest never goes back to an older commit. Push it only from a commit that holds all of
-            # main (the tip, or a branch that is up to date), or whose image files equal main's.
-            # Fetch main here: on a re-run the checkout points origin/main at the old commit.
-            auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
-            git -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q origin +refs/heads/main:refs/remotes/origin/main
-            # The tip of this ref now (FETCH_HEAD): an older run on a branch must not move latest either.
-            git -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q origin "$GITHUB_REF"
-            # The same files as in the pick step.
-            case "$svc" in
-              shield-bridge) copied="bridge.py art.py" ;;
-              smarthq-bridge) copied=".dockerignore app.py" ;;
-              *) copied="app.py" ;;
-            esac
-            paths=(.github/workflows/publish-images.yml)
-            for f in Dockerfile requirements.txt $copied; do paths+=("$dir/$f"); done
-            if git diff --quiet HEAD FETCH_HEAD -- "${paths[@]}" \
-                && { git merge-base --is-ancestor origin/main HEAD || git diff --quiet HEAD origin/main -- "${paths[@]}"; }; then
+            # Fetch main now: a re-run's checkout has origin/main at the old commit.
+            git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)" fetch -q origin +refs/heads/main:refs/remotes/origin/main
+            mapfile -t paths < "$RUNNER_TEMP/$svc.paths"
+            note="latest not moved (not main, or main has newer image files)"
+            if [ "$GITHUB_REF" = refs/heads/main ] && git diff --quiet HEAD origin/main -- "${paths[@]}"; then
               docker tag "$image:sha-$short" "$image:latest"
               docker push "$image:latest"
-              result="$result, latest pushed"
-            else
-              result="$result, latest not moved (a newer commit exists)"
+              note="latest pushed"
             fi
-            echo "| \`$svc\` | $version | $result |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| \`$svc\` | $version | $result, $note |" >> "$GITHUB_STEP_SUMMARY"
           done
