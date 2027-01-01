@@ -328,6 +328,9 @@ class Brain:
         self._started_rooms: set[str] = set()
         # Lights still owed the vacancy fade of a room that started unlit, or emptied while the link/Automation was off.
         self._unlit_at_start: set[int] = set()
+        # Vacancy fades dropped while a sensor room was in fallback (kept separate from `_unlit_at_start` so
+        # `_judge_late_reads` still drops start-up marks for fallback rooms).
+        self._owed_vacancy_fades: set[int] = set()
         # Sensor-room wake (spec 7.3, OR21): rooms the wake drove while `people` this session, and rooms that just
         # started (or returned from fallback) whose live presence is checked once against an open session.
         self._wake_people: set[str] = set()
@@ -1303,7 +1306,14 @@ class Brain:
         if not self.config.shadow and (
             not self.volatile.automation_enabled or self._reconcile_next_snapshot
         ):
-            self._unlit_at_start.update(lt.id for lt in lights)
+            for lt in lights:
+                room = self.config.rooms[lt.room_id]
+                if room.source != "sensor":
+                    continue
+                if self.occupancy.room_mode(room) == "fallback":
+                    self._owed_vacancy_fades.add(lt.id)
+                else:
+                    self._unlit_at_start.add(lt.id)
         commanded: set[int] = set()
         for lt in lights:
             if self._emit(commands, lt, 0, trans, now, ignore_dead_band=ignore_dead_band):
@@ -1351,6 +1361,7 @@ class Brain:
     def _return_to_sensor(self, room: RoomConfig, now: datetime, commands: list[Command]) -> None:
         """A sensor is back: straight to sensor rules by the start-up rule of 4.3."""
         self.state.rooms[room.id].fallback_since = None
+        self._owed_vacancy_fades.difference_update(lt.id for lt in room.lights)
         self.occupancy.resume_room(room, self._lights_on(room), now)
         self._wake_check_rooms.add(room.id)
         self._fade_off_unlit(room, now, commands)
@@ -1406,10 +1417,19 @@ class Brain:
     ) -> None:
         """Fallback mode (spec 4.4): a room with `hours` runs the assumed-room rules, a room without them does
         nothing automatic. Lutron dimmers and keypads still work."""
+        eff_home = self.occupancy.effectively_home()
+        if room.hours is not None:
+            self._reconcile_room(room, now, commands, effectively_home=eff_home)
+        owed = [
+            lt for lt in room.lights
+            if lt.id in self._owed_vacancy_fades and lt.id not in self.volatile.pending_reconcile
+        ]
+        if owed and not self._reconcile_next_snapshot and (self.config.shadow or self.volatile.automation_enabled):
+            self._owed_vacancy_fades.difference_update(lt.id for lt in owed)
+            if self.state.rooms[room.id].occupancy == "vacant":
+                self._vacancy_fade(owed, now, commands, "vacancy")
         if room.hours is None:
             return
-        eff_home = self.occupancy.effectively_home()
-        self._reconcile_room(room, now, commands, effectively_home=eff_home)
         self._step_assumed_room(
             room, now, self._local_now(now), current_levels, commands, home_changed=False, eff_home=eff_home,
         )

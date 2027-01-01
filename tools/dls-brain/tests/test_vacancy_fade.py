@@ -198,3 +198,60 @@ def test_offline_tv_returning_while_automation_on_fades_once(house_config) -> No
     b.step(t1, [LightReportEvent(_rep(tv, 0, t1))])
     later = [c for c in b.step(t1 + timedelta(minutes=5)) if c.light_id == tv]
     assert later == [], later
+
+
+def test_assumed_room_returning_light_while_automation_off_keeps_holds(house_config) -> None:
+    """Assumed-room lights must never enter `_unlit_at_start`, which would wipe holds via `resume_room`."""
+    lounge_lamp, lr_lamp = 478, 480
+    t0 = datetime(2026, 12, 2, 12, 0, tzinfo=HOME_TZ)
+    b = Brain(house_config)
+    b.step(t0, [
+        SnapEvent([_rep(lid, 0, t0) for lid in house_config.watched_light_ids]),
+        PhoneEvent("p", True),
+    ])
+    t1 = t0 + timedelta(seconds=1)
+    b.step(t1, [LightReportEvent(_rep(lounge_lamp, 60, t1))])
+    assert lounge_lamp in b.state.overrides
+
+    t2 = t1 + timedelta(seconds=1)
+    b.step(t2, [LightReportEvent(LightReport(lr_lamp, None, None, None, None, False, t2))])
+    t3 = t2 + timedelta(seconds=1)
+    b.step(t3, [AutomationEvent(False)])
+    t4 = t3 + timedelta(seconds=1)
+    b.step(t4, [LightReportEvent(_rep(lr_lamp, 40, t4))])
+    b.step(t4 + timedelta(seconds=1), [])
+
+    assert lounge_lamp in b.state.overrides
+    assert lr_lamp not in b._unlit_at_start
+    assert lr_lamp not in b._owed_vacancy_fades
+
+
+def test_fallback_room_owed_vacancy_fade_runs_once_at_reconnect(house_config) -> None:
+    """A vacancy fade dropped when entering fallback with the link down runs once after reconnect."""
+    living = (331, 333, 335)
+    t0 = datetime(2026, 12, 2, 23, 45, tzinfo=HOME_TZ)
+    b = _walk_in(house_config, "living_room", "bar_epp", living, t0)
+    levels = {lid: b.state.last_level_cmds[lid].target for lid in living}
+    assert all(levels[lid] > 0 for lid in living), levels
+
+    t1 = t0 + timedelta(minutes=1)
+    b.step(t1, [LinkDownEvent(), SensorLostEvent("bar_epp")])
+    t2 = t1 + timedelta(minutes=4)
+    b.step(t2, [])
+    assert b.occupancy.room_mode(house_config.rooms["living_room"]) == "fallback"
+    assert b.state.rooms["living_room"].occupancy == "vacant"
+    assert set(living).issubset(b._owed_vacancy_fades)
+    assert not (set(living) & b._unlit_at_start)
+
+    t3 = t2 + timedelta(seconds=1)
+    cmds = [c for c in b.step(t3, [
+        AutomationEvent(True),
+        SnapEvent([_rep(lid, levels.get(lid, 0), t3) for lid in house_config.watched_light_ids]),
+    ]) if c.light_id in living]
+    assert sorted(c.light_id for c in cmds) == sorted(living), cmds
+    assert all(c.value == 0 and c.transition == "vacancy" for c in cmds), cmds
+    assert not (set(living) & b._owed_vacancy_fades)
+
+    b.step(t3, [LightReportEvent(_rep(lid, 0, t3)) for lid in living])
+    later = [c for c in b.step(t3 + timedelta(minutes=20)) if c.light_id in living]
+    assert later == [], later
