@@ -1008,9 +1008,9 @@ class Brain:
             if last is not None:
                 self.state.last_level_cmds[lid] = last
         if vacated:
-            for lt in room.lights:
-                if not self._unread(lt.id) and self.sender.current_known_level(lt.id) > 0:
-                    self._emit(commands, lt, 0, "vacancy", now)  # lit by a hand in the wait
+            lights = [lt for lt in room.lights
+                      if not self._unread(lt.id) and self.sender.current_known_level(lt.id) > 0]
+            self._vacancy_fade(lights, now, commands)  # lit by a hand in the wait
         if walked_in:
             rs = self.state.rooms[room.id]
             rs.occupancy, rs.since, rs.walk_in_level = "vacant", now, None
@@ -1244,10 +1244,10 @@ class Brain:
                 vacation_pattern=self.state.house.vacation_pattern,
             )
             if tgt.level != level:
-                self._emit(
-                    commands, light, tgt.level, "return" if tgt.level > 0 else "vacancy", now,
-                    ignore_dead_band=True,
-                )
+                if tgt.level > 0:
+                    self._emit(commands, light, tgt.level, "return", now, ignore_dead_band=True)
+                else:
+                    self._vacancy_fade([light], now, commands, "vacancy", ignore_dead_band=True)
 
     def _hold_for_scene_in_wait(self, room: RoomConfig, now: datetime) -> None:
         """A scene holds every light of its room (spec 10). One unread when its window closed gets that hold now."""
@@ -1294,17 +1294,28 @@ class Brain:
     def _lights_on(self, room: RoomConfig) -> bool:
         return any(self.sender.current_known_level(lt.id) > 0 for lt in room.lights)
 
+    def _vacancy_fade(
+        self, lights: list[LightConfig], now: datetime, commands: list[Command],
+        trans: str = "vacancy", ignore_dead_band: bool = False,
+    ) -> set[int]:
+        """Fade these lights to 0 for a vacancy. When Automation is off or the link is down the fade cannot be
+        sent: owe each light in `_unlit_at_start` until the reconcile snapshot after reconnect (spec 9.3)."""
+        if not self.config.shadow and (
+            not self.volatile.automation_enabled or self._reconcile_next_snapshot
+        ):
+            self._unlit_at_start.update(lt.id for lt in lights)
+        commanded: set[int] = set()
+        for lt in lights:
+            if self._emit(commands, lt, 0, trans, now, ignore_dead_band=ignore_dead_band):
+                commanded.add(lt.id)
+        return commanded
+
     def _settle_vacant(self, room: RoomConfig, now: datetime, commands: list[Command], trans: str) -> set[int]:
         """The vacancy transition: lights fade off. No wake light is ever kept in a vacant room (OR21)."""
-        commanded: set[int] = set()
         for lt in room.lights:
             self.volatile.unadopted_lights.discard(lt.id)
             self.volatile.startup_off_lights.discard(lt.id)
-            curr = self.sender.current_known_level(lt.id)
-            if curr > 0:
-                if self._emit(commands, lt, 0, trans, now):
-                    commanded.add(lt.id)
-        return commanded
+        return self._vacancy_fade(room.lights, now, commands, trans)
 
     def _fade_off_unlit(self, room: RoomConfig, now: datetime, commands: list[Command]) -> None:
         """Lights are on but nothing holds the room: the vacancy transition (spec 4.3, 4.4)."""
@@ -1334,9 +1345,7 @@ class Brain:
                     if tgt.level > current_levels.get(lt.id, 0):
                         self._emit(commands, lt, tgt.level, "home_away_edge", now)
             elif oev.new_state == "vacant":
-                for lt in room.lights:
-                    if self.sender.current_known_level(lt.id) > 0:
-                        self._emit(commands, lt, 0, "vacancy", now)
+                self._settle_vacant(room, now, commands, "vacancy")
             rs.wake_quiet_since = None
 
     def _return_to_sensor(self, room: RoomConfig, now: datetime, commands: list[Command]) -> None:
@@ -1551,10 +1560,6 @@ class Brain:
             elif oev.new_state == "vacant":
                 self.daylight.reset_on_from_off(room.id)
                 trans = "robot_off" if oev.old_state == "robot" else "vacancy"
-                if not self.config.shadow and not self.volatile.automation_enabled:
-                    # The vacancy fade could not be sent while the link or Automation was off: owe it until the
-                    # reconcile snapshot after the link returns (spec 9.3). The off delay already ran from empty.
-                    self._unlit_at_start.update(lt.id for lt in room.lights)
                 commanded_lights |= self._settle_vacant(room, now, commands, trans)
 
         # A new sensor entry is current evidence. Steady-state commands wait
@@ -1900,9 +1905,9 @@ class Brain:
                 if local_now >= hold:
                     rs.wake_early_end_start = None
                     rs.wake_early_end_level = None
-                    for lt in room.lights:
-                        if lt.id in wake_holds and lt.id not in self.state.overrides:
-                            self._emit(commands, lt, 0, "vacancy", now)
+                    lights = [lt for lt in room.lights
+                              if lt.id in wake_holds and lt.id not in self.state.overrides]
+                    self._vacancy_fade(lights, now, commands)
             elif eff_home and wake is not None and wake.hold_end <= local_now < wake.hold_end + WAKE_FADE:
                 wake_fade = wake.hold_end
         if wake_fade is not None:

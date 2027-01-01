@@ -7,7 +7,18 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from dls.brain import Brain, LightReportEvent, PhoneEvent, SceneEvent, SensorEvent, SnapEvent
+from dls.brain import (
+    AutomationEvent,
+    Brain,
+    LightReportEvent,
+    LinkDownEvent,
+    PhoneEvent,
+    SceneEvent,
+    SensorEvent,
+    SensorLinkEvent,
+    SensorLostEvent,
+    SnapEvent,
+)
 from dls.curve import HOME_TZ
 from dls.state import LightReport
 from tests.conftest import sensor_baseline
@@ -103,3 +114,87 @@ def test_arrival_lighting_keeps_its_20_min_hold(house_config) -> None:
     assert off == [] and b.state.rooms["living_room"].occupancy == "people"
     off = [c for c in b.step(t_home + timedelta(minutes=20)) if c.light_id in lights]
     assert off and all(c.value == 0 and c.transition == "vacancy" for c in off), off
+
+
+def test_room_returning_from_fallback_while_link_down_fades_once_at_reconnect(house_config) -> None:
+    """When a room returns from sensor fallback while the link is down, its owed vacancy fade runs once."""
+    living = (331, 333, 335)
+    t0 = datetime(2026, 12, 2, 23, 45, tzinfo=HOME_TZ)
+    b = _walk_in(house_config, "living_room", "bar_epp", living, t0)
+    levels = {lid: b.state.last_level_cmds[lid].target for lid in living}
+    assert all(levels[lid] > 0 for lid in living), levels
+
+    t1 = t0 + timedelta(minutes=1)
+    b.step(t1, [LinkDownEvent(), SensorLostEvent("bar_epp")])
+    t2 = t1 + timedelta(minutes=4)
+    b.step(t2, [])
+    assert b.occupancy.room_mode(house_config.rooms["living_room"]) == "fallback"
+
+    t3 = t2 + timedelta(seconds=1)
+    b.step(t3, [
+        SensorLinkEvent("bar_epp", True, frozenset({"pir", "occupancy"})),
+        SensorEvent("bar_epp", occupancy=False, pir=False),
+    ])
+    assert b.state.rooms["living_room"].occupancy == "vacant"
+    assert set(living).issubset(b._unlit_at_start)
+
+    t4 = t3 + timedelta(seconds=1)
+    cmds = [c for c in b.step(t4, [
+        AutomationEvent(True),
+        SnapEvent([_rep(lid, levels.get(lid, 0), t4) for lid in house_config.watched_light_ids]),
+    ]) if c.light_id in living]
+    assert sorted(c.light_id for c in cmds) == sorted(living), cmds
+    assert all(c.value == 0 and c.transition == "vacancy" for c in cmds), cmds
+
+    b.step(t4, [LightReportEvent(_rep(lid, 0, t4)) for lid in living])
+    later = [c for c in b.step(t4 + timedelta(minutes=5)) if c.light_id in living]
+    assert later == [], later
+
+
+def _vacant_with_offline_tv(house_config):
+    tv = 331
+    living = (331, 333, 335)
+    t0 = datetime(2026, 12, 2, 18, 0, tzinfo=HOME_TZ)
+    b = _walk_in(house_config, "living_room", "bar_epp", living, t0)
+    tv_level = b.state.last_level_cmds[tv].target
+    assert tv_level > 0
+    t1 = t0 + timedelta(seconds=5)
+    b.step(t1, [LightReportEvent(LightReport(tv, None, None, None, None, False, t1))])
+    t2 = t1 + timedelta(seconds=1)
+    off = [c for c in b.step(t2, [SensorEvent("bar_epp", occupancy=False, pir=False)]) if c.light_id in living]
+    b.step(t2, [LightReportEvent(_rep(c.light_id, 0, t2)) for c in off if c.light_id != tv])
+    t3 = t2 + timedelta(minutes=10)
+    b.step(t3, [])
+    assert b.state.rooms["living_room"].occupancy == "vacant"
+    return b, tv, tv_level, t3
+
+
+def test_offline_tv_returning_while_automation_off_fades_once_after_reconnect(house_config) -> None:
+    b, tv, tv_level, t0 = _vacant_with_offline_tv(house_config)
+    t1 = t0 + timedelta(seconds=1)
+    b.step(t1, [AutomationEvent(False)])
+    t2 = t1 + timedelta(seconds=1)
+    b.step(t2, [LightReportEvent(_rep(tv, tv_level, t2))])
+    assert tv in b._unlit_at_start
+
+    t3 = t2 + timedelta(seconds=1)
+    cmds = [c for c in b.step(t3, [
+        AutomationEvent(True),
+        SnapEvent([_rep(lid, tv_level if lid == tv else 0, t3) for lid in house_config.watched_light_ids]),
+    ]) if c.light_id == tv]
+    assert [(c.value, c.transition) for c in cmds] == [(0, "vacancy")], cmds
+
+    b.step(t3, [LightReportEvent(_rep(tv, 0, t3))])
+    later = [c for c in b.step(t3 + timedelta(minutes=5)) if c.light_id == tv]
+    assert later == [], later
+
+
+def test_offline_tv_returning_while_automation_on_fades_once(house_config) -> None:
+    b, tv, tv_level, t0 = _vacant_with_offline_tv(house_config)
+    t1 = t0 + timedelta(seconds=1)
+    cmds = [c for c in b.step(t1, [LightReportEvent(_rep(tv, tv_level, t1))]) if c.light_id == tv]
+    assert [(c.value, c.transition) for c in cmds] == [(0, "vacancy")], cmds
+
+    b.step(t1, [LightReportEvent(_rep(tv, 0, t1))])
+    later = [c for c in b.step(t1 + timedelta(minutes=5)) if c.light_id == tv]
+    assert later == [], later
