@@ -9,7 +9,7 @@ ranges), personal home paths, precise coordinates (3+ real decimal places, trail
 on a lat/lon line or inside a Latitude/Longitude XML property `<default>`) and
 credential-looking strings. Agent instruction files (CLAUDE.md,
 AGENTS.md and similar) also fail on private infrastructure hostnames, when a list is configured (see
-C4_PRIVATE_HOSTS below). Binary files are skipped. The exit status is 1 on any finding and 2 on
+C4_PRIVATE_HOSTS below). UTF-16 and UTF-32 text is decoded and scanned. Binary files are skipped. The exit status is 1 on any finding and 2 on
 scanner/git error.
 
 Device MAC addresses also fail, except placeholders (see _is_placeholder_mac). A lower-case or all-digit MAC
@@ -33,16 +33,32 @@ PRIVATE_IP = re.compile(
 )
 CIDR_SUFFIX = re.compile(r"/(\d{1,2})(?![0-9A-Za-z_/-]|\.[0-9A-Za-z])")
 DOC_IP_PREFIXES = ("192.0.2.", "198.51.100.", "203.0.113.", "127.", "0.0.0.0")
+# Separators may be escaped any number of times (C:\\\\Users, C:\/Users, C\:\\Users) or percent-encoded
+# (c%3A/Users, C%3A%5CUsers). The drive letter may also follow a \n, \r or \t escape inside a string literal.
+# An admin share (\\host\c$\Users) is the same folder.
+_WIN_SEP = r"(?:[\\/]|%5C|%2F)+"
 WINDOWS_HOME = re.compile(
-    r"\b[A-Za-z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)([A-Za-z0-9_][A-Za-z0-9._-]*)",
+    r"(?:(?:\b|(?<=\\[nrt])|(?<=%2F)|(?<=%5C))[A-Za-z](?:\\*:|%3A)|[\\/]+[A-Za-z]\$)"
+    + _WIN_SEP + "Users" + _WIN_SEP + r"([A-Za-z0-9_][A-Za-z0-9._-]*)",
     re.IGNORECASE,
 )
+# The same folder as Git Bash (/c/Users), WSL (/mnt/c/Users), Cygwin (/cygdrive/c/Users) and Docker Desktop
+# (/host_mnt/c/Users, /run/desktop/mnt/host/c/Users) write it, with plain or escaped (\/) slashes.
+DRIVE_MOUNT_HOME = re.compile(
+    r"(?:/mnt(?:\\*/host)?|/cygdrive|/host_mnt|(?<![A-Za-z0-9_.)}~\\-])|(?<=\\[nrt]))"
+    r"\\*/[A-Za-z]\\*/Users\\*/([A-Za-z0-9_][A-Za-z0-9._-]*)",
+    re.IGNORECASE,
+)
+# A project folder named after its path, such as C--Users-<name>-repo. A dash ends the name.
+DASHED_HOME = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]--Users-([A-Za-z0-9_][A-Za-z0-9._]*)", re.IGNORECASE)
 # /home matches under any parent (/var/home, /export/home, ~/home). Only /Users is anchored, so that a
 # longer path such as ./Users/x or ${X}/Users/x is not mistaken for a macOS home.
 UNIX_HOME = re.compile(
-    r"(?:/home|(?<![A-Za-z0-9_.)}~-])/Users)/([A-Za-z0-9_][A-Za-z0-9._-]*)"
+    r"(?:/home|(?:(?<![A-Za-z0-9_.)}~-])|(?<=\\[nrt]))/Users)/([A-Za-z0-9_][A-Za-z0-9._-]*)"
 )
-ROOT_HOME = re.compile(r"(?<![A-Za-z0-9_.)}~-])/root(?:/[A-Za-z0-9._-]+|(?![A-Za-z0-9_.-]))")
+ROOT_HOME = re.compile(
+    r"(?:(?<![A-Za-z0-9_.)}~-])|(?<=\\[nrt]))/root(?:/[A-Za-z0-9._-]+|(?![A-Za-z0-9_.-]))"
+)
 # A MAC with one separator used throughout. A time range such as 12:05:35-12:05:50 mixes them, so it does
 # not match. The lookarounds skip longer strings of pairs, such as certificate fingerprints.
 MAC_SEPARATED = re.compile(
@@ -116,10 +132,37 @@ PROP_DEFAULT_OPEN = re.compile(r"<default(?:\s[^>]*)?(?<!/)>(.*)", re.IGNORECASE
 PROP_DEFAULT_CLOSE = re.compile(r"(.*?)</default\s*>", re.IGNORECASE)
 
 
+def _wide_encoding(data):
+    """Return the codec for UTF-16 or UTF-32 text, or None.
+
+    UTF-32 needs a byte order mark. For UTF-16 with no byte order mark, mostly-ASCII UTF-16 is recognised by its NUL bytes: many on one side of each
+    byte pair and almost none on the other.
+    """
+    # UTF-32 first: its little-endian mark begins with the UTF-16 one.
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return "utf-32"
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    head = data[:8192]
+    pairs = len(head) // 2
+    even = head[0:pairs * 2:2].count(0)
+    odd = head[1:pairs * 2:2].count(0)
+    if odd > pairs * 0.4 and even <= pairs * 0.05:
+        return "utf-16-le"
+    if even > pairs * 0.4 and odd <= pairs * 0.05:
+        return "utf-16-be"
+    return None
+
+
 def is_text(path, data):
     if path.lower().endswith(BINARY_SUFFIXES):
         return False
-    return b"\x00" not in data[:8192]
+    return _wide_encoding(data) is not None or b"\x00" not in data[:8192]
+
+
+def decode_text(data):
+    """Decode the bytes of a file that is_text accepted."""
+    return data.decode(_wide_encoding(data) or "utf-8", "replace")
 
 
 def _is_placeholder_mac(value):
@@ -193,6 +236,9 @@ def scan_text(text, agent_file=False, infra_host=None):
         win_spans = []
         for m in WINDOWS_HOME.finditer(line):
             win_spans.append(m.span())
+            if m.group(1).lower() not in ALLOWED_USERS:
+                yield lineno, "personal Windows home path", m.group(0)
+        for m in (*DRIVE_MOUNT_HOME.finditer(line), *DASHED_HOME.finditer(line)):
             if m.group(1).lower() not in ALLOWED_USERS:
                 yield lineno, "personal Windows home path", m.group(0)
         for m in UNIX_HOME.finditer(line):
@@ -293,7 +339,7 @@ def scan_paths(paths, infra_host=None):
         if not is_text(path, data):
             continue
         for lineno, kind, text in scan_text(
-                data.decode("utf-8", "replace"), bool(AGENT_FILE.search(path)), infra_host):
+                decode_text(data), bool(AGENT_FILE.search(path)), infra_host):
             findings.append((path, lineno, kind, text))
     return findings
 

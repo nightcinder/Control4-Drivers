@@ -471,6 +471,24 @@ class S001Tests(unittest.TestCase):
         self.assertNotIn("()", s001[0])
         self.assertNotIn(lat_val, s001[0])
 
+    def test_utf16_file_in_a_driver_folder_is_scanned(self):
+        # Fake path, split so this test file does not itself trip the repo scan.
+        note = "C:\\Users" + "\\alice\\x\r\n"
+        with tempfile.TemporaryDirectory(prefix="c4s001_") as tmp:
+            driver_dir = os.path.join(tmp, "sample-driver")
+            os.makedirs(driver_dir)
+            for name, data in (
+                ("driver.xml", b"<devicedata></devicedata>\n"),
+                ("driver.lua", b"function OnDriverInit() end\n"),
+                ("notes.txt", note.encode("utf-16")),
+            ):
+                with open(os.path.join(driver_dir, name), "wb") as fh:
+                    fh.write(data)
+            problems, _ = check_folder(driver_dir, version_check=False)
+        s001 = [p for p in problems if "[S001]" in p]
+        self.assertEqual(len(s001), 1, problems)
+        self.assertIn("notes.txt:1 personal Windows home path", s001[0])
+
 
 if __name__ == "__main__":
     unittest.main()
