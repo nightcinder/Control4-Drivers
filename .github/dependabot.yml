@@ -1,5 +1,6 @@
-# Weekly version updates, one grouped PR per ecosystem. A merged update to a bridge's requirements or
-# Dockerfile publishes a new `latest` image (publish-images.yml). A new bridge folder needs a line here.
+# Weekly version updates, one grouped PR per ecosystem. A merged update to a published bridge's requirements
+# or Dockerfile publishes a new `latest` image (publish-images.yml; dls-presence is not published there).
+# A new bridge folder needs a line here.
 version: 2
 updates:
   - package-ecosystem: pip
@@ -16,6 +17,15 @@ updates:
     groups:
       pip:
         patterns: ["*"]
+    # CI does not run these: it has no copy of them, or the tests put a stand-in in their place. A bump
+    # would pass untested, so check the code against the new version and move the pin by hand.
+    ignore:
+      - dependency-name: python-roborock
+      - dependency-name: gehomesdk
+      - dependency-name: androidtvremote2
+      - dependency-name: adb-shell
+      - dependency-name: aioesphomeapi
+      - dependency-name: life360
 
   - package-ecosystem: github-actions
     directory: /
@@ -38,3 +48,7 @@ updates:
     groups:
       docker:
         patterns: ["*"]
+    # CI tests on Python 3.12 (ci.yml). A newer minor or major Python is moved by hand, with CI.
+    ignore:
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
