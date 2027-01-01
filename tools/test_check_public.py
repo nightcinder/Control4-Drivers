@@ -131,6 +131,38 @@ class PublicDataTests(unittest.TestCase):
             with self.subTest(sample=sample):
                 self.assertEqual(kinds(sample), ["personal Windows home path"])
 
+    def test_other_spellings_of_windows_home_fail(self):
+        cases = (
+            r"\/c\/Users" + r"\/alice",
+            r"\/mnt\/c\/Users" + r"\/alice",
+            r'"x\n/c/Users' + '/alice"',
+            r'"x\t/mnt/c/Users' + '/alice"',
+            "file:///c%3A/Users" + "/alice/x",
+            "C%3A%5CUsers" + "%5Calice%5Cx",
+            "file%3A%2F%2F%2Fc%3A%2FUsers" + "%2Falice",
+            "/cygdrive/c/Users" + "/alice",
+            "/host_mnt/c/Users" + "/alice",
+            "/run/desktop/mnt/host/c/Users" + "/alice",
+            r"\\host\c$\Users" + r"\alice",
+            "//host/c$/Users" + "/alice",
+            "projects/C--Users" + "-alice-repo",
+        )
+        for sample in cases:
+            with self.subTest(sample=sample):
+                self.assertEqual(kinds(sample), ["personal Windows home path"])
+
+    def test_unix_home_after_a_string_escape_fails(self):
+        for sample in (r'"x\n/Users' + '/alice"', r'"x\n/' + 'root"'):
+            with self.subTest(sample=sample):
+                self.assertEqual(kinds(sample), ["personal home path"])
+
+    def test_other_spellings_with_placeholders_pass(self):
+        for sample in (r".\/a\/Users\/list", r"\/c\/Users\/Public", "file:///c%3A/Users/Public/x",
+                       "C%3A%5CUsers%5C%3Cuser%3E", "/cygdrive/c/Users/<user>", r"\\host\c$\Users\Public",
+                       "C--Users-user-repo"):
+            with self.subTest(sample=sample):
+                self.assertEqual(kinds(sample), [])
+
     def test_drive_and_escaped_placeholders_pass(self):
         for sample in ("/c/Users/<user>/x", "/mnt/c/Users/Public/x", "/c/Users/$USER",
                        r"C:\\\\Users\\\\<user>", r"C:\/Users\/Public", "./a/Users/list"):
@@ -145,6 +177,8 @@ class PublicDataTests(unittest.TestCase):
             "big endian with BOM": b"\xfe\xff" + text.encode("utf-16-be"),
             "little endian without BOM": text.encode("utf-16-le"),
             "big endian without BOM": text.encode("utf-16-be"),
+            "utf-32 with BOM": text.encode("utf-32"),
+            "utf-32 big endian with BOM": b"\x00\x00\xfe\xff" + text.encode("utf-32-be"),
         }
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "notes.txt")
