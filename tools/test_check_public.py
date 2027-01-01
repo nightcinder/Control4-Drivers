@@ -191,6 +191,33 @@ class PublicDataTests(unittest.TestCase):
                         [(2, "personal Windows home path")],
                     )
 
+    def test_undetected_wide_text_is_still_searched(self):
+        path_line = "C:\\Users" + "\\alice\\x\r\n"
+        cases = {
+            "utf-16 appended early": b"plain\n" + path_line.encode("utf-16-le"),
+            "utf-16 appended late": b"plain text\n" * 1000 + path_line.encode("utf-16-le"),
+            "utf-8 appended to utf-16": "first\n".encode("utf-16") + path_line.encode("utf-8"),
+            "mostly non-ASCII utf-16, no BOM": ("\u65e5\u672c" * 200 + "\n" + path_line).encode("utf-16-le"),
+            "utf-32, no BOM": path_line.encode("utf-32-le"),
+        }
+        for label, data in cases.items():
+            with self.subTest(label=label):
+                self.assertEqual(
+                    [kind for _, kind, _ in check_public.scan_data("notes.txt", data)],
+                    ["personal Windows home path"],
+                )
+
+    def test_binary_file_without_private_data_passes(self):
+        data = b"\x7fELF\x00\x00" + bytes(range(256)) * 20
+        self.assertEqual(check_public.scan_data("blob.bin", data), [])
+        self.assertEqual(check_public.scan_data("pkg.c4z", b"\x00/home/" + b"alice"), [])
+
+    def test_percent_encoded_mount_and_non_ascii_name_fail(self):
+        for sample in ("u=%2Fc%2FUsers" + "%2Falice", "%2Fmnt%2Fc%2FUsers" + "%2Falice",
+                       "C:\\Users" + "\\\u00e9lodie\\x", "/c/Users" + "/\u00e9lodie"):
+            with self.subTest(sample=sample):
+                self.assertEqual(kinds(sample), ["personal Windows home path"])
+
     def test_binary_data_is_still_skipped(self):
         for data in (b"\x00" * 64, b"\x7fELF\x02\x01\x01" + b"\x00" * 32 + bytes(range(256))):
             with self.subTest(data=data[:8]):

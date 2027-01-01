@@ -9,7 +9,8 @@ ranges), personal home paths, precise coordinates (3+ real decimal places, trail
 on a lat/lon line or inside a Latitude/Longitude XML property `<default>`) and
 credential-looking strings. Agent instruction files (CLAUDE.md,
 AGENTS.md and similar) also fail on private infrastructure hostnames, when a list is configured (see
-C4_PRIVATE_HOSTS below). UTF-16 and UTF-32 text is decoded and scanned. Binary files are skipped. The exit status is 1 on any finding and 2 on
+C4_PRIVATE_HOSTS below). UTF-16 and UTF-32 text is decoded and scanned. Binary files are skipped by suffix; other
+files with NUL bytes are searched only for home paths and credentials, unless they decode as UTF-16 or UTF-32. The exit status is 1 on any finding and 2 on
 scanner/git error.
 
 Device MAC addresses also fail, except placeholders (see _is_placeholder_mac). A lower-case or all-digit MAC
@@ -39,22 +40,25 @@ DOC_IP_PREFIXES = ("192.0.2.", "198.51.100.", "203.0.113.", "127.", "0.0.0.0")
 _WIN_SEP = r"(?:[\\/]|%5C|%2F)+"
 WINDOWS_HOME = re.compile(
     r"(?:(?:\b|(?<=\\[nrt])|(?<=%2F)|(?<=%5C))[A-Za-z](?:\\*:|%3A)|[\\/]+[A-Za-z]\$)"
-    + _WIN_SEP + "Users" + _WIN_SEP + r"([A-Za-z0-9_][A-Za-z0-9._-]*)",
+    + _WIN_SEP + "Users" + _WIN_SEP + r"(\w[\w.-]*)",
     re.IGNORECASE,
 )
 # The same folder as Git Bash (/c/Users), WSL (/mnt/c/Users), Cygwin (/cygdrive/c/Users) and Docker Desktop
-# (/host_mnt/c/Users, /run/desktop/mnt/host/c/Users) write it, with plain or escaped (\/) slashes.
+# (/host_mnt/c/Users, /run/desktop/mnt/host/c/Users) write it, with plain, escaped (\/) or percent-encoded
+# slashes.
+_SLASH = r"(?:\\*/|%2F)"
 DRIVE_MOUNT_HOME = re.compile(
-    r"(?:/mnt(?:\\*/host)?|/cygdrive|/host_mnt|(?<![A-Za-z0-9_.)}~\\-])|(?<=\\[nrt]))"
-    r"\\*/[A-Za-z]\\*/Users\\*/([A-Za-z0-9_][A-Za-z0-9._-]*)",
+    rf"(?:{_SLASH}mnt(?:{_SLASH}host)?|{_SLASH}cygdrive|{_SLASH}host_mnt"
+    r"|(?<![A-Za-z0-9_.)}~\\-])|(?<=\\[nrt])|(?<=%3D))"
+    rf"{_SLASH}[A-Za-z]{_SLASH}Users{_SLASH}(\w[\w.-]*)",
     re.IGNORECASE,
 )
 # A project folder named after its path, such as C--Users-<name>-repo. A dash ends the name.
-DASHED_HOME = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]--Users-([A-Za-z0-9_][A-Za-z0-9._]*)", re.IGNORECASE)
+DASHED_HOME = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]--Users-(\w[\w.]*)", re.IGNORECASE)
 # /home matches under any parent (/var/home, /export/home, ~/home). Only /Users is anchored, so that a
 # longer path such as ./Users/x or ${X}/Users/x is not mistaken for a macOS home.
 UNIX_HOME = re.compile(
-    r"(?:/home|(?:(?<![A-Za-z0-9_.)}~-])|(?<=\\[nrt]))/Users)/([A-Za-z0-9_][A-Za-z0-9._-]*)"
+    r"(?:/home|(?:(?<![A-Za-z0-9_.)}~-])|(?<=\\[nrt]))/Users)/(\w[\w.-]*)"
 )
 ROOT_HOME = re.compile(
     r"(?:(?<![A-Za-z0-9_.)}~-])|(?<=\\[nrt]))/root(?:/[A-Za-z0-9._-]+|(?![A-Za-z0-9_.-]))"
@@ -78,6 +82,7 @@ MAC_LABEL = re.compile(
     r"|(?i:app(?:liance)?[ _-]?id)|<default>\s*[0-9A-Fa-f]{12}\s*</default>"
 )
 ALLOWED_USERS = {"user", "users", "example", "runner", "public"}
+NUL_STRIPPED_KINDS = {"personal Windows home path", "personal home path", "credential-like token"}
 # Agent instruction files must not name private infrastructure hosts.
 AGENT_FILE = re.compile(
     r"(?:^|[\\/])(?:CLAUDE|AGENTS|GEMINI)\.md$|copilot-instructions\.md$|(?:^|[\\/])\.cursorrules$|"
@@ -329,6 +334,24 @@ def git_files():
     return files
 
 
+def scan_data(path, data, agent_file=False, infra_host=None):
+    """Return the (line number, kind, matched text) findings for one file's bytes.
+
+    A file with NUL bytes is also searched with them removed, for home paths and credentials only. That
+    finds ASCII in UTF-16 or UTF-32 that is not detected, such as a UTF-16 block appended to a UTF-8 file.
+    """
+    if path.lower().endswith(BINARY_SUFFIXES):
+        return []
+    findings = []
+    if is_text(path, data):
+        findings = list(scan_text(decode_text(data), agent_file, infra_host))
+    if b"\x00" in data:
+        seen = {(kind, text) for _, kind, text in findings}
+        stripped = data.replace(b"\x00", b"").decode("utf-8", "replace")
+        findings += [f for f in scan_text(stripped) if f[1] in NUL_STRIPPED_KINDS and (f[1], f[2]) not in seen]
+    return findings
+
+
 def scan_paths(paths, infra_host=None):
     findings = []
     for path in paths:
@@ -336,10 +359,7 @@ def scan_paths(paths, infra_host=None):
             continue
         with open(path, "rb") as fh:
             data = fh.read()
-        if not is_text(path, data):
-            continue
-        for lineno, kind, text in scan_text(
-                decode_text(data), bool(AGENT_FILE.search(path)), infra_host):
+        for lineno, kind, text in scan_data(path, data, bool(AGENT_FILE.search(path)), infra_host):
             findings.append((path, lineno, kind, text))
     return findings
 
