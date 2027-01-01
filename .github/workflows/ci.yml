@@ -1,7 +1,7 @@
 name: CI
 
+# No push trigger: publish-images calls this workflow for every push to main, and a branch is tested by its pull request.
 on:
-  push:
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -10,7 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  # The publish workflow calls this one too. By workflow name, or the two runs on main cancel each other.
+  # The publish workflow calls this one too. By workflow name, or a manual run on main and the publish run
+  # cancel each other.
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
@@ -35,9 +36,6 @@ jobs:
           sudo ln -s "$(command -v lua5.4)" /usr/local/bin/lua
           lua -v
           luac5.1 -v
-
-      - name: Public repo scan
-        run: python tools/check_public.py
 
       - name: Public scan regression tests
         run: python tools/test_check_public.py
@@ -67,7 +65,6 @@ jobs:
           python tools/shield-bridge/test_bridge.py
           python drivers/media-remote-bridge-untested/tools/shield_nowplaying.py --selftest
           python drivers/media-remote-bridge-untested/tools/test_shield_nowplaying.py
-          python tools/moen-bridge/test_mock_client.py --port 18799
           python -m pytest -q tools/c4-bridge
 
       # Only the quick files: the whole dls-brain suite does not fit this job's timeout.

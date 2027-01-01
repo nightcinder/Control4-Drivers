@@ -1,8 +1,13 @@
 name: security
 
+# The repo-wide scans run in this one job, one step per tool. A failed scan does not skip the other.
+# check_c4z in ci.yml also applies the check_public rules to each driver folder.
+# GitHub's own secret scanning matches known token formats only; betterleaks stays for the rest
+# (passwords, generic API keys, private keys, JWTs, auth headers).
+
 on:
+  # All branches: this repo is public, so a pushed branch is published before it has a PR.
   push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -14,6 +19,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The name is a required check in the main ruleset, and other tooling waits for it. Keep it.
   betterleaks:
     name: betterleaks
     runs-on: ubuntu-latest
@@ -77,6 +83,10 @@ jobs:
           fi
           echo "::error::betterleaks failed with exit $rc (tool or config error, not a finding)"
           exit 1
+      # Private IPs, home paths, coordinates and MACs, which the secret scanners do not look for.
+      - name: Public repo scan
+        if: ${{ !cancelled() }}
+        run: python3 tools/check_public.py
       - name: Upload report
         # Informational upload: a full artifact quota must not fail the gate.
         if: always()
