@@ -81,7 +81,8 @@ MAC_LABEL = re.compile(
     r"(?<![A-Za-z])(?:mac|Mac|MAC)(?:s|addr(?:ess)?(?:es)?)?(?![a-z]|OS)|[a-z]M(?:ac|AC)s?(?![a-z])"
     r"|(?i:app(?:liance)?[ _-]?id)|<default>\s*[0-9A-Fa-f]{12}\s*</default>"
 )
-ALLOWED_USERS = {"user", "users", "example", "runner", "public"}# Agent instruction files must not name private infrastructure hosts.
+ALLOWED_USERS = {"user", "users", "example", "runner", "public"}
+# Agent instruction files must not name private infrastructure hosts.
 AGENT_FILE = re.compile(
     r"(?:^|[\\/])(?:CLAUDE|AGENTS|GEMINI)\.md$|copilot-instructions\.md$|(?:^|[\\/])\.cursorrules$|"
     r"(?:^|[\\/])\.(?:cursor|claude|agents)[\\/]", re.IGNORECASE)
@@ -216,13 +217,18 @@ def _coord_matches(text, limit):
             yield m
 
 
-def _decoded(line):
-    """Return the line with percent encoding (also repeated), \\uXXXX escapes and \\/ decoded."""
+def _decoded_copies(line):
+    """Yield the line with percent encoding (also repeated) decoded, then with \\uXXXX and \\/ decoded too.
+
+    The first copy matters: after percent decoding, a separator followed by a name such as u and four hex
+    digits reads as a \\uXXXX escape, and decoding it would remove the separator.
+    """
     previous = None
     while line != previous:
         previous, line = line, unquote(line)
+    yield line
     line = UNICODE_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), line)
-    return ESCAPED_SLASH.sub("/", line)
+    yield ESCAPED_SLASH.sub("/", line)
 
 
 def _home_matches(line):
@@ -273,10 +279,10 @@ def scan_text(text, agent_file=False, infra_host=None):
                 # Only the vendor part is printed: CI logs are public.
                 yield lineno, "device MAC address", m.group(0)[:6] + "..."
         homes = list(_home_matches(line))
-        if not homes:
-            plain = _decoded(line)
-            if plain != line:
-                homes = list(_home_matches(plain))
+        for plain in _decoded_copies(line):
+            if homes:
+                break
+            homes = list(_home_matches(plain))
         for kind, found in homes:
             # ASCII only, so that printing a finding cannot fail on a narrow console.
             yield lineno, kind, found.encode("ascii", "backslashreplace").decode()

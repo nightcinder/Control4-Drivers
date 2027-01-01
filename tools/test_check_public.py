@@ -232,6 +232,7 @@ class PublicDataTests(unittest.TestCase):
             ("/home" + "/%C3%A9lodie", "personal home path"),
             ("/home" + r"/\u00e9lodie", "personal home path"),
             ("/home" + "/user%C3%A9", "personal home path"),
+            ("C%3A%5CUsers" + "%5Cubeda", "personal Windows home path"),
         )
         for sample, kind in cases:
             with self.subTest(sample=sample):
@@ -259,6 +260,11 @@ class PublicDataTests(unittest.TestCase):
                     [kind for _, kind, _ in check_public.scan_data("notes.txt", data)],
                     ["private IPv4 address"],
                 )
+
+    def test_hostname_rule_runs_on_text_with_nul_bytes(self):
+        data = b"plain text\n" * 100 + "deploy on hostone".encode("utf-16-le")
+        found = check_public.scan_data("AGENTS.md", data, True, infra_host_pattern(["hostone"]))
+        self.assertEqual([kind for _, kind, _ in found], ["infrastructure hostname in an agent file"])
 
     def test_binary_data_is_still_skipped(self):
         for data in (b"\x00" * 64, b"\x7fELF\x02\x01\x01" + b"\x00" * 32 + bytes(range(256))):
