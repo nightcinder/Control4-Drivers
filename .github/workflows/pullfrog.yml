@@ -1,4 +1,6 @@
-# Pullfrog reviews PRs from collaborators. Its app dispatches this workflow on the default branch.
+# Pullfrog reviews PRs from collaborators and from outside contributors, on the owner's Claude quota.
+# A mention from a non-collaborator starts nothing. Those settings live in Pullfrog, not here
+# (review.non-collaborators, mention.non-collaborators). Its app dispatches this workflow on the default branch.
 # This repo is public, so it runs on GitHub's runners, never on a self-hosted one. The log is public.
 name: Pullfrog
 run-name: ${{ inputs.name || github.workflow }}

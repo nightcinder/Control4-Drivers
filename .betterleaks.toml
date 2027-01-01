@@ -1,26 +1,36 @@
 title = "Control4-Drivers betterleaks configuration"
 
+# betterleaks v2: pass this file with -c (it is not loaded by itself).
+minVersion = "2.0.0"
+
+# A finding is discarded only when its path, rule and source line all match one entry.
+# A driver's line is also scanned inside its committed package, as c4z/<name>.c4z!<file>.
+filter = '''
+let path = attributes["path"];
+let line = finding["line"];
+let rule = finding["rule_id"];
+(
+    // Dummy console passwords in the c4sim tests.
+    path in ["tools/c4sim/tests/unifi_test.lua", "tools/c4sim/tests/unifi_cycle_parent_test.lua"] &&
+    rule == "generic-password" &&
+    matchesAny(line, [`Password\s*=\s*"(secret|s3cretpw)"`])
+) || (
+    // Not a secret: a Lua pattern that reads the <password> tag of a driver.xml.
+    path == "tools/c4sim/tests/switchbot_test.lua" &&
+    rule == "generic-password" &&
+    matchesAny(line, [`blk:match\("<password>`])
+) || (
+    // Yale/August public app constant x-august-api-key.
+    path in ["drivers/yale-assure-lock-2/Yale_AssureLock2_driver.lua", "c4z/Yale_AssureLock2.c4z!driver.lua"] &&
+    rule == "generic-api-key" &&
+    matchesAny(line, [`x-august-api-key\s*:\s*d9984f29-`])
+) || (
+    // Hard-coded DLS_TOKEN default, removed from HEAD in 4f36ed1; history only, token still worth rotating.
+    path == "tools/dls-presence/dls_presence.py" &&
+    rule == "generic-api-key" &&
+    matchesAny(line, [`DLS_TOKEN`])
+)
+'''
+
 [extend]
 useDefault = true
-
-[[allowlists]]
-description = "c4sim test fixture: Password = secret"
-paths = ['''^tools/c4sim/tests/unifi_test\.lua$''']
-regexTarget = "line"
-regexes = ['''Password\s*=\s*"secret"''']
-
-[[allowlists]]
-description = "Yale/August public app constant x-august-api-key"
-paths = ['''^drivers/yale-assure-lock-2/Yale_AssureLock2_driver\.lua$''']
-
-[[allowlists]]
-description = "Hard-coded DLS_TOKEN default, removed from HEAD in 4f36ed1; history only, token still worth rotating"
-paths = ['''^tools/dls-presence/dls_presence\.py$''']
-regexTarget = "line"
-regexes = ['''DLS_TOKEN''']
-
-[[allowlists]]
-description = "c4sim test fixture: dummy password literal in b99ed4a, renamed and built at runtime afterwards; history only"
-paths = ['''^tools/c4sim/tests/moen_auth_backoff_test\.lua$''']
-regexTarget = "line"
-regexes = ['''local PASSWORD = "hunter2-pw"''']

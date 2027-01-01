@@ -32,9 +32,9 @@ jobs:
           persist-credentials: false
       - name: Install betterleaks
         env:
-          BETTERLEAKS_VERSION: '1.10.1'
-          # sha256 of betterleaks_1.10.1_linux_x64.tar.gz from the release checksums.txt
-          BETTERLEAKS_SHA256: c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e
+          BETTERLEAKS_VERSION: '2.0.3'
+          # sha256 of betterleaks_2.0.3_linux_x64.tar.gz from the release checksums.txt
+          BETTERLEAKS_SHA256: 08300905d9c526a19712779ba05084a734ed9fdcc633da72a8ec4a708a6ba2ac
         run: |
           set -euo pipefail
           archive="betterleaks_${BETTERLEAKS_VERSION}_linux_x64.tar.gz"
@@ -44,8 +44,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/betterleaks"
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/betterleaks" betterleaks
       - name: Scan for secrets
-        # Exit 1 means findings; betterleaks also returns 1 for a broken config or
-        # a missing path, so the report has to back the exit code before failing.
+        id: scan
+        # Exit 1 means findings; betterleaks also returns 1 for a broken config,
+        # so the report has to back the exit code before calling it a finding.
+        # v2 does not load .betterleaks.toml by itself, so -c is required. Do not
+        # add -v: in v2 it sends findings to their providers.
         # fetch-depth: 0 leaves every branch in the clone, and an unscoped `git`
         # scan walks all of them, so one branch's test fixture fails every open
         # PR. Scan only the commits this event brings, never another branch.
@@ -62,22 +65,22 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          log_opts="HEAD"
+          revision="HEAD"
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
-            log_opts="${PR_BASE_SHA}..HEAD"
+            revision="${PR_BASE_SHA}..HEAD"
           fi
-          echo "scanning commits: $log_opts"
+          echo "scanning commits: $revision"
           set +e
           "$RUNNER_TEMP/betterleaks/betterleaks" git . -c .betterleaks.toml --no-banner --redact \
-            --log-opts="$log_opts" \
-            --report-format json --report-path betterleaks.json
+            --revision="$revision" \
+            -o betterleaks.json
           rc=$?
           set -e
           if [ "$rc" -eq 0 ]; then
             echo "no leaks found"
             exit 0
           fi
-          if [ "$rc" -eq 1 ] && [ -s betterleaks.json ] && grep -q '"RuleID"' betterleaks.json; then
+          if [ "$rc" -eq 1 ] && [ -s betterleaks.json ] && grep -q '"rule_id"' betterleaks.json; then
             echo "::error::betterleaks found secrets; see the betterleaks-report artifact"
             exit 1
           fi
@@ -88,8 +91,9 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 tools/check_public.py
       - name: Upload report
+        # Only when the secret scan failed: a clean report says nothing.
         # Informational upload: a full artifact quota must not fail the gate.
-        if: always()
+        if: ${{ !cancelled() && steps.scan.outcome == 'failure' }}
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -1,0 +1,40 @@
+# Weekly version updates, one grouped PR per ecosystem. A merged update to a bridge's requirements or
+# Dockerfile publishes a new `latest` image (publish-images.yml). A new bridge folder needs a line here.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directories:
+      - /tools/c4-bridge
+      - /tools/dls-brain
+      - /tools/dls-presence
+      - /tools/litter-bridge
+      - /tools/roborock-bridge
+      - /tools/shield-bridge
+      - /tools/smarthq-bridge
+    schedule:
+      interval: weekly
+    groups:
+      pip:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directories:
+      - /tools/c4-bridge
+      - /tools/dls-presence
+      - /tools/litter-bridge
+      - /tools/roborock-bridge
+      - /tools/shield-bridge
+      - /tools/smarthq-bridge
+    schedule:
+      interval: weekly
+    groups:
+      docker:
+        patterns: ["*"]
