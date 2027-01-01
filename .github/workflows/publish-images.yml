@@ -1,14 +1,15 @@
 name: publish-images
 
-# Publish the bridge images that Control4 drivers talk to, so a Portainer GitOps
-# poll can pull them. Without this the images exist only in a host's local
-# Docker, and any redeploy that tries to pull a tag fails.
+# Publish the bridge images that Control4 drivers talk to. Without this the images
+# exist only in a host's local Docker, and any redeploy that tries to pull a tag
+# fails. Deployments run `latest` and pick up a new one by themselves.
 #
-# One package per bridge: ghcr.io/<owner>/<service>:<VERSION>.
-# VERSION in the source is the single source of truth. Bump it in the same PR as
-# the code change. A version tag is immutable: if it already exists the build is
-# skipped, so a re-run is safe and a code change without a version bump cannot
-# silently overwrite a published image.
+# One package per bridge: ghcr.io/<owner>/<service>.
+# A push to main that changes what goes into a bridge's image pushes sha-<commit>
+# and latest for that bridge. It also pushes the VERSION tag from the source when
+# that tag is new; a version tag is immutable. Version and sha tags are for rolling
+# back. latest never goes back to an older commit, also on a re-run.
+# workflow_dispatch does the same for the chosen services, from the chosen ref.
 #
 # This repository is public, so the packages it publishes expose no code that
 # is not already here. Pulls are anonymous: no registry credential on the host.
@@ -53,11 +54,13 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           INPUT: ${{ github.event.inputs.services }}
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          OWNER: ${{ github.repository_owner }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
           all="c4-bridge litter-bridge roborock-bridge smarthq-bridge shield-bridge"
-          zero=0000000000000000000000000000000000000000
 
           if [ "$EVENT" = "workflow_dispatch" ] && [ -n "$INPUT" ] && [ "$INPUT" != "all" ]; then
             selected=""
@@ -76,24 +79,40 @@ jobs:
             exit 0
           fi
 
-          # First push of a branch, or a base commit the runner does not have:
-          # build everything rather than guess.
-          if [ -z "$BASE" ] || [ "$BASE" = "$zero" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            changed="all"
-          else
-            changed="$(git diff --name-only "$BASE" HEAD)"
+          # What each Dockerfile copies, plus this file. A new COPY needs an entry here.
+          files() {
+            case "$1" in
+              shield-bridge) set -- "$1" Dockerfile requirements.txt bridge.py art.py ;;
+              smarthq-bridge) set -- "$1" Dockerfile .dockerignore requirements.txt app.py ;;
+              *) set -- "$1" Dockerfile requirements.txt app.py ;;
+            esac
+            local dir="tools/$1"; shift
+            printf '%s\n' .github/workflows/publish-images.yml "${@/#/$dir/}"
+          }
+
+          if [ "$EVENT" = "push" ]; then
+            printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
           fi
 
           selected=""
           for svc in $all; do
-            if [ "$changed" = "all" ] || printf '%s\n' "$changed" | grep -qE "^tools/$svc/"; then
+            # A push compares with the commit latest was built from, not with the previous push:
+            # a failed or cancelled run is then made up by the next one. A pull request compares with
+            # its base. If there is nothing to compare with, build.
+            base="$BASE"
+            if [ "$EVENT" = "push" ]; then
+              base=""
+              image="ghcr.io/${OWNER,,}/$svc:latest"
+              if docker pull -q "$image" >/dev/null; then
+                base="$(docker image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")"
+              fi
+            fi
+            mapfile -t paths < <(files "$svc")
+            if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null \
+                || ! git diff --quiet "$base" HEAD -- "${paths[@]}"; then
               selected="$selected $svc"
             fi
           done
-          # A change to this workflow rebuilds everything, to prove the new file.
-          if [ "$changed" != "all" ] && printf '%s\n' "$changed" | grep -qx '.github/workflows/publish-images.yml'; then
-            selected="$all"
-          fi
           echo "services=${selected# }" >> "$GITHUB_OUTPUT"
 
       - name: Build and publish
@@ -148,12 +167,37 @@ jobs:
               continue
             fi
 
-            if docker manifest inspect "$image:$version" >/dev/null 2>&1; then
-              echo "::notice::$image:$version already exists; leaving it alone (bump VERSION for a new image)"
-              echo "| \`$svc\` | $version | tag already published |" >> "$GITHUB_STEP_SUMMARY"
-            else
+            # Push the version tag only when the registry says it is missing. Any other error stops here.
+            if found=$(docker manifest inspect "$image:$version" 2>&1); then
+              result="version already published"
+            elif grep -qiE 'manifest unknown|no such manifest|name unknown' <<<"$found"; then
               docker push "$image:$version"
-              echo "| \`$svc\` | $version | pushed |" >> "$GITHUB_STEP_SUMMARY"
+              result="version pushed"
+            else
+              echo "::error::could not check $image:$version: $found"
+              exit 1
             fi
             docker push "$image:sha-$short"
+
+            # latest never goes back to an older commit. Push it only from a commit that holds all of
+            # main (the tip, or a branch that is up to date), or whose image files equal main's.
+            # Fetch main here: on a re-run the checkout points origin/main at the old commit.
+            auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+            git -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q origin +refs/heads/main:refs/remotes/origin/main
+            # The same files as in the pick step.
+            case "$svc" in
+              shield-bridge) copied="bridge.py art.py" ;;
+              smarthq-bridge) copied=".dockerignore app.py" ;;
+              *) copied="app.py" ;;
+            esac
+            paths=(.github/workflows/publish-images.yml)
+            for f in Dockerfile requirements.txt $copied; do paths+=("$dir/$f"); done
+            if git merge-base --is-ancestor origin/main HEAD || git diff --quiet HEAD origin/main -- "${paths[@]}"; then
+              docker tag "$image:sha-$short" "$image:latest"
+              docker push "$image:latest"
+              result="$result, latest pushed"
+            else
+              result="$result, latest not moved (main is newer)"
+            fi
+            echo "| \`$svc\` | $version | $result |" >> "$GITHUB_STEP_SUMMARY"
           done
