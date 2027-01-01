@@ -191,6 +191,81 @@ class PublicDataTests(unittest.TestCase):
                         [(2, "personal Windows home path")],
                     )
 
+    def test_undetected_wide_text_is_still_searched(self):
+        path_line = "C:\\Users" + "\\alice\\x\r\n"
+        cases = {
+            "utf-16 appended early": b"plain text\n" * 100 + path_line.encode("utf-16-le"),
+            "utf-16 appended late": b"plain text\n" * 1000 + path_line.encode("utf-16-le"),
+            "utf-8 appended to utf-16": "first\n".encode("utf-16") + path_line.encode("utf-8"),
+            "mostly non-ASCII utf-16, no BOM": ("\u65e5\u672c" * 200 + "\n" + path_line).encode("utf-16-le"),
+            "utf-32, no BOM": path_line.encode("utf-32-le"),
+        }
+        for label, data in cases.items():
+            with self.subTest(label=label):
+                self.assertEqual(
+                    [kind for _, kind, _ in check_public.scan_data("notes.txt", data)],
+                    ["personal Windows home path"],
+                )
+
+    def test_binary_file_without_private_data_passes(self):
+        data = b"\x7fELF\x00\x00" + bytes(range(256)) * 20
+        self.assertEqual(check_public.scan_data("blob.bin", data), [])
+        self.assertEqual(check_public.scan_data("pkg.c4z", b"\x00/home/" + b"alice"), [])
+
+    def test_percent_encoded_mount_and_non_ascii_name_fail(self):
+        for sample in ("u=%2Fc%2FUsers" + "%2Falice", "%2Fmnt%2Fc%2FUsers" + "%2Falice",
+                       "C:\\Users" + "\\\u00e9lodie\\x", "/c/Users" + "/\u00e9lodie"):
+            with self.subTest(sample=sample):
+                self.assertEqual(kinds(sample), ["personal Windows home path"])
+
+    def test_encoded_home_paths_fail(self):
+        cases = (
+            ("file%3A%2F%2F%2Fc%2FUsers" + "%2Falice", "personal Windows home path"),
+            ("q=%22%2Fc%2FUsers" + "%2Falice", "personal Windows home path"),
+            ("%252Fc%252FUsers" + "%252Falice", "personal Windows home path"),
+            ("c%3A/Users" + "/%C3%A9lodie", "personal Windows home path"),
+            ("/c/Users" + r"/\u00e9lodie", "personal Windows home path"),
+            ("%2Fhome" + "%2Falice", "personal home path"),
+            ("%2FUsers" + "%2Falice", "personal home path"),
+            (r"\/home" + r"\/alice", "personal home path"),
+            (r"\/Users" + r"\/alice", "personal home path"),
+            ("/home" + "/%C3%A9lodie", "personal home path"),
+            ("/home" + r"/\u00e9lodie", "personal home path"),
+            ("/home" + "/user%C3%A9", "personal home path"),
+            ("C%3A%5CUsers" + "%5Cubeda", "personal Windows home path"),
+        )
+        for sample, kind in cases:
+            with self.subTest(sample=sample):
+                self.assertEqual(kinds(sample), [kind])
+
+    def test_encoded_placeholders_pass(self):
+        for sample in ("%2Fhome%2Fuser", r"\/Users\/Public", "c%3A/Users/%3Cuser%3E", "/home/%24USER"):
+            with self.subTest(sample=sample):
+                self.assertEqual(kinds(sample), [])
+
+    def test_non_utf8_name_fails_and_prints_as_ascii(self):
+        found = check_public.scan_data("notes.txt", ("/home" + "/\u00e9lodie\n").encode("cp1252"))
+        self.assertEqual([kind for _, kind, _ in found], ["personal home path"])
+        self.assertTrue(found[0][2].isascii())
+
+    def test_all_rules_run_on_text_with_nul_bytes(self):
+        ip = "192.168." + "1.20"
+        cases = {
+            "utf-8 then utf-16": ("host " + ip + "\n").encode() + ("pad line\n" * 20).encode("utf-16-le"),
+            "utf-16 appended to utf-8": b"plain text\n" * 100 + ("host " + ip).encode("utf-16-le"),
+        }
+        for label, data in cases.items():
+            with self.subTest(label=label):
+                self.assertEqual(
+                    [kind for _, kind, _ in check_public.scan_data("notes.txt", data)],
+                    ["private IPv4 address"],
+                )
+
+    def test_hostname_rule_runs_on_text_with_nul_bytes(self):
+        data = b"plain text\n" * 100 + "deploy on hostone".encode("utf-16-le")
+        found = check_public.scan_data("AGENTS.md", data, True, infra_host_pattern(["hostone"]))
+        self.assertEqual([kind for _, kind, _ in found], ["infrastructure hostname in an agent file"])
+
     def test_binary_data_is_still_skipped(self):
         for data in (b"\x00" * 64, b"\x7fELF\x02\x01\x01" + b"\x00" * 32 + bytes(range(256))):
             with self.subTest(data=data[:8]):
