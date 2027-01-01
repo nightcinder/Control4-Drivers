@@ -85,6 +85,7 @@ jobs:
     steps:
       - *checkout
       - *python
+      - run: exit 1
 
       # The bridges' pins come from their requirements files, so a Dependabot bump is what gets tested.
       - &helper-deps
