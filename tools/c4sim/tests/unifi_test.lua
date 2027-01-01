@@ -273,7 +273,7 @@ t.test("unifi outlet child: status, proxy commands, and LUA_ACTION UO_REFRESH", 
     before = function(s) s.bind(501, 1, 100) end,
   })
   t.ok(ok, "outlet loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "1.0.7", "outlet version 1.0.7")
+  t.eq(sim._store["Driver Version"], "1.0.11", "outlet version 1.0.11")
 
   sim.advance(3000)
   local reg = sim.last_sent("UO_REGISTER")
@@ -461,7 +461,7 @@ t.test("unifi controller: OnBindingChanged sends UO_REFRESH on bind and drops ch
     },
   })
   t.ok(ok, "controller loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "1.0.23", "controller version 1.0.23")
+  t.eq(sim._store["Driver Version"], "1.0.28", "controller version 1.0.28")
 
   -- Unrelated binding change is ignored.
   sim.sent = {}
