@@ -1,1 +1,1 @@
-pylitterbot==2025.8.0
+pylitterbot>=2025.10.0

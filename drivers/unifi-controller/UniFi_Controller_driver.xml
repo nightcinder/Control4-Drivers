@@ -5,8 +5,8 @@
 	<name>UniFi PDU Controls</name>
 	<model>UniFi PDU Controls</model>
 	<created>11/11/2026 12:00 PM</created>
-	<modified>01/01/2027 11:56 PM</modified>
-	<version>34</version>
+	<modified>01/02/2027 12:08 AM</modified>
+	<version>38</version>
 	<small image_source="c4z">icons/device_sm.png</small>
 	<large image_source="c4z">icons/device_lg.png</large>
 	<control>lua_gen</control>
@@ -175,10 +175,16 @@
 				<default></default>
 			</property>
 			<property>
+				<name>Power Cycle Status</name>
+				<type>STRING</type>
+				<readonly>true</readonly>
+				<default>Idle</default>
+			</property>
+			<property>
 				<name>Driver Version</name>
 				<type>STRING</type>
 				<readonly>true</readonly>
-				<default>1.0.27</default>
+				<default>1.0.29</default>
 			</property>
 		</properties>
 	</config>

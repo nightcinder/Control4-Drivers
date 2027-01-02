@@ -1,2 +1,3 @@
-pyControl4==2.0.2
-aiohttp==3.14.5
+# Pinned: c4-bridge relies on pyControl4 internals (websocket connector reuse, socket.io auto-reconnect override, vendored socketio_v4/engineio_v3 loggers); CI tests this version via Dependabot bumps.
+pyControl4==2.2.0
+aiohttp>=3.14.5

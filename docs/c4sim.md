@@ -23,9 +23,10 @@ numeric ranges are respected), and calls `OnPropertyChanged` for each. This catc
 on a value the unit tests never used.
 
 CI (`.github/workflows/ci.yml`) runs `check_c4z --all`, the checker tests, `smoke all`, `commands all`, `props all`
-and `test all` on every push, then repeats the smoke and the test suite under `lua5.1`, the controller's runtime
-(`C4SIM_LUA=lua5.1`). The same job runs the build-hook tests, the dls-presence, roborock-bridge and shield-bridge
-unit tests (Pillow is installed for the icon tests), and the Moen mock-mode integration test.
+and `test all` on every PR and every push to `main`, then repeats the smoke and the test suite under `lua5.1`, the controller's runtime
+(`C4SIM_LUA=lua5.1`). The same `drivers` job runs the build-hook tests. The `bridges` job runs the dls-presence,
+roborock-bridge and shield-bridge unit tests (Pillow is installed for the icon tests) and the Moen mock-mode
+integration test, and `dls-brain` runs the quick DLS brain tests. The `check` job fails unless all three pass.
 The suite assumes `TZ=America/New_York` (the controller's timezone): several DLS tests pin local-clock times. CI sets it.
 
 ## Build hook

@@ -1,4 +1,5 @@
+# Pinned: _v2_healthy reads private RemoteProtocol internals (on_con_lost, transport.is_closing) because 0.3.x has no is_available, and CI does not test against the real library; recheck on any bump.
 androidtvremote2==0.3.3
-aiohttp>=3.9
+aiohttp>=3.14.5
 adb-shell[async]>=0.4.4
-pillow>=10.1
+pillow>=13.0.0

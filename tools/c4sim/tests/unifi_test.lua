@@ -262,7 +262,7 @@ t.test("unifi login: a login with no response times out at 20 s, not before", fu
        "timed out at 20 s")
 end)
 
--- ---------- 1.0.24: late responses from a cancelled or superseded login cannot touch state ----------
+-- ---------- 1.0.29: late responses from a cancelled or superseded login cannot touch state ----------
 -- Holds login POST callbacks so a test can deliver a response after its login timed out or was
 -- superseded. The simulator answers requests on advance(), so it cannot deliver to a request that
 -- already timed out; this calls the same callback the driver registered, at the later time.
@@ -452,7 +452,7 @@ t.test("unifi outlet child: status, proxy commands, and LUA_ACTION UO_REFRESH", 
     before = function(s) s.bind(501, 1, 100) end,
   })
   t.ok(ok, "outlet loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "1.0.7", "outlet version 1.0.7")
+  t.eq(sim._store["Driver Version"], "1.0.11", "outlet version 1.0.11")
 
   sim.advance(3000)
   local reg = sim.last_sent("UO_REGISTER")
@@ -640,7 +640,7 @@ t.test("unifi controller: OnBindingChanged sends UO_REFRESH on bind and drops ch
     },
   })
   t.ok(ok, "controller loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "1.0.27", "controller version 1.0.27")
+  t.eq(sim._store["Driver Version"], "1.0.29", "controller version 1.0.29")
 
   -- Unrelated binding change is ignored.
   sim.sent = {}
@@ -1077,7 +1077,7 @@ t.test("unifi controller: a failed PUT (HTTP 500) does not count as a write for 
 end)
 
 
--- ---------- 1.0.24: every API request has a 20 s deadline and a request generation ----------
+-- ---------- 1.0.29: every API request has a 20 s deadline and a request generation ----------
 local function loadControllerForApi()
   local ok = sim.load_driver(CTRL_LUA, {
     xml = CTRL_XML,
@@ -1336,7 +1336,7 @@ t.test("unifi API deadline: a hung optional /rest/user GET times out without blo
 end)
 
 
--- ---------- 1.0.26: stale data/path from before a settings change is never sent ----------
+-- ---------- 1.0.29: stale data/path from before a settings change is never sent ----------
 local function makeClientsStale()
   sim.C4:KillAllTimers()
   sim.now_ms = sim.now_ms + 600000

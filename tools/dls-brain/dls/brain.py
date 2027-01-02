@@ -328,6 +328,9 @@ class Brain:
         self._started_rooms: set[str] = set()
         # Lights still owed the vacancy fade of a room that started unlit, or emptied while the link/Automation was off.
         self._unlit_at_start: set[int] = set()
+        # Vacancy fades dropped while a sensor room was in fallback (kept separate from `_unlit_at_start` so
+        # `_judge_late_reads` still drops start-up marks for fallback rooms).
+        self._owed_vacancy_fades: set[int] = set()
         # Sensor-room wake (spec 7.3, OR21): rooms the wake drove while `people` this session, and rooms that just
         # started (or returned from fallback) whose live presence is checked once against an open session.
         self._wake_people: set[str] = set()
@@ -1008,9 +1011,9 @@ class Brain:
             if last is not None:
                 self.state.last_level_cmds[lid] = last
         if vacated:
-            for lt in room.lights:
-                if not self._unread(lt.id) and self.sender.current_known_level(lt.id) > 0:
-                    self._emit(commands, lt, 0, "vacancy", now)  # lit by a hand in the wait
+            lights = [lt for lt in room.lights
+                      if not self._unread(lt.id) and self.sender.current_known_level(lt.id) > 0]
+            self._vacancy_fade(lights, now, commands)  # lit by a hand in the wait
         if walked_in:
             rs = self.state.rooms[room.id]
             rs.occupancy, rs.since, rs.walk_in_level = "vacant", now, None
@@ -1244,10 +1247,10 @@ class Brain:
                 vacation_pattern=self.state.house.vacation_pattern,
             )
             if tgt.level != level:
-                self._emit(
-                    commands, light, tgt.level, "return" if tgt.level > 0 else "vacancy", now,
-                    ignore_dead_band=True,
-                )
+                if tgt.level > 0:
+                    self._emit(commands, light, tgt.level, "return", now, ignore_dead_band=True)
+                else:
+                    self._vacancy_fade([light], now, commands, "vacancy", ignore_dead_band=True)
 
     def _hold_for_scene_in_wait(self, room: RoomConfig, now: datetime) -> None:
         """A scene holds every light of its room (spec 10). One unread when its window closed gets that hold now."""
@@ -1294,17 +1297,35 @@ class Brain:
     def _lights_on(self, room: RoomConfig) -> bool:
         return any(self.sender.current_known_level(lt.id) > 0 for lt in room.lights)
 
+    def _vacancy_fade(
+        self, lights: list[LightConfig], now: datetime, commands: list[Command],
+        trans: str = "vacancy", ignore_dead_band: bool = False,
+    ) -> set[int]:
+        """Fade these lights to 0 for a vacancy. When Automation is off or the link is down the fade cannot be
+        sent: owe each light in `_unlit_at_start` until the reconcile snapshot after reconnect (spec 9.3)."""
+        if not self.config.shadow and (
+            not self.volatile.automation_enabled or self._reconcile_next_snapshot
+        ):
+            for lt in lights:
+                room = self.config.rooms[lt.room_id]
+                if room.source != "sensor":
+                    continue
+                if self.occupancy.room_mode(room) == "fallback":
+                    self._owed_vacancy_fades.add(lt.id)
+                else:
+                    self._unlit_at_start.add(lt.id)
+        commanded: set[int] = set()
+        for lt in lights:
+            if self._emit(commands, lt, 0, trans, now, ignore_dead_band=ignore_dead_band):
+                commanded.add(lt.id)
+        return commanded
+
     def _settle_vacant(self, room: RoomConfig, now: datetime, commands: list[Command], trans: str) -> set[int]:
         """The vacancy transition: lights fade off. No wake light is ever kept in a vacant room (OR21)."""
-        commanded: set[int] = set()
         for lt in room.lights:
             self.volatile.unadopted_lights.discard(lt.id)
             self.volatile.startup_off_lights.discard(lt.id)
-            curr = self.sender.current_known_level(lt.id)
-            if curr > 0:
-                if self._emit(commands, lt, 0, trans, now):
-                    commanded.add(lt.id)
-        return commanded
+        return self._vacancy_fade(room.lights, now, commands, trans)
 
     def _fade_off_unlit(self, room: RoomConfig, now: datetime, commands: list[Command]) -> None:
         """Lights are on but nothing holds the room: the vacancy transition (spec 4.3, 4.4)."""
@@ -1334,14 +1355,13 @@ class Brain:
                     if tgt.level > current_levels.get(lt.id, 0):
                         self._emit(commands, lt, tgt.level, "home_away_edge", now)
             elif oev.new_state == "vacant":
-                for lt in room.lights:
-                    if self.sender.current_known_level(lt.id) > 0:
-                        self._emit(commands, lt, 0, "vacancy", now)
+                self._settle_vacant(room, now, commands, "vacancy")
             rs.wake_quiet_since = None
 
     def _return_to_sensor(self, room: RoomConfig, now: datetime, commands: list[Command]) -> None:
         """A sensor is back: straight to sensor rules by the start-up rule of 4.3."""
         self.state.rooms[room.id].fallback_since = None
+        self._owed_vacancy_fades.difference_update(lt.id for lt in room.lights)
         self.occupancy.resume_room(room, self._lights_on(room), now)
         self._wake_check_rooms.add(room.id)
         self._fade_off_unlit(room, now, commands)
@@ -1397,10 +1417,19 @@ class Brain:
     ) -> None:
         """Fallback mode (spec 4.4): a room with `hours` runs the assumed-room rules, a room without them does
         nothing automatic. Lutron dimmers and keypads still work."""
+        eff_home = self.occupancy.effectively_home()
+        if room.hours is not None:
+            self._reconcile_room(room, now, commands, effectively_home=eff_home)
+        owed = [
+            lt for lt in room.lights
+            if lt.id in self._owed_vacancy_fades and lt.id not in self.volatile.pending_reconcile
+        ]
+        if owed and not self._reconcile_next_snapshot and (self.config.shadow or self.volatile.automation_enabled):
+            self._owed_vacancy_fades.difference_update(lt.id for lt in owed)
+            if self.state.rooms[room.id].occupancy == "vacant":
+                self._vacancy_fade(owed, now, commands, "vacancy")
         if room.hours is None:
             return
-        eff_home = self.occupancy.effectively_home()
-        self._reconcile_room(room, now, commands, effectively_home=eff_home)
         self._step_assumed_room(
             room, now, self._local_now(now), current_levels, commands, home_changed=False, eff_home=eff_home,
         )
@@ -1551,10 +1580,6 @@ class Brain:
             elif oev.new_state == "vacant":
                 self.daylight.reset_on_from_off(room.id)
                 trans = "robot_off" if oev.old_state == "robot" else "vacancy"
-                if not self.config.shadow and not self.volatile.automation_enabled:
-                    # The vacancy fade could not be sent while the link or Automation was off: owe it until the
-                    # reconcile snapshot after the link returns (spec 9.3). The off delay already ran from empty.
-                    self._unlit_at_start.update(lt.id for lt in room.lights)
                 commanded_lights |= self._settle_vacant(room, now, commands, trans)
 
         # A new sensor entry is current evidence. Steady-state commands wait
@@ -1900,9 +1925,9 @@ class Brain:
                 if local_now >= hold:
                     rs.wake_early_end_start = None
                     rs.wake_early_end_level = None
-                    for lt in room.lights:
-                        if lt.id in wake_holds and lt.id not in self.state.overrides:
-                            self._emit(commands, lt, 0, "vacancy", now)
+                    lights = [lt for lt in room.lights
+                              if lt.id in wake_holds and lt.id not in self.state.overrides]
+                    self._vacancy_fade(lights, now, commands)
             elif eff_home and wake is not None and wake.hold_end <= local_now < wake.hold_end + WAKE_FADE:
                 wake_fade = wake.hold_end
         if wake_fade is not None:

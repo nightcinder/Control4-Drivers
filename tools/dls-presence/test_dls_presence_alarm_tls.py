@@ -44,6 +44,7 @@ def free_port():
 
 def client_context():
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE  # the real clients pin the certificate; the fingerprint has its own case
     return ctx

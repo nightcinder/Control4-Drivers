@@ -1,20 +1,23 @@
 name: publish-images
 
-# Publish the bridge images that Control4 drivers talk to, so a Portainer GitOps
-# poll can pull them. Without this the images exist only in a host's local
-# Docker, and any redeploy that tries to pull a tag fails.
+# Publish the bridge images that Control4 drivers talk to. Without this the images
+# exist only in a host's local Docker, and any redeploy that tries to pull a tag
+# fails. Deployments run `latest` and pick up a new one by themselves.
 #
-# One package per bridge: ghcr.io/<owner>/<service>:<VERSION>.
-# VERSION in the source is the single source of truth. Bump it in the same PR as
-# the code change. A version tag is immutable: if it already exists the build is
-# skipped, so a re-run is safe and a code change without a version bump cannot
-# silently overwrite a published image.
+# One package per bridge: ghcr.io/<owner>/<service>.
+# A push to main that changes what goes into a bridge's image pushes
+# sha-<commit> and latest, and the VERSION tag from the source when that is new.
+# A push to main deploys however it got there; the branch ruleset asks for a pull request.
+# A published sha- or version tag is never replaced; they are for rolling back.
+# Only main pushes anything, and latest never goes back. workflow_dispatch does the same
+# for the chosen services; from a branch it only builds.
 #
-# This repository is public, so the packages it publishes expose no code that
-# is not already here. Pulls are anonymous: no registry credential on the host.
+# The repository is public, but the packages are private: a host needs a ghcr.io
+# login to pull them.
 #
 # Pull requests build the changed images without pushing, so a broken Dockerfile
-# fails before merge.
+# fails before merge. That job's token is read-only; only the publish job, on
+# main, can push packages.
 
 on:
   pull_request:
@@ -33,31 +36,61 @@ permissions:
 concurrency:
   group: publish-images-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
-  publish:
-    name: publish images
+  # In its own job, so that test packages never run next to the push login. A pull request has its own CI run.
+  # This is the only CI run of a push to main.
+  tests:
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/ci.yml
+
+  # Everything that must not push: pull requests, and a manual run from a branch.
+  build:
+    name: build images
+    needs: tests
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'pull_request' ||
+      (github.ref != 'refs/heads/main' && needs.tests.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v5
+    # Shared with publish below. What differs is the job's token and PUBLISH.
+    steps: &steps
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      # The security workflow reports this scan on every push. Here it also stops a publish.
+      - name: Public repo scan before publishing
+        if: github.event_name != 'pull_request'
+        run: python3 tools/check_public.py
 
       - name: Choose the services to build
         id: pick
         env:
           EVENT: ${{ github.event_name }}
           INPUT: ${{ github.event.inputs.services }}
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          OWNER: ${{ github.repository_owner }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
           all="c4-bridge litter-bridge roborock-bridge smarthq-bridge shield-bridge"
-          zero=0000000000000000000000000000000000000000
+
+          # What each Dockerfile copies, plus this file. A new COPY needs an entry here.
+          for svc in $all; do
+            case "$svc" in
+              shield-bridge) copied="bridge.py art.py" ;;
+              smarthq-bridge) copied=".dockerignore app.py" ;;
+              *) copied="app.py" ;;
+            esac
+            echo .github/workflows/publish-images.yml > "$RUNNER_TEMP/$svc.paths"
+            for f in Dockerfile requirements.txt $copied; do echo "tools/$svc/$f" >> "$RUNNER_TEMP/$svc.paths"; done
+          done
 
           if [ "$EVENT" = "workflow_dispatch" ] && [ -n "$INPUT" ] && [ "$INPUT" != "all" ]; then
             selected=""
@@ -76,31 +109,39 @@ jobs:
             exit 0
           fi
 
-          # First push of a branch, or a base commit the runner does not have:
-          # build everything rather than guess.
-          if [ -z "$BASE" ] || [ "$BASE" = "$zero" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            changed="all"
-          else
-            changed="$(git diff --name-only "$BASE" HEAD)"
+          if [ "$EVENT" = "push" ]; then
+            printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
           fi
 
           selected=""
           for svc in $all; do
-            if [ "$changed" = "all" ] || printf '%s\n' "$changed" | grep -qE "^tools/$svc/"; then
+            # A push compares with the commit latest was built from, so the next push makes up a
+            # failed run. A pull request compares with its base. Nothing to compare with: build.
+            base="$BASE"
+            if [ "$EVENT" = "push" ]; then
+              base=""
+              image="ghcr.io/${OWNER,,}/$svc:latest"
+              # Only a missing latest builds without comparing; a registry hiccup must not restart a bridge.
+              if found="$(docker pull -q "$image" 2>&1)"; then
+                base="$(docker image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")"
+              elif ! grep -qiE 'manifest unknown|name unknown|not found' <<<"$found"; then
+                echo "::error::could not read $image: $found"
+                exit 1
+              fi
+            fi
+            mapfile -t paths < "$RUNNER_TEMP/$svc.paths"
+            if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null \
+                || ! git diff --quiet "$base" HEAD -- "${paths[@]}"; then
               selected="$selected $svc"
             fi
           done
-          # A change to this workflow rebuilds everything, to prove the new file.
-          if [ "$changed" != "all" ] && printf '%s\n' "$changed" | grep -qx '.github/workflows/publish-images.yml'; then
-            selected="$all"
-          fi
           echo "services=${selected# }" >> "$GITHUB_OUTPUT"
 
       - name: Build and publish
         if: steps.pick.outputs.services != ''
         env:
           SERVICES: ${{ steps.pick.outputs.services }}
-          PUBLISH: ${{ github.event_name != 'pull_request' }}
+          PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OWNER: ${{ github.repository_owner }}
           REPO: ${{ github.repository }}
@@ -138,22 +179,44 @@ jobs:
               --label "org.opencontainers.image.version=$version" \
               --label "org.opencontainers.image.title=$svc" \
               --label "org.opencontainers.image.description=Control4 driver bridge image" \
-              -t "$image:$version" \
               -t "$image:sha-$short" \
               "$dir"
             echo "::endgroup::"
 
             if [ "$PUBLISH" != "true" ]; then
-              echo "| \`$svc\` | $version | built, not pushed (pull request) |" >> "$GITHUB_STEP_SUMMARY"
+              echo "| \`$svc\` | $version | built, not pushed (pull request or not main) |" >> "$GITHUB_STEP_SUMMARY"
               continue
             fi
 
-            if docker manifest inspect "$image:$version" >/dev/null 2>&1; then
-              echo "::notice::$image:$version already exists; leaving it alone (bump VERSION for a new image)"
-              echo "| \`$svc\` | $version | tag already published |" >> "$GITHUB_STEP_SUMMARY"
-            else
+            # Any registry error but "missing" stops the run. A sha- tag is never replaced.
+            missing() { grep -qiE 'manifest unknown|no such manifest|name unknown|: not found' <<<"$found" || { echo "::error::registry: $found"; exit 1; }; }
+            result="version already published"
+            found=$(docker manifest inspect "$image:$version" 2>&1) || { missing; result="version pushed"; }
+            found=$(docker pull -q "$image:sha-$short" 2>&1) || { missing; docker push "$image:sha-$short"; }
+            if [ "$result" = "version pushed" ]; then
+              docker tag "$image:sha-$short" "$image:$version"
               docker push "$image:$version"
-              echo "| \`$svc\` | $version | pushed |" >> "$GITHUB_STEP_SUMMARY"
             fi
-            docker push "$image:sha-$short"
+
+            # Fetch main now: a re-run's checkout has origin/main at the old commit.
+            git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)" fetch -q origin +refs/heads/main:refs/remotes/origin/main
+            mapfile -t paths < "$RUNNER_TEMP/$svc.paths"
+            note="latest not moved (main has newer image files)"
+            if git diff --quiet HEAD origin/main -- "${paths[@]}"; then
+              docker tag "$image:sha-$short" "$image:latest"
+              docker push "$image:latest"
+              note="latest pushed"
+            fi
+            echo "| \`$svc\` | $version | $result, $note |" >> "$GITHUB_STEP_SUMMARY"
           done
+
+  publish:
+    name: publish images
+    needs: tests
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps: *steps

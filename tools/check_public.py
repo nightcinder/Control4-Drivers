@@ -9,7 +9,8 @@ ranges), personal home paths, precise coordinates (3+ real decimal places, trail
 on a lat/lon line or inside a Latitude/Longitude XML property `<default>`) and
 credential-looking strings. Agent instruction files (CLAUDE.md,
 AGENTS.md and similar) also fail on private infrastructure hostnames, when a list is configured (see
-C4_PRIVATE_HOSTS below). Binary files are skipped. The exit status is 1 on any finding and 2 on
+C4_PRIVATE_HOSTS below). UTF-16 and UTF-32 text is decoded and scanned. Binary files are skipped by suffix; other
+files with NUL bytes are also searched with those bytes removed. The exit status is 1 on any finding and 2 on
 scanner/git error.
 
 Device MAC addresses also fail, except placeholders (see _is_placeholder_mac). A lower-case or all-digit MAC
@@ -22,6 +23,7 @@ import os
 import re
 import subprocess
 import sys
+from urllib.parse import unquote
 
 BINARY_SUFFIXES = (
     ".c4z", ".zip", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".pdf", ".gz", ".tgz", ".pyc", ".woff",
@@ -33,16 +35,34 @@ PRIVATE_IP = re.compile(
 )
 CIDR_SUFFIX = re.compile(r"/(\d{1,2})(?![0-9A-Za-z_/-]|\.[0-9A-Za-z])")
 DOC_IP_PREFIXES = ("192.0.2.", "198.51.100.", "203.0.113.", "127.", "0.0.0.0")
+# The home path rules run on each line as written and, when that finds nothing, on a decoded copy (see
+# _decoded), so the patterns below do not spell out percent encoding or \uXXXX escapes.
+UNICODE_ESCAPE = re.compile(r"\\+u([0-9A-Fa-f]{4})")
+ESCAPED_SLASH = re.compile(r"\\+/")
+# A user name. U+FFFD stands for a letter of a file that is not UTF-8, such as cp1252.
+_NAME = r"([\w\ufffd][\w\ufffd.-]*)"
+# Separators may be escaped any number of times (C:\\\\Users, C\:\\Users). The drive letter may also follow
+# a \n, \r or \t escape inside a string literal. An admin share (\\host\c$\Users) is the same folder.
 WINDOWS_HOME = re.compile(
-    r"\b[A-Za-z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)([A-Za-z0-9_][A-Za-z0-9._-]*)",
+    r"(?:(?:\b|(?<=\\[nrt]))[A-Za-z]\\*:|[\\/]+[A-Za-z]\$)[\\/]+Users[\\/]+" + _NAME,
     re.IGNORECASE,
 )
+# The same folder as Git Bash (/c/Users), WSL (/mnt/c/Users), Cygwin (/cygdrive/c/Users) and Docker Desktop
+# (/host_mnt/c/Users, /run/desktop/mnt/host/c/Users) write it.
+DRIVE_MOUNT_HOME = re.compile(
+    r"(?:/mnt(?:/host)?|/cygdrive|/host_mnt|(?<![A-Za-z0-9_.)}~\\-])|(?<=\\[nrt]))/[A-Za-z]/Users/" + _NAME,
+    re.IGNORECASE,
+)
+# A project folder named after its path, such as C--Users-<name>-repo. A dash ends the name.
+DASHED_HOME = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]--Users-([\w\ufffd][\w\ufffd.]*)", re.IGNORECASE)
 # /home matches under any parent (/var/home, /export/home, ~/home). Only /Users is anchored, so that a
 # longer path such as ./Users/x or ${X}/Users/x is not mistaken for a macOS home.
 UNIX_HOME = re.compile(
-    r"(?:/home|(?<![A-Za-z0-9_.)}~-])/Users)/([A-Za-z0-9_][A-Za-z0-9._-]*)"
+    r"(?:/home|(?:(?<![A-Za-z0-9_.)}~-])|(?<=\\[nrt]))/Users)/" + _NAME
 )
-ROOT_HOME = re.compile(r"(?<![A-Za-z0-9_.)}~-])/root(?:/[A-Za-z0-9._-]+|(?![A-Za-z0-9_.-]))")
+ROOT_HOME = re.compile(
+    r"(?:(?<![A-Za-z0-9_.)}~-])|(?<=\\[nrt]))/root(?:/[A-Za-z0-9._-]+|(?![A-Za-z0-9_.-]))"
+)
 # A MAC with one separator used throughout. A time range such as 12:05:35-12:05:50 mixes them, so it does
 # not match. The lookarounds skip longer strings of pairs, such as certificate fingerprints.
 MAC_SEPARATED = re.compile(
@@ -116,10 +136,37 @@ PROP_DEFAULT_OPEN = re.compile(r"<default(?:\s[^>]*)?(?<!/)>(.*)", re.IGNORECASE
 PROP_DEFAULT_CLOSE = re.compile(r"(.*?)</default\s*>", re.IGNORECASE)
 
 
+def _wide_encoding(data):
+    """Return the codec for UTF-16 or UTF-32 text, or None.
+
+    UTF-32 needs a byte order mark. For UTF-16 with no byte order mark, mostly-ASCII UTF-16 is recognised by its NUL bytes: many on one side of each
+    byte pair and almost none on the other.
+    """
+    # UTF-32 first: its little-endian mark begins with the UTF-16 one.
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return "utf-32"
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    head = data[:8192]
+    pairs = len(head) // 2
+    even = head[0:pairs * 2:2].count(0)
+    odd = head[1:pairs * 2:2].count(0)
+    if odd > pairs * 0.4 and even <= pairs * 0.05:
+        return "utf-16-le"
+    if even > pairs * 0.4 and odd <= pairs * 0.05:
+        return "utf-16-be"
+    return None
+
+
 def is_text(path, data):
     if path.lower().endswith(BINARY_SUFFIXES):
         return False
-    return b"\x00" not in data[:8192]
+    return _wide_encoding(data) is not None or b"\x00" not in data[:8192]
+
+
+def decode_text(data):
+    """Decode the bytes of a file that is_text accepted."""
+    return data.decode(_wide_encoding(data) or "utf-8", "replace")
 
 
 def _is_placeholder_mac(value):
@@ -170,6 +217,47 @@ def _coord_matches(text, limit):
             yield m
 
 
+def _decoded_copies(line):
+    """Yield the line with percent encoding (also repeated) decoded, then with \\uXXXX and \\/ decoded too.
+
+    The first copy matters: after percent decoding, a separator followed by a name such as u and four hex
+    digits reads as a \\uXXXX escape, and decoding it would remove the separator.
+    """
+    previous = None
+    while line != previous:
+        previous, line = line, unquote(line)
+    yield line
+    line = UNICODE_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), line)
+    yield ESCAPED_SLASH.sub("/", line)
+
+
+def _home_matches(line):
+    """Yield (kind, matched text) for each personal home path in one line."""
+    win_spans = []
+    for m in WINDOWS_HOME.finditer(line):
+        win_spans.append(m.span())
+        if m.group(1).lower() not in ALLOWED_USERS:
+            yield "personal Windows home path", m.group(0)
+    for m in (*DRIVE_MOUNT_HOME.finditer(line), *DASHED_HOME.finditer(line)):
+        if m.group(1).lower() not in ALLOWED_USERS:
+            yield "personal Windows home path", m.group(0)
+    for m in UNIX_HOME.finditer(line):
+        if any(ws <= m.start() and m.end() <= we for ws, we in win_spans):
+            continue
+        if m.group(1).lower() not in ALLOWED_USERS:
+            yield "personal home path", m.group(0)
+    for m in ROOT_HOME.finditer(line):
+        # Skip XML/HTML closing tags like </root>.
+        if (
+            m.group(0) == "/" + "root"
+            and m.start() > 0
+            and line[m.start() - 1] == "<"
+            and line[m.end():m.end() + 1] == ">"
+        ):
+            continue
+        yield "personal home path", m.group(0)
+
+
 def scan_text(text, agent_file=False, infra_host=None):
     """Yield (line number, kind, matched text) for private data in one file's text."""
     in_prop = False
@@ -190,26 +278,14 @@ def scan_text(text, agent_file=False, infra_host=None):
             if not _is_placeholder_mac(m.group(0)):
                 # Only the vendor part is printed: CI logs are public.
                 yield lineno, "device MAC address", m.group(0)[:6] + "..."
-        win_spans = []
-        for m in WINDOWS_HOME.finditer(line):
-            win_spans.append(m.span())
-            if m.group(1).lower() not in ALLOWED_USERS:
-                yield lineno, "personal Windows home path", m.group(0)
-        for m in UNIX_HOME.finditer(line):
-            if any(ws <= m.start() and m.end() <= we for ws, we in win_spans):
-                continue
-            if m.group(1).lower() not in ALLOWED_USERS:
-                yield lineno, "personal home path", m.group(0)
-        for m in ROOT_HOME.finditer(line):
-            # Skip XML/HTML closing tags like </root>.
-            if (
-                m.group(0) == "/" + "root"
-                and m.start() > 0
-                and line[m.start() - 1] == "<"
-                and line[m.end():m.end() + 1] == ">"
-            ):
-                continue
-            yield lineno, "personal home path", m.group(0)
+        homes = list(_home_matches(line))
+        for plain in _decoded_copies(line):
+            if homes:
+                break
+            homes = list(_home_matches(plain))
+        for kind, found in homes:
+            # ASCII only, so that printing a finding cannot fail on a narrow console.
+            yield lineno, kind, found.encode("ascii", "backslashreplace").decode()
         for m in TOKEN.finditer(line):
             yield lineno, "credential-like token", m.group(0)[:8] + "..."
         has_lat = bool(LAT_LABEL.search(line))
@@ -283,6 +359,24 @@ def git_files():
     return files
 
 
+def scan_data(path, data, agent_file=False, infra_host=None):
+    """Return the (line number, kind, matched text) findings for one file's bytes.
+
+    A file with NUL bytes is also searched with them removed. That finds ASCII in UTF-16 or UTF-32 that is
+    not detected, such as a UTF-16 block appended to a UTF-8 file, and UTF-8 text in a file read as UTF-16.
+    """
+    if path.lower().endswith(BINARY_SUFFIXES):
+        return []
+    findings = []
+    if is_text(path, data):
+        findings = list(scan_text(decode_text(data), agent_file, infra_host))
+    if b"\x00" in data:
+        seen = {(kind, text) for _, kind, text in findings}
+        stripped = data.replace(b"\x00", b"").decode("utf-8", "replace")
+        findings += [f for f in scan_text(stripped, agent_file, infra_host) if (f[1], f[2]) not in seen]
+    return findings
+
+
 def scan_paths(paths, infra_host=None):
     findings = []
     for path in paths:
@@ -290,10 +384,7 @@ def scan_paths(paths, infra_host=None):
             continue
         with open(path, "rb") as fh:
             data = fh.read()
-        if not is_text(path, data):
-            continue
-        for lineno, kind, text in scan_text(
-                data.decode("utf-8", "replace"), bool(AGENT_FILE.search(path)), infra_host):
+        for lineno, kind, text in scan_data(path, data, bool(AGENT_FILE.search(path)), infra_host):
             findings.append((path, lineno, kind, text))
     return findings
 

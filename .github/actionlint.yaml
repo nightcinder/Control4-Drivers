@@ -1,0 +1,5 @@
+# actionlint 1.7.12 does not know `queue:` yet (GitHub added it 2026-05-07).
+paths:
+  .github/workflows/publish-images.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'
