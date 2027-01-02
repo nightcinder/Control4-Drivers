@@ -30,7 +30,7 @@ Versions are the XML `<version>` (the number Composer compares), with the Lua `D
 | `jellyfin` | Media Server Now Playing (Jellyfin and Plex) | 8 (0.3.3) | `jellyfin.c4z` | Untested, Plex backend unverified |
 | `media-remote-bridge-untested` | Media Remote Bridge | 11 (0.4.4) | `MediaRemoteBridge.c4z` | For the phone and watch remote app, untested |
 | `shield-tv-bridge` | NVIDIA Shield TV | 37 (1.5.9) | `shield-tv-bridge.c4z` | Keys, app slots and now playing through `tools/shield-bridge` |
-| `unifi-controller` | UniFi PDU Controls (parent) | 33 (1.0.26) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
+| `unifi-controller` | UniFi PDU Controls (parent) | 34 (1.0.27) | `UniFi_PDU_Controls.c4z` | PDU Pro and Plug outlets, untested. Renamed from `UniFi_Controller.c4z`, so Composer treats it as a new driver: delete the old one and re-add |
 | `unifi-outlet` | UniFi Outlet (child relay) | 10 (1.0.7) | `UniFi_Outlet.c4z` | One per outlet, untested |
 | `room-light-helper` | Room Light Helper | 15 (1.4.1) | `room-light-helper.c4z` | One per room, lux-based light control |
 | `litter-robot` | Litter-Robot 4 (LAN bridge) | 11 (1.0.8) | `litter-robot.c4z` | Cat visit counter, untested; uses `tools/litter-bridge` |

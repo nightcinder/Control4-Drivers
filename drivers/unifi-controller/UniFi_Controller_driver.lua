@@ -1,4 +1,4 @@
--- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.26 (UNTESTED on hardware).
+-- UniFi PDU Controls (parent) driver for Control4 OS 3.4.x. Version 1.0.27 (UNTESTED on hardware).
 -- Logs in to a UniFi controller, polls power outlets (USP PDU Pro, USP Plug), serves UniFi Outlet child
 -- drivers over a connection, and shows a uibutton web view page listing every outlet with tap-to-toggle.
 -- UNVERIFIED: API paths, outlet JSON fields, PUT body, cookie/CSRF handling, self-signed certificate
@@ -78,8 +78,12 @@
 -- change instead of resending the old path/body. The in-flight login is cancelled before API invalidation
 -- callbacks run, so a queued write that advances during invalidation starts one fresh login instead of
 -- having it cancelled immediately.
+--
+-- 1.0.27: a connection setting change keeps the 60 s TOGGLE write history (1.0.26 cleared it, so a TOGGLE
+-- soon after, for example, a password change could do nothing). A 401/403 re-login waiter from older
+-- settings fails with "settings changed" also when the new login fails.
 
-local DRIVER_VERSION = "1.0.26"
+local DRIVER_VERSION = "1.0.27"
 -- The UniFi console ships with a self-signed certificate that Control4 cannot verify, so certificate
 -- checks are off for this controller unless "Verify Certificate" is On (see tlsOptions). The options go
 -- last in C4:urlGet / urlPost / urlPut (signature confirmed from the Snap One drivers-common-public
@@ -627,10 +631,10 @@ local function apiCall(method, path, body, cb, isRetry, expectedGen)
     if (c == 401 or c == 403) and not isRetry then
       g_loggedIn = false
       login(function(ok)
-        if not ok then
-          cb(c, data, err)
-        elseif settingsGen ~= g_settingsGen then
+        if settingsGen ~= g_settingsGen then
           cb(0, nil, API_SETTINGS_ERR)
+        elseif not ok then
+          cb(c, data, err)
         else
           apiCall(method, path, body, cb, true, settingsGen)
         end
@@ -1145,7 +1149,6 @@ function OnPropertyChanged(strProperty)
     g_loggedIn = false
     g_cookies, g_csrf = {}, nil
     g_clientNames, g_clientsAt = {}, nil
-    g_writtenAt = {}
     cancelLogin("Login cancelled: settings changed", false, true)
     invalidateApi(API_SETTINGS_ERR)
     schedulePoll(2)

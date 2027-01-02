@@ -640,7 +640,7 @@ t.test("unifi controller: OnBindingChanged sends UO_REFRESH on bind and drops ch
     },
   })
   t.ok(ok, "controller loaded: " .. tostring(sim.errors[1]))
-  t.eq(sim._store["Driver Version"], "1.0.26", "controller version 1.0.26")
+  t.eq(sim._store["Driver Version"], "1.0.27", "controller version 1.0.27")
 
   -- Unrelated binding change is ignored.
   sim.sent = {}
@@ -1507,6 +1507,52 @@ t.test("unifi API settings change: invalidating a pending write leaves the next 
          "queued PUT targets the new Host: " .. tostring(put and put.url))
     t.eq(put and put.headers and put.headers.Cookie, "TOKEN=fresh-order", "queued PUT uses the fresh session")
   end)
+end)
+
+t.test("unifi API settings change: a failed new login still fails the old 401 waiter with settings changed", function()
+  loadControllerForApi()
+  withLoginPostControl(function(held)
+    sim.queue_http("/stat/device", DEVICES_JSON, 200)
+    sim.queue_http("/rest/device/dev1", '{"meta":{"rc":"error"}}', 401)
+    sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "ON" })
+    sim.advance(0)
+    sim.Properties.Host = "198.51.100.11"
+    sim.call("OnPropertyChanged", "Host")
+    sim.advance(2000)
+    t.eq(#held, 2, "fresh poll started the new-settings login")
+    deliverLogin(held[2], "", 401)
+    deliverLogin(held[3], "", 404)
+    t.eq(sim._store["Connection Status"], "Command failed: PUT settings changed",
+         "stale waiter reports the settings change, not the old 401")
+  end)
+end)
+
+t.test("unifi API settings change: TOGGLE still inverts the setting after our own recent write", function()
+  with_console(false, 600000, function(con)
+    sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "TOGGLE" })
+    sim.advance(1000)
+    t.eq(con.override, true, "first TOGGLE sets override true")
+    sim.Properties.Password = "s3cretpw"
+    sim.call("OnPropertyChanged", "Password")
+    sim.advance(3000)
+    sim.exec("UO_COMMAND", { KEY = "dev1:1", ACTION = "TOGGLE" })
+    sim.advance(1000)
+    t.eq(con.puts, 2, "second TOGGLE writes")
+    t.eq(con.override, false, "second TOGGLE inverts the setting while the table still lags")
+  end)
+end)
+
+t.test("unifi API settings change: client names are dropped and fetched again", function()
+  loadControllerForApi()
+  sim.Properties.Site = "lab"
+  sim.call("OnPropertyChanged", "Site")
+  sim.queue_http("/api/auth/login", '{"unique_id":"u2"}', 200, { ["Set-Cookie"] = "TOKEN=fresh-site; Path=/" })
+  sim.queue_http("/stat/device", DEVICES_JSON, 200)
+  sim.queue_http("/rest/user", "", 500)
+  sim.advance(2000)
+  t.eq(countRequests("GET", "/api/s/lab/rest/user"), 1, "client list refetched within 10 minutes of the last one")
+  t.ok(string.find(sim._store["Discovered Outlets"] or "", "dev1:1  Rack PDU / aa:bb:cc:dd:ee:01 (OFF)", 1, true) ~= nil,
+       "old site's client name is not kept: " .. tostring(sim._store["Discovered Outlets"]))
 end)
 
 t.test("unifi driver destroy: cancels in-flight API transfer and timers and ignores a late API reply", function()
