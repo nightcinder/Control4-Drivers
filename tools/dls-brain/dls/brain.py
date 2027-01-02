@@ -1302,7 +1302,8 @@ class Brain:
         trans: str = "vacancy", ignore_dead_band: bool = False,
     ) -> set[int]:
         """Fade these lights to 0 for a vacancy. When Automation is off or the link is down the fade cannot be
-        sent: owe each light in `_unlit_at_start` until the reconcile snapshot after reconnect (spec 9.3)."""
+        sent: sensor rooms owe each light in `_unlit_at_start`, fallback rooms owe it in `_owed_vacancy_fades`,
+        and assumed rooms are skipped (spec 9.3)."""
         if not self.config.shadow and (
             not self.volatile.automation_enabled or self._reconcile_next_snapshot
         ):
@@ -1361,9 +1362,12 @@ class Brain:
     def _return_to_sensor(self, room: RoomConfig, now: datetime, commands: list[Command]) -> None:
         """A sensor is back: straight to sensor rules by the start-up rule of 4.3."""
         self.state.rooms[room.id].fallback_since = None
-        self._owed_vacancy_fades.difference_update(lt.id for lt in room.lights)
+        owed = {lt.id for lt in room.lights} & self._owed_vacancy_fades
+        self._owed_vacancy_fades.difference_update(owed)
         self.occupancy.resume_room(room, self._lights_on(room), now)
         self._wake_check_rooms.add(room.id)
+        if owed and self.state.rooms[room.id].occupancy == "vacant":
+            self._unlit_at_start.update(lid for lid in owed if lid in self.volatile.pending_reconcile)
         self._fade_off_unlit(room, now, commands)
 
     def _step_sensor_room(

@@ -48,7 +48,8 @@ updates:
     groups:
       docker:
         patterns: ["*"]
-    # CI tests on Python 3.12 (ci.yml). A newer minor or major Python is moved by hand, with CI.
+    # Every Dockerfile uses a two-part tag (python:3.12-slim or 3.13-slim), so this block opens no PR
+    # until a Dockerfile pins a patch version or digest; minor/major Python bumps are moved by hand, with CI.
     ignore:
       - dependency-name: python
         update-types: ["version-update:semver-major", "version-update:semver-minor"]

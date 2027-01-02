@@ -36,7 +36,7 @@ PRIVATE_IP = re.compile(
 CIDR_SUFFIX = re.compile(r"/(\d{1,2})(?![0-9A-Za-z_/-]|\.[0-9A-Za-z])")
 DOC_IP_PREFIXES = ("192.0.2.", "198.51.100.", "203.0.113.", "127.", "0.0.0.0")
 # The home path rules run on each line as written and, when that finds nothing, on a decoded copy (see
-# _decoded), so the patterns below do not spell out percent encoding or \uXXXX escapes.
+# _decoded_copies), so the patterns below do not spell out percent encoding or \uXXXX escapes.
 UNICODE_ESCAPE = re.compile(r"\\+u([0-9A-Fa-f]{4})")
 ESCAPED_SLASH = re.compile(r"\\+/")
 # A user name. U+FFFD stands for a letter of a file that is not UTF-8, such as cp1252.
