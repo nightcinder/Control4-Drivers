@@ -821,7 +821,7 @@ KNOWN_C4_METHODS = {
     "JsonDecode", "JsonEncode", "KillAllTimers", "KillTimer", "NetConnect", "NetDisconnect", "ParseXml",
     "PersistGetValue", "PersistSetValue", "RegisterVariableListener", "RoomGetId", "SendDataToUI", "SendToDevice",
     "SendToNetwork", "SendToProxy", "ServerCloseClient", "ServerSend", "SetTimer", "SetVariable",
-    "UnregisterVariableListener", "UpdateProperty", "UpdatePropertyList", "url", "urlDo", "urlGet", "urlPost",
+    "UnregisterVariableListener", "UpdateProperty", "UpdatePropertyList", "url", "urlCancel", "urlDo", "urlGet", "urlPost",
     "urlGetCookies", "urlPut", "urlSetTimeout",
 }
 PARAM_TYPES = {

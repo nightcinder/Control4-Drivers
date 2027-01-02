@@ -62,7 +62,7 @@ Load a driver with `sim.load_driver("drivers/x/driver.lua", {xml=..., properties
 
 `sim.load_driver`, `sim.reset`, `sim.now`, `sim.advance(ms)`, `sim.exec(cmd, params)`, `sim.set_var`, `sim.fire_var`,
 `sim.bind`, `sim.last_sent`, `sim.count_sent`, `sim.queue_http(pattern, body, code)`, `sim.net_receive(binding, data)`.
-Logs: `sim.sent`, `sim.props`, `sim.events`, `sim.logs`, `sim.errors`, `sim.warnings`, `sim.prints`, `sim.http`, `sim.net`, `sim.ui`.
+Logs: `sim.sent`, `sim.props`, `sim.events`, `sim.logs`, `sim.errors`, `sim.warnings`, `sim.prints`, `sim.http`, `sim.http_timeouts`, `sim.http_cancels`, `sim.net`, `sim.ui`.
 
 ## Stubbed
 
@@ -74,9 +74,13 @@ Logs: `sim.sent`, `sim.props`, `sim.events`, `sim.logs`, `sim.errors`, `sim.warn
   uncaught table-form call fails the test instead of passing silently.
 - JsonEncode/JsonDecode (pure Lua; decode errors on bad input; surrogate pairs not joined).
 - Base64Encode/Base64Decode.
-- urlGet/urlPost/urlDo/urlSetTimeout: each request goes into `sim.http`. Answers come from `sim.queue_http`
-  (Lua pattern on URL) and are delivered on `advance()`. Callback is `(context, data, code, headers, err)`.
-  An unqueued request gets code 0 and a warning.
+- urlGet/urlPost/urlPut/urlDo/urlSetTimeout/urlCancel: each request goes into `sim.http` and returns its
+  ticket id. Answers come from `sim.queue_http` (Lua pattern on URL) and are delivered on `advance()`.
+  For the DriverWorks bNoCache signature (`urlGet(url, headers, false, callback, options)`) the callback is
+  `(ticket, data, code, headers, err)`, matching DriverWorks; the legacy context form is
+  `(context, data, code, headers, err)`. `C4:urlCancel(ticket)` records the cancel in `sim.http_cancels`,
+  removes a pending transfer and receives no callback (returns true if the ticket was active). An unqueued
+  request gets code 0 and a warning.
 - CreateNetworkConnection/NetConnect/SendToNetwork/NetDisconnect/CreateServer/DestroyServer: recorded in `sim.net`.
 - SendDataToUI, UpdatePropertyList (recorded), GetControllerNetworkAddress (returns `127.0.0.1`).
 - Each of these works as `C4:Name(...)` and as a global.
