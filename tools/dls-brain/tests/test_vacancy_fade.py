@@ -255,3 +255,68 @@ def test_fallback_room_owed_vacancy_fade_runs_once_at_reconnect(house_config) ->
     b.step(t3, [LightReportEvent(_rep(lid, 0, t3)) for lid in living])
     later = [c for c in b.step(t3 + timedelta(minutes=20)) if c.light_id in living]
     assert later == [], later
+
+
+def _fallback_with_owed_fade(house_config):
+    """Put living_room into fallback while the link is down so its vacancy fade is owed."""
+    living = (331, 333, 335)
+    t0 = datetime(2026, 12, 2, 23, 45, tzinfo=HOME_TZ)
+    b = _walk_in(house_config, "living_room", "bar_epp", living, t0)
+    levels = {lid: b.state.last_level_cmds[lid].target for lid in living}
+    t1 = t0 + timedelta(minutes=1)
+    b.step(t1, [LinkDownEvent(), SensorLostEvent("bar_epp")])
+    t2 = t1 + timedelta(minutes=4)
+    b.step(t2, [])
+    assert b.occupancy.room_mode(house_config.rooms["living_room"]) == "fallback"
+    assert b.state.rooms["living_room"].occupancy == "vacant"
+    assert set(living).issubset(b._owed_vacancy_fades)
+    return b, living, levels, t2
+
+
+def test_owed_fallback_fade_survives_sensor_return_with_reconnect_snapshot(house_config) -> None:
+    """If a sensor returns in the same step as the reconnect snapshot, the owed fallback fade still runs once."""
+    b, living, levels, t2 = _fallback_with_owed_fade(house_config)
+    t3 = t2 + timedelta(seconds=1)
+    cmds = [c for c in b.step(t3, [
+        AutomationEvent(True),
+        SnapEvent([_rep(lid, levels.get(lid, 0), t3) for lid in house_config.watched_light_ids]),
+        SensorLinkEvent("bar_epp", True, frozenset({"pir", "occupancy"})),
+        SensorEvent("bar_epp", occupancy=False, pir=False),
+    ]) if c.light_id in living]
+    assert sorted(c.light_id for c in cmds) == sorted(living), cmds
+    assert all(c.value == 0 and c.transition == "vacancy" for c in cmds), cmds
+    assert not (set(living) & b._owed_vacancy_fades)
+    assert not (set(living) & b._unlit_at_start)
+
+    b.step(t3, [LightReportEvent(_rep(lid, 0, t3)) for lid in living])
+    later = [c for c in b.step(t3 + timedelta(minutes=20)) if c.light_id in living]
+    assert later == [], later
+
+
+def test_owed_fallback_fade_discarded_when_sensor_returns_occupied(house_config) -> None:
+    """If the sensor returns with someone present, the owed fallback fade is discarded without turning lights off."""
+    b, living, levels, t2 = _fallback_with_owed_fade(house_config)
+    t3 = t2 + timedelta(seconds=1)
+    cmds = [c for c in b.step(t3, [
+        SensorLinkEvent("bar_epp", True, frozenset({"pir", "occupancy"})),
+        SensorEvent("bar_epp", occupancy=True, pir=True),
+        AutomationEvent(True),
+        SnapEvent([_rep(lid, levels.get(lid, 0), t3) for lid in house_config.watched_light_ids]),
+    ]) if c.light_id in living and c.value == 0]
+    assert cmds == [], cmds
+    assert b.state.rooms["living_room"].occupancy == "people"
+    assert not (set(living) & b._owed_vacancy_fades)
+    assert not (set(living) & b._unlit_at_start)
+
+
+def test_owed_fallback_fade_skipped_when_room_no_longer_vacant_at_reconnect(house_config) -> None:
+    """If a fallback room becomes occupied before reconnect, the owed fade is cleared and never sent."""
+    b, living, levels, t2 = _fallback_with_owed_fade(house_config)
+    b.state.rooms["living_room"].occupancy = "people"
+    t3 = t2 + timedelta(seconds=1)
+    cmds = [c for c in b.step(t3, [
+        AutomationEvent(True),
+        SnapEvent([_rep(lid, levels.get(lid, 0), t3) for lid in house_config.watched_light_ids]),
+    ]) if c.light_id in living and c.value == 0]
+    assert cmds == [], cmds
+    assert not (set(living) & b._owed_vacancy_fades)
