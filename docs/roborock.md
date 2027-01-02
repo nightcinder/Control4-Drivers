@@ -1,8 +1,8 @@
-# Roborock Vacuum (LAN Bridge) 0.7.0
+# Roborock Vacuum (LAN Bridge) 0.7.5
 
 Status: the driver logic is tested in c4sim (`tools/c4sim/tests/roborock_test.lua`). Room clean from Control4 was checked on the vacuum with 0.6.2. Everything new in 0.7.0 (cleaning mode, progress, the new events and commands) is NOT yet checked on the vacuum or in Composer.
 
-The driver talks to the Roborock LAN HTTP bridge in `tools/roborock-bridge` (runs on liesa, port 8788). It polls the bridge and sends commands. The per-job cleaning mode and the progress fields need bridge 0.2.3. With an older bridge the driver still works; mode commands are refused and progress shows n/a.
+The driver talks to the Roborock LAN HTTP bridge in `tools/roborock-bridge` (default port 8788; current version 0.2.7). It polls the bridge and sends commands. The per-job cleaning mode and the progress fields need bridge 0.2.3 or newer (token auth needs 0.2.7). With an older bridge the driver still works; mode commands are refused and progress shows n/a.
 
 ## Bridge
 
@@ -15,7 +15,7 @@ The driver talks to the Roborock LAN HTTP bridge in `tools/roborock-bridge` (run
 
 | Property | Type | Default | Notes |
 |---|---|---|---|
-| Bridge Host | string | 192.0.2.10 | Bridge address |
+| Bridge Host | string | blank | Bridge address |
 | Bridge Port | 1-65535 | 8788 | Bridge port |
 | Bridge Token | string (masked) | blank | 0.7.4: the bridge's shared token. Blank sends no header |
 | Poll Interval | 5-3600 s | 15 | The driver polls every 5 s while the robot is cleaning, returning or busy at the dock |
@@ -27,7 +27,7 @@ The driver talks to the Roborock LAN HTTP bridge in `tools/roborock-bridge` (run
 | Activity | read-only | | 0.7.0: one word for the state: cleaning, paused, returning, docked, idle, error, offline or other (see State names) |
 | Battery | read-only | | Battery percent |
 | Last Error | read-only | | Bridge poll error, or the vacuum error name |
-| Driver Version | read-only | 0.7.0 | |
+| Driver Version | read-only | 0.7.5 | |
 | Bridge Version | read-only | | 0.7.0: from /state; "older than 0.2.3" when the bridge does not send it |
 | Last Command | read-only | | 0.7.0: time and result of the last command (sent, skipped, rejected, not sent) |
 | Vacuum Error | read-only | None | 0.7.0: readable error and code, e.g. "Main brush jammed (code 5)" |
@@ -165,7 +165,7 @@ Error alert:
 
 ## Installing 0.7.0
 
-1. Build and start bridge 0.2.3 on liesa first (see `tools/roborock-bridge/README.md`).
+1. Build and start the bridge (0.2.7 for token support) first (see `tools/roborock-bridge/README.md`).
 2. In Composer run "Add or Update Driver" with `c4z/roborock.c4z`. The proxy and web view URL are unchanged, so the device stays.
 3. Check Driver Version 0.7.0, Bridge Version 0.2.3, Cleaning Mode not "Unknown".
 4. Existing programs on Start, Stop, Pause, Dock and Clean Rooms keep working. Clean Rooms without a Mode behaves as before.

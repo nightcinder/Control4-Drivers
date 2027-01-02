@@ -15,7 +15,7 @@ Two self-written drivers that expose UniFi power outlets (USP PDU Pro, USP Plug)
 
 Turning an outlet OFF from the web page asks for confirmation. Opening, refreshing or reconnecting the page never switches anything.
 
-## Power Cycle (child 1.0.11 + parent 1.0.28, UNTESTED on hardware)
+## Power Cycle (child 1.0.11 + parent 1.0.29, UNTESTED on hardware)
 
 The child driver has a **Power Cycle** action (`UO_POWER_CYCLE`, also accepted as `LUA_ACTION` `UO_POWER_CYCLE`). It asks the parent to run the cycle for this outlet key, passing **Power Cycle Delay Seconds** (default 10, range 1-300). The parent owns the timer, the OFF/ON writes and the retries, because it sees every write queued for an outlet. Update parent and child together: child 1.0.10 sends `UO_POWER_CYCLE` and expects parent 1.0.25+ (parent 1.0.24 runs the basic cycle but lacks the ambiguous-OFF, newer-ON retry, persistence and child-destroy handling in 1.0.25; parent 1.0.26 cancels a pending cycle before a TOGGLE that resolves OFF sends its PUT, records whether the OFF was sent, and keeps the five-attempt cap across reloads; parent 1.0.27 inherits that OFF/newer-ON obligation across repeat cycles; parent 1.0.28 starts the delay when the OFF write reports and keeps the five-attempt cap when a repeat fails).
 

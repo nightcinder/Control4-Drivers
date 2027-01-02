@@ -23,10 +23,12 @@ numeric ranges are respected), and calls `OnPropertyChanged` for each. This catc
 on a value the unit tests never used.
 
 CI (`.github/workflows/ci.yml`) runs `check_c4z --all`, the checker tests, `smoke all`, `commands all`, `props all`
-and `test all` on every PR and every push to `main`, then repeats the smoke and the test suite under `lua5.1`, the controller's runtime
-(`C4SIM_LUA=lua5.1`). The same `drivers` job runs the build-hook tests. The `bridges` job runs the dls-presence,
-roborock-bridge and shield-bridge unit tests (Pillow is installed for the icon tests) and the Moen mock-mode
-integration test, and `dls-brain` runs the quick DLS brain tests. The `check` job fails unless all three pass.
+and `test all` on every PR and every push to `main` (called by `publish-images.yml`), then repeats `smoke all`,
+`commands all`, `props all` and `test all` under `lua5.1`, the controller's runtime (`C4SIM_LUA=lua5.1`). The same
+`drivers` job runs the build-hook tests. The `bridges` job runs the `dls-presence`, `roborock-bridge`,
+`smarthq-bridge`, `litter-bridge` and `shield-bridge` unit tests (Pillow is installed for the icon tests), the Moen
+mock-mode integration test, `shield_nowplaying.py` (`--selftest` and tests), and `pytest` on `tools/c4-bridge`. The
+`dls-brain` job runs the quick DLS brain tests. The `check` job fails unless all three pass.
 The suite assumes `TZ=America/New_York` (the controller's timezone): several DLS tests pin local-clock times. CI sets it.
 
 ## Build hook
@@ -94,6 +96,6 @@ Logs: `sim.sent`, `sim.props`, `sim.events`, `sim.logs`, `sim.errors`, `sim.warn
 ## Known limits
 
 - Logic only: no Composer wiring, bindings, or device behaviour.
-- Control4's Lua runtime is Lua 5.1. Code targets 5.1 and 5.4; the tests run under 5.4, and `check_c4z.py` compiles every driver with `luac5.1` when it is installed (CI installs it).
+- Control4's Lua runtime is Lua 5.1. Code targets 5.1 and 5.4; locally the tests default to `lua` (often 5.4), `check_c4z.py` compiles every driver with `luac5.1` when installed, and CI runs `smoke`, `commands`, `props` and `test all` on both 5.4 and `lua5.1`.
 - Url and network argument orders follow the usual DriverWorks layout. Check the SDK before relying on exact signatures.
 - driver.xml is the sibling file unless `opts.xml` is given.

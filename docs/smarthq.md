@@ -2,7 +2,7 @@
 
 Parent driver 0.3.10 (XML `<version>` 20). UNTESTED on real Composer or Director. Reads GE SmartHQ appliance state through the LAN HTTP bridge; the only write is the vent hood light.
 
-Reads appliance state from the LAN HTTP bridge running on liesa.
+Reads appliance state from the LAN HTTP bridge (`tools/smarthq-bridge`, default port 8789).
 
 ## Bridge
 
@@ -10,37 +10,32 @@ Reads appliance state from the LAN HTTP bridge running on liesa.
 - `GET /health`: 200 when healthy, 503 when stale or not logged in
 - `GET /appliances`: list of `{id, type, name, online}`
 - `GET /appliances/{id}/state`: flat JSON of readable values
+- `GET /inventory`: every appliance on the account with its cached ERDs (polled by the 0.3.x parent driver)
 
-## Properties
+## Properties (parent 0.3.10)
 
 | Property | Type | Notes |
 |---|---|---|
-| Host, Port | string, 1-65535 | Defaults to the bridge above |
+| Host, Port | string, 1-65535 | Host is blank by default; Port defaults to 8789 |
 | Bridge Token | string (masked) | 0.3.9: must equal `SMARTHQ_BRIDGE_TOKEN` on bridge 0.2.3. Blank sends no header |
-| Oven Appliance ID | string | Paste from Discovered Appliances |
-| Dishwasher Appliance ID | string | Paste from Discovered Appliances |
-| Discovered Appliances | read-only | Filled by the Discover Appliances action: `id \| type \| name \| online` |
-| Auto Create Children | On / Off | Default On. Parent creates a missing child per appliance after each good poll (0.3.6) |
 | Poll Interval | 30-3600 s | Default 60 |
 | Log Mode | Off / Print / Log | Print goes to the driver console, Log goes to the error log |
-| Status | read-only | Last poll result |
-| Oven State, Oven Temperature, Oven Timer Remaining | read-only | Also driver variables |
-| Dishwasher State, Dishwasher Time Remaining | read-only | Also driver variables |
+| Status | read-only | Last poll result (default `Not started`) |
+| Appliance List | read-only | Filled by the List Appliances action |
+| Auto Create Children | On / Off | Default On. Parent creates a missing child per appliance after each good poll (0.3.6) |
+| Driver Version | read-only | `0.3.10` |
 
-The dropdown for the appliance IDs is a free-text field in this version. Control4 cannot fill a LIST property at run time from Lua, so copy the ID from Discovered Appliances.
+Per-appliance state and events moved to the `SmartHQ Appliance` child driver in 0.3.0 (see below).
 
-## Actions
+## Actions (parent)
 
-- Discover Appliances: calls `/appliances`, logs id, type and name for each, fills Discovered Appliances.
 - Refresh Now: polls immediately.
+- List Appliances: lists appliances in `Appliance List`.
 - Discover Children (0.3.6): polls now and creates any missing children, even when Auto Create Children is Off.
 
-## Events
+## Events (parent)
 
-1. Oven Preheated: preheating flag goes from true to false while the oven is in an active state.
-2. Oven Timer Done: oven timer goes from above zero to zero while the oven is active.
-3. Dishwasher Done: dishwasher goes from active to idle, or `cycle_done` goes from false to true.
-4. Bridge Unreachable: fires once when the bridge stops responding or health is not 200.
+1. Bridge Unreachable: fires once when the bridge stops responding or health is not 200.
 
 ## Confirmed fields (oven, upper cavity)
 
@@ -75,7 +70,7 @@ Adds control of the GE Cafe vent hood light through the bridge. Nothing else is 
 - Programming actions: `Hood Light On`, `Hood Light Off`.
 - Variable `Hood Light` holds the bridge `light_level` string.
 
-Bridge side (liesa, `smarthq-bridge` 0.2.0): `POST /appliances/{id}/command` with `{"action":"light","level":"off|dim|on"}`. Hood only. Anything else returns 400. The bridge sets ERD `HOOD_LIGHT_LEVEL` (0x5b02) through the SDK's `async_set_erd_value`, then returns the hood state.
+Bridge side (`tools/smarthq-bridge`, 0.2.0+): `POST /appliances/{id}/command` with `{"action":"light","level":"off|dim|on"}`. Hood only. Anything else returns 400. The bridge sets ERD `HOOD_LIGHT_LEVEL` (0x5b02) through the SDK's `async_set_erd_value`, then returns the hood state.
 
 Confirmed on the real hood (read on 2026-11-12 with the SDK, before this change): `HOOD_LIGHT_LEVEL` = OFF. Availability raw `07` means off, dim and high are available; there is no med level. `HOOD_FAN_SPEED` = OFF. The `HOOD_ACTUAL_LIGHT_LEVEL` and `HOOD_REQUESTED_LIGHT_LEVEL` ERDs are not populated by this hood.
 
@@ -87,7 +82,7 @@ Untested: the write has not been sent to the real hood. Confirm that the light t
 
 | Driver | Package | Role |
 |---|---|---|
-| SmartHQ Bridge | `c4z/smarthq-bridge.c4z` | Parent. Polls `GET /inventory` on the liesa bridge (192.0.2.10:8789) every Poll Interval seconds and pushes each appliance's state to its children. Action: Refresh Now. Event: Bridge Unreachable. |
+| SmartHQ Bridge | `c4z/smarthq-bridge.c4z` | Parent. Polls `GET /inventory` on the LAN bridge (default port 8789) every Poll Interval seconds and pushes each appliance's state to its children. Actions: Refresh Now, List Appliances, Discover Children. Event: Bridge Unreachable. |
 | SmartHQ Appliance | `c4z/smarthq-appliance.c4z` | Child, one per appliance. Set Appliance Type (Oven, Beverage Center, Dishwasher, Refrigerator, Washer, Dryer) and Appliance ID. Read-only state properties. Events: Oven Preheated, Oven Timer Done, Dishwasher Done, Washer Done, Dryer Done, Door Left Open. |
 | SmartHQ Hood Light | `c4z/smarthq-hood-light.c4z` | Child, one for the hood. A light_v2 proxy with off, dim and high. Writes go through the parent (`POST /appliances/{id}/command`, the same call as 0.2.x). |
 

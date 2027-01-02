@@ -14,7 +14,7 @@ Small LAN HTTP bridge around python-roborock (pinned 7.41.0). Polls the vacuum e
 ## Build
     docker build -t roborock-bridge:0.2.7 $HOME/automation-pollers/roborock-bridge
 
-The build path is the one used for 0.1.0 (from the stack notes). Confirm it on liesa before building.
+The build path is the one used for 0.1.0 (from the stack notes). Confirm it on the Docker host before building.
 
 ## One-time login
 The container user is uid 10001, so give it ownership of data/ first:
@@ -32,15 +32,15 @@ Token support starts at 0.2.7. An older image ignores `ROBOROCK_BRIDGE_TOKEN`, s
 
 1. Merge the change. `publish-images` pushes `ghcr.io/nightcinder/roborock-bridge:latest`.
 2. Wait: the stack runs `latest` and recreates the container within about 5 minutes. The data volume and login file are unchanged. To go back, set a `sha-<commit>` or version tag in the stack.
-3. Check `curl -s http://liesa:8788/health`: `"version"` must be `"0.2.7"`.
+3. Check `curl -s http://<bridge-host>:8788/health`: `"version"` must be `"0.2.7"`.
 4. Once the token is set (see "Access"), confirm that a request without it is refused. This must print 401:
 
-        curl -s -o /dev/null -w '%{http_code}\n' http://liesa:8788/state
+        curl -s -o /dev/null -w '%{http_code}\n' http://<bridge-host>:8788/state
 
 ## Enable the service
 1. Paste the contents of roborock-bridge/compose.roborock.yml under `services:` in docker-compose.yml.
 2. Start it: `docker compose --profile roborock up -d roborock-bridge`
-3. Check: `curl -s http://liesa:8788/health`
+3. Check: `curl -s http://<bridge-host>:8788/health`
 
 ## API
 - GET /health: 200 if the last successful poll is under 300 s old, else 503. Includes the age per source.
