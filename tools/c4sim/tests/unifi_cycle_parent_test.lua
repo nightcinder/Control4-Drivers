@@ -1288,8 +1288,6 @@ t.test("unifi controller: UO_COMMAND accepts OPEN and CLOSE", function()
   end)
 end)
 
-t.finish("unifi-cycle-parent")
-
 t.test("unifi controller power cycle: settings change during the OFF PUT still restores ON", function()
   with_cycle_console({ start_on = true, fail_puts = { [1] = { code = 200, delay_ms = 5000, apply = true } } }, function(con)
     sim.exec("UO_POWER_CYCLE", { KEY = "dev1:1", DELAY = "3" })
@@ -1315,3 +1313,5 @@ t.test("unifi controller power cycle: settings change during a restore PUT retri
     t.eq(con.override, true, "outlet ON")
   end)
 end)
+
+t.finish("unifi-cycle-parent")
