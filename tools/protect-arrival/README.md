@@ -21,7 +21,7 @@ the service log).
 
 ## Setup
 
-- `secrets/protect.env` (mode 0600) on liesa: `PROTECT_URL`, `PROTECT_USER`, `PROTECT_PASS`
+- `secrets/protect.env` (mode 0600) on the Docker host: `PROTECT_URL`, `PROTECT_USER`, `PROTECT_PASS`
   (a UniFi OS user with Protect access; the unpoller user works), `PROTECT_CAMERAS=Garage`,
   `ARRIVAL_URL=http://dls2-presence:8733/arrival`, `ARRIVAL_TOKEN` (same as dls-presence.env).
 - Container `protect-arrival` in the `automation-pollers` Portainer stack; it polls the Protect

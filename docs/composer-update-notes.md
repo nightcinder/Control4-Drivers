@@ -11,8 +11,9 @@ Lessons learned getting custom drivers to update in place in Composer Pro
    `tools/build_c4z.py` keeps a `PACKAGE_NAMES` map from driver folder to the
    original package name. Add an entry for every new driver.
 2. **Bump `<version>` in driver.xml on every release**, and update `<modified>`.
-   Composer ignores a package whose XML version is not higher. For integer-versioned drivers, the build syncs the Lua
-   version constant and `Driver Version` default with the XML version. The documentation sync covers only the
+   Composer ignores a package whose XML version is not higher. `tools/build_c4z.py` does both automatically when
+   source differs from the committed `.c4z` (see Auto-bump below). For integer-versioned drivers, the build also syncs
+   the Lua version constant and `Driver Version` default with the XML version. The documentation sync covers only the
    "Driver version N" header in `www/documentation.html`. Semver labels stay hand-managed.
 3. **driver.xml must begin directly with `<devicedata>`.**
    No `<?xml ...?>` declaration and no leading comment. Otherwise Composer
@@ -60,6 +61,11 @@ Only one driver can hold the fan's TCP connection reliably, so remove the old in
 
 The Lua and programming-interface checks below also fail the build:
 
+- **L001** no `Properties.<name> = ...` assignments; use `C4:UpdateProperty(name, value)`.
+- **L002** every `Properties[...]` / `Properties.<name>` read names a property defined in `driver.xml`.
+- **L003** every `C4:UpdateProperty` / `C4:UpdatePropertyList` call names a property defined in `driver.xml`.
+- **L004** drivers with `<commands>` define `ExecuteCommand`; drivers with `<properties>` define `OnPropertyChanged` or `OnDriverLateInit`.
+- **L005** (warning) lifecycle handlers must be global, not `local`, so Composer can call them.
 - **L006** no Lua 5.2+ syntax (`goto`, labels, `//`, bitwise operators, `table.unpack`, `utf8.*`, `_ENV`, `rawlen`). The controller runs Lua 5.1 even though the test toolchain is 5.4.
 - **L007** no host APIs (`io.*`, `os.execute`/`exit`/`remove`/`rename`, `dofile`, `loadfile`, `loadstring`, `load()`, `debug.*`, `package.*`) and no `require` outside `drivers-common-public.*`; the DriverWorks sandbox does not provide them.
 - **L008** no duplicate global function definitions. Lua silently uses the last one, which is how a pasted second handler disables the first.
